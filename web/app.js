@@ -1,0 +1,1330 @@
+(() => {
+  "use strict";
+
+  // ---------------------------------------------------------------------------
+  // URL-Backed Shareable State
+  // ---------------------------------------------------------------------------
+  const params = new URLSearchParams(window.location.search);
+  const state = {
+    recipe: params.get("recipe") || "all",
+    vmode: params.get("vmode") === "formula" ? "formula" : "measured",
+    vocab: Number(params.get("vocab")) === 151936 ? 151936 : 248320,
+    tokens: [2048, 4096, 8192, 16384].includes(Number(params.get("tokens")))
+      ? Number(params.get("tokens"))
+      : 8192,
+    ckpt: ["s1a_measured", "overfit_lr1e4", "swa_wiseft"].includes(params.get("ckpt"))
+      ? params.get("ckpt")
+      : "s1a_measured",
+    alphaTower: clampNum(parseFloat(params.get("at")), 0, 1, 0.75),
+    alphaLm: clampNum(parseFloat(params.get("alm")), 0, 1, 0.90),
+    distill: ["offline_topk", "online_gkd", "cross_uld", "mid_cot_nudge"].includes(params.get("distill"))
+      ? params.get("distill")
+      : "offline_topk",
+    module: params.get("mod") || "protocol.py",
+    slice: clampInt(parseInt(params.get("slice"), 10), 1, 7, 1),
+  };
+
+  function clampNum(v, lo, hi, fallback) {
+    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+  }
+  function clampInt(v, lo, hi, fallback) {
+    return Number.isInteger(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+  }
+
+  function syncUrl() {
+    const p = new URLSearchParams();
+    if (state.recipe !== "all") p.set("recipe", state.recipe);
+    if (state.vmode !== "measured") p.set("vmode", state.vmode);
+    if (state.vocab !== 248320) p.set("vocab", String(state.vocab));
+    if (state.tokens !== 8192) p.set("tokens", String(state.tokens));
+    if (state.ckpt !== "s1a_measured") p.set("ckpt", state.ckpt);
+    if (Math.abs(state.alphaTower - 0.75) > 0.001) p.set("at", state.alphaTower.toFixed(2));
+    if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
+    if (state.distill !== "offline_topk") p.set("distill", state.distill);
+    if (state.module !== "protocol.py") p.set("mod", state.module);
+    if (state.slice !== 1) p.set("slice", String(state.slice));
+    const qs = p.toString();
+    const next = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
+    window.history.replaceState(null, "", next);
+  }
+
+  function esc(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. Interactive 3-Strata System Architecture Schematic (#arch-svg)
+  // ---------------------------------------------------------------------------
+  const RECIPE_LENSES = {
+    all: {
+      label: "All 6 Regimes",
+      contracts: ["c_leak", "c_shard", "c_parity", "c_valdelta", "c_lib"],
+      backends: ["b_cuda_dist", "b_cuda_kern", "b_cuda_wops", "b_cuda_sync", "b_mlx_run", "b_mlx_kern"],
+      recipes: ["r_sft", "r_distill", "r_rl", "r_drafter", "r_audio"],
+      payload: "Tokens, Bit-Packed Top-K, Cached GDN/KV Shards, or Audio",
+      kernel: "chunked_head · shortlist_kl · uld_loss · rnnt_loss · Metal SDPA",
+      parity: "vLLM · SGLang · oMLX · Streaming RNNT (< 1e-5 tol)",
+      gate: "Primary metric UP & 0 slice breaches vs Step 0",
+      caption:
+        "All five recipe modules plug into the 5-hook TaskRecipe boundary. Layer 0 contracts and Layer 1 runners execute unchanged whether the batch carries packed token IDs, page-cached 120B hidden-state shards, or multi-lookahead 16 kHz audio.",
+    },
+    sft: {
+      label: "LoRA / Sidecar SFT & SMPO",
+      contracts: ["c_leak", "c_shard", "c_parity", "c_valdelta", "c_lib"],
+      backends: ["b_cuda_dist", "b_cuda_kern", "b_cuda_wops", "b_mlx_run"],
+      recipes: ["r_sft"],
+      payload: "Packed [B, L] IDs + exact multi-turn assistant_delta mask",
+      kernel: "chunked_head.py (2,048-row tiles, 0 full-logit spike)",
+      parity: "vLLM / oMLX LoRA & DeltaSidecar forward check",
+      gate: "Multi-domain SFT/SMPO accuracy + [VAL-DELTA] hold guard",
+      caption:
+        "SFT and Preference (DPO/SMPO) tokenize multi-turn conversations with exact assistant-delta masks, stream through Length-Matched DP groups, compute logprobs in 2,048-row tiles without allocating [B, L, V], and run async CPU EMA -> WiSE-FT.",
+    },
+    distill: {
+      label: "4-Regime Distillation",
+      contracts: ["c_leak", "c_shard", "c_parity", "c_valdelta", "c_lib"],
+      backends: ["b_cuda_dist", "b_cuda_kern", "b_cuda_wops", "b_cuda_sync", "b_mlx_run"],
+      recipes: ["r_distill"],
+      payload: "Bit-packed Top-128 logprob shards OR live on-policy prefixes",
+      kernel: "shortlist_kl.py (1-GEMM) · uld_loss.py (cross-tokenizer)",
+      parity: "Raw /v1/completions token & <think>/to=self boundary parity",
+      gate: "Held-out student pass@1 & KL drop with 0 long-ctx regression",
+      caption:
+        "Covers offline bit-packed Top-K KD (no teacher in training VRAM), online GKD/OPD with vLLM/oMLX rollouts, cross-tokenizer ULD span alignment, and verifier-driven mid-CoT surgical nudge self-distillation.",
+    },
+    rl: {
+      label: "Online RL (GRPO / GSPO)",
+      contracts: ["c_leak", "c_parity", "c_valdelta", "c_lib"],
+      backends: ["b_cuda_dist", "b_cuda_kern", "b_cuda_wops", "b_cuda_sync"],
+      recipes: ["r_rl"],
+      payload: "G stochastic rollouts/prompt + deterministic verifier rewards",
+      kernel: "chunked_head.py + active-token norm + disable_adapter() KL",
+      parity: "Continuous parity_probe logprob check after delta weight sync",
+      gate: "Verifiable pass@1 climb + 0 non-target slice regression",
+      caption:
+        "Rollout workers (vLLM/SGLang) receive sub-second LoRA/sidecar weight deltas each step. Active-token loss normalization prevents length-bias collapse while disable_adapter() computes exact reference KL at zero extra model VRAM.",
+    },
+    drafter: {
+      label: "Zero-KV Drafters (Tether / DFlash2)",
+      contracts: ["c_leak", "c_shard", "c_parity", "c_valdelta", "c_lib"],
+      backends: ["b_cuda_dist", "b_cuda_kern", "b_mlx_run", "b_mlx_kern"],
+      recipes: ["r_drafter"],
+      payload: "Random anchors [token[a], MASK×(B-1)] + GDN/Sink-KV/Layer states",
+      kernel: "_FusedShortlistAndBaseKL (1-GEMM 248K) + Metal zero-copy GDN/SDPA",
+      parity: "Bit-verified against vLLM FP8, SGLang, and oMLX 4-bit/8-bit",
+      gate: "expected_tokens_per_cycle (tau) UP & 0/6 domain regressions",
+      caption:
+        "Trains Zero-KV Tether and DFlash2 drafters either online against a frozen quantized target (+ CPU 20.5B 3-gram PLE) or offline at memory-bus speed from page-cached superbatch shards (120B drafter trained in 20.7 min).",
+    },
+    audio: {
+      label: "Streaming Audio & VLM",
+      contracts: ["c_leak", "c_shard", "c_parity", "c_valdelta", "c_lib"],
+      backends: ["b_cuda_dist", "b_cuda_kern", "b_cuda_wops"],
+      recipes: ["r_audio"],
+      payload: "16 kHz FLAC + RIR/MUSAN/overlap + lookahead in {0, 3, 6, 13}",
+      kernel: "INT32-safe Blackwell rnnt_loss + closed-form <blank> loss",
+      parity: "Streaming chunk state parity (80/320/560/1120 ms) & 0% silence WER",
+      gate: "15-split WER + Hebrish dual-script + 0.0% nonspeech hallucination",
+      caption:
+        "Handles non-CausalLM streaming FastConformer-RNNT and multimodal Audio-LM/VLMs in pure PyTorch without NeMo bloat, chaining SFT -> verifiable ASR GSPO -> decoupled (alpha_tower, alpha_lm) Layer-Wise WiSE-FT.",
+    },
+  };
+
+  function renderArchSvg() {
+    const svg = document.getElementById("arch-svg");
+    if (!svg) return;
+    const lens = RECIPE_LENSES[state.recipe] || RECIPE_LENSES.all;
+    const hasC = (id) => lens.contracts.includes(id);
+    const hasB = (id) => lens.backends.includes(id);
+    const hasR = (id) => lens.recipes.includes(id);
+
+    const contracts = [
+      { id: "c_leak", x: 24, w: 132, title: "LeakageGuard", sub: "12-gram · PCM · group" },
+      { id: "c_shard", x: 164, w: 136, title: "ShardFormat", sub: "Tokens · Top-K · GDN" },
+      { id: "c_parity", x: 308, w: 128, title: "ParityGate", sub: "Train == Serve fwd" },
+      { id: "c_valdelta", x: 444, w: 136, title: "ValDeltaGate", sub: "Pareto slice guard" },
+      { id: "c_lib", x: 588, w: 128, title: "LibraryBridge", sub: "SHA256 · ml-library" },
+    ];
+
+    const cudaNodes = [
+      { id: "b_cuda_dist", x: 32, y: 158, w: 196, h: 46, title: "Length-Matched DP & Shards", sub: "DDP/FSDP2/TP · 0ms straggler" },
+      { id: "b_cuda_kern", x: 238, y: 158, w: 204, h: 46, title: "Fused CUDA / Triton Kernels", sub: "1-GEMM Shortlist+KL · ULD · RNNT" },
+      { id: "b_cuda_wops", x: 32, y: 212, w: 196, h: 46, title: "fp32 Master & Weight Ops", sub: "3-tier AdamW · CPU EMA · WiSE-FT" },
+      { id: "b_cuda_sync", x: 238, y: 212, w: 204, h: 46, title: "Live Rollout & Delta Sync", sub: "Raw /v1/completions · vLLM/SGLang" },
+    ];
+
+    const mlxNodes = [
+      { id: "b_mlx_run", x: 472, y: 158, w: 236, h: 46, title: "fp32 Master over oMLX Targets", sub: "Borrowed oQ4e/oQ6e · lockf + memguard" },
+      { id: "b_mlx_kern", x: 472, y: 212, w: 236, h: 46, title: "Custom Metal Kernels & Serve A/B", sub: "Zero-copy GDN & Sink-KV · Warm SSD" },
+    ];
+
+    const recipes = [
+      { id: "r_sft", key: "sft", x: 24, w: 130, title: "sft_pref.py", sub: "LoRA · Sidecar · SMPO" },
+      { id: "r_distill", key: "distill", x: 162, w: 136, title: "distill_*.py", sub: "Top-K · GKD · ULD" },
+      { id: "r_rl", key: "rl", x: 306, w: 128, title: "rl_grpo.py", sub: "GRPO · GSPO · RLVR" },
+      { id: "r_drafter", key: "drafter", x: 442, w: 136, title: "drafter_tether.py", sub: "Tether · DFlash2" },
+      { id: "r_audio", key: "audio", x: 586, w: 130, title: "audio_mm.py", sub: "RNNT · ASR RL · VLM" },
+    ];
+
+    const boxStyle = (active, accent = "#7df1bf") => ({
+      fill: active ? "#183f4c" : "#0e262f",
+      stroke: active ? accent : "#2c4a53",
+      sw: active ? "1.8" : "1",
+      titleFill: active ? "#ffffff" : "#8aa5ad",
+      subFill: active ? "#bfe3dc" : "#66828a",
+    });
+
+    let out = `
+      <rect x="8" y="8" width="724" height="100" rx="8" fill="#0d262f" stroke="#2c4a53" stroke-width="1"/>
+      <text x="24" y="29" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6">LAYER 0 · SHARED CONTRACTS (PURE PYTHON + SAFETENSORS · MAC &amp; LINUX)</text>
+    `;
+
+    contracts.forEach((c) => {
+      const s = boxStyle(hasC(c.id), "#7df1bf");
+      out += `
+        <g>
+          <rect x="${c.x}" y="40" width="${c.w}" height="54" rx="6" fill="${s.fill}" stroke="${s.stroke}" stroke-width="${s.sw}" shape-rendering="crispEdges"/>
+          <text x="${c.x + 9}" y="61" fill="${s.titleFill}" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">${esc(c.title)}</text>
+          <text x="${c.x + 9}" y="80" fill="${s.subFill}" font-family="Public Sans, sans-serif" font-size="9.8">${esc(c.sub)}</text>
+        </g>
+      `;
+    });
+
+    // Connectors Layer 0 -> Layer 1
+    out += `
+      <line x1="230" y1="108" x2="230" y2="126" stroke="#53cbb8" stroke-width="1.6" shape-rendering="crispEdges"/>
+      <line x1="590" y1="108" x2="590" y2="126" stroke="${hasB("b_mlx_run") ? "#ffba83" : "#2c4a53"}" stroke-width="1.6" shape-rendering="crispEdges"/>
+    `;
+
+    // Layer 1 Containers
+    const cudaActive = cudaNodes.some((n) => hasB(n.id));
+    const mlxActive = mlxNodes.some((n) => hasB(n.id));
+    out += `
+      <rect x="8" y="126" width="446" height="146" rx="8" fill="#0d262f" stroke="${cudaActive ? "#439987" : "#2c4a53"}" stroke-width="1.2"/>
+      <text x="24" y="146" fill="${cudaActive ? "#9ce9cd" : "#708c94"}" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1A · backends/torch_cuda (BLACKWELL / HOPPER / SPARK)</text>
+
+      <rect x="460" y="126" width="272" height="146" rx="8" fill="#0d262f" stroke="${mlxActive ? "#d39868" : "#2c4a53"}" stroke-width="1.2"/>
+      <text x="474" y="146" fill="${mlxActive ? "#ffba83" : "#708c94"}" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1B · backends/mlx_metal (M-SERIES)</text>
+    `;
+
+    cudaNodes.forEach((n) => {
+      const s = boxStyle(hasB(n.id), "#7df1bf");
+      out += `
+        <g>
+          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="5" fill="${s.fill}" stroke="${s.stroke}" stroke-width="${s.sw}" shape-rendering="crispEdges"/>
+          <text x="${n.x + 10}" y="${n.y + 19}" fill="${s.titleFill}" font-family="Public Sans, sans-serif" font-size="11.5" font-weight="700">${esc(n.title)}</text>
+          <text x="${n.x + 10}" y="${n.y + 35}" fill="${s.subFill}" font-family="JetBrains Mono, monospace" font-size="9.8">${esc(n.sub)}</text>
+        </g>
+      `;
+    });
+
+    mlxNodes.forEach((n) => {
+      const s = boxStyle(hasB(n.id), "#ffba83");
+      out += `
+        <g>
+          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="5" fill="${s.fill}" stroke="${s.stroke}" stroke-width="${s.sw}" shape-rendering="crispEdges"/>
+          <text x="${n.x + 10}" y="${n.y + 19}" fill="${s.titleFill}" font-family="Public Sans, sans-serif" font-size="11.5" font-weight="700">${esc(n.title)}</text>
+          <text x="${n.x + 10}" y="${n.y + 35}" fill="${s.subFill}" font-family="JetBrains Mono, monospace" font-size="9.8">${esc(n.sub)}</text>
+        </g>
+      `;
+    });
+
+    // Protocol Bus Bar (The Key Decoupling Seam)
+    out += `
+      <line x1="230" y1="272" x2="230" y2="288" stroke="${cudaActive ? "#7df1bf" : "#2c4a53"}" stroke-width="2" shape-rendering="crispEdges"/>
+      <line x1="590" y1="272" x2="590" y2="288" stroke="${mlxActive ? "#ffba83" : "#2c4a53"}" stroke-width="2" shape-rendering="crispEdges"/>
+      <rect x="8" y="288" width="724" height="40" rx="6" fill="#174452" stroke="#7df1bf" stroke-width="1.6"/>
+      <text x="370" y="304" text-anchor="middle" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="600" letter-spacing="0.4">
+        TASKRECIPE PROTOCOL BUS (ZERO CAUSALLM INHERITANCE)
+      </text>
+      <text x="370" y="320" text-anchor="middle" fill="#ffffff" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">
+        build_state() · build_data() · parity_gate() · forward_and_loss() · evaluate_slice()
+      </text>
+    `;
+
+    // Layer 2 Recipes
+    out += `
+      <rect x="8" y="342" width="724" height="96" rx="8" fill="#0d262f" stroke="#2c4a53" stroke-width="1"/>
+      <text x="24" y="362" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 2 · COMPOSABLE RECIPES (CLICK ANY MODULE TO TRACE ITS EXECUTION PATH)</text>
+    `;
+
+    recipes.forEach((r) => {
+      const active = hasR(r.id);
+      const s = boxStyle(active, "#7df1bf");
+      const cx = r.x + r.w / 2;
+      out += `
+        <line x1="${cx}" y1="328" x2="${cx}" y2="372" stroke="${active ? "#7df1bf" : "#29464f"}" stroke-width="${active ? "2" : "1"}" shape-rendering="crispEdges"/>
+        <g class="svg-interactive-node" data-recipe-jump="${r.key}" tabindex="0" role="button" aria-label="Inspect ${esc(r.title)} execution path">
+          <rect x="${r.x}" y="372" width="${r.w}" height="54" rx="6" fill="${s.fill}" stroke="${s.stroke}" stroke-width="${s.sw}" shape-rendering="crispEdges"/>
+          <text x="${r.x + 9}" y="393" fill="${s.titleFill}" font-family="JetBrains Mono, monospace" font-size="10.8" font-weight="600">${esc(r.title)}</text>
+          <text x="${r.x + 9}" y="412" fill="${s.subFill}" font-family="Public Sans, sans-serif" font-size="9.8">${esc(r.sub)}</text>
+        </g>
+      `;
+    });
+
+    svg.innerHTML = out;
+
+    // Bind click/keyboard on SVG recipe nodes
+    svg.querySelectorAll("[data-recipe-jump]").forEach((node) => {
+      const activate = () => {
+        const nextKey = node.getAttribute("data-recipe-jump");
+        state.recipe = state.recipe === nextKey ? "all" : nextKey;
+        syncUrl();
+        updateArchControls();
+        renderArchSvg();
+      };
+      node.addEventListener("click", activate);
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          activate();
+        }
+      });
+    });
+
+    // Update readout cells & caption
+    document.getElementById("ro-payload").textContent = lens.payload;
+    document.getElementById("ro-kernel").textContent = lens.kernel;
+    document.getElementById("ro-parity").textContent = lens.parity;
+    document.getElementById("ro-gate").textContent = lens.gate;
+    document.getElementById("arch-caption").textContent = lens.caption;
+  }
+
+  function updateArchControls() {
+    document.querySelectorAll("[data-recipe-btn]").forEach((btn) => {
+      const active = btn.getAttribute("data-recipe-btn") === state.recipe;
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Giant-Vocab Head Memory & GEMM Cost Chart (#vocab-svg)
+  //    Includes REAL MEASURED RTX PRO 6000 Blackwell (94.97 GiB, CUDA 13.2) data
+  //    from benchmarks/receipts/slice1_2_cuda.json!
+  // ---------------------------------------------------------------------------
+  const MEASURED_PRO6000_248K = {
+    2048: {
+      unchunked_kl: { gib: 13.2617, tps: 32690, oom: false },
+      unchunked_ce: { gib: 7.5781, tps: 76690, oom: false },
+      kiln_kl: { gib: 3.7976, tps: 41104 },
+      kiln_ce: { gib: 3.7969, tps: 65664 },
+    },
+    4096: {
+      unchunked_kl: { gib: 26.5234, tps: 31824, oom: false },
+      unchunked_ce: { gib: 15.1563, tps: 71990, oom: false },
+      kiln_kl: { gib: 6.6524, tps: 41153 },
+      kiln_ce: { gib: 5.6993, tps: 66468 },
+    },
+    8192: {
+      unchunked_kl: { gib: 53.0469, tps: 32890, oom: false },
+      unchunked_ce: { gib: 30.3125, tps: 76563, oom: false },
+      kiln_kl: { gib: 6.6685, tps: 41638 },
+      kiln_ce: { gib: 5.7149, tps: 66881 },
+    },
+    16384: {
+      unchunked_kl: { gib: 95.0, tps: 0, oom: true },
+      unchunked_ce: { gib: 60.625, tps: 76158, oom: false },
+      kiln_kl: { gib: 6.7008, tps: 41827 },
+      kiln_ce: { gib: 5.7461, tps: 67248 },
+    },
+  };
+
+  function renderVocabChart() {
+    const svg = document.getElementById("vocab-svg");
+    if (!svg) return;
+    const N = state.tokens;
+    const isMeasured = state.vmode === "measured";
+    const V = isMeasured ? 248320 : state.vocab;
+    const C = Math.min(N, 2048);
+    const GiB = 1024 * 1024 * 1024;
+
+    let rows;
+    if (isMeasured) {
+      const m = MEASURED_PRO6000_248K[N] || MEASURED_PRO6000_248K[8192];
+      rows = [
+        {
+          name: "Unchunked 2-Model KL (PyTorch)",
+          detail: m.unchunked_kl.oom
+            ? "Crashed 94.97 GiB RTX PRO 6000 HBM"
+            : "Measured fwd + bwd peak delta",
+          gib: m.unchunked_kl.gib,
+          oom: m.unchunked_kl.oom,
+          rightTag: m.unchunked_kl.oom
+            ? "OOM (>95 GiB)"
+            : (m.unchunked_kl.tps / 1000).toFixed(1) + "k tok/s",
+          color: "#ff8e8e",
+        },
+        {
+          name: "Unchunked CausalLM CE",
+          detail: "Standard F.linear + F.cross_entropy",
+          gib: m.unchunked_ce.gib,
+          oom: false,
+          rightTag: (m.unchunked_ce.tps / 1000).toFixed(1) + "k tok/s",
+          color: "#ffba83",
+        },
+        {
+          name: "kiln fused_shortlist_topk_kl",
+          detail: "1-GEMM Top-16 + DPACE + Top-128 KL + CE",
+          gib: m.kiln_kl.gib,
+          oom: false,
+          rightTag: (m.kiln_kl.tps / 1000).toFixed(1) + "k tok/s",
+          color: "#7df1bf",
+          highlight: true,
+        },
+        {
+          name: "kiln chunked_linear_ce",
+          detail: "C=2,048 streaming logsumexp + grad_h",
+          gib: m.kiln_ce.gib,
+          oom: false,
+          rightTag: (m.kiln_ce.tps / 1000).toFixed(1) + "k tok/s",
+          color: "#53cbb8",
+          highlight: true,
+        },
+      ];
+    } else {
+      rows = [
+        {
+          name: "Naive 2-Model Unchunked KL",
+          detail: "Teacher + student [N, V] logits & fp32 probs",
+          gib: (16 * N * V) / GiB,
+          rightTag: "4 full-V GEMMs",
+          color: "#ff8e8e",
+        },
+        {
+          name: "Unchunked CausalLM CE",
+          detail: "Standard AutoModelForCausalLM [N, V] CE",
+          gib: (10 * N * V) / GiB,
+          rightTag: "3 full-V GEMMs",
+          color: "#ffba83",
+        },
+        {
+          name: "kiln fused_shortlist_topk_kl",
+          detail: "1-GEMM C=2,048 tile scratch floor",
+          gib: (3 * C * V) / GiB,
+          rightTag: "1 fwd + 1 grad_h",
+          color: "#7df1bf",
+          highlight: true,
+        },
+        {
+          name: "kiln chunked_linear_ce",
+          detail: "C=2,048 tile scratch floor",
+          gib: (2.05 * C * V) / GiB,
+          rightTag: "1 fwd + 1 bwd",
+          color: "#53cbb8",
+          highlight: true,
+        },
+      ];
+    }
+
+    const maxGib = Math.max(64, ...rows.map((r) => r.gib * 1.08));
+    const x0 = 220;
+    const barW = 254;
+    const xScale = (v) => x0 + (v / maxGib) * barW;
+
+    const ticks = [0, 16, 32, 48, 64, 96].filter((t) => t <= maxGib);
+    let out = "";
+
+    ticks.forEach((t) => {
+      const tx = xScale(t);
+      out += `
+        <line x1="${tx.toFixed(1)}" y1="24" x2="${tx.toFixed(1)}" y2="232" stroke="#284750" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${tx.toFixed(1)}" y="16" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="10.2">${t} GiB</text>
+      `;
+    });
+
+    rows.forEach((r, idx) => {
+      const y = 36 + idx * 49;
+      const w = Math.max(3, (r.gib / maxGib) * barW);
+      const valText = r.oom ? "OOM (>95 GiB)" : r.gib.toFixed(2) + " GiB";
+      out += `
+        <g>
+          <text x="6" y="${y + 14}" fill="${r.highlight ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="12" font-weight="${r.highlight ? "700" : "600"}">${esc(r.name)}</text>
+          <text x="6" y="${y + 29}" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${esc(r.detail)}</text>
+          <rect x="${x0}" y="${y + 4}" width="${barW}" height="22" rx="3" fill="#173843" shape-rendering="crispEdges"/>
+          <rect x="${x0}" y="${y + 4}" width="${w.toFixed(1)}" height="22" rx="3" fill="${r.color}" fill-opacity="${r.oom ? "0.45" : "1"}" stroke="${r.oom ? "#ff8e8e" : "none"}" stroke-dasharray="${r.oom ? "4 2" : "none"}" shape-rendering="crispEdges"/>
+          <text x="${(x0 + w + 8).toFixed(1)}" y="${y + 19}" fill="${r.color}" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="600">${esc(valText)}</text>
+          <text x="680" y="${y + 19}" text-anchor="end" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="10.2">${esc(r.rightTag)}</text>
+        </g>
+      `;
+    });
+
+    svg.innerHTML = out;
+
+    const badge = document.getElementById("vocab-badge");
+    if (badge) {
+      badge.textContent = isMeasured
+        ? "Measured · RTX PRO 6000 Blackwell"
+        : "Analytical Scratch Formula";
+      badge.className = "badge-tag " + (isMeasured ? "measured" : "formula");
+    }
+
+    const cap = document.getElementById("vocab-caption");
+    if (cap) {
+      if (isMeasured) {
+        const klRow = rows[0];
+        const kilnRow = rows[2];
+        cap.innerHTML = klRow.oom
+          ? `<strong>Measured on RTX PRO 6000 Blackwell (94.97 GiB, CUDA 13.2):</strong> At <strong>N = 16,384</strong> tokens and <strong>V = 248,320</strong>, unchunked 2-model KL crashes with <strong>CUDA OOM (&gt;95 GiB)</strong>, while <code>kiln fused_shortlist_topk_kl</code> runs in a flat <strong>${kilnRow.gib.toFixed(2)} GiB</strong> at <strong>41,827 tok/s</strong> (FP32 gradient parity <code>3.42e-10</code>, <code>cos = 1.000000</code>).`
+          : `<strong>Measured on RTX PRO 6000 Blackwell (CUDA 13.2):</strong> At <strong>N = ${N.toLocaleString("en-US")}</strong> tokens (<code>V = 248,320</code>), unchunked 2-model KL allocates <strong>${klRow.gib.toFixed(2)} GiB</strong> at 32.9k tok/s. <code>kiln fused_shortlist_topk_kl</code> uses <strong>${kilnRow.gib.toFixed(2)} GiB (${(klRow.gib / kilnRow.gib).toFixed(2)}× lower)</strong> while running <strong>1.27× faster (41.6k tok/s)</strong>.`;
+      } else {
+        cap.innerHTML = `Analytical single-tile floor for <strong>N = ${N.toLocaleString("en-US")}</strong>, <strong>V = ${V.toLocaleString("en-US")}</strong>. Preallocating a reusable <code>[2048, V]</code> scratch buffer drops the measured Python-loop allocator ceiling from <code>6.70 GiB</code> toward this <code>${rows[2].gib.toFixed(2)} GiB</code> theoretical tile floor.`;
+      }
+    }
+  }
+
+  function updateVocabControls() {
+    document.querySelectorAll("[data-vmode-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-vmode-btn") === state.vmode ? "true" : "false");
+    });
+    document.querySelectorAll("[data-tok-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", Number(b.getAttribute("data-tok-btn")) === state.tokens ? "true" : "false");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3A. [VAL-DELTA] Multi-Slice Non-Regression Gate (#valdelta-svg)
+  // ---------------------------------------------------------------------------
+  const CKPT_SCENARIOS = {
+    s1a_measured: {
+      title: "Tether v4 Mega S1A · Step 2,000 (Measured)",
+      badge: "Measured",
+      badgeClass: "measured",
+      overallDelta: +0.015,
+      overallText: "4.166 → 4.181 tok/cycle (+0.015)",
+      verdict: "PROMOTE → best/ (PASS · 0/6 slices regressed)",
+      verdictPass: true,
+      slices: [
+        { name: "software", n: 120, tol: -0.012, delta: +0.032 },
+        { name: "long_ctx_4k_plus", n: 64, tol: -0.020, delta: +0.011 },
+        { name: "prose", n: 110, tol: -0.012, delta: +0.009 },
+        { name: "agentic", n: 115, tol: -0.012, delta: +0.008 },
+        { name: "multilingual", n: 96, tol: -0.012, delta: +0.006 },
+        { name: "structured", n: 90, tol: -0.012, delta: -0.001 },
+      ],
+      caption:
+        "Measured Mega-Stage 1A promotion (step 0 → 2,000): structured dipped by -0.001 (well inside its -0.012 sample-size tolerance), while software (+0.032) and prose (+0.009) climbed cleanly. Gate promotes checkpoint to best/.",
+    },
+    overfit_lr1e4: {
+      title: "High-LR Slice Overfit · LR = 1e-4 (Diagnostic Hold)",
+      badge: "Diagnostic Failure Mode",
+      badgeClass: "formula",
+      overallDelta: +0.014,
+      overallText: "Mean +0.014 (agentic +0.072)",
+      verdict: "HOLD best/ → save best_raw/ (2 breaches)",
+      verdictPass: false,
+      slices: [
+        { name: "agentic", n: 115, tol: -0.012, delta: +0.072 },
+        { name: "software", n: 120, tol: -0.012, delta: +0.015 },
+        { name: "structured", n: 90, tol: -0.012, delta: +0.004 },
+        { name: "multilingual", n: 96, tol: -0.012, delta: -0.008 },
+        { name: "prose", n: 110, tol: -0.012, delta: -0.026 },
+        { name: "long_ctx_4k_plus", n: 64, tol: -0.020, delta: -0.029 },
+      ],
+      caption:
+        "Why scalar val_loss trainers silently ship broken models: at LR 1e-4, in-distribution agentic jumps +0.072 and pulls the global average positive (+0.014), while prose (-0.026) and 4K+ long-context (-0.029) breach tolerance. ValDeltaGate blocks promotion to best/.",
+    },
+    swa_wiseft: {
+      title: "Post-Stage SWA Soup + Layer-Wise WiSE-FT",
+      badge: "Schematic Recovery",
+      badgeClass: "formula",
+      overallDelta: +0.019,
+      overallText: "Pareto frontier merge (+0.019 overall)",
+      verdict: "PROMOTE → best/ (PASS · tail slices recovered)",
+      verdictPass: true,
+      slices: [
+        { name: "software", n: 120, tol: -0.012, delta: +0.030 },
+        { name: "agentic", n: 115, tol: -0.012, delta: +0.021 },
+        { name: "long_ctx_4k_plus", n: 64, tol: -0.020, delta: +0.016 },
+        { name: "prose", n: 110, tol: -0.012, delta: +0.014 },
+        { name: "multilingual", n: 96, tol: -0.012, delta: +0.012 },
+        { name: "structured", n: 90, tol: -0.012, delta: +0.005 },
+      ],
+      caption:
+        "Averaging top checkpoints into a uniform SWA soup before applying module-group Layer-Wise WiSE-FT against frozen base weights restores out-of-distribution prose and long-context margin without surrendering target adaptation.",
+    },
+  };
+
+  function renderValDeltaChart() {
+    const svg = document.getElementById("valdelta-svg");
+    if (!svg) return;
+    const sc = CKPT_SCENARIOS[state.ckpt] || CKPT_SCENARIOS.s1a_measured;
+
+    const minV = -0.045;
+    const maxV = 0.085;
+    const xL = 142;
+    const xR = 528;
+    const xOf = (v) => xL + ((v - minV) / (maxV - minV)) * (xR - xL);
+    const xZero = xOf(0);
+
+    let out = `
+      <rect x="8" y="6" width="564" height="32" rx="5" fill="${sc.verdictPass ? "#14453d" : "#4a2228"}" stroke="${sc.verdictPass ? "#7df1bf" : "#ff8e8e"}" stroke-width="1.2"/>
+      <text x="18" y="26" fill="${sc.verdictPass ? "#7df1bf" : "#ff8e8e"}" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="600">${esc(sc.verdict)}</text>
+      <text x="560" y="26" text-anchor="end" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10.5">${esc(sc.overallText)}</text>
+    `;
+
+    [-0.04, -0.02, 0, 0.02, 0.04, 0.06, 0.08].forEach((t) => {
+      const tx = xOf(t);
+      const isZero = Math.abs(t) < 1e-6;
+      out += `
+        <line x1="${tx.toFixed(1)}" y1="54" x2="${tx.toFixed(1)}" y2="262" stroke="${isZero ? "#94b4bc" : "#26454e"}" stroke-width="${isZero ? "1.5" : "1"}" shape-rendering="crispEdges"/>
+        <text x="${tx.toFixed(1)}" y="278" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="10">${t > 0 ? "+" + t.toFixed(2) : t.toFixed(2)}</text>
+      `;
+    });
+
+    sc.slices.forEach((s, idx) => {
+      const y = 62 + idx * 33;
+      const breach = s.delta < s.tol;
+      const xTol = xOf(s.tol);
+      const xVal = xOf(Math.max(minV, Math.min(maxV, s.delta)));
+      const barX = Math.min(xZero, xVal);
+      const barW = Math.max(2, Math.abs(xVal - xZero));
+      const color = breach ? "#ff8e8e" : s.delta >= 0 ? "#7df1bf" : "#ffba83";
+
+      out += `
+        <g>
+          <text x="12" y="${y + 15}" fill="#f1f7f6" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="500">${esc(s.name)}</text>
+          <rect x="${xL}" y="${y + 2}" width="${(xTol - xL).toFixed(1)}" height="20" fill="rgba(255, 142, 142, 0.13)" shape-rendering="crispEdges"/>
+          <line x1="${xTol.toFixed(1)}" y1="${y}" x2="${xTol.toFixed(1)}" y2="${y + 24}" stroke="#ff8e8e" stroke-width="1.5" stroke-dasharray="3 2" shape-rendering="crispEdges"/>
+          <rect x="${barX.toFixed(1)}" y="${y + 4}" width="${barW.toFixed(1)}" height="16" rx="2" fill="${color}" shape-rendering="crispEdges"/>
+          <text x="${(s.delta >= 0 ? xVal + 7 : xVal - 7).toFixed(1)}" y="${y + 16}" text-anchor="${s.delta >= 0 ? "start" : "end"}" fill="${color}" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">${s.delta >= 0 ? "+" : ""}${s.delta.toFixed(3)}</text>
+        </g>
+      `;
+    });
+
+    out += `
+      <text x="${xL}" y="296" fill="#ff8e8e" font-family="JetBrains Mono, monospace" font-size="9.8">Dashed red line = per-slice tolerance (-0.012 for N≥75 · -0.020 for N&lt;75)</text>
+    `;
+
+    svg.innerHTML = out;
+    const badge = document.getElementById("valdelta-badge");
+    if (badge) {
+      badge.textContent = sc.badge;
+      badge.className = "badge-tag " + sc.badgeClass;
+    }
+    const cap = document.getElementById("valdelta-caption");
+    if (cap) cap.textContent = sc.caption;
+  }
+
+  function updateValDeltaControls() {
+    document.querySelectorAll("[data-ckpt-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-ckpt-btn") === state.ckpt ? "true" : "false");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3B. Interactive Layer-Wise WiSE-FT Pareto Explorer (#wiseft-svg)
+  // ---------------------------------------------------------------------------
+  function evalWiseFtPoint(aTower, aLm) {
+    // Grounded schematic pareto response surface calibrated to encoder-vs-LM decoupling:
+    // Base robustness depends heavily on preserving pre-trained encoder/tower features (aTower <= 0.80),
+    // while target domain/Hebrish adaptation depends primarily on projector + LM head (aLm >= 0.80).
+    const retainTower = 100 - 9.8 * Math.pow(aTower, 2.25);
+    const retainLm = -2.7 * Math.pow(aLm, 2.6);
+    const retention = Math.max(82, Math.min(100, retainTower + retainLm));
+
+    const gainLm = 74 * (1 - Math.pow(1 - aLm, 2.05));
+    const gainTower = 26 * (1 - Math.pow(1 - aTower, 1.75));
+    const adaptation = Math.max(0, Math.min(100, gainLm + gainTower));
+    return { retention, adaptation };
+  }
+
+  function renderWiseFtChart() {
+    const svg = document.getElementById("wiseft-svg");
+    if (!svg) return;
+
+    const xL = 56;
+    const xR = 504;
+    const yT = 26;
+    const yB = 224;
+    const xOf = (ret) => xL + ((ret - 85) / 15) * (xR - xL);
+    const yOf = (gain) => yB - (gain / 100) * (yB - yT);
+
+    let out = "";
+    [85, 88, 91, 94, 97, 100].forEach((rx) => {
+      const px = xOf(rx);
+      out += `
+        <line x1="${px.toFixed(1)}" y1="${yT}" x2="${px.toFixed(1)}" y2="${yB}" stroke="#25444d" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${px.toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="10">${rx}%</text>
+      `;
+    });
+    [0, 25, 50, 75, 100].forEach((gy) => {
+      const py = yOf(gy);
+      out += `
+        <line x1="${xL}" y1="${py.toFixed(1)}" x2="${xR}" y2="${py.toFixed(1)}" stroke="#25444d" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${xL - 8}" y="${py + 4}" text-anchor="end" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="10">${gy}%</text>
+      `;
+    });
+
+    out += `
+      <text x="${(xL + xR) / 2}" y="258" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">Base 0 dB Noise &amp; General Capability Retention (%)</text>
+      <text x="15" y="${(yT + yB) / 2}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11" transform="rotate(-90 15 ${(yT + yB) / 2})">Target Adaptation Gain (%)</text>
+    `;
+
+    // Uniform alpha trajectory (alpha_tower == alpha_lm)
+    const uniPts = [];
+    for (let i = 0; i <= 20; i++) {
+      const a = i / 20;
+      const p = evalWiseFtPoint(a, a);
+      uniPts.push(`${xOf(p.retention).toFixed(1)},${yOf(p.adaptation).toFixed(1)}`);
+    }
+    out += `<polyline points="${uniPts.join(" ")}" fill="none" stroke="#ffba83" stroke-width="2" stroke-dasharray="5 4"/>`;
+
+    // Decoupled frontier curve (varying alpha_tower with fixed current alpha_lm)
+    const decPts = [];
+    for (let i = 0; i <= 20; i++) {
+      const at = i / 20;
+      const p = evalWiseFtPoint(at, state.alphaLm);
+      decPts.push(`${xOf(p.retention).toFixed(1)},${yOf(p.adaptation).toFixed(1)}`);
+    }
+    out += `<polyline points="${decPts.join(" ")}" fill="none" stroke="#53cbb8" stroke-width="2"/>`;
+
+    // Anchor endpoints: Base (0,0) and Raw Soup (1,1)
+    const pBase = evalWiseFtPoint(0, 0);
+    const pRaw = evalWiseFtPoint(1, 1);
+    const pCur = evalWiseFtPoint(state.alphaTower, state.alphaLm);
+    const pUniSameGain = evalWiseFtPoint(0.85, 0.85);
+
+    out += `
+      <circle cx="${xOf(pBase.retention).toFixed(1)}" cy="${yOf(pBase.adaptation).toFixed(1)}" r="4" fill="#a2cfff"/>
+      <text x="${(xOf(pBase.retention) - 8).toFixed(1)}" y="${(yOf(pBase.adaptation) - 7).toFixed(1)}" text-anchor="end" fill="#a2cfff" font-family="JetBrains Mono, monospace" font-size="10">Base (0, 0)</text>
+
+      <circle cx="${xOf(pRaw.retention).toFixed(1)}" cy="${yOf(pRaw.adaptation).toFixed(1)}" r="4.5" fill="#ffba83"/>
+      <text x="${(xOf(pRaw.retention) + 9).toFixed(1)}" y="${(yOf(pRaw.adaptation) + 4).toFixed(1)}" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="10">Raw FT (1, 1)</text>
+
+      <text x="${(xOf(pUniSameGain.retention) - 12).toFixed(1)}" y="${(yOf(pUniSameGain.adaptation) + 22).toFixed(1)}" text-anchor="end" fill="#ffba83" font-family="Public Sans, sans-serif" font-size="10.5">Uniform α diagonal</text>
+    `;
+
+    // Current selected decoupled point
+    const cx = xOf(pCur.retention);
+    const cy = yOf(pCur.adaptation);
+    out += `
+      <line x1="${cx.toFixed(1)}" y1="${yB}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#7df1bf" stroke-width="1" stroke-dasharray="2 2"/>
+      <line x1="${xL}" y1="${cy.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#7df1bf" stroke-width="1" stroke-dasharray="2 2"/>
+      <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6.5" fill="#7df1bf" stroke="#112f39" stroke-width="2"/>
+      <rect x="64" y="30" width="234" height="42" rx="5" fill="#0c232b" stroke="#365660"/>
+      <text x="74" y="47" fill="#7df1bf" font-family="JetBrains Mono, monospace" font-size="10.8" font-weight="600">Selected (${state.alphaTower.toFixed(2)}, ${state.alphaLm.toFixed(2)})</text>
+      <text x="74" y="63" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10.2">Retain ${pCur.retention.toFixed(1)}% · Gain ${pCur.adaptation.toFixed(1)}%</text>
+    `;
+
+    svg.innerHTML = out;
+    document.getElementById("out-alpha-tower").textContent = state.alphaTower.toFixed(2);
+    document.getElementById("out-alpha-lm").textContent = state.alphaLm.toFixed(2);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4A. Four Distillation Regimes Interactive Schematic (#distill-svg)
+  // ---------------------------------------------------------------------------
+  const DISTILL_SPECS = {
+    offline_topk: {
+      title: "1. Offline Bit-Packed Top-K Logit KD (Decoupled 100B+ Teacher)",
+      eq: "L = (1 - α)·CE(y, z_s) + α·T²·KL(p_topK^(T) ⊕ p_tail || q_s^(T))",
+      caption:
+        "Dumping full fp16 Qwen4 logits (V = 248,320) costs 496.6 KB/token (~497 GB per 1M tokens). Packing Top-128 (uint24 id + int8 error-diffused logprob + fp16 tail mass) shrinks storage to ~0.50 KB/token (~990× smaller) so student LoRA trains at full GPU utilization with zero teacher VRAM.",
+      nodes: [
+        { x: 18, y: 46, w: 146, h: 68, title: "Frozen Teacher", sub: "vLLM / SGLang / oMLX\nRaw /v1/completions", col: "#a2cfff" },
+        { x: 194, y: 46, w: 164, h: 68, title: "Bit-Packed Top-128", sub: "0.50 KB/tok safetensors\n990× smaller vs dense", col: "#ffba83" },
+        { x: 388, y: 46, w: 156, h: 68, title: "Student LoRA / DoRA", sub: "0 GiB teacher in VRAM\nLength-matched DDP", col: "#7df1bf" },
+        { x: 572, y: 46, w: 130, h: 68, title: "Tail-Mass KL + CE", sub: "shortlist_kl.py\n1-GEMM tiled backward", col: "#7df1bf" },
+      ],
+    },
+    online_gkd: {
+      title: "2. Online Same-Tokenizer GKD / On-Policy Distillation (OPD)",
+      eq: "Rollout y ~ λ·π_student + (1 - λ)·D_static   →   Dense per-token Reverse-KL / JSD",
+      caption:
+        "Eliminates exposure bias: student rollout workers sample trajectories on their own policy, and the teacher scores every visited prefix token. For context/prompt self-distillation into a LoRA adapter, disable_adapter() reuses the frozen base weights at 0 GiB extra VRAM.",
+      nodes: [
+        { x: 18, y: 46, w: 148, h: 68, title: "Student Rollout Pool", sub: "vLLM / SGLang / oMLX\nλ-scheduled on-policy", col: "#7df1bf" },
+        { x: 196, y: 46, w: 160, h: 68, title: "Prefix Scoring Pass", sub: "Teacher worker OR\ndisable_adapter() 0 GiB", col: "#a2cfff" },
+        { x: 386, y: 46, w: 154, h: 68, title: "Dense Token Signal", sub: "Per-token JSD / Rev-KL\non student mistakes", col: "#ffba83" },
+        { x: 568, y: 46, w: 134, h: 68, title: "Delta Weight Sync", sub: "Sub-second LoRA push\n+ parity_probe check", col: "#7df1bf" },
+      ],
+    },
+    cross_uld: {
+      title: "3. Cross-Tokenizer Universal Logit Distillation (ULD / GOLD-Style)",
+      eq: "L_ULD = Σ_{exact spans} KL(p_T || q_S) + β · Σ_{split spans} ||sort(p_T) - sort(q_S)||_1",
+      caption:
+        "Standard logit KD breaks whenever teacher and student use different tokenizers (e.g. DeepSeek/GPT-open → Qwen or Qwen → Nemotron). ULD aligns character/byte span boundaries dynamically, applying exact KL on merged span overlaps and sorted-probability L1 alignment on mismatched subwords.",
+      nodes: [
+        { x: 18, y: 46, w: 146, h: 68, title: "Mismatched Vocabs", sub: "Teacher V₁ ≠ Student V₂\nDifferent subword cuts", col: "#a2cfff" },
+        { x: 194, y: 46, w: 164, h: 68, title: "Byte-Span Lattice", sub: "Incremental decode &\nminimal shared spans", col: "#ffba83" },
+        { x: 388, y: 46, w: 156, h: 68, title: "Hybrid ULD Kernel", sub: "Exact vocab overlap KL\n+ sorted-prob EMD loss", col: "#7df1bf" },
+        { x: 572, y: 46, w: 130, h: 68, title: "Cross-Family LoRA", sub: "Preserves dark knowledge\nacross architectures", col: "#7df1bf" },
+      ],
+    },
+    mid_cot_nudge: {
+      title: "4. Mid-CoT Surgical Nudge On-Policy Self-Distillation",
+      eq: "Prefill: <|start|>assistant to=self<|message|>{valid_prefix}\\n{1-3 sentence nudge}\\n → Student finishes",
+      caption:
+        "Instead of replacing a failed rollout with off-policy teacher prose (which causes distribution shift), a fast critic locates the exact reasoning drift line and injects a 1–3 sentence nudge mid-thought via raw /v1/completions prefill. The student completes the repaired reasoning on-policy and emits both SFT and SMPO contrastive pairs.",
+      nodes: [
+        { x: 18, y: 46, w: 146, h: 68, title: "1st-Try Rollout", sub: "Deterministic verifier\nsplits PASS vs FAIL", col: "#a2cfff" },
+        { x: 194, y: 46, w: 164, h: 68, title: "Surgical Drift Nudge", sub: "Keep valid CoT prefix +\n1–3 sentence hint", col: "#ffba83" },
+        { x: 388, y: 46, w: 156, h: 68, title: "Raw /v1/completions", sub: "Student finishes CoT &\nanswer ON-POLICY", col: "#7df1bf" },
+        { x: 572, y: 46, w: 130, h: 68, title: "Dual Dataset Emit", sub: "Re-verified SFT trace +\n(win, fail) SMPO pair", col: "#7df1bf" },
+      ],
+    },
+  };
+
+  function renderDistillSvg() {
+    const svg = document.getElementById("distill-svg");
+    if (!svg) return;
+    const sp = DISTILL_SPECS[state.distill] || DISTILL_SPECS.offline_topk;
+
+    let out = `
+      <text x="18" y="24" fill="#ffffff" font-family="Public Sans, sans-serif" font-size="13" font-weight="700">${esc(sp.title)}</text>
+    `;
+
+    sp.nodes.forEach((n, idx) => {
+      const lines = n.sub.split("\n");
+      out += `
+        <g>
+          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="6" fill="#163945" stroke="${n.col}" stroke-width="1.6" shape-rendering="crispEdges"/>
+          <text x="${n.x + 10}" y="${n.y + 22}" fill="${n.col}" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">${esc(n.title)}</text>
+          <text x="${n.x + 10}" y="${n.y + 41}" fill="#e2f0ee" font-family="Public Sans, sans-serif" font-size="10.5">${esc(lines[0] || "")}</text>
+          <text x="${n.x + 10}" y="${n.y + 56}" fill="#acc6cd" font-family="Public Sans, sans-serif" font-size="10.5">${esc(lines[1] || "")}</text>
+        </g>
+      `;
+      if (idx < sp.nodes.length - 1) {
+        const x1 = n.x + n.w + 3;
+        const x2 = sp.nodes[idx + 1].x - 6;
+        out += `
+          <line x1="${x1}" y1="80" x2="${x2}" y2="80" stroke="#7df1bf" stroke-width="1.8"/>
+          <polygon points="${x2},75 ${x2 + 7},80 ${x2},85" fill="#7df1bf"/>
+        `;
+      }
+    });
+
+    out += `
+      <rect x="18" y="130" width="684" height="32" rx="5" fill="#0c232b" stroke="#365660"/>
+      <text x="30" y="150" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="11">${esc(sp.eq)}</text>
+    `;
+
+    svg.innerHTML = out;
+    const cap = document.getElementById("distill-caption");
+    if (cap) cap.textContent = sp.caption;
+
+    document.querySelectorAll("[data-distill-tab]").forEach((t) => {
+      t.setAttribute("aria-pressed", t.getAttribute("data-distill-tab") === state.distill ? "true" : "false");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4B. Hardware Saturation Proof SVG (#saturation-svg)
+  // ---------------------------------------------------------------------------
+  function renderSaturationSvg() {
+    const svg = document.getElementById("saturation-svg");
+    if (!svg) return;
+
+    // 4-GPU rank timeline comparing random mixed-length DDP vs Length-Matched DP Group Sampler
+    const randomRanks = [
+      { r: "GPU 0", len: "2.1K", w: 92 },
+      { r: "GPU 1", len: "15.8K", w: 230 },
+      { r: "GPU 2", len: "3.4K", w: 118 },
+      { r: "GPU 3", len: "1.4K", w: 74 },
+    ];
+    const matchedRanks = [
+      { r: "GPU 0", len: "14.9K", w: 224 },
+      { r: "GPU 1", len: "15.2K", w: 228 },
+      { r: "GPU 2", len: "15.1K", w: 227 },
+      { r: "GPU 3", len: "15.3K", w: 229 },
+    ];
+
+    let out = `
+      <text x="12" y="20" fill="#ffffff" font-family="Public Sans, sans-serif" font-size="12.2" font-weight="700">A. Naive Random DDP Step (66.93% Measured Bubble on 512–16K Sequences)</text>
+    `;
+    randomRanks.forEach((rk, i) => {
+      const y = 30 + i * 21;
+      out += `
+        <text x="12" y="${y + 13}" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="10">${rk.r}</text>
+        <rect x="64" y="${y + 2}" width="230" height="14" rx="2" fill="#2c1d23" stroke="#5d353d" stroke-width="0.8" shape-rendering="crispEdges"/>
+        <rect x="64" y="${y + 2}" width="${rk.w}" height="14" rx="2" fill="#ffba83" shape-rendering="crispEdges"/>
+        <text x="${64 + rk.w + 6}" y="${y + 13}" fill="#ff8e8e" font-family="JetBrains Mono, monospace" font-size="9.5">${rk.w < 225 ? "NCCL wait (" + rk.len + ")" : "15.8K straggler"}</text>
+      `;
+    });
+
+    out += `
+      <text x="12" y="134" fill="#ffffff" font-family="Public Sans, sans-serif" font-size="12.2" font-weight="700">B. kiln LengthMatchedGroupSampler (2.52% Bubble · 26.61× Waste Reduction)</text>
+    `;
+    matchedRanks.forEach((rk, i) => {
+      const y = 144 + i * 21;
+      out += `
+        <text x="12" y="${y + 13}" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="10">${rk.r}</text>
+        <rect x="64" y="${y + 2}" width="230" height="14" rx="2" fill="#173843" shape-rendering="crispEdges"/>
+        <rect x="64" y="${y + 2}" width="${rk.w}" height="14" rx="2" fill="#7df1bf" shape-rendering="crispEdges"/>
+        <text x="302" y="${y + 13}" fill="#7df1bf" font-family="JetBrains Mono, monospace" font-size="9.5">${rk.len} synced</text>
+      `;
+    });
+
+    out += `
+      <line x1="12" y1="236" x2="548" y2="236" stroke="#2c4a53" stroke-width="1" shape-rendering="crispEdges"/>
+      <text x="12" y="254" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">VERIFIED RECEIPT · slice1_2_cuda.json (RTX PRO 6000 BLACKWELL · CUDA 13.2)</text>
+      <text x="12" y="272" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10.2">• Top-128 Shard @ 248K Vocab: 516 B/tok vs 496.6 KB/tok = 962.48× (MAE 0.023 nats)</text>
+      <text x="12" y="289" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10.2">• CUDA Kill/Resume (DoRA+DeltaSidecar+EMA): abs_diff = 0.00000000 · Grad err 3.4e-10</text>
+    `;
+
+    svg.innerHTML = out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5A. Clean-Sheet Repository File-Tree & Protocol Inspector
+  // ---------------------------------------------------------------------------
+  const REPO_MODULES = [
+    {
+      group: "Core Protocol & Contracts",
+      path: "protocol.py",
+      tag: "5-Hook Seam",
+      summary: "Minimal typed protocol decoupling the outer distributed loop from CausalLM input assumptions.",
+      code: `class TaskRecipe(Protocol[StateT, BatchT]):
+    def build_state(self, cfg: RunConfig, backend: Backend) -> StateT: ...
+    def build_data(self, cfg: RunConfig) -> tuple[DataStream[BatchT], dict[str, DataStream[BatchT]]]: ...
+    def parity_gate(self, state: StateT) -> ParityReport: ...
+    def forward_and_loss(self, state: StateT, batch: BatchT) -> tuple[Tensor, dict[str, float]]: ...
+    def evaluate_slice(self, state: StateT, name: str, stream: DataStream[BatchT]) -> dict[str, float]: ...`,
+      invariants: "Zero AutoModelForCausalLM inheritance; identical lifecycle for tokens, cached hidden shards, or streaming audio.",
+      provenance: "Distilled from mini-train/train/run.py + train_qwen4_tether_vllm.py.",
+    },
+    {
+      group: "Core Protocol & Contracts",
+      path: "contracts/leak_guard.py",
+      tag: "Pre-Flight Audit",
+      summary: "Blocks training before step 1 on any text shingle, PCM audio hash, group_id split overlap, or license violation.",
+      code: `@dataclass(frozen=True)
+class AuditReceipt:
+    passed: bool
+    train_val_group_overlap: int      # Must equal 0
+    shingle_12gram_hits: int          # 0 overlap against held-out evals
+    pcm_md5_hits: int                 # 0 audio overlap against eval splits
+    disallowed_licenses: dict[str, int]`,
+      invariants: "Hard abort on NEVER-TRAIN eval paths or non-empty transcripts on nonspeech rows.",
+      provenance: "Generalizes mini-train 12-word shingle check + stt_pipeline/04_verify_and_audit_corpus.py.",
+    },
+    {
+      group: "Core Protocol & Contracts",
+      path: "contracts/shard_format.py",
+      tag: "Unified I/O",
+      summary: "Safetensors shard contract for packed tokens, bit-packed Top-K teacher logprobs, and multi-layer/GDN states.",
+      code: `# Offline Top-K Teacher Logit Shard (~0.50 KB/token vs 496.6 KB/token dense fp16):
+#   tokens:      int32[T]
+#   asst_mask:   uint8[T]
+#   topk_ids:    uint8[T, K, 3]   # uint24 vocab index (supports V up to 16.7M)
+#   topk_qlogp:  int8[T, K]       # error-diffused quantized logprob delta
+#   tail_mass:   float16[T, 2]    # (top1_logprob, residual_tail_logmass)`,
+      invariants: "Zero-copy mmap / OS page-cache readable in both PyTorch and MLX.",
+      provenance: "Unifies mini-train safetensors capture + train_dual_state_cached_ddp.py + DistillKit bit-packing.",
+    },
+    {
+      group: "Core Protocol & Contracts",
+      path: "contracts/val_delta.py",
+      tag: "Pareto Gate",
+      summary: "Sample-size-aware multi-slice non-regression gate separating pareto best/ from unconstrained best_raw/.",
+      code: `def check_promotion(step0: SliceScores, cur: SliceScores, best_primary: float) -> GateDecision:
+    breaches = []
+    for name, m in cur.slices.items():
+        tol = -0.020 if m.count < 75 else -0.012
+        if (m.score - step0.slices[name].score) < tol:
+            breaches.append((name, m.score - step0.slices[name].score))
+    promote = (cur.primary >= best_primary) and (len(breaches) == 0)
+    return GateDecision(promote_best=promote, save_raw=(cur.primary >= best_primary), breaches=breaches)`,
+      invariants: "Rank-0 decision broadcast via NCCL all_reduce so all ranks agree on early-stop / best state.",
+      provenance: "Extracted directly from train_qwen4_tether_vllm.py [VAL-DELTA] gate.",
+    },
+    {
+      group: "Core Protocol & Contracts",
+      path: "contracts/parity.py",
+      tag: "Serve Gate",
+      summary: "Verifies training forward numerically matches the target serving engine (vLLM, SGLang, oMLX) before step 1.",
+      code: `def verify_serving_parity(train_out: ParityProbe, serve_out: ParityProbe) -> ParityReport:
+    # Checks hidden/recurrent GDN state L_inf <= 1e-4, top-5 logprob margin <= 0.02 nats,
+    # and greedy token agreement >= 99% (divergences permitted only on < 0.05-nat near-ties).`,
+      invariants: "Catches chat-template drift, uint32 packed weight cast bugs, and RoPE/KV cache mismatches pre-training.",
+      provenance: "Consolidates mini-train/eval/parity.py + test_mlx_tether_parity.py + parity_probe.py.",
+    },
+    {
+      group: "Native Execution Backends",
+      path: "backends/torch_cuda/runner.py",
+      tag: "CUDA Loop",
+      summary: "Time-boxed DDP/FSDP2/TP outer loop with Length-Matched DP shuffling, fp32 master weights, and atomic resume.",
+      code: `def run_cuda_stage(cfg: RunConfig, recipe: TaskRecipe) -> StageReceipt:
+    # 1. Pre-CUDA 32-worker tokenization + Length-Matched DP Group Sampler (0ms straggler)
+    # 2. Selective torch.compile(dynamic=True) preserving clean state_dict keys
+    # 3. Multi-tier AdamW / Muon + async CPU EMA + --deadline-min slot checkpointing`,
+      invariants: "Bit-exact RNG/optimizer resume across preempted slots; zero rank-skew bubbles on 4K–32K sequences.",
+      provenance: "Combines train_qwen4_tether_vllm.py + train_dual_state_cached_ddp.py.",
+    },
+    {
+      group: "Native Execution Backends",
+      path: "backends/torch_cuda/kernels/shortlist_kl.py",
+      tag: "1-GEMM Vocab",
+      summary: "Single-pass 2,048-row tiled 248K-vocab projection computing shortlist, D-PACE, Top-128 Soft-KL, and analytical grad_h.",
+      code: `class FusedShortlistAndBaseKL(torch.autograd.Function):
+    # Forward: chunks [N, D] in 2,048-row tiles -> 1 GEMM against frozen lm_head.weight
+    # Extracts Top-16 candidates, D-PACE survival weights, Top-128 Soft-KL, and writes
+    # analytical grad_logits -> 1 backward GEMM (skips grad_h GEMM under torch.no_grad).`,
+      invariants: "2.3e-10 gradient parity against 2-GEMM reference at ~21x lower peak head memory.",
+      provenance: "Lifted from tether-qwen4/src/qwen4_tether.py (_FusedShortlistAndBaseKL).",
+    },
+    {
+      group: "Native Execution Backends",
+      path: "backends/mlx_metal/runner.py",
+      tag: "Apple Silicon",
+      summary: "Native MLX fp32-master trainer borrowing oMLX quantized targets with lockf GPU mutex, memguard, and warm A/B bench.",
+      code: `def run_mlx_stage(cfg: MlxRunConfig, recipe: TaskRecipe) -> StageReceipt:
+    # Acquires lockf /tmp/benchq.lock + memguard; keeps trainable weights in fp32
+    # so LR ~ 1e-5 updates never round away in bf16; borrows frozen 4-bit/8-bit oMLX head;
+    # exports server-loadable weights and runs warm-SSD-cache alternating A/B eval.`,
+      invariants: "Backs up and restores ~/.omlx/model_settings.json on every exit path.",
+      provenance: "Generalizes mini-train/train/run.py + custom Metal kernels from tether.py.",
+    },
+    {
+      group: "Weight Ops & Recipes",
+      path: "weight_ops/wise_ft.py",
+      tag: "Soup + WiSE-FT",
+      summary: "Builds uniform SWA soup across top checkpoints, then sweeps module-group Layer-Wise WiSE-FT alphas.",
+      code: `def sweep_layerwise_wise_ft(base_sd: StateDict, ft_ckpts: list[Path], groups: dict[str, list[float]]):
+    # 1. theta_soup = (1 / K) * sum(theta_ft_k) in fp32
+    # 2. theta_merged[m] = (1 - alpha_group(m)) * theta_base[m] + alpha_group(m) * theta_soup[m]
+    # 3. Picks pareto winner passing ValDeltaGate across all held-out slices.`,
+      invariants: "Prevents acoustic/vision tower or general English forgetting when pushing domain SOTA.",
+      provenance: "Generalizes stt_pipeline/merge_wise_ft.py across LLM, VLM, and ASR parameter groups.",
+    },
+    {
+      group: "Weight Ops & Recipes",
+      path: "recipes/distill_nudge.py",
+      tag: "Mid-CoT KD",
+      summary: "Closed-loop deterministic verifier + surgical mid-reasoning nudge injector over raw /v1/completions.",
+      code: `def harvest_surgical_repairs(pool: RolloutPool, prompt_batch: list[Item]) -> RepairBatch:
+    # Pass on try 1 -> first_pass_correct.jsonl
+    # Fail on try 1 -> locate exact CoT drift -> splice 1-3 sentence nudge inside open
+    #   to=self / <think> prefix via raw /v1/completions -> student finishes ON-POLICY
+    # Re-verify -> emit paired SFT shard + contrastive (repaired, failed) SMPO shard.`,
+      invariants: "Preserves exact reasoning/tool special tokens; zero off-policy teacher prose contamination.",
+      provenance: "Generalizes halo-hq/self_distill/run_eval_and_distill.py.",
+    },
+    {
+      group: "Weight Ops & Recipes",
+      path: "recipes/drafter_tether.py",
+      tag: "Zero-KV Spec",
+      summary: "Trains Zero-KV Tether (GDN + Sink-KV + Rank-256 Trilinear Selector) and DFlash2 in live or cached-shard mode.",
+      code: `# Supports:
+#   - Live frozen target (vLLM FP8 / oMLX oQ4e) + CPU 20.5B 3-gram PLE table
+#   - Offline OS page-cache superbatch shard streaming DDP
+#   - Unassisted autoregressive validation (inject_missing_gt=False) -> exact true_al (tau)`,
+      invariants: "0.00 B draft KV cache at serve time; strict training-inference selector parity across slots 1..7.",
+      provenance: "Unifies tether-qwen4 + train_dual_state_cached_ddp.py + mini-train/train/dflash2.py.",
+    },
+    {
+      group: "Weight Ops & Recipes",
+      path: "recipes/audio_mm.py",
+      tag: "RNNT + ASR RL",
+      summary: "Pure-PyTorch multi-chunk streaming FastConformer-RNNT and Audio-LM/VLM SFT -> verifiable GSPO pipeline.",
+      code: `# Track A: Multi-lookahead {0, 3, 6, 13} streaming RNNT + INT32-safe CUDA rnnt_loss
+#          + closed-form empty-target <blank> loss on verified non-speech clips.
+# Track B: Audio-LM / VLM SFT -> G=6 GSPO (1 - WER + dual-script bonus - hallucination/loop penalty).`,
+      invariants: "Zero NeMo container bloat; runs natively on latest PyTorch + transformers + Blackwell CUDA.",
+      provenance: "Generalizes train_nemotron35_asr.py + train_qwen3_asr.py + train_qwen3_asr_rl.py.",
+    },
+  ];
+
+  function renderRepoExplorer() {
+    const treeEl = document.getElementById("repo-tree");
+    if (!treeEl) return;
+
+    const groups = [];
+    REPO_MODULES.forEach((m) => {
+      if (!groups.includes(m.group)) groups.push(m.group);
+    });
+
+    let html = "";
+    groups.forEach((g) => {
+      html += `<div class="tree-group-label">${esc(g)}</div>`;
+      REPO_MODULES.filter((m) => m.group === g).forEach((m) => {
+        const sel = m.path === state.module;
+        html += `
+          <button type="button" class="tree-item" role="tab" aria-selected="${sel ? "true" : "false"}" data-mod-path="${esc(m.path)}">
+            <span>${esc(m.path)}</span>
+            <small>${esc(m.tag)}</small>
+          </button>
+        `;
+      });
+    });
+    treeEl.innerHTML = html;
+
+    treeEl.querySelectorAll("[data-mod-path]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.module = btn.getAttribute("data-mod-path");
+        syncUrl();
+        renderRepoExplorer();
+      });
+    });
+
+    const cur = REPO_MODULES.find((m) => m.path === state.module) || REPO_MODULES[0];
+    document.getElementById("insp-path").textContent = cur.path;
+    document.getElementById("insp-summary").textContent = cur.summary;
+    document.getElementById("insp-code").textContent = cur.code;
+    document.getElementById("insp-invariants").textContent = cur.invariants;
+    document.getElementById("insp-provenance").textContent = cur.provenance;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5B. 7-Slice Continuous "Deliver & Measure" Pipeline (#slices-svg)
+  // ---------------------------------------------------------------------------
+  const DELIVERY_SLICES = [
+    {
+      id: 1,
+      status: "SHIPPED",
+      short: "1 · Contracts & Runners",
+      title: "Slice 1 [MEASURED & SHIPPED] — Layer 0 Contracts + Dual Runners (CUDA & MLX)",
+      ships: "LeakageGuard, ShardFormat (962.48× compression), ValDeltaGate, ParityGate, LengthMatchedGroupSampler, atomic slot resume.",
+      gate: "PASSED on RTX PRO 6000 Blackwell: kill/resume abs_diff = 0.00000000; 26.61× straggler bubble cut (66.93% -> 2.52%); 10/10 unit tests.",
+    },
+    {
+      id: 2,
+      status: "SHIPPED",
+      short: "2 · LoRA/Sidecar & WiSE-FT",
+      title: "Slice 2 [MEASURED & SHIPPED] — 248K Fused Kernels, DoRA/DeltaSidecar, SMPO & WiSE-FT",
+      ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA, zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT.",
+      gate: "PASSED on RTX PRO 6000 Blackwell: 16K-tok KL runs in 6.70 GiB @ 41.8k tok/s (unchunked KL OOMs >95 GiB); FP32 grad err 3.42e-10 (cos 1.0).",
+    },
+    {
+      id: 3,
+      status: "NEXT",
+      short: "3 · 4-Regime Distillation",
+      title: "Slice 3 [NEXT UP] — Offline Top-K KD, Online GKD/OPD, Cross-Tok ULD & Mid-CoT Nudge",
+      ships: "uld_loss.py cross-tokenizer span kernel, offline Top-128 KD recipe, online GKD/OPD, surgical /v1/completions nudge harvester + scratch reuse.",
+      gate: "Offline Top-128 KD beating hard SFT at matched steps + cross-tokenizer ULD convergence + preallocated tile dropping head ceiling < 2.8 GiB.",
+    },
+    {
+      id: 4,
+      status: "PENDING",
+      short: "4 · Online RL (GRPO/GSPO)",
+      title: "Slice 4 — Online GRPO / GSPO with Live vLLM & SGLang Delta Sync",
+      ships: "rollout_sync.py, active-token loss norm, sequence/token clipping, zero-copy disable_adapter() ref-KL, continuous parity_probe.",
+      gate: "Sub-second LoRA/sidecar delta broadcast + rollout logprob parity pass + target verifiable reward gain with 0 slice breaches.",
+    },
+    {
+      id: 5,
+      status: "PENDING",
+      short: "5 · Speculative Drafters",
+      title: "Slice 5 — Zero-KV Tether & DFlash2 (Live + Cached-Shard, CUDA + MLX)",
+      ships: "drafter_tether.py, borrowed quantized head + CPU 20.5B PLE, Metal zero-copy GDN & Sink-KV kernels, warm-SSD live A/B harness.",
+      gate: "< 1e-5 serving ParityGate across vLLM, SGLang, and oMLX + multi-GPU anchors/s saturation + live tok/s & tau A/B report.",
+    },
+    {
+      id: 6,
+      status: "PENDING",
+      short: "6 · Audio RNNT & VLM",
+      title: "Slice 6 — Streaming Multi-Chunk RNNT + Audio-LM/VLM SFT -> GSPO",
+      ships: "INT32-safe Blackwell rnnt_loss, closed-form <blank> silence loss, live RIR/MUSAN mixer, ASR GSPO + decoupled (α_tower, α_lm) WiSE-FT.",
+      gate: "0% GPU starvation under live audio mixing + 0.0% nonspeech hallucination + 15-split WER / dual-script Hebrish pareto pass.",
+    },
+    {
+      id: 7,
+      status: "PENDING",
+      short: "7 · Autonomous Fleet",
+      title: "Slice 7 — Multi-Stage Chainer, Serve A/B Certifier & ml-library Sealer",
+      ships: "fleet/chainer.py (audit -> SFT/KD -> RL -> WiSE-FT -> live A/B -> SHA-256 MANIFEST.json -> rclone check -> sandbox poweroff).",
+      gate: "Unattended multi-stage execution producing 0-diff verified Drive receipt, clean linux:/data stub, and $0/hr idle teardown.",
+    },
+  ];
+
+  function renderSlicesSvg() {
+    const svg = document.getElementById("slices-svg");
+    if (!svg) return;
+
+    let out = "";
+    DELIVERY_SLICES.forEach((s, idx) => {
+      const x = 10 + idx * 124;
+      const active = s.id === state.slice;
+      const lines = [
+        ["Contracts &", "Dual Runners"],
+        ["LoRA, Sidecar", "& WiSE-FT"],
+        ["4-Regime", "Distillation"],
+        ["Online RL", "GRPO / GSPO"],
+        ["Zero-KV", "Drafters"],
+        ["Audio RNNT", "& Multimodal"],
+        ["Autonomous", "Fleet Sealer"],
+      ][idx];
+      const shipped = s.status === "SHIPPED";
+      const isNext = s.status === "NEXT";
+      const headLabel = shipped ? `S${s.id} · SHIPPED` : isNext ? `S${s.id} · NEXT UP` : `SLICE ${s.id}`;
+      const strokeCol = active ? "#7df1bf" : shipped ? "#48a992" : isNext ? "#ffba83" : "#2f505a";
+      out += `
+        <g class="svg-interactive-node" data-slice-id="${s.id}" tabindex="0" role="button" aria-label="Inspect ${esc(s.title)}">
+          <rect x="${x}" y="12" width="114" height="68" rx="6" fill="${active ? "#194856" : shipped ? "#133741" : "#0e262f"}" stroke="${strokeCol}" stroke-width="${active ? "2" : "1.2"}" shape-rendering="crispEdges"/>
+          <text x="${x + 10}" y="31" fill="${shipped ? "#7df1bf" : isNext ? "#ffba83" : "#9bb7bf"}" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${esc(headLabel)}</text>
+          <text x="${x + 10}" y="49" fill="${active ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="10.8" font-weight="600">${esc(lines[0])}</text>
+          <text x="${x + 10}" y="65" fill="${active ? "#bfe3dc" : "#9bb7bf"}" font-family="Public Sans, sans-serif" font-size="10.4">${esc(lines[1])}</text>
+        </g>
+      `;
+      if (idx < DELIVERY_SLICES.length - 1) {
+        out += `
+          <line x1="${x + 114}" y1="46" x2="${x + 124}" y2="46" stroke="#53cbb8" stroke-width="1.6"/>
+        `;
+      }
+    });
+
+    svg.innerHTML = out;
+    svg.querySelectorAll("[data-slice-id]").forEach((g) => {
+      const pick = () => {
+        state.slice = Number(g.getAttribute("data-slice-id"));
+        syncUrl();
+        renderSlicesSvg();
+      };
+      g.addEventListener("click", pick);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          pick();
+        }
+      });
+    });
+
+    const cur = DELIVERY_SLICES.find((s) => s.id === state.slice) || DELIVERY_SLICES[0];
+    document.getElementById("slice-ships-title").textContent = cur.title;
+    document.getElementById("slice-ships-body").textContent = cur.ships;
+    document.getElementById("slice-gate-body").textContent = cur.gate;
+  }
+
+  // ---------------------------------------------------------------------------
+  // SVG Download & Share Link Utilities
+  // ---------------------------------------------------------------------------
+  function exportSvg(svgId, filename) {
+    const el = document.getElementById(svgId);
+    if (!el) return;
+    const clone = el.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const vb = (el.getAttribute("viewBox") || "0 0 740 440").split(/\s+/).map(Number);
+    const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    bg.setAttribute("x", String(vb[0] || 0));
+    bg.setAttribute("y", String(vb[1] || 0));
+    bg.setAttribute("width", String(vb[2] || 740));
+    bg.setAttribute("height", String(vb[3] || 440));
+    bg.setAttribute("fill", "#112f39");
+    clone.insertBefore(bg, clone.firstChild);
+
+    const blob = new Blob([clone.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event Wiring & Initial Boot
+  // ---------------------------------------------------------------------------
+  function init() {
+    document.querySelectorAll("[data-recipe-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.recipe = btn.getAttribute("data-recipe-btn");
+        syncUrl();
+        updateArchControls();
+        renderArchSvg();
+      });
+    });
+
+    document.querySelectorAll("[data-vmode-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.vmode = btn.getAttribute("data-vmode-btn");
+        syncUrl();
+        updateVocabControls();
+        renderVocabChart();
+      });
+    });
+
+    document.querySelectorAll("[data-tok-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tokens = Number(btn.getAttribute("data-tok-btn"));
+        syncUrl();
+        updateVocabControls();
+        renderVocabChart();
+      });
+    });
+
+    document.querySelectorAll("[data-ckpt-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.ckpt = btn.getAttribute("data-ckpt-btn");
+        syncUrl();
+        updateValDeltaControls();
+        renderValDeltaChart();
+      });
+    });
+
+    const slTower = document.getElementById("alpha-tower");
+    const slLm = document.getElementById("alpha-lm");
+    if (slTower && slLm) {
+      slTower.value = String(state.alphaTower);
+      slLm.value = String(state.alphaLm);
+      slTower.addEventListener("input", () => {
+        state.alphaTower = parseFloat(slTower.value);
+        syncUrl();
+        renderWiseFtChart();
+      });
+      slLm.addEventListener("input", () => {
+        state.alphaLm = parseFloat(slLm.value);
+        syncUrl();
+        renderWiseFtChart();
+      });
+    }
+
+    document.querySelectorAll("[data-distill-tab]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        state.distill = tab.getAttribute("data-distill-tab");
+        syncUrl();
+        renderDistillSvg();
+      });
+    });
+
+    document.querySelectorAll("[data-export-svg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-export-svg");
+        exportSvg(target, target + ".svg");
+      });
+    });
+
+    const copyBtn = document.getElementById("copy-link-btn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        syncUrl();
+        try {
+          await navigator.clipboard.writeText(window.location.href);
+          copyBtn.setAttribute("data-copied", "true");
+          const label = copyBtn.querySelector("span");
+          const prev = label.textContent;
+          label.textContent = "Copied URL";
+          setTimeout(() => {
+            copyBtn.removeAttribute("data-copied");
+            label.textContent = prev;
+          }, 1600);
+        } catch (_) {
+          window.prompt("Copy shareable view URL:", window.location.href);
+        }
+      });
+    }
+
+    updateArchControls();
+    renderArchSvg();
+    updateVocabControls();
+    renderVocabChart();
+    updateValDeltaControls();
+    renderValDeltaChart();
+    renderWiseFtChart();
+    renderDistillSvg();
+    renderSaturationSvg();
+    renderRepoExplorer();
+    renderSlicesSvg();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

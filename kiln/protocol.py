@@ -1,0 +1,107 @@
+"""Core 5-hook TaskRecipe protocol decoupling the outer runner from CausalLM assumptions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Generic, Iterable, Mapping, Protocol, TypeVar
+
+StateT = TypeVar("StateT")
+BatchT = TypeVar("BatchT")
+
+
+@dataclass
+class RunConfig:
+    run_dir: Path
+    total_steps: int = 1000
+    stop_at_step: int | None = None  # Preempt/slot-exit step without altering cosine LR horizon
+    lr: float = 3e-5
+    warmup_steps: int = 50
+    min_lr_ratio: float = 0.10
+    weight_decay: float = 0.01
+    grad_accum: int = 1
+    max_grad_norm: float = 1.0
+    eval_every: int = 100
+    ckpt_every: int = 200
+    deadline_minutes: float = 0.0  # <= 0 means no wall-clock cutoff
+    ema_decay: float = 0.0  # > 0 enables async CPU EMA tracking
+    seed: int = 42
+    primary_metric: str = "primary"
+    higher_is_better: bool = True
+
+
+@dataclass(frozen=True)
+class SliceMetric:
+    score: float
+    count: int
+    aux: Mapping[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SliceScores:
+    step: int
+    primary: float
+    slices: Mapping[str, SliceMetric]
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    step: int
+    primary: float
+    primary_delta_vs_step0: float
+    slice_deltas: Mapping[str, float]
+    breaches: tuple[tuple[str, float, float], ...]  # (slice_name, delta, tolerance)
+    promote_best: bool
+    save_best_raw: bool
+
+    def format_log_line(self) -> str:
+        status = (
+            "PASS"
+            if not self.breaches
+            else "HOLD:" + ",".join(f"{n}({d:+.3f}<{t:+.3f})" for n, d, t in self.breaches)
+        )
+        deltas_str = "{" + ", ".join(f'"{k}": {v:+.4f}' for k, v in self.slice_deltas.items()) + "}"
+        return (
+            f"[VAL-DELTA step {self.step}] primary_delta={self.primary_delta_vs_step0:+.4f} "
+            f"per_slice={deltas_str} non_regression={status}"
+        )
+
+
+@dataclass(frozen=True)
+class ParityReport:
+    passed: bool
+    max_state_abs_err: float
+    max_top5_logprob_err: float
+    greedy_match_rate: float
+    max_mismatch_tie_margin: float
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class StageReceipt:
+    completed_steps: int
+    stopped_by_deadline: bool
+    elapsed_seconds: float
+    best_primary: float | None
+    best_raw_primary: float | None
+    final_loss: float
+
+
+class TaskRecipe(Protocol[StateT, BatchT]):
+    """Five-hook seam: tokens, cached hidden shards, anchored blocks, or streaming audio."""
+
+    def build_state(self, cfg: RunConfig) -> StateT: ...
+
+    def build_data(
+        self, cfg: RunConfig
+    ) -> tuple[Iterable[BatchT], Mapping[str, Iterable[BatchT]]]: ...
+
+    def parity_gate(self, state: StateT) -> ParityReport: ...
+
+    def forward_and_loss(
+        self, state: StateT, batch: BatchT
+    ) -> tuple[Any, Mapping[str, float]]: ...
+
+    def evaluate_slice(
+        self, state: StateT, slice_name: str, batches: Iterable[BatchT]
+    ) -> SliceMetric: ...

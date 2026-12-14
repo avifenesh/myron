@@ -1,0 +1,163 @@
+{
+  "timestamp_utc": "2026-12-14T11:53:47Z",
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_count": 1,
+    "compute_capability": "12.0",
+    "total_vram_gib": 94.97,
+    "cpu_count": 44,
+    "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2"
+  },
+  "elapsed_seconds": 21.9,
+  "parity_248k_fp32": {
+    "vocab_size": 248320,
+    "loss_abs_err_fp32": 0.0,
+    "grad_max_abs_err_fp32": 3.41970007866621e-10,
+    "grad_cosine_sim_fp32": 1.0,
+    "passed": true
+  },
+  "vocab_248k_roofline": [
+    {
+      "n_tokens": 2048,
+      "vocab_size": 248320,
+      "d_model": 2048,
+      "unchunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 7.5781,
+        "median_ms": 26.705,
+        "tok_per_s": 76690
+      },
+      "unchunked_2model_kl": {
+        "status": "ok",
+        "peak_delta_gib": 13.2617,
+        "median_ms": 62.65,
+        "tok_per_s": 32690
+      },
+      "kiln_chunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 3.7969,
+        "median_ms": 31.189,
+        "tok_per_s": 65664
+      },
+      "kiln_fused_shortlist_kl": {
+        "status": "ok",
+        "peak_delta_gib": 3.7976,
+        "median_ms": 49.825,
+        "tok_per_s": 41104
+      },
+      "vram_reduction_vs_unchunked_kl_x": 3.49,
+      "speedup_vs_unchunked_kl_x": 1.26
+    },
+    {
+      "n_tokens": 4096,
+      "vocab_size": 248320,
+      "d_model": 2048,
+      "unchunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 15.1563,
+        "median_ms": 56.897,
+        "tok_per_s": 71990
+      },
+      "unchunked_2model_kl": {
+        "status": "ok",
+        "peak_delta_gib": 26.5234,
+        "median_ms": 128.706,
+        "tok_per_s": 31824
+      },
+      "kiln_chunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 5.6993,
+        "median_ms": 61.624,
+        "tok_per_s": 66468
+      },
+      "kiln_fused_shortlist_kl": {
+        "status": "ok",
+        "peak_delta_gib": 6.6524,
+        "median_ms": 99.532,
+        "tok_per_s": 41153
+      },
+      "vram_reduction_vs_unchunked_kl_x": 3.99,
+      "speedup_vs_unchunked_kl_x": 1.29
+    },
+    {
+      "n_tokens": 8192,
+      "vocab_size": 248320,
+      "d_model": 2048,
+      "unchunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 30.3125,
+        "median_ms": 106.997,
+        "tok_per_s": 76563
+      },
+      "unchunked_2model_kl": {
+        "status": "ok",
+        "peak_delta_gib": 53.0469,
+        "median_ms": 249.07,
+        "tok_per_s": 32890
+      },
+      "kiln_chunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 5.7149,
+        "median_ms": 122.486,
+        "tok_per_s": 66881
+      },
+      "kiln_fused_shortlist_kl": {
+        "status": "ok",
+        "peak_delta_gib": 6.6685,
+        "median_ms": 196.741,
+        "tok_per_s": 41638
+      },
+      "vram_reduction_vs_unchunked_kl_x": 7.95,
+      "speedup_vs_unchunked_kl_x": 1.27
+    },
+    {
+      "n_tokens": 16384,
+      "vocab_size": 248320,
+      "d_model": 2048,
+      "unchunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 60.625,
+        "median_ms": 215.133,
+        "tok_per_s": 76158
+      },
+      "unchunked_2model_kl": {
+        "status": "oom",
+        "peak_delta_gib": null,
+        "median_ms": null
+      },
+      "kiln_chunked_ce": {
+        "status": "ok",
+        "peak_delta_gib": 5.7461,
+        "median_ms": 243.637,
+        "tok_per_s": 67248
+      },
+      "kiln_fused_shortlist_kl": {
+        "status": "ok",
+        "peak_delta_gib": 6.7008,
+        "median_ms": 391.711,
+        "tok_per_s": 41827
+      }
+    }
+  ],
+  "systems_verification": {
+    "straggler_sampler": {
+      "naive_random_bubble_pct": 66.93,
+      "length_matched_bubble_pct": 2.52,
+      "bubble_reduction_x": 26.61
+    },
+    "topk_shard_248k": {
+      "bytes_per_token": 516.0,
+      "dense_fp16_bytes_per_token": 496640,
+      "compression_vs_fp16_x": 962.48,
+      "logprob_mae_nats": 0.02348
+    },
+    "cuda_kill_resume": {
+      "uninterrupted_step10_loss": 8.37617445,
+      "resumed_from_step5_loss": 8.37617445,
+      "abs_loss_diff": 0.0,
+      "bit_exact_passed": true
+    }
+  }
+}

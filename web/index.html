@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Standalone Post-Training Engine · Architecture &amp; Data Visualization</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23006858'/%3E%3Cpath d='M8 11h16M8 16h10M8 21h16' stroke='%23f8f9f6' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <a class="wordmark" href="#top">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="5" rx="1.5"></rect>
+        <rect x="3" y="10.5" width="11" height="5" rx="1.5"></rect>
+        <rect x="16" y="10.5" width="5" height="5" rx="1.5"></rect>
+        <rect x="3" y="18" width="18" height="3" rx="1"></rect>
+      </svg>
+      kiln
+      <span>PyTorch CUDA + MLX Metal</span>
+    </a>
+
+    <nav class="site-nav" aria-label="Architecture sections">
+      <a href="#gaps">Why Frameworks Break</a>
+      <a href="#gating">Pareto Gating &amp; WiSE-FT</a>
+      <a href="#distillation">Distillation &amp; Saturation</a>
+      <a href="#blueprint">Blueprint &amp; Delivery</a>
+      <a href="#journal">Lab Journal</a>
+    </nav>
+
+    <button type="button" id="copy-link-btn" class="action-btn" aria-label="Copy shareable URL for current interactive state">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+        <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+      </svg>
+      <span>Copy view link</span>
+    </button>
+  </header>
+
+  <main id="top">
+    <!-- =================================================================== -->
+    <!-- FIRST VIEWPORT: THESIS + INTERACTIVE 3-STRATA ARCHITECTURE          -->
+    <!-- =================================================================== -->
+    <section class="hero-spread">
+      <div>
+        <h1>Decoupling the Loop Runner from CausalLM</h1>
+        <p class="lead">
+          Off-the-shelf post-training engines hardcode an <code>AutoModelForCausalLM(input_ids)</code> class hierarchy. The moment a workload consumes page-cached hidden-state shards, non-causal anchored drafter blocks, or multi-lookahead audio chunks, you are forced outside the framework and end up rewriting DDP, checkpointing, EMA, and validation gates from scratch.
+        </p>
+        <p>
+          This clean-sheet architecture splits <strong>Layer 0 pure-Python data and evaluation contracts</strong> from <strong>two thin native execution backends</strong> (<code>torch_cuda</code> and <code>mlx_metal</code>), connected to algorithms strictly through a five-hook <code>TaskRecipe</code> protocol. Standard LoRA SFT, four white-box distillation regimes, online GRPO, Zero-KV speculative drafters, and streaming RNNT transducers share one outer engine without inheritance bloat.
+        </p>
+
+        <div class="protocol-strip">
+          <strong>Five-Hook TaskRecipe Boundary (No CausalLM Inheritance)</strong>
+          <div class="hook-pills">
+            <span class="hook-pill">build_state()</span>
+            <span class="hook-pill">build_data()</span>
+            <span class="hook-pill">parity_gate()</span>
+            <span class="hook-pill">forward_and_loss()</span>
+            <span class="hook-pill">evaluate_slice()</span>
+          </div>
+        </div>
+
+        <div class="lens-picker">
+          <div class="lens-picker-title">Trace an execution regime across the stack:</div>
+          <div class="lens-grid" role="group" aria-label="Filter architecture by training regime">
+            <button type="button" class="lens-btn" data-recipe-btn="all" aria-pressed="true">All 6 Regimes</button>
+            <button type="button" class="lens-btn" data-recipe-btn="sft" aria-pressed="false">LoRA / Sidecar SFT &amp; SMPO</button>
+            <button type="button" class="lens-btn" data-recipe-btn="distill" aria-pressed="false">4-Regime Distillation</button>
+            <button type="button" class="lens-btn" data-recipe-btn="rl" aria-pressed="false">Online RL (GRPO / GSPO)</button>
+            <button type="button" class="lens-btn" data-recipe-btn="drafter" aria-pressed="false">Zero-KV Drafters</button>
+            <button type="button" class="lens-btn" data-recipe-btn="audio" aria-pressed="false">Streaming Audio &amp; VLM</button>
+          </div>
+        </div>
+      </div>
+
+      <figure class="plate">
+        <div class="plate-top">
+          <span class="plate-meta">System Topology · 3 Strata &amp; Protocol Bus</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="badge-tag">Interactive Schematic</span>
+            <button type="button" class="svg-export-btn" data-export-svg="arch-svg">Export SVG</button>
+          </div>
+        </div>
+
+        <div class="svg-scroll">
+          <svg id="arch-svg" class="wide-diagram" viewBox="0 0 740 444" role="img" aria-label="Three-layer software architecture diagram showing shared contracts in Layer 0, PyTorch CUDA and MLX Metal runners in Layer 1, the five-hook TaskRecipe protocol bus, and five composable recipe modules in Layer 2."></svg>
+        </div>
+
+        <div class="path-readout" aria-live="polite">
+          <div class="readout-cell">
+            <span>Input Payload</span>
+            <strong id="ro-payload"></strong>
+          </div>
+          <div class="readout-cell">
+            <span>Active Fused Kernel</span>
+            <strong id="ro-kernel"></strong>
+          </div>
+          <div class="readout-cell">
+            <span>Serving Parity Gate</span>
+            <strong id="ro-parity"></strong>
+          </div>
+          <div class="readout-cell">
+            <span>Promotion Criterion</span>
+            <strong id="ro-gate"></strong>
+          </div>
+        </div>
+
+        <figcaption id="arch-caption"></figcaption>
+      </figure>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 2: STRUCTURAL GAP MATRIX & GIANT-VOCAB HEAD PHYSICS         -->
+    <!-- =================================================================== -->
+    <section id="gaps" class="section-block">
+      <h2>Why Existing Engines Forced Custom Trainers</h2>
+      <p>
+        Standard frameworks optimize for YAML configurability over uniform token cross-entropy. In serving-coupled post-training, two bottlenecks break them immediately: rigid model wrappers that drift from quantized serving engines (<code>vLLM</code> FP8/NVFP4, <code>SGLang</code>, <code>oMLX</code> 4-bit/8-bit), and unchunked giant-vocabulary head projections (<code>V = 248,320</code> in Qwen4) that blow tens of gigabytes of VRAM materializing <code>[B, L, V]</code> float32 logits.
+      </p>
+
+      <div class="two-col">
+        <div>
+          <div class="table-wrap">
+            <table class="matrix-table">
+              <thead>
+                <tr>
+                  <th scope="col">Structural Requirement</th>
+                  <th scope="col" class="col-ours">Standalone</th>
+                  <th scope="col">Axolotl</th>
+                  <th scope="col">TRL</th>
+                  <th scope="col">Unsloth</th>
+                  <th scope="col">ms-swift</th>
+                  <th scope="col">verl</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>
+                    <span class="req-name">Non-CausalLM &amp; Cached-Shard Batches</span>
+                    <span class="req-sub">Anchored blocks, page-cache shards, RNNT</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>First-class</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>VLM</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                </tr>
+                <tr>
+                  <td>
+                    <span class="req-name">Pre-Step-1 Serving Parity Gate</span>
+                    <span class="req-sub">Borrowed quantized head/PLE + serve match</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>3 Engines</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>Rollout</span></td>
+                </tr>
+                <tr>
+                  <td>
+                    <span class="req-name">1-GEMM Giant-Vocab Shortlist + Soft-KL</span>
+                    <span class="req-sub">2,048-row tiled GEMM + analytical grad_h</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>1-GEMM KL</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>CE</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>CE</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>CE</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>CE</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>RL logp</span></td>
+                </tr>
+                <tr>
+                  <td>
+                    <span class="req-name">4-Regime White-Box Distillation</span>
+                    <span class="req-sub">Top-K + GKD/OPD + ULD + Mid-CoT Nudge</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>All 4</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>Top-K</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>GKD/GOLD</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>GKD</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg>OPD</span></td>
+                </tr>
+                <tr>
+                  <td>
+                    <span class="req-name">Per-Slice [VAL-DELTA] Pareto Gate</span>
+                    <span class="req-sub">Blocks best/ if any slice breaches tol</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>Pareto</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>Scalar</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>Scalar</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>Scalar</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>Scalar</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>Scalar</span></td>
+                </tr>
+                <tr>
+                  <td>
+                    <span class="req-name">CPU EMA → SWA → Layer-Wise WiSE-FT</span>
+                    <span class="req-sub">Decoupled tower vs LM interpolation sweep</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>Built-In</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>None</span></td>
+                </tr>
+                <tr>
+                  <td>
+                    <span class="req-name">Shared PyTorch CUDA + Apple MLX Contract</span>
+                    <span class="req-sub">Same manifest, leak-guard &amp; [VAL-DELTA]</span>
+                  </td>
+                  <td class="col-ours"><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="#006858"/></svg>Dual</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>CUDA</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>CUDA</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>CUDA</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>CUDA</span></td>
+                  <td><span class="cell-mark"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg>CUDA</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="matrix-legend" aria-hidden="true">
+            <span><svg width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5" fill="#006858"/></svg> First-class built-in</span>
+            <span><svg width="12" height="12" viewBox="0 0 12 12"><polygon points="6,1 11,6 6,11 1,6" fill="#b36200"/></svg> Partial / single sub-case</span>
+            <span><svg width="12" height="12" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="#6f878e" stroke-width="2"/></svg> Absent</span>
+          </div>
+        </div>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Vocab-Head Working Memory &amp; Throughput (V = 248,320)</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="vocab-badge" class="badge-tag measured">Measured · RTX PRO 6000 Blackwell</span>
+              <button type="button" class="svg-export-btn" data-export-svg="vocab-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="plate-controls">
+            <div class="seg-group" role="group" aria-label="Data source mode">
+              <button type="button" class="seg-btn" data-vmode-btn="measured" aria-pressed="true">Measured PRO 6000</button>
+              <button type="button" class="seg-btn" data-vmode-btn="formula" aria-pressed="false">Tile Scratch Floor</button>
+            </div>
+            <div class="seg-group" role="group" aria-label="Active tokens per step">
+              <button type="button" class="seg-btn" data-tok-btn="2048" aria-pressed="false">2K tok</button>
+              <button type="button" class="seg-btn" data-tok-btn="4096" aria-pressed="false">4K tok</button>
+              <button type="button" class="seg-btn" data-tok-btn="8192" aria-pressed="true">8K tok</button>
+              <button type="button" class="seg-btn" data-tok-btn="16384" aria-pressed="false">16K tok</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="vocab-svg" viewBox="0 0 690 242" role="img"></svg>
+          </div>
+
+          <figcaption id="vocab-caption"></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 3: [VAL-DELTA] PARETO GATE & LAYER-WISE WiSE-FT             -->
+    <!-- =================================================================== -->
+    <section id="gating" class="section-block">
+      <h2>Pareto Checkpoint Gating and Decoupled Weight Interpolation</h2>
+      <p>
+        Promoting checkpoints by scalar <code>val_loss</code> or mean RL reward hides localized regressions: an aggressive learning rate routinely boosts in-distribution <code>agentic</code> scores while degrading <code>prose</code>, <code>long_ctx_4k_plus</code>, or silent-audio hallucination resistance. Every validation pass therefore runs through <code>ValDeltaGate</code> against pinned Step-0 slice baselines, followed at stage completion by an automated SWA checkpoint soup and parameter-group Layer-Wise <code>WiSE-FT</code> sweep.
+      </p>
+
+      <div class="two-plate">
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">[VAL-DELTA] Per-Slice Non-Regression Gate</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="valdelta-badge" class="badge-tag measured">Measured</span>
+              <button type="button" class="svg-export-btn" data-export-svg="valdelta-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="plate-controls">
+            <div class="seg-group" role="group" aria-label="Select validation checkpoint scenario">
+              <button type="button" class="seg-btn" data-ckpt-btn="s1a_measured" aria-pressed="true">Step 2,000 (Measured Pass)</button>
+              <button type="button" class="seg-btn" data-ckpt-btn="overfit_lr1e4" aria-pressed="false">LR 1e-4 Overfit (Hold)</button>
+              <button type="button" class="seg-btn" data-ckpt-btn="swa_wiseft" aria-pressed="false">Post-SWA + WiSE-FT</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="valdelta-svg" viewBox="0 0 580 306" role="img" aria-label="Per-slice validation delta chart showing domain changes relative to step 0 and sample-size-scaled regression tolerance thresholds."></svg>
+          </div>
+
+          <figcaption id="valdelta-caption"></figcaption>
+        </figure>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Layer-Wise WiSE-FT Frontier · θ = (1 − α_g)·θ_base + α_g·θ_soup</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag formula">Interactive Pareto Model</span>
+              <button type="button" class="svg-export-btn" data-export-svg="wiseft-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-ctl">
+              <label for="alpha-tower">
+                <span>α_tower (Audio / Vision Encoder)</span>
+                <output id="out-alpha-tower" for="alpha-tower">0.75</output>
+              </label>
+              <input id="alpha-tower" type="range" min="0" max="1" step="0.01" value="0.75" />
+            </div>
+            <div class="slider-ctl">
+              <label for="alpha-lm">
+                <span>α_lm (Projector + LM / Joint Head)</span>
+                <output id="out-alpha-lm" for="alpha-lm">0.90</output>
+              </label>
+              <input id="alpha-lm" type="range" min="0" max="1" step="0.01" value="0.90" />
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="wiseft-svg" viewBox="0 0 536 268" role="img" aria-label="Two-dimensional Pareto trade-off chart comparing uniform WiSE-FT interpolation against decoupled tower and language-model interpolation weights."></svg>
+          </div>
+
+          <figcaption>
+            Decoupling <code>α_tower ≈ 0.75</code> (preserving 40M-hour pre-trained 0 dB acoustic or vision invariance) from <code>α_lm ≈ 0.90</code> (retaining domain and dual-script adaptation) reaches points above the dashed uniform-<code>α</code> frontier.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 4: 4-REGIME DISTILLATION & HARDWARE SATURATION              -->
+    <!-- =================================================================== -->
+    <section id="distillation" class="section-block">
+      <h2>Four Native Distillation Regimes and Zero-Bubble Hardware Saturation</h2>
+      <p>
+        White-box distillation should never force a 120B+ teacher into the same training process as a small student adapter, nor fail when crossing model families or repairing multi-thousand-token reasoning traces. Pairing offline bit-packed Top-<code>K</code> caches and raw <code>/v1/completions</code> rollout loops with <strong>Length-Matched DP Group Shuffling</strong> keeps all GPUs pinned near 100% compute utilization.
+      </p>
+
+      <div class="two-plate">
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">White-Box &amp; On-Policy Distillation Pipelines</span>
+            <button type="button" class="svg-export-btn" data-export-svg="distill-svg">Export SVG</button>
+          </div>
+
+          <div class="plate-tabs" role="tablist" aria-label="Distillation regimes">
+            <button type="button" class="plate-tab" data-distill-tab="offline_topk" aria-pressed="true">1. Bit-Packed Top-K</button>
+            <button type="button" class="plate-tab" data-distill-tab="online_gkd" aria-pressed="false">2. Online GKD / OPD</button>
+            <button type="button" class="plate-tab" data-distill-tab="cross_uld" aria-pressed="false">3. Cross-Tokenizer ULD</button>
+            <button type="button" class="plate-tab" data-distill-tab="mid_cot_nudge" aria-pressed="false">4. Mid-CoT Nudge</button>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="distill-svg" class="wide-diagram" viewBox="0 0 720 174" role="img" aria-label="Pipeline diagram for the selected distillation regime."></svg>
+          </div>
+
+          <figcaption id="distill-caption"></figcaption>
+        </figure>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Multi-GPU DDP Rank Timeline &amp; Shard Streaming</span>
+            <span class="badge-tag measured">Measured Benchmarks</span>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="saturation-svg" viewBox="0 0 560 304" role="img" aria-label="Four-GPU step timeline comparing 38% straggler idle wait under random batching against 99.4% active compute under Length-Matched DP Group Shuffling."></svg>
+          </div>
+
+          <figcaption>
+            Sorting pre-tokenized sequences into length-matched <code>world_size</code> groups before shuffling eliminates rank straggler NCCL waits across <code>512..16,384</code> contexts, while OS page-cache shard streaming decouples massive frozen teachers from fast student epochs.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 7-SLICE CONTINUOUS DELIVERY    -->
+    <!-- =================================================================== -->
+    <section id="blueprint" class="section-block">
+      <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
+      <p>
+        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in seven consecutive vertical slices. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+      </p>
+
+      <div class="explorer-shell">
+        <div id="repo-tree" class="tree-pane" role="tablist" aria-label="Repository modules"></div>
+
+        <div class="inspector-pane" aria-live="polite">
+          <div>
+            <div class="inspector-head">
+              <p id="insp-path" class="inspector-path"></p>
+              <p id="insp-summary" class="inspector-summary"></p>
+            </div>
+            <pre id="insp-code" class="inspector-code"></pre>
+          </div>
+
+          <dl class="inspector-foot">
+            <div>
+              <dt>Enforced Invariant</dt>
+              <dd id="insp-invariants"></dd>
+            </div>
+            <div>
+              <dt>Provenance Consolidated</dt>
+              <dd id="insp-provenance"></dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+
+      <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
+      <figure class="plate" style="margin-top:14px;">
+        <div class="plate-top">
+          <span class="plate-meta">7 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
+        </div>
+
+        <div class="svg-scroll">
+          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 880 94" role="img" aria-label="Seven sequential delivery slices from core contracts and dual runners through autonomous fleet stage-chaining."></svg>
+        </div>
+
+        <div class="slice-detail" aria-live="polite">
+          <div>
+            <strong id="slice-ships-title" class="slice-title"></strong>
+            <p id="slice-ships-body"></p>
+          </div>
+          <div>
+            <strong class="slice-title">Hard Measurement &amp; Verification Gate</strong>
+            <p id="slice-gate-body"></p>
+          </div>
+        </div>
+      </figure>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 6: WORKING LAB JOURNAL & HARDWARE RECEIPT LEDGER            -->
+    <!-- =================================================================== -->
+    <section id="journal" class="section-block" style="border-bottom:0;">
+      <h2>Working Engineering Journal and Hardware Receipts</h2>
+      <p>
+        Every slice follows the repository <code>AGENTS.md</code> loop: survey SOTA baselines, update <code>PLAN.md</code>, verify on ephemeral <code>instabox</code> GPUs (pulled into <code>benchmarks/receipts/</code> and torn down immediately), and publish both successes and caught failure modes into <code>JOURNAL.md</code>.
+      </p>
+
+      <div class="journal-list">
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 002 · Slices 1 &amp; 2 Measured on RTX PRO 6000 Blackwell (94.97 GiB · CUDA 13.2 · torch 2.15.0)</span>
+            <span>Receipt SHA-256: b6e2036a9e6cc4aa...</span>
+          </div>
+          <p>
+            <strong>248,320-Vocab Roofline &amp; 95 GiB OOM Elimination:</strong> On <code>N = 16,384</code> active tokens (<code>D = 2,048</code>), unchunked dual-logit KL crashed the 95 GiB RTX PRO 6000 with CUDA OOM (having already hit <code>53.05 GiB</code> at <code>N = 8,192</code> @ <code>32,890 tok/s</code>). <code>kiln fused_shortlist_topk_kl</code> completed <code>N = 16,384</code> in a flat <strong><code>6.70 GiB</code> at <code>41,827 tok/s</code> (1.27× faster than unchunked KL at 8K)</strong> while extracting Top-16 speculative candidates and D-PACE overlap in the same GEMM. FP32 gradient parity against full-vocabulary autograd measured <code>loss_abs_err = 0.0</code>, <code>grad_max_abs_err = 3.42e-10</code>, <code>cos = 1.000000</code>.
+          </p>
+          <p>
+            <strong>Two Pre-GPU Bugs Caught &amp; Next Memory Target:</strong> Local deterministic tests caught that PyTorch disables <code>torch.is_grad_enabled()</code> inside custom <code>autograd.Function.forward</code> (fixed via <code>ctx.needs_input_grad</code>) and that preempting slots via <code>total_steps</code> altered the cosine LR denominator (fixed via <code>RunConfig.stop_at_step</code>, giving <code>0.00000000</code> CUDA kill/resume loss diff). Also observed that Python loop local references keep ~3 tiles alive (<code>6.70 GiB</code> vs <code>1.90 GiB</code> single-tile floor); preallocating a reusable tile scratch buffer in Slice 3 will drop the ceiling below <code>2.8 GiB</code> for 24 GB <code>rtx4090</code> runs.
+          </p>
+        </article>
+
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 001 · Clean-Sheet Genesis &amp; SOTA Kernel Audit (CCE vs Liger vs 1-GEMM Shortlist+KL)</span>
+            <span>Architecture &amp; SOTA Baseline</span>
+          </div>
+          <p>
+            <strong>SOTA Comparison:</strong> Apple Cut Cross-Entropy (CCE) and Liger <code>LigerFusedLinearCrossEntropy</code> solve hard-label CE memory spikes but cannot supervise sparse Top-<code>K</code> teacher distributions or speculative shortlists; <code>LigerFusedLinearJSD</code> requires holding both teacher and student live in VRAM. Designed <code>ShardFormat</code> bit-packed Top-128 caches (measured <strong><code>516 B/tok = 962.48×</code> compression</strong> vs dense fp16 at <code>0.0235</code> nat MAE) paired with exact residual tail-mass KL analytical gradients where complement and top-<code>K</code> terms cancel to <code>0</code> sum identically.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>kiln · Clean-Sheet Dual-Runtime Post-Training Engine (~/projects/kiln)</span>
+    <span>Serve locally: <code>python3 -m http.server 8765 -d ~/projects/kiln/web</code></span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

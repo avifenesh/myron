@@ -1,0 +1,81 @@
+"""Pre-step-1 training-vs-serving numerical and greedy near-tie parity gate."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from kiln.protocol import ParityReport
+
+
+@dataclass(frozen=True)
+class ParityProbe:
+    hidden_or_state: np.ndarray  # float32[...]
+    top5_ids: np.ndarray  # int64[T, 5]
+    top5_logprobs: np.ndarray  # float32[T, 5]
+
+
+def verify_serving_parity(
+    train_probe: ParityProbe,
+    serve_probe: ParityProbe,
+    max_state_tol: float = 1e-3,
+    max_logprob_tol: float = 0.05,
+    min_greedy_match: float = 0.98,
+    allowed_tie_margin_nats: float = 0.08,
+) -> ParityReport:
+    """Compare training-mode forward against live serving engine (vLLM, SGLang, oMLX)."""
+    t_st = np.asarray(train_probe.hidden_or_state, dtype=np.float32)
+    s_st = np.asarray(serve_probe.hidden_or_state, dtype=np.float32)
+    state_err = float(np.max(np.abs(t_st - s_st))) if t_st.size else 0.0
+
+    t_ids = np.asarray(train_probe.top5_ids, dtype=np.int64)
+    s_ids = np.asarray(serve_probe.top5_ids, dtype=np.int64)
+    t_lp = np.asarray(train_probe.top5_logprobs, dtype=np.float32)
+    s_lp = np.asarray(serve_probe.top5_logprobs, dtype=np.float32)
+
+    greedy_eq = t_ids[:, 0] == s_ids[:, 0]
+    greedy_rate = float(np.mean(greedy_eq)) if greedy_eq.size else 1.0
+
+    # On positions where top-1 agrees, measure logprob error; where top-1 differs, check tie margin
+    agreed_lp_err = (
+        float(np.max(np.abs(t_lp[greedy_eq, 0] - s_lp[greedy_eq, 0])))
+        if np.any(greedy_eq)
+        else 0.0
+    )
+
+    mismatches = np.where(~greedy_eq)[0]
+    max_tie_margin = 0.0
+    unexplained_swap = False
+    for idx in mismatches:
+        margin_t = float(t_lp[idx, 0] - t_lp[idx, 1])
+        margin_s = float(s_lp[idx, 0] - s_lp[idx, 1])
+        worst_margin = max(margin_t, margin_s)
+        max_tie_margin = max(max_tie_margin, worst_margin)
+        # Serve's top-1 should still appear in train's top-2 on genuine bf16/quantized near-ties
+        if s_ids[idx, 0] not in t_ids[idx, :2] or worst_margin > allowed_tie_margin_nats:
+            unexplained_swap = True
+
+    passed = (
+        state_err <= max_state_tol
+        and agreed_lp_err <= max_logprob_tol
+        and greedy_rate >= min_greedy_match
+        and not unexplained_swap
+    )
+    detail = (
+        "OK"
+        if passed
+        else (
+            f"state_err={state_err:.5f}, lp_err={agreed_lp_err:.4f}, "
+            f"greedy={greedy_rate:.3f}, max_tie_margin={max_tie_margin:.4f}, "
+            f"unexplained_swap={unexplained_swap}"
+        )
+    )
+    return ParityReport(
+        passed=passed,
+        max_state_abs_err=state_err,
+        max_top5_logprob_err=agreed_lp_err,
+        greedy_match_rate=greedy_rate,
+        max_mismatch_tie_margin=max_tie_margin,
+        detail=detail,
+    )

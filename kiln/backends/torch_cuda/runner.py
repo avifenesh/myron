@@ -1,0 +1,295 @@
+"""PyTorch/CUDA outer loop runner driving any 5-hook TaskRecipe with atomic resume & ValDeltaGate."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import os
+import random
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from kiln.contracts.val_delta import ValDeltaGate
+from kiln.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
+from kiln.weight_ops.ema_swa import CpuEmaTracker
+
+
+def cosine_lr(step: int, cfg: RunConfig) -> float:
+    if cfg.warmup_steps > 0 and step < cfg.warmup_steps:
+        return cfg.lr * float(step + 1) / float(cfg.warmup_steps)
+    denom = max(1, cfg.total_steps - cfg.warmup_steps)
+    progress = min(1.0, max(0.0, float(step - cfg.warmup_steps) / float(denom)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return cfg.lr * (cfg.min_lr_ratio + (1.0 - cfg.min_lr_ratio) * cosine)
+
+
+@dataclass
+class TorchTrainState:
+    model: nn.Module
+    optimizer: torch.optim.Optimizer | None = None
+    extra: dict[str, Any] | None = None
+
+
+class CudaEngineRunner:
+    """Model-agnostic outer training runner (tokens, cached shards, drafter anchors, or audio)."""
+
+    def __init__(self, cfg: RunConfig, gate: ValDeltaGate | None = None) -> None:
+        self.cfg = cfg
+        self.gate = gate or ValDeltaGate(higher_is_better=cfg.higher_is_better)
+
+    def _seed_all(self, seed: int) -> None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+    def _atomic_save_ckpt(
+        self,
+        ckpt_dir: Path,
+        step: int,
+        batches_consumed: int,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        ema: CpuEmaTracker | None,
+    ) -> None:
+        tmp_dir = ckpt_dir.parent / f".tmp_{ckpt_dir.name}_{os.getpid()}"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        payload: dict[str, Any] = {
+            "step": step,
+            "batches_consumed": batches_consumed,
+            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "optimizer": optimizer.state_dict(),
+            "py_rng": random.getstate(),
+            "np_rng": np.random.get_state(),
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "gate": {
+                "step0": self.gate.step0,
+                "best_primary": self.gate.best_primary,
+                "best_raw_primary": self.gate.best_raw_primary,
+            },
+            "ema": ema.state_dict() if ema is not None else None,
+        }
+        torch.save(payload, tmp_dir / "trainer_state.pt")
+        if ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir)
+        tmp_dir.rename(ckpt_dir)
+
+    def _try_resume(
+        self,
+        ckpt_dir: Path,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        ema: CpuEmaTracker | None,
+    ) -> tuple[int, int]:
+        pt_file = ckpt_dir / "trainer_state.pt"
+        if not pt_file.exists():
+            return 0, 0
+        payload = torch.load(pt_file, map_location="cpu", weights_only=False)
+        model.load_state_dict(payload["model"], strict=True)
+        optimizer.load_state_dict(payload["optimizer"])
+        random.setstate(payload["py_rng"])
+        np.random.set_state(payload["np_rng"])
+        torch.set_rng_state(payload["torch_rng"])
+        if torch.cuda.is_available() and payload.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state_all(payload["cuda_rng"])
+
+        g = payload["gate"]
+        self.gate.step0 = g["step0"]
+        self.gate.best_primary = g["best_primary"]
+        self.gate.best_raw_primary = g["best_raw_primary"]
+        if ema is not None and payload.get("ema") is not None:
+            ema.load_state_dict(payload["ema"])
+        return int(payload["step"]), int(payload["batches_consumed"])
+
+    def _run_validation(
+        self,
+        step: int,
+        recipe: TaskRecipe[Any, Any],
+        state: TorchTrainState,
+        eval_streams: Mapping[str, Iterable[Any]],
+        log_f,
+    ) -> None:
+        if not eval_streams:
+            return
+        was_training = state.model.training
+        state.model.eval()
+        slice_results: dict[str, SliceMetric] = {}
+        with torch.no_grad():
+            for s_name, s_batches in eval_streams.items():
+                slice_results[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
+
+        if was_training:
+            state.model.train()
+
+        total_weight = sum(max(1, m.count) for m in slice_results.values())
+        weighted_primary = sum(m.score * max(1, m.count) for m in slice_results.values()) / max(
+            1, total_weight
+        )
+        scores = SliceScores(step=step, primary=weighted_primary, slices=slice_results)
+        decision = self.gate.evaluate(scores)
+
+        rec = {
+            "event": "eval",
+            "step": step,
+            "primary": decision.primary,
+            "primary_delta_vs_step0": decision.primary_delta_vs_step0,
+            "slice_deltas": dict(decision.slice_deltas),
+            "promote_best": decision.promote_best,
+            "save_best_raw": decision.save_best_raw,
+            "log": decision.format_log_line(),
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        if decision.promote_best:
+            best_dir = self.cfg.run_dir / "best"
+            best_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {k: v.detach().cpu() for k, v in state.model.state_dict().items()},
+                best_dir / "weights.pt",
+            )
+        if decision.save_best_raw:
+            raw_dir = self.cfg.run_dir / "best_raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {k: v.detach().cpu() for k, v in state.model.state_dict().items()},
+                raw_dir / "weights.pt",
+            )
+
+    def run(self, recipe: TaskRecipe[TorchTrainState, Any]) -> StageReceipt:
+        t0 = time.perf_counter()
+        self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
+        self._seed_all(self.cfg.seed)
+
+        state = recipe.build_state(self.cfg)
+        parity = recipe.parity_gate(state)
+        if not parity.passed:
+            raise RuntimeError(f"Pre-step-1 serving ParityGate failed: {parity.detail}")
+
+        trainable = [p for p in state.model.parameters() if p.requires_grad]
+        if not trainable:
+            raise ValueError("Model has 0 trainable parameters")
+
+        optimizer = state.optimizer or torch.optim.AdamW(
+            trainable,
+            lr=self.cfg.lr,
+            weight_decay=self.cfg.weight_decay,
+            betas=(0.9, 0.95),
+        )
+        state.optimizer = optimizer
+
+        ema = (
+            CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
+            if self.cfg.ema_decay > 0.0
+            else None
+        )
+
+        train_stream, eval_streams = recipe.build_data(self.cfg)
+        latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
+        step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema)
+
+        def infinite_batches() -> Iterable[Any]:
+            while True:
+                yield from train_stream
+
+        batch_iter = iter(infinite_batches())
+        if batches_consumed > 0:
+            # Fast-forward deterministic data stream cursor to exact pre-kill batch index
+            for _ in itertools.islice(batch_iter, batches_consumed):
+                pass
+
+        log_path = self.cfg.run_dir / "log.jsonl"
+        stopped_by_deadline = False
+        last_loss = 0.0
+        target_step = (
+            min(self.cfg.total_steps, self.cfg.stop_at_step)
+            if self.cfg.stop_at_step is not None
+            else self.cfg.total_steps
+        )
+
+        with log_path.open("a", encoding="utf-8") as log_f:
+            if step == 0 and eval_streams:
+                self._run_validation(0, recipe, state, eval_streams, log_f)
+
+            state.model.train()
+            while step < target_step:
+                if (
+                    self.cfg.deadline_minutes > 0.0
+                    and (time.perf_counter() - t0) >= self.cfg.deadline_minutes * 60.0
+                ):
+                    stopped_by_deadline = True
+                    self._atomic_save_ckpt(
+                        latest_ckpt, step, batches_consumed, state.model, optimizer, ema
+                    )
+                    break
+
+                lr_now = cosine_lr(step, self.cfg)
+                for pg in optimizer.param_groups:
+                    scale = float(pg.get("lr_mult", 1.0))
+                    pg["lr"] = lr_now * scale
+
+                optimizer.zero_grad(set_to_none=True)
+                step_loss = 0.0
+                agg_metrics: dict[str, float] = {}
+
+                for _ in range(self.cfg.grad_accum):
+                    batch = next(batch_iter)
+                    batches_consumed += 1
+                    loss, met = recipe.forward_and_loss(state, batch)
+                    scaled_loss = loss / float(self.cfg.grad_accum)
+                    scaled_loss.backward()
+                    step_loss += float(loss.detach().item()) / float(self.cfg.grad_accum)
+                    for k, v in met.items():
+                        agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) / float(
+                            self.cfg.grad_accum
+                        )
+
+                if self.cfg.max_grad_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
+
+                optimizer.step()
+                if ema is not None:
+                    ema.update(state.model)
+
+                step += 1
+                last_loss = step_loss
+                log_f.write(
+                    json.dumps(
+                        {"event": "step", "step": step, "loss": step_loss, "lr": lr_now, **agg_metrics}
+                    )
+                    + "\n"
+                )
+
+                if self.cfg.eval_every > 0 and (
+                    step % self.cfg.eval_every == 0 or step == self.cfg.total_steps
+                ):
+                    self._run_validation(step, recipe, state, eval_streams, log_f)
+
+                if self.cfg.ckpt_every > 0 and (
+                    step % self.cfg.ckpt_every == 0 or step == target_step
+                ):
+                    self._atomic_save_ckpt(
+                        latest_ckpt, step, batches_consumed, state.model, optimizer, ema
+                    )
+
+        return StageReceipt(
+            completed_steps=step,
+            stopped_by_deadline=stopped_by_deadline,
+            elapsed_seconds=time.perf_counter() - t0,
+            best_primary=self.gate.best_primary,
+            best_raw_primary=self.gate.best_raw_primary,
+            final_loss=last_loss,
+        )

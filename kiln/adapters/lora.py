@@ -1,0 +1,128 @@
+"""LoRA / RsLoRA / DoRA linear adapters with zero-VRAM disable_adapters() context manager."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+from typing import Iterator, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+
+class LoRALinear(nn.Module):
+    """Wraps a frozen nn.Linear with LoRA, RsLoRA (alpha / sqrt(r)), or DoRA magnitude scaling."""
+
+    def __init__(
+        self,
+        base: nn.Linear,
+        rank: int = 16,
+        alpha: float = 32.0,
+        dropout: float = 0.0,
+        use_rslora: bool = False,
+        use_dora: bool = False,
+    ) -> None:
+        super().__init__()
+        if rank < 1:
+            raise ValueError("LoRA rank must be >= 1")
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+
+        self.in_features = base.in_features
+        self.out_features = base.out_features
+        self.rank = rank
+        self.alpha = float(alpha)
+        self.use_rslora = use_rslora
+        self.use_dora = use_dora
+        self.scaling = self.alpha / (math.sqrt(rank) if use_rslora else float(rank))
+        self.adapter_enabled = True
+
+        dev = base.weight.device
+        # Keep trainable adapter weights in fp32 so small LR updates (1e-5) never round away in bf16
+        self.lora_a = nn.Parameter(torch.empty((rank, self.in_features), device=dev, dtype=torch.float32))
+        self.lora_b = nn.Parameter(torch.zeros((self.out_features, rank), device=dev, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+
+        if use_dora:
+            with torch.no_grad():
+                col_norm = base.weight.detach().float().norm(p=2, dim=1)
+            self.dora_m = nn.Parameter(col_norm.to(device=dev, dtype=torch.float32))
+        else:
+            self.register_parameter("dora_m", None)
+
+    def delta_weight(self, dtype: torch.dtype | None = None) -> Tensor:
+        dw = (self.lora_b @ self.lora_a) * self.scaling
+        return dw.to(dtype=dtype) if dtype is not None else dw
+
+    def forward(self, x: Tensor) -> Tensor:
+        base_out = self.base(x)
+        if not self.adapter_enabled:
+            return base_out
+
+        if not self.use_dora:
+            x_d = self.drop(x).to(self.lora_a.dtype)
+            delta = F.linear(F.linear(x_d, self.lora_a), self.lora_b) * self.scaling
+            return base_out + delta.to(base_out.dtype)
+
+        # DoRA: decompose merged direction (W_0 + s * B A) and apply trainable row magnitude m
+        w_eff = self.base.weight.float() + self.delta_weight(dtype=torch.float32)
+        norm = w_eff.norm(p=2, dim=1, keepdim=True).clamp(min=1e-8)
+        w_dora = (self.dora_m.unsqueeze(1) * (w_eff / norm)).to(x.dtype)
+        bias = self.base.bias.to(x.dtype) if self.base.bias is not None else None
+        return F.linear(self.drop(x), w_dora, bias)
+
+
+def inject_lora(
+    model: nn.Module,
+    target_suffixes: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj"),
+    rank: int = 16,
+    alpha: float = 32.0,
+    dropout: float = 0.0,
+    use_rslora: bool = False,
+    use_dora: bool = False,
+) -> int:
+    """Replace matching nn.Linear modules in-place with LoRALinear and freeze all base parameters."""
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    replacements: list[tuple[nn.Module, str, nn.Linear]] = []
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.Linear) and any(name.endswith(suf) for suf in target_suffixes):
+            parent_path, _, attr = name.rpartition(".")
+            parent = model.get_submodule(parent_path) if parent_path else model
+            replacements.append((parent, attr, mod))
+
+    for parent, attr, lin in replacements:
+        setattr(
+            parent,
+            attr,
+            LoRALinear(
+                lin,
+                rank=rank,
+                alpha=alpha,
+                dropout=dropout,
+                use_rslora=use_rslora,
+                use_dora=use_dora,
+            ),
+        )
+    return len(replacements)
+
+
+@contextlib.contextmanager
+def disable_adapters(model: nn.Module) -> Iterator[None]:
+    """Zero-VRAM teacher / reference pass reusing frozen base weights in-place."""
+    toggled: list[tuple[nn.Module, bool]] = []
+    for mod in model.modules():
+        if hasattr(mod, "adapter_enabled"):
+            prev = bool(getattr(mod, "adapter_enabled"))
+            toggled.append((mod, prev))
+            setattr(mod, "adapter_enabled", False)
+    try:
+        yield
+    finally:
+        for mod, prev in toggled:
+            setattr(mod, "adapter_enabled", prev)
