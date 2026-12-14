@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from kiln.protocol import ParityReport
+from myron.protocol import ParityReport
 
 
 @dataclass(frozen=True)

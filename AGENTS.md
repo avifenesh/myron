@@ -14,7 +14,7 @@ The owner is the only author of this codebase and its contributions.
 
 ## 2. Mandatory 5-Step Continuous Engineering Loop
 
-Every feature, kernel, adapter, or recipe in `kiln` follows **deliver and measure** — no `v1 / v2 / v3` deferrals, no unmeasured claims, and no `AutoModelForCausalLM` inheritance lock-in.
+Every feature, kernel, adapter, or recipe in `myron` follows **deliver and measure** — no `v1 / v2 / v3` deferrals, no unmeasured claims, and no `AutoModelForCausalLM` inheritance lock-in.
 
 Before and after every slice or substantive change, execute all five steps in order:
 
@@ -26,7 +26,7 @@ Before and after every slice or substantive change, execute all five steps in or
    - Update slice status (`pending` / `in_progress` / `measured & shipped`) whenever starting or completing work.
 3. **Measure on Real Hardware (`measure`):**
    - Run deterministic unit and gradient-parity tests (`pytest tests/`).
-   - Benchmark CUDA workloads on **`instabox`** (`--meta project=kiln`), choosing the GPU SKU that fits the physics of the test:
+   - Benchmark CUDA workloads on **`instabox`** (`--meta project=myron`), choosing the GPU SKU that fits the physics of the test:
      - `rtx4090` (24 GB) / `rtx5090` (32 GB): consumer VRAM ceiling & giant-vocab OOM-elimination proofs.
      - `pro6000` (96 GB RTX PRO 6000 Blackwell): Blackwell kernels, FP8/NVFP4, 248K-vocab shortlist+KL throughput, and `INT32`-safe streaming `rnnt_loss`.
      - `a100` / `a100:2` (40/80 GB) or `h100` (80 GB): multi-GPU DDP length-matched 0-straggler scaling, FSDP2, and Hopper throughput baselines.
@@ -43,7 +43,7 @@ Before and after every slice or substantive change, execute all five steps in or
 
 - **Instabox Isolation & `$0/hr` Idle Rule:**
   - Always check `instabox ls` first. **NEVER** touch, start, stop, or delete sandboxes belonging to other active tasks.
-  - Tag every sandbox created for this repo with `--meta project=kiln` and a `--delete-after` backstop.
+  - Tag every sandbox created for this repo with `--meta project=myron` and a `--delete-after` backstop.
   - Pull receipts via `instabox pull` / `instabox cp` immediately upon completion and run `instabox rm --yes <box>` so zero GPU hours burn idle.
   - Never print, log, or commit API keys, secrets, or `ssh-token` strings.
 - **Local Mac Workstation:**

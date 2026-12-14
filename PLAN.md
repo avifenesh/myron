@@ -1,4 +1,4 @@
-# `kiln` — Arranged Continuous Delivery Plan
+# `myron` — Arranged Continuous Delivery Plan
 
 > **Cadence:** Continuous vertical delivery (**deliver and measure** — no `v1/v2/v3` deferrals). Every slice lands with SOTA baseline comparison, deterministic unit tests, real `instabox` GPU measurement receipts in `benchmarks/receipts/`, a `JOURNAL.md` entry, and live visualization updates in `web/`.
 
@@ -20,10 +20,10 @@
 ### Slice 1 — Layer 0 Contracts, Leak Guard, `[VAL-DELTA]` Gate & Dual-Backend Runner Core
 - **Status:** `measured & shipped` (`benchmarks/receipts/slice1_2_cuda.json`, `10/10` unit tests + Blackwell CUDA verified)
 - **Files:**
-  - `kiln/protocol.py` (`TaskRecipe`, `TrainState`, `StepOutput`, `ParityReport`, `GateDecision`)
-  - `kiln/contracts/{config.py,manifest.py,leak_guard.py,shard_format.py,val_delta.py,parity.py,library_bridge.py}`
-  - `kiln/backends/torch_cuda/{dist.py,samplers.py,optim.py,runner.py}`
-  - `kiln/backends/mlx_metal/runner.py`
+  - `myron/protocol.py` (`TaskRecipe`, `TrainState`, `StepOutput`, `ParityReport`, `GateDecision`)
+  - `myron/contracts/{config.py,manifest.py,leak_guard.py,shard_format.py,val_delta.py,parity.py,library_bridge.py}`
+  - `myron/backends/torch_cuda/{dist.py,samplers.py,optim.py,runner.py}`
+  - `myron/backends/mlx_metal/runner.py`
   - `tests/test_slice1_contracts_and_runner.py`
 - **Hard Pass/Kill Measurement Gate:**
   1. **Bit-exact mid-run kill/resume parity:** Checkpoint at step $k$, reload weights + optimizer + RNG state, continue to step $2k$ $\rightarrow$ loss difference $< 10^{-7}$ vs uninterrupted run.
@@ -36,10 +36,10 @@
 ### Slice 2 — Giant-Vocab Fused Kernels, LoRA/DoRA/Sidecar SFT & Preference (`DPO`/`SMPO`) + Weight Ops
 - **Status:** `measured & shipped` (`benchmarks/receipts/slice1_2_cuda.json`, `248,320`-vocab Blackwell roofline + `DoRA`/`DeltaSidecar`/`SMPO`/`WiSE-FT` verified)
 - **Files:**
-  - `kiln/backends/torch_cuda/kernels/{chunked_head.py,shortlist_kl.py}`
-  - `kiln/adapters/{lora.py,sidecars.py}`
-  - `kiln/weight_ops/{ema_swa.py,wise_ft.py}`
-  - `kiln/recipes/sft_pref.py`
+  - `myron/backends/torch_cuda/kernels/{chunked_head.py,shortlist_kl.py}`
+  - `myron/adapters/{lora.py,sidecars.py}`
+  - `myron/weight_ops/{ema_swa.py,wise_ft.py}`
+  - `myron/recipes/sft_pref.py`
   - `benchmarks/bench_slice1_2_cuda.py`
 - **Hard Pass/Kill Measurement Gate:**
   1. **248,320-Vocab Head Memory & Gradient Parity (`instabox` CUDA):** `chunked_head_ce` and `fused_shortlist_kl` match full-precision fp32 reference loss & `grad_h` (`max_abs_err < 1e-5`, cosine similarity `> 0.999999`) while cutting peak vocab-head VRAM by $> 15\times$ at `N = 8,192..16,384` tokens vs unchunked PyTorch CE/KL.
@@ -51,8 +51,8 @@
 ### Slice 3 — Complete 4-Regime White-Box Distillation Suite
 - **Status:** `next_up`
 - **Files:**
-  - `kiln/backends/torch_cuda/kernels/uld_loss.py`
-  - `kiln/recipes/{distill_offline.py,distill_online.py,distill_nudge.py}`
+  - `myron/backends/torch_cuda/kernels/uld_loss.py`
+  - `myron/recipes/{distill_offline.py,distill_online.py,distill_nudge.py}`
 - **Hard Pass/Kill Measurement Gate:**
   1. End-to-end offline bit-packed Top-128 KD run on `instabox` GPU (`0 GiB` teacher VRAM during student training) beating hard-label SFT on held-out KL/perplexity at matched step budget.
   2. Cross-tokenizer `ULD` span-aligned loss verified across two distinct tokenizers (e.g., Qwen $\leftrightarrow$ Llama/Nemotron vocabularies) with monotonic student convergence.
@@ -63,8 +63,8 @@
 ### Slice 4 — Online RL (`GRPO` / `GSPO`) with Live `vLLM` / `SGLang` Delta Weight Sync
 - **Status:** `pending`
 - **Files:**
-  - `kiln/backends/torch_cuda/rollout_sync.py`
-  - `kiln/recipes/rl_grpo.py`
+  - `myron/backends/torch_cuda/rollout_sync.py`
+  - `myron/recipes/rl_grpo.py`
 - **Hard Pass/Kill Measurement Gate:**
   1. Sub-second LoRA/sidecar delta weight broadcast to live rollout engine + `ParityGate` logprob agreement (`< 0.02` nats).
   2. Active-token loss normalization + `disable_adapter()` zero-extra-VRAM reference KL verified on verifiable reward benchmark with zero non-target slice regression.
@@ -74,8 +74,8 @@
 ### Slice 5 — Zero-KV Speculative Drafters (`Tether` & `DFlash2`, Live + Cached-Shard, CUDA + MLX)
 - **Status:** `pending`
 - **Files:**
-  - `kiln/recipes/drafter_tether.py`
-  - `kiln/backends/mlx_metal/{omlx_bridge.py,serve_ab.py,kernels/}`
+  - `myron/recipes/drafter_tether.py`
+  - `myron/backends/mlx_metal/{omlx_bridge.py,serve_ab.py,kernels/}`
 - **Hard Pass/Kill Measurement Gate:**
   1. Pre-step-1 `ParityGate` pass (`< 1e-5`) against `vLLM`, `SGLang`, and `oMLX`.
   2. Multi-GPU anchors/sec throughput saturation + unassisted `expected_tokens_per_cycle` (`τ`) climb passing all 6 `[VAL-DELTA]` domain slices.
@@ -85,8 +85,8 @@
 ### Slice 6 — Streaming Audio Transducers (`FastConformer-RNNT`) & Multimodal Audio-LM/VLM
 - **Status:** `pending`
 - **Files:**
-  - `kiln/backends/torch_cuda/kernels/rnnt_loss.py`
-  - `kiln/recipes/audio_mm.py`
+  - `myron/backends/torch_cuda/kernels/rnnt_loss.py`
+  - `myron/recipes/audio_mm.py`
 - **Hard Pass/Kill Measurement Gate:**
   1. `INT32`-safe CUDA `rnnt_loss` across streaming lookahead chunks `{0, 3, 6, 13}` + closed-form empty-target `<blank>` loss yielding `0.0%` non-speech hallucination.
   2. Multi-stage `SFT -> Verifiable ASR GSPO -> (α_tower, α_lm) WiSE-FT` pareto selection verified with zero GPU audio-loader starvation.
@@ -96,6 +96,6 @@
 ### Slice 7 — Autonomous Fleet Stage-Chainer, Live Server A/B Certifier & `ml-library` Sealer
 - **Status:** `pending`
 - **Files:**
-  - `kiln/fleet/chainer.py`
+  - `myron/fleet/chainer.py`
 - **Hard Pass/Kill Measurement Gate:**
   1. Unattended multi-stage execution (`audit -> train -> WiSE-FT -> serve A/B -> SHA-256 MANIFEST.json`) with clean `instabox` auto-teardown (`$0/hr` post-run spend).

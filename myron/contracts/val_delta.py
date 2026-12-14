@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Mapping
 
-from kiln.protocol import GateDecision, SliceScores
+from myron.protocol import GateDecision, SliceScores
 
 
 class ValDeltaGate:

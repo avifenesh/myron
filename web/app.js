@@ -310,26 +310,26 @@
     2048: {
       unchunked_kl: { gib: 13.2617, tps: 32690, oom: false },
       unchunked_ce: { gib: 7.5781, tps: 76690, oom: false },
-      kiln_kl: { gib: 3.7976, tps: 41104 },
-      kiln_ce: { gib: 3.7969, tps: 65664 },
+      myron_kl: { gib: 3.7976, tps: 41104 },
+      myron_ce: { gib: 3.7969, tps: 65664 },
     },
     4096: {
       unchunked_kl: { gib: 26.5234, tps: 31824, oom: false },
       unchunked_ce: { gib: 15.1563, tps: 71990, oom: false },
-      kiln_kl: { gib: 6.6524, tps: 41153 },
-      kiln_ce: { gib: 5.6993, tps: 66468 },
+      myron_kl: { gib: 6.6524, tps: 41153 },
+      myron_ce: { gib: 5.6993, tps: 66468 },
     },
     8192: {
       unchunked_kl: { gib: 53.0469, tps: 32890, oom: false },
       unchunked_ce: { gib: 30.3125, tps: 76563, oom: false },
-      kiln_kl: { gib: 6.6685, tps: 41638 },
-      kiln_ce: { gib: 5.7149, tps: 66881 },
+      myron_kl: { gib: 6.6685, tps: 41638 },
+      myron_ce: { gib: 5.7149, tps: 66881 },
     },
     16384: {
       unchunked_kl: { gib: 95.0, tps: 0, oom: true },
       unchunked_ce: { gib: 60.625, tps: 76158, oom: false },
-      kiln_kl: { gib: 6.7008, tps: 41827 },
-      kiln_ce: { gib: 5.7461, tps: 67248 },
+      myron_kl: { gib: 6.7008, tps: 41827 },
+      myron_ce: { gib: 5.7461, tps: 67248 },
     },
   };
 
@@ -367,20 +367,20 @@
           color: "#ffba83",
         },
         {
-          name: "kiln fused_shortlist_topk_kl",
+          name: "myron fused_shortlist_topk_kl",
           detail: "1-GEMM Top-16 + DPACE + Top-128 KL + CE",
-          gib: m.kiln_kl.gib,
+          gib: m.myron_kl.gib,
           oom: false,
-          rightTag: (m.kiln_kl.tps / 1000).toFixed(1) + "k tok/s",
+          rightTag: (m.myron_kl.tps / 1000).toFixed(1) + "k tok/s",
           color: "#7df1bf",
           highlight: true,
         },
         {
-          name: "kiln chunked_linear_ce",
+          name: "myron chunked_linear_ce",
           detail: "C=2,048 streaming logsumexp + grad_h",
-          gib: m.kiln_ce.gib,
+          gib: m.myron_ce.gib,
           oom: false,
-          rightTag: (m.kiln_ce.tps / 1000).toFixed(1) + "k tok/s",
+          rightTag: (m.myron_ce.tps / 1000).toFixed(1) + "k tok/s",
           color: "#53cbb8",
           highlight: true,
         },
@@ -402,7 +402,7 @@
           color: "#ffba83",
         },
         {
-          name: "kiln fused_shortlist_topk_kl",
+          name: "myron fused_shortlist_topk_kl",
           detail: "1-GEMM C=2,048 tile scratch floor",
           gib: (3 * C * V) / GiB,
           rightTag: "1 fwd + 1 grad_h",
@@ -410,7 +410,7 @@
           highlight: true,
         },
         {
-          name: "kiln chunked_linear_ce",
+          name: "myron chunked_linear_ce",
           detail: "C=2,048 tile scratch floor",
           gib: (2.05 * C * V) / GiB,
           rightTag: "1 fwd + 1 bwd",
@@ -466,10 +466,10 @@
     if (cap) {
       if (isMeasured) {
         const klRow = rows[0];
-        const kilnRow = rows[2];
+        const myronRow = rows[2];
         cap.innerHTML = klRow.oom
-          ? `<strong>Measured on RTX PRO 6000 Blackwell (94.97 GiB, CUDA 13.2):</strong> At <strong>N = 16,384</strong> tokens and <strong>V = 248,320</strong>, unchunked 2-model KL crashes with <strong>CUDA OOM (&gt;95 GiB)</strong>, while <code>kiln fused_shortlist_topk_kl</code> runs in a flat <strong>${kilnRow.gib.toFixed(2)} GiB</strong> at <strong>41,827 tok/s</strong> (FP32 gradient parity <code>3.42e-10</code>, <code>cos = 1.000000</code>).`
-          : `<strong>Measured on RTX PRO 6000 Blackwell (CUDA 13.2):</strong> At <strong>N = ${N.toLocaleString("en-US")}</strong> tokens (<code>V = 248,320</code>), unchunked 2-model KL allocates <strong>${klRow.gib.toFixed(2)} GiB</strong> at 32.9k tok/s. <code>kiln fused_shortlist_topk_kl</code> uses <strong>${kilnRow.gib.toFixed(2)} GiB (${(klRow.gib / kilnRow.gib).toFixed(2)}× lower)</strong> while running <strong>1.27× faster (41.6k tok/s)</strong>.`;
+          ? `<strong>Measured on RTX PRO 6000 Blackwell (94.97 GiB, CUDA 13.2):</strong> At <strong>N = 16,384</strong> tokens and <strong>V = 248,320</strong>, unchunked 2-model KL crashes with <strong>CUDA OOM (&gt;95 GiB)</strong>, while <code>myron fused_shortlist_topk_kl</code> runs in a flat <strong>${myronRow.gib.toFixed(2)} GiB</strong> at <strong>41,827 tok/s</strong> (FP32 gradient parity <code>3.42e-10</code>, <code>cos = 1.000000</code>).`
+          : `<strong>Measured on RTX PRO 6000 Blackwell (CUDA 13.2):</strong> At <strong>N = ${N.toLocaleString("en-US")}</strong> tokens (<code>V = 248,320</code>), unchunked 2-model KL allocates <strong>${klRow.gib.toFixed(2)} GiB</strong> at 32.9k tok/s. <code>myron fused_shortlist_topk_kl</code> uses <strong>${myronRow.gib.toFixed(2)} GiB (${(klRow.gib / myronRow.gib).toFixed(2)}× lower)</strong> while running <strong>1.27× faster (41.6k tok/s)</strong>.`;
       } else {
         cap.innerHTML = `Analytical single-tile floor for <strong>N = ${N.toLocaleString("en-US")}</strong>, <strong>V = ${V.toLocaleString("en-US")}</strong>. Preallocating a reusable <code>[2048, V]</code> scratch buffer drops the measured Python-loop allocator ceiling from <code>6.70 GiB</code> toward this <code>${rows[2].gib.toFixed(2)} GiB</code> theoretical tile floor.`;
       }
@@ -847,7 +847,7 @@
     });
 
     out += `
-      <text x="12" y="134" fill="#ffffff" font-family="Public Sans, sans-serif" font-size="12.2" font-weight="700">B. kiln LengthMatchedGroupSampler (2.52% Bubble · 26.61× Waste Reduction)</text>
+      <text x="12" y="134" fill="#ffffff" font-family="Public Sans, sans-serif" font-size="12.2" font-weight="700">B. myron LengthMatchedGroupSampler (2.52% Bubble · 26.61× Waste Reduction)</text>
     `;
     matchedRanks.forEach((rk, i) => {
       const y = 144 + i * 21;

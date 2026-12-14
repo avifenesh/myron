@@ -11,11 +11,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kiln.adapters import DeltaSidecar, LoRALinear, disable_adapters, inject_lora
-from kiln.backends.torch_cuda import CudaEngineRunner, LengthMatchedGroupSampler
-from kiln.backends.torch_cuda.kernels import chunked_linear_cross_entropy, fused_shortlist_topk_kl
-from kiln.backends.torch_cuda.samplers import measure_step_bubble
-from kiln.contracts import (
+from myron.adapters import DeltaSidecar, LoRALinear, disable_adapters, inject_lora
+from myron.backends.torch_cuda import CudaEngineRunner, LengthMatchedGroupSampler
+from myron.backends.torch_cuda.kernels import chunked_linear_cross_entropy, fused_shortlist_topk_kl
+from myron.backends.torch_cuda.samplers import measure_step_bubble
+from myron.contracts import (
     LeakageGuard,
     ParityProbe,
     ValDeltaGate,
@@ -26,9 +26,9 @@ from kiln.contracts import (
     unpack_topk_logits,
     verify_serving_parity,
 )
-from kiln.protocol import RunConfig, SliceMetric, SliceScores
-from kiln.recipes import PreferenceBatch, SftBatch, SftPreferenceRecipe
-from kiln.weight_ops import CpuEmaTracker, layerwise_wise_ft, sweep_layerwise_wise_ft, uniform_swa_soup
+from myron.protocol import RunConfig, SliceMetric, SliceScores
+from myron.recipes import PreferenceBatch, SftBatch, SftPreferenceRecipe
+from myron.weight_ops import CpuEmaTracker, layerwise_wise_ft, sweep_layerwise_wise_ft, uniform_swa_soup
 
 
 def test_leakage_guard_catches_shingles_audio_and_group_overlap(tmp_path: Path) -> None:

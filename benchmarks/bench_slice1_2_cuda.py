@@ -18,13 +18,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kiln.adapters import DeltaSidecar, inject_lora
-from kiln.backends.torch_cuda import CudaEngineRunner, LengthMatchedGroupSampler
-from kiln.backends.torch_cuda.kernels import chunked_linear_cross_entropy, fused_shortlist_topk_kl
-from kiln.backends.torch_cuda.samplers import measure_step_bubble
-from kiln.contracts import pack_topk_logits, unpack_topk_logits
-from kiln.protocol import RunConfig
-from kiln.recipes import SftBatch, SftPreferenceRecipe
+from myron.adapters import DeltaSidecar, inject_lora
+from myron.backends.torch_cuda import CudaEngineRunner, LengthMatchedGroupSampler
+from myron.backends.torch_cuda.kernels import chunked_linear_cross_entropy, fused_shortlist_topk_kl
+from myron.backends.torch_cuda.samplers import measure_step_bubble
+from myron.contracts import pack_topk_logits, unpack_topk_logits
+from myron.protocol import RunConfig
+from myron.recipes import SftBatch, SftPreferenceRecipe
 
 GIB = 1024.0**3
 
@@ -135,24 +135,24 @@ def bench_vocab_roofline(
             _clear_cuda()
             row["unchunked_2model_kl"] = {"status": "oom", "peak_delta_gib": None, "median_ms": None}
 
-        # 3. kiln chunked_linear_cross_entropy
-        def run_kiln_ce() -> None:
+        # 3. myron chunked_linear_cross_entropy
+        def run_myron_ce() -> None:
             h = hidden_base.detach().requires_grad_(True)
             loss = chunked_linear_cross_entropy(
                 h, weight, targets, ignore_index=-100, chunk_size=chunk_size
             )
             loss.backward()
 
-        gib_ce, ms_ce = _bench_fn(run_kiln_ce)
-        row["kiln_chunked_ce"] = {
+        gib_ce, ms_ce = _bench_fn(run_myron_ce)
+        row["myron_chunked_ce"] = {
             "status": "ok",
             "peak_delta_gib": gib_ce,
             "median_ms": ms_ce,
             "tok_per_s": round(n_tokens / (ms_ce / 1000.0)),
         }
 
-        # 4. kiln fused_shortlist_topk_kl (1-GEMM Shortlist + DPACE + Top-128 Soft-KL + Hard CE)
-        def run_kiln_shortlist_kl() -> None:
+        # 4. myron fused_shortlist_topk_kl (1-GEMM Shortlist + DPACE + Top-128 Soft-KL + Hard CE)
+        def run_myron_shortlist_kl() -> None:
             h = hidden_base.detach().requires_grad_(True)
             out = fused_shortlist_topk_kl(
                 h,
@@ -168,8 +168,8 @@ def bench_vocab_roofline(
             )
             out.total_loss.backward()
 
-        gib_kl, ms_kl = _bench_fn(run_kiln_shortlist_kl)
-        row["kiln_fused_shortlist_kl"] = {
+        gib_kl, ms_kl = _bench_fn(run_myron_shortlist_kl)
+        row["myron_fused_shortlist_kl"] = {
             "status": "ok",
             "peak_delta_gib": gib_kl,
             "median_ms": ms_kl,
@@ -372,7 +372,7 @@ def bench_sampler_and_shard_and_runner(device: torch.device, tmp_dir: Path) -> d
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--work-dir", type=Path, default=Path("/tmp/kiln_cuda_bench"))
+    ap.add_argument("--work-dir", type=Path, default=Path("/tmp/myron_cuda_bench"))
     args = ap.parse_args()
 
     if not torch.cuda.is_available():

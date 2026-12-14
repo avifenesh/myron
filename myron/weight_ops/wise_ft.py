@@ -7,8 +7,8 @@ from typing import Callable, Iterable, Mapping
 import torch
 from torch import Tensor
 
-from kiln.contracts.val_delta import ValDeltaGate
-from kiln.protocol import GateDecision, SliceScores
+from myron.contracts.val_delta import ValDeltaGate
+from myron.protocol import GateDecision, SliceScores
 
 
 @torch.no_grad()

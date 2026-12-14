@@ -1,4 +1,4 @@
-# `kiln` — Engineering Working Journal
+# `myron` — Engineering Working Journal
 
 Chronological lab notebook tracking SOTA research, architectural decisions, hardware benchmarks, failure modes, and verified receipts. Every entry corresponds to reproducible code and measured outputs in `benchmarks/receipts/`.
 
@@ -14,7 +14,7 @@ Audited five custom post-training codebases built over the last two months (`tet
 - Whenever a workload consumes **page-cached hidden-state superbatch shards** (120B drafters), **non-causal anchored blocks** (`[token[a], MASK × (B-1)]`), **borrowed serving-quantized heads + CPU 3-gram PLE tables**, or **multi-lookahead streaming audio frames**, the inheritance hierarchy breaks and forces a standalone training loop.
 
 **Architectural decision:**
-- Build `kiln` as a clean-sheet standalone engine around a 5-hook `TaskRecipe` composition seam (`build_state`, `build_data`, `parity_gate`, `forward_and_loss`, `evaluate_slice`) backed by pure-Python **Layer 0 Contracts** (`LeakageGuard`, `ShardFormat`, `ParityGate`, `ValDeltaGate`, `LibraryBridge`) and two native execution backends (`backends/torch_cuda` and `backends/mlx_metal`).
+- Build `myron` as a clean-sheet standalone engine around a 5-hook `TaskRecipe` composition seam (`build_state`, `build_data`, `parity_gate`, `forward_and_loss`, `evaluate_slice`) backed by pure-Python **Layer 0 Contracts** (`LeakageGuard`, `ShardFormat`, `ParityGate`, `ValDeltaGate`, `LibraryBridge`) and two native execution backends (`backends/torch_cuda` and `backends/mlx_metal`).
 
 ### 2. SOTA Research — Giant-Vocab (`V = 248,320`) Loss & Distillation Kernels
 Reviewed current 2025–2026 large-vocabulary head optimizations:
@@ -27,14 +27,14 @@ Reviewed current 2025–2026 large-vocabulary head optimizations:
 3. **Arcee `DistillKit` Offline Logit Compression**:
    - Solves the `~497 GB / 1M tokens` raw fp16 logit storage explosion via quantized Top-$K$ offline caches, but relies on HF `Trainer` CausalLM plumbing without fused shortlist/D-PACE or analytical single-GEMM `grad_h`.
 
-**`kiln` Kernel Design (Slice 1 + Slice 2 Target to Measure on `instabox`):**
+**`myron` Kernel Design (Slice 1 + Slice 2 Target to Measure on `instabox`):**
 - **`ShardFormat` Offline Top-$K$ Bit-Packing:** Stores `uint24` vocab IDs (3 bytes, supporting `V` up to `16.7M`) + `int8` error-diffused quantized logprob deltas relative to `top1` + `fp16` `(top1_logp, tail_logmass)`. For `K = 128` at `V = 248,320`: `128 × 4 + 4 = 516 bytes/token` (`0.504 KB/tok` vs `496.64 KB/tok` dense fp16 = **`985.4×` compression**).
 - **`FusedChunkedCE` & `FusedShortlistTopKKL` (`torch.autograd.Function`):**
   - Projects `[chunk, D] @ W^T` once (`chunk = 2,048`), upcasts the tile to fp32 only inside the `2,048 × V` scratch window (`~1.90 GiB` peak vs `30.31 GiB` unchunked 2-model KL at `N = 8,192`), computes exact online `logsumexp`, blends hard CE + sparse Top-$K$ Forward/Reverse KL with exact residual tail-mass conservation (zero subnormal NaNs), optionally extracts Top-16 candidates + D-PACE survival weights, writes analytical `dL/dz` in-place, and computes `grad_h = dL/dz @ W` (+ optional `grad_W = dL/dz^T @ h` when `lm_head` is unfrozen) with **zero PyTorch autograd graph over `[N, V]`**.
 
 ### 3. Next Action (Slice 1 & Slice 2 Delivery + Measurement)
 - Implement Slice 1 (`contracts/`, `protocol.py`, `torch_cuda` & `mlx_metal` runners, `LengthMatchedGroupSampler`) and Slice 2 core (`chunked_head.py`, `shortlist_kl.py`, `lora.py`, `sidecars.py`, `ema_swa.py`, `wise_ft.py`, `sft_pref.py`).
-- Provision an `instabox` GPU (`--meta project=kiln`), run the full test & CUDA benchmark suite (`V = 248,320`, `N ∈ {2048, 4096, 8192, 16384}`), pull `benchmarks/receipts/slice1_2_cuda.json`, delete the sandbox immediately, and publish the empirical measurements into `JOURNAL.md`, `PLAN.md`, and `web/`.
+- Provision an `instabox` GPU (`--meta project=myron`), run the full test & CUDA benchmark suite (`V = 248,320`, `N ∈ {2048, 4096, 8192, 16384}`), pull `benchmarks/receipts/slice1_2_cuda.json`, delete the sandbox immediately, and publish the empirical measurements into `JOURNAL.md`, `PLAN.md`, and `web/`.
 
 ---
 
@@ -46,15 +46,15 @@ Before provisioning cloud GPU compute, two subtle correctness traps surfaced in 
 2. **Preempted slot LR schedule drift (`stop_at_step` vs `total_steps`):** Stopping a run early by setting `total_steps = 4` instead of `8` shortened the cosine decay denominator and produced a `3.53e-4` loss drift upon resume. Added `RunConfig.stop_at_step` so time-boxed or step-boxed preemption preserves the full planned cosine horizon; kill-and-resume loss drift dropped to **`0.0`**.
 
 ### 2. Hardware Environment & Sandbox Lifecycle
-- **Sandbox:** `kiln-bench-s12` (`instabox create --gpu pro6000 --meta project=kiln --delete-after 1h`)
+- **Sandbox:** `kiln-bench-s12` (`instabox create --gpu pro6000 --meta project=myron --delete-after 1h`)
 - **Hardware:** `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`94.97 GiB` VRAM, Compute Capability `12.0`, 44 vCPUs, 144 GiB RAM)
 - **Software:** `torch 2.15.0+cu132`, `CUDA 13.2`, `triton 3.9.0`, Python `3.12.15`
 - **Receipt:** `benchmarks/receipts/slice1_2_cuda.json` (`SHA-256: b6e2036a9e6cc4aa6234b79a5cf350ab724199333857b4ec94754c3dcf8c00fa`)
-- **Hygiene:** Receipt pulled and `kiln-bench-s12` deleted immediately (`0` active `kiln` sandboxes, `$0/hr` idle spend).
+- **Hygiene:** Receipt pulled and `kiln-bench-s12` deleted immediately (`0` active `myron` sandboxes, `$0/hr` idle spend).
 
 ### 3. Empirical Measurements (`V = 248,320`, `D = 2,048`, `K = 128`, `chunk_size = 2,048`)
 
-| Active Tokens `N` | Unchunked CE (`GiB` / `tok/s`) | Unchunked 2-Model KL (`GiB` / `tok/s`) | `kiln` Chunked CE (`GiB` / `tok/s`) | `kiln` 1-GEMM Shortlist+Top128-KL (`GiB` / `tok/s`) | KL VRAM Reduction & Speedup |
+| Active Tokens `N` | Unchunked CE (`GiB` / `tok/s`) | Unchunked 2-Model KL (`GiB` / `tok/s`) | `myron` Chunked CE (`GiB` / `tok/s`) | `myron` 1-GEMM Shortlist+Top128-KL (`GiB` / `tok/s`) | KL VRAM Reduction & Speedup |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`2,048`** | `7.58 GiB` · `76,690` | `13.26 GiB` · `32,690` | `3.80 GiB` · `65,664` | `3.80 GiB` · `41,104` | **`3.49×` lower VRAM · `1.26×` faster** |
 | **`4,096`** | `15.16 GiB` · `71,990` | `26.52 GiB` · `31,824` | `5.70 GiB` · `66,468` | `6.65 GiB` · `41,153` | **`3.99×` lower VRAM · `1.29×` faster** |

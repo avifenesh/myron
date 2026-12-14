@@ -17,9 +17,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from kiln.contracts.val_delta import ValDeltaGate
-from kiln.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
-from kiln.weight_ops.ema_swa import CpuEmaTracker
+from myron.contracts.val_delta import ValDeltaGate
+from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
+from myron.weight_ops.ema_swa import CpuEmaTracker
 
 
 def cosine_lr(step: int, cfg: RunConfig) -> float:

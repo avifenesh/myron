@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from kiln.contracts.val_delta import ValDeltaGate
-from kiln.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
+from myron.contracts.val_delta import ValDeltaGate
+from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 
 
 def mlx_available() -> bool:

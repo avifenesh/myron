@@ -10,10 +10,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from kiln.adapters.lora import disable_adapters
-from kiln.backends.torch_cuda.kernels.chunked_head import chunked_linear_cross_entropy
-from kiln.backends.torch_cuda.runner import TorchTrainState
-from kiln.protocol import ParityReport, RunConfig, SliceMetric
+from myron.adapters.lora import disable_adapters
+from myron.backends.torch_cuda.kernels.chunked_head import chunked_linear_cross_entropy
+from myron.backends.torch_cuda.runner import TorchTrainState
+from myron.protocol import ParityReport, RunConfig, SliceMetric
 
 
 @dataclass(frozen=True)
