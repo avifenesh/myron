@@ -443,10 +443,107 @@
     <section id="journal" class="section-block" style="border-bottom:0;">
       <h2>Working Engineering Journal and Hardware Receipts</h2>
       <p>
-        Every slice follows the repository <code>AGENTS.md</code> loop: survey SOTA baselines, update <code>PLAN.md</code>, verify on ephemeral <code>instabox</code> GPUs (pulled into <code>benchmarks/receipts/</code> and torn down immediately), and publish both successes and caught failure modes into <code>JOURNAL.md</code>.
+        Every slice follows the repository <code>AGENTS.md</code> loop: survey SOTA baselines, update <code>PLAN.md</code>, verify on ephemeral <code>instabox</code> GPUs across three distinct microarchitectures (<strong>Blackwell SM120</strong>, <strong>Ampere SM80</strong>, and <strong>Ada Lovelace SM89</strong> — pulled into <code>benchmarks/receipts/</code> and torn down immediately to <code>$0/hr</code>), and publish both successes and caught failure modes into <code>JOURNAL.md</code>.
       </p>
 
+      <div class="table-wrap" style="margin-bottom:28px;">
+        <table class="matrix-table">
+          <thead>
+            <tr>
+              <th scope="col">Hardware Receipt</th>
+              <th scope="col" class="col-ours">Measured GPU Architecture</th>
+              <th scope="col">VRAM</th>
+              <th scope="col">Certified Empirical Milestone</th>
+              <th scope="col">SHA-256 Digest</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>slice1_2_cuda.json</code></td>
+              <td class="col-ours">RTX PRO 6000 Blackwell (SM120)</td>
+              <td><code>94.97 GiB</code></td>
+              <td><code>0.00000000</code> kill/resume diff · <code>962.5×</code> Top-128 shard · <code>16K</code> KL in <code>6.70 GiB</code> vs <code>&gt;95 GiB</code> OOM · grad err <code>3.4e-10</code></td>
+              <td><code>b6e2036a9e6c...</code></td>
+            </tr>
+            <tr>
+              <td><code>slice3_cuda.json</code></td>
+              <td class="col-ours">RTX PRO 6000 Blackwell (SM120)</td>
+              <td><code>94.97 GiB</code></td>
+              <td>Preallocated <code>248K</code> tiles: <strong><code>2.44 GiB</code> @ <code>47.0k tok/s</code></strong> (<code>&lt;24 GiB</code> cap) · <code>152K→128K</code> Hybrid ULD @ <code>35.9k tok/s</code></td>
+              <td><code>d9427cf015ea...</code></td>
+            </tr>
+            <tr>
+              <td><code>slice4_cuda.json</code></td>
+              <td class="col-ours">2× A100-SXM4-40GB (SM80)</td>
+              <td><code>39.49 GiB × 2</code></td>
+              <td><code>248K</code> RL logprobs in <strong><code>2.37 GiB</code> @ <code>40.0k tok/s</code></strong> (TRL OOMs at <code>16K</code>) · <strong><code>19.7 ms</code></strong> GPU delta sync · <code>84.7×</code> RLVR climb</td>
+              <td><code>78f15fe9d30a...</code></td>
+            </tr>
+            <tr>
+              <td><code>slice5_cuda.json</code></td>
+              <td class="col-ours">GeForce RTX 4090 (SM89)</td>
+              <td><code>23.57 GiB</code></td>
+              <td>Zero-KV Drafter (<code>248K</code> vocab, <code>10,240</code> slot tok): <strong><code>2.98 GiB</code> @ <code>5,873 anc/s</code></strong> (EAGLE/MTP OOMs at <code>1,024</code> anc) · <code>0.0</code> oMLX τ diff</td>
+              <td><code>c544c1811063...</code></td>
+            </tr>
+            <tr>
+              <td><code>slice6_cuda.json</code></td>
+              <td class="col-ours">GeForce RTX 4090 (SM89)</td>
+              <td><code>23.57 GiB</code></td>
+              <td><code>0.0</code> CUDA <code>torchaudio</code> vs anti-diag DP loss diff · <strong><code>57.6×</code> VRAM / <code>58.6×</code> speed</strong> silence blank · <code>2.21B</code> <code>&gt;INT32_MAX</code> lattice · <strong><code>0.0%</code></strong> silence hallucination</td>
+              <td><code>c2d03fb5082d...</code></td>
+            </tr>
+            <tr>
+              <td><code>slice7_cuda.json</code></td>
+              <td class="col-ours">GeForce RTX 4090 (SM89)</td>
+              <td><code>23.57 GiB</code></td>
+              <td><code>0.069 ms</code> <code>LeakageGuard</code> abort · unattended 3-stage <code>SFT → Top-64 KD → GSPO RL → SWA/WiSE-FT → ParityGate → SHA-256 MANIFEST.json</code></td>
+              <td><code>491891322fba...</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <div class="journal-list">
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 007 · Slice 7 Shipped on 24 GB RTX 4090: Autonomous 3-Stage Chainer, Live ValDeltaGate Hold + WiSE-FT Recovery &amp; ml-library Seal</span>
+            <span>Receipt SHA-256: 491891322fbab590...</span>
+          </div>
+          <p>
+            <strong>0.069 ms Pre-Flight Abort &amp; Unattended 3-Stage Execution:</strong> <code>AutonomousStageChainer</code> caught and aborted a planted held-out evaluation shingle in <code>0.069 ms</code> before allocating GPU memory, then executed a full 3-stage CUDA chain (<code>LoRA SFT → Offline Top-64 KD → Online GSPO RL</code>) in <code>1.554s</code>. During Stages 1–2, raw primary score climbed (<code>-8.44 → -6.12</code>) while <code>ValDeltaGate</code> caught <code>general_guard</code> drift beyond <code>-0.012</code> nats—holding <code>best/</code> and diverting unconstrained weights to <code>best_raw/</code> until post-stage <code>uniform_swa_soup</code> + <code>sweep_layerwise_wise_ft</code> selected <code>{"attn": 0.4, "mlp": 0.4}</code>, passed <code>ParityGate</code>, and sealed a SHA-256-verified <code>v1/MANIFEST.json</code>.
+          </p>
+        </article>
+
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 006 · Slice 6 Shipped on 24 GB RTX 4090: &gt;2^31 INT32-Safe RNN-T, 58.6× Silence Blank Speedup &amp; 0.0% Hallucination</span>
+            <span>Receipt SHA-256: c2d03fb5082d315e...</span>
+          </div>
+          <p>
+            <strong>Pre-GPU Sequence-NLL Catch &amp; Exact CUDA torchaudio Parity:</strong> Caught before GPU launch that dividing non-speech <code>&lt;blank&gt;</code> NLL by <code>T</code> would weaken silence gradients by <code>1/T</code> relative to speech sequence NLL; matching sequence-level <code>-Σ log P(blank | t, u=0)</code> yielded <code>0.0</code> loss difference and <code>2.47e-6</code> gradient error (<code>cos = 0.99999994</code>) between CUDA <code>torchaudio.functional.rnnt_loss</code> and our vectorized anti-diagonal <code>O(T + U)</code> solver. Routing <code>U = 0</code> clips to 3D <code>u = 0</code> logits cut VRAM <strong>57.59× (<code>14.06 → 0.24 GiB</code>)</strong> and ran <strong>58.61× faster (<code>0.88 ms</code>)</strong>; <code>int32_safe_rnnt_loss</code> processed a <strong><code>2,214,592,512</code>-element (<code>&gt; INT32_MAX</code>)</strong> joint tensor cleanly in <code>466.8 ms</code> on a 24 GB card and drove non-speech hallucination from <strong><code>100.0% → 0.0%</code></strong> at <code>648.8k mel frames/s</code>.
+          </p>
+        </article>
+
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 005 · Slice 5 Shipped on 24 GB RTX 4090: Zero-KV Tether Drafters at V = 248,320 (2.98 GiB vs EAGLE/MTP OOM) &amp; oMLX Bundle</span>
+            <span>Receipt SHA-256: c544c1811063b766...</span>
+          </div>
+          <p>
+            <strong>Zero-KV 248K-Vocab Speculative Training on 24 GB Hardware:</strong> At <code>V = 248,320</code> (<code>block_size = 6</code>), unchunked EAGLE/MTP full-vocab Soft-KL heads hit <code>14.35 GiB</code> at <code>512</code> anchors and crashed the <code>23.57 GiB</code> RTX 4090 with CUDA OOM at <code>1,024</code> and <code>2,048</code> anchors. <code>myron compute_dpace_drafter_loss</code> ran <code>2,048</code> anchors (<code>10,240</code> draft slot tokens) in <strong><code>2.98 GiB</code> at <code>5,873 anchors/s</code> (<code>29,367 slot tok/s</code>)</strong> with <code>0.00 B</code> draft KV cache, <code>0.000000</code> PyTorch-vs-<code>omlx_bridge</code> unassisted <code>τ</code> discrepancy, and <code>uint32</code> quantized activation cast protection.
+          </p>
+        </article>
+
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 004 · Slice 4 Shipped on 2× A100-SXM4-40GB: 2.37 GiB 248K RL Logprobs, 19.7 ms Delta Sync &amp; DAPO / GSPO</span>
+            <span>Receipt SHA-256: 78f15fe9d30a6d32...</span>
+          </div>
+          <p>
+            <strong>A100 40 GB Roofline &amp; Sub-20ms Rollout Sync:</strong> Unchunked TRL-style <code>F.log_softmax</code> over <code>V = 248,320</code> hit <code>30.31 GiB</code> at <code>8,192</code> tokens and crashed the <code>39.49 GiB</code> A100 at <code>16,384</code> tokens, whereas <code>myron chunked_token_logprobs</code> ran <code>16,384</code> tokens in a flat <strong><code>2.37 GiB</code> @ <code>40,010 tok/s</code></strong>. <code>AdapterDeltaSyncManager</code> broadcast <code>LoRA + DeltaSidecar</code> updates in <strong><code>19.67 ms</code></strong> in-memory (<code>38.40 ms</code> PEFT safetensors disk-staged for <code>vLLM load_inplace</code> / <code>SGLang</code>) with <code>0.0</code> nat post-sync logprob drift, while <code>DAPO</code> and <code>GSPO</code> climbed <strong>84.7× (<code>0.0059 → 0.5000</code>)</strong> in 30 steps using <code>0 GiB</code> <code>disable_adapters()</code> Reference KL.
+          </p>
+        </article>
         <article class="journal-entry">
           <div class="journal-meta">
             <span>2026-12-14 · Entry 003 · Slice 3 Shipped: 2.44 GiB Preallocated 248K Tiles (&lt;24 GiB Cap) &amp; Hybrid ULD Subset-Mass Fix</span>

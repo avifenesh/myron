@@ -1,7 +1,7 @@
 """Layer 0 backend-agnostic contracts: leak guard, bit-packed shards, parity, and ValDeltaGate."""
 
 from myron.contracts.leak_guard import AuditReceipt, LeakageGuard
-from myron.contracts.library_bridge import build_sha256_manifest
+from myron.contracts.library_bridge import build_sha256_manifest, verify_sha256_manifest
 from myron.contracts.parity import ParityProbe, verify_serving_parity
 from myron.contracts.shard_format import (
     TopKShard,
@@ -24,4 +24,5 @@ __all__ = [
     "save_topk_shard",
     "unpack_topk_logits",
     "verify_serving_parity",
+    "verify_sha256_manifest",
 ]

@@ -1,0 +1,58 @@
+{
+  "timestamp_utc": "2026-12-14T12:58:14Z",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 4090",
+    "compute_capability": "8.9",
+    "total_vram_gib": 23.57,
+    "cpu_count": 12,
+    "platform": "Linux-6.18.60-instabox-gpu-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "torchaudio_version": "2.11.1+cu132",
+    "cuda_version": "13.2"
+  },
+  "elapsed_seconds": 1.68,
+  "preflight_leak_guard_abort": {
+    "aborted_before_gpu_spend": true,
+    "audit_latency_ms": 0.069
+  },
+  "chained_3stage_execution": {
+    "pipeline_id": "myron-3stage-cuda-v1",
+    "audit_passed": true,
+    "stages": {
+      "stage1_lora_sft": {
+        "completed_steps": 20,
+        "stopped_by_deadline": false,
+        "elapsed_seconds": 0.23730534300000272,
+        "best_primary": -8.442151069641113,
+        "best_raw_primary": -6.121082544326782,
+        "final_loss": 3.773777961730957
+      },
+      "stage2_offline_top64_kd": {
+        "completed_steps": 20,
+        "stopped_by_deadline": false,
+        "elapsed_seconds": 0.25406107499999564,
+        "best_primary": -8.442151069641113,
+        "best_raw_primary": -6.718404054641724,
+        "final_loss": 4.820548057556152
+      },
+      "stage3_online_gspo_rl": {
+        "completed_steps": 15,
+        "stopped_by_deadline": false,
+        "elapsed_seconds": 0.6413255410000005,
+        "best_primary": -8.441919326782227,
+        "best_raw_primary": -8.441919326782227,
+        "final_loss": 2.401538222329691e-05
+      }
+    },
+    "wise_ft_winner_alphas": {
+      "attn": 0.4,
+      "mlp": 0.4
+    },
+    "final_serving_parity_passed": true,
+    "manifest_verified": true,
+    "manifest_errors": [],
+    "sealed_file_count": 2,
+    "sealed_total_bytes": 22298894,
+    "total_pipeline_seconds": 1.554
+  }
+}

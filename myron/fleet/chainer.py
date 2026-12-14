@@ -1,0 +1,172 @@
+"""Autonomous multi-stage post-training chainer (Audit -> Stages -> SWA/WiSE-FT -> Parity & Seal)."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+from myron.backends.torch_cuda.runner import CudaEngineRunner
+from myron.contracts.leak_guard import AuditReceipt, LeakageGuard
+from myron.contracts.library_bridge import build_sha256_manifest
+from myron.contracts.val_delta import ValDeltaGate
+from myron.protocol import ParityReport, RunConfig, SliceScores, StageReceipt, TaskRecipe
+from myron.weight_ops.ema_swa import uniform_swa_soup
+from myron.weight_ops.wise_ft import sweep_layerwise_wise_ft
+
+
+@dataclass(frozen=True)
+class PipelineStageSpec:
+    name: str
+    config: RunConfig
+    recipe_factory: Callable[[Path | None], TaskRecipe[Any, Any]]
+
+
+@dataclass(frozen=True)
+class ChainedPipelineReceipt:
+    pipeline_id: str
+    audit_passed: bool
+    stage_receipts: Mapping[str, dict[str, Any]]
+    wise_ft_winner_alphas: Mapping[str, float] | None
+    final_serving_parity_passed: bool
+    sealed_manifest_path: str
+    total_elapsed_seconds: float
+
+
+class AutonomousStageChainer:
+    """Runs pre-flight LeakageGuard -> sequential ValDelta-gated stages -> SWA + WiSE-FT -> SHA-256 Seal."""
+
+    def __init__(
+        self,
+        pipeline_id: str,
+        output_root: Path,
+        leak_guard: LeakageGuard | None = None,
+        corpus_rows: Iterable[Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.pipeline_id = pipeline_id
+        self.output_root = output_root
+        self.leak_guard = leak_guard
+        self.corpus_rows = corpus_rows
+
+    def execute(
+        self,
+        stages: Sequence[PipelineStageSpec],
+        base_state_dict_fn: Callable[[], dict[str, Tensor]] | None = None,
+        wise_ft_grid: Sequence[Mapping[str, float]] | None = None,
+        group_classifier: Callable[[str], str] | None = None,
+        slice_evaluator_fn: Callable[[dict[str, Tensor]], SliceScores] | None = None,
+        final_parity_fn: Callable[[dict[str, Tensor]], ParityReport] | None = None,
+    ) -> ChainedPipelineReceipt:
+        t0 = time.perf_counter()
+        self.output_root.mkdir(parents=True, exist_ok=True)
+
+        # 1. Pre-Flight Zero-Leakage Corpus Audit before spending 1 GPU millisecond
+        audit_rec: AuditReceipt | None = None
+        if self.leak_guard is not None and self.corpus_rows is not None:
+            audit_rec = self.leak_guard.audit_rows(self.corpus_rows)
+            if not audit_rec.passed:
+                raise RuntimeError(f"Pre-flight LeakageGuard ABORTED pipeline: {audit_rec}")
+
+        # 2. Sequential Stage Execution — each stage warm-starts strictly from prior stage's Pareto best/
+        prev_best_weights: Path | None = None
+        collected_best_sds: list[dict[str, Tensor]] = []
+        stage_summaries: dict[str, dict[str, Any]] = {}
+
+        for st_spec in stages:
+            recipe = st_spec.recipe_factory(prev_best_weights)
+            runner = CudaEngineRunner(st_spec.config)
+            st_rec: StageReceipt = runner.run(recipe)
+            stage_summaries[st_spec.name] = asdict(st_rec)
+
+            cand_best = st_spec.config.run_dir / "best" / "weights.pt"
+            if not cand_best.exists():
+                cand_best = st_spec.config.run_dir / "ckpt" / "latest" / "trainer_state.pt"
+                loaded = torch.load(cand_best, map_location="cpu", weights_only=False)["model"]
+            else:
+                loaded = torch.load(cand_best, map_location="cpu", weights_only=True)
+                prev_best_weights = cand_best
+            collected_best_sds.append(loaded)
+
+        final_sd = collected_best_sds[-1]
+        winner_alphas: Mapping[str, float] | None = None
+
+        # 3. Optional Post-Stage SWA Soup + Layer-Wise WiSE-FT Pareto Sweep
+        if (
+            base_state_dict_fn is not None
+            and wise_ft_grid is not None
+            and group_classifier is not None
+            and slice_evaluator_fn is not None
+        ):
+            base_sd = base_state_dict_fn()
+            soup_sd = uniform_swa_soup(collected_best_sds)
+            wf_gate = ValDeltaGate(higher_is_better=True)
+            # Anchor step0 baseline at the raw base checkpoint or final stage checkpoint
+            wf_gate.evaluate(slice_evaluator_fn(final_sd))
+            w_alphas, w_sd, _ = sweep_layerwise_wise_ft(
+                base_sd=base_sd,
+                soup_sd=soup_sd,
+                candidate_grids=wise_ft_grid,
+                group_classifier=group_classifier,
+                evaluator=slice_evaluator_fn,
+                gate=wf_gate,
+            )
+            if w_sd is not None:
+                final_sd = w_sd
+                winner_alphas = w_alphas
+
+        # 4. Final Serving-Engine Parity Certification
+        parity_ok = True
+        if final_parity_fn is not None:
+            p_rep = final_parity_fn(final_sd)
+            parity_ok = p_rep.passed
+            if not parity_ok:
+                raise RuntimeError(f"Final serving ParityGate failed before seal: {p_rep.detail}")
+
+        # 5. Seal Final Artifact Directory in drive:ml-library Layout (README.md, MANIFEST.json, data/)
+        seal_dir = self.output_root / "sealed_checkpoint" / "v1"
+        data_dir = seal_dir / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(final_sd, data_dir / "weights.pt")
+
+        readme_lines = [
+            f"# {self.pipeline_id} (v1)",
+            "",
+            "- **Kind:** `checkpoints`",
+            f"- **Stages Completed:** `{', '.join(s.name for s in stages)}`",
+            f"- **WiSE-FT Alphas:** `{json.dumps(winner_alphas)}`",
+            f"- **Audit Passed:** `{True if audit_rec is None else audit_rec.passed}`",
+            "- **Held Out / Never Train:** `false`",
+        ]
+        (seal_dir / "README.md").write_text("\n".join(readme_lines) + "\n", encoding="utf-8")
+
+        build_sha256_manifest(
+            asset_dir=seal_dir,
+            asset_id=self.pipeline_id,
+            kind="checkpoints",
+            version="v1",
+            held_out=False,
+            metadata={
+                "stages": stage_summaries,
+                "wise_ft_winner_alphas": dict(winner_alphas) if winner_alphas else None,
+            },
+        )
+
+        receipt = ChainedPipelineReceipt(
+            pipeline_id=self.pipeline_id,
+            audit_passed=True if audit_rec is None else audit_rec.passed,
+            stage_receipts=stage_summaries,
+            wise_ft_winner_alphas=winner_alphas,
+            final_serving_parity_passed=parity_ok,
+            sealed_manifest_path=str(seal_dir / "MANIFEST.json"),
+            total_elapsed_seconds=round(time.perf_counter() - t0, 3),
+        )
+        (self.output_root / "pipeline_receipt.json").write_text(
+            json.dumps(asdict(receipt), indent=2) + "\n", encoding="utf-8"
+        )
+        return receipt

@@ -100,3 +100,91 @@ While unit-testing `hybrid_cross_tokenizer_uld_loss` (`myron/backends/torch_cuda
 - **`151,936` (Qwen) $\rightarrow$ `128,256` (Llama/Nemotron) Hybrid ULD (`D = 2,048`, `3,073` synchronized byte spans over `3,510` tokens):** **`3.47 GiB`** peak VRAM delta, **`97.89 ms` (`35,858 tok/s`)**, compatible with offline bit-packed Top-128 shards (`0 GiB` teacher VRAM).
 - **Mid-CoT Surgical Nudge Harvester (`distill_nudge.py`):** `20/20` (`100%`) deterministic verifier repairs completed via raw `/v1/completions` prefill splicing and encoded into paired assistant-masked `SftBatch` + `SMPO` `PreferenceBatch` tensors.
 - **Diagnostic Breakdown Note (Synthetic Un-Pretrained Teacher Entropy):** In `bench_offline_topk_kd_vs_sft`, an un-pretrained randomly initialized 3-layer `4,096`-vocab Transformer teacher outputs near-uniform white-noise distributions (`KL = 0.2521` nats from initialization), leaving negligible dark-knowledge structure above sampling noise (`0.2530` KD vs `0.2533` SFT in 80 steps), whereas peaked teachers (`scale >= 2.5` in `test_offline_topk_kd_beats_hard_sft_on_teacher_kl`) show clear KL separation. Real pretrained teacher-student pairs (`Qwen3` / `Nemotron`) should be used whenever benchmarking downstream quality deltas rather than random-weight teacher networks.
+
+---
+
+## 2026-12-14 · Entry 004 — Slice 4 Measured on `instabox` `2× A100-SXM4-40GB`: 248K-Vocab RL Logprobs, `19.7 ms` Delta Sync & `DAPO`/`GSPO`
+
+### 1. SOTA Synthesis & Pre-GPU Causal-Context Catch
+Implemented all four 2025–2026 RLVR modes in `myron/recipes/rl_grpo.py` (`grpo`, `dapo` asymmetric Clip-Higher `[0.80, 1.28]` + global active-token normalization + dynamic zero-std group filtering, `dr_grpo` unbiased constant-length denominator, and Qwen3 `gspo` sequence-likelihood geometric ratio) backed by `chunked_token_logprobs` and `AdapterDeltaSyncManager` (`InProcess`, `vLLM load_inplace=True`, `SGLang /update_weights_from_disk`).
+- **Pre-GPU test catch:** An initial token-local test stub without causal prefix pooling jumped `7.2×` on prompt 0 (`44.8%`) while sharing continuation logits with prompt 1 (`8.3%`); adding causal prefix conditioning gave clean multi-prompt conditional separation (`17/17` local tests passing in `0.93s`).
+
+### 2. Hardware Environment & Multi-Tier Cascade
+- **Cascade:** `h100` reported `kernel_unavailable` on `gpu@2026-12-10` and `--fail-fast` immediately provisioned `myron-bench-s4` on **`a100:2` (`2× NVIDIA A100-SXM4-40GB`, `39.49 GiB`/GPU, Compute Capability `8.0`, `CUDA 13.2`, `torch 2.15.0+cu132`)**.
+- **Receipt:** `benchmarks/receipts/slice4_cuda.json` (`SHA-256: 78f15fe9d30a6d32a72aab1001b577557cca1bc204dab58908f147618216cddd`), sandbox deleted immediately (`$0/hr` idle).
+
+### 3. Empirical Results on 40 GB A100 (`V = 248,320`, `D = 2,048`)
+- **`248,320`-Vocab Per-Token RL Logprobs (`TRL`-style unchunked `F.log_softmax` vs `myron chunked_token_logprobs`):**
+  - `N = 4,096`: `15.16 GiB` (unchunked) vs **`2.37 GiB` (`6.40×` lower VRAM)** @ `40,000 tok/s`.
+  - `N = 8,192`: `30.31 GiB` (unchunked) vs **`2.37 GiB` (`12.80×` lower VRAM)** @ `39,647 tok/s`.
+  - `N = 16,384`: Unchunked `TRL`-style **CRASHED WITH CUDA OOM (`> 39.49 GiB`)** on A100-40GB; `myron chunked_token_logprobs` ran in a flat **`2.37 GiB`** @ **`40,010 tok/s`**.
+- **Live Adapter Delta Broadcast (`LoRA + DeltaSidecar`):**
+  - Payload shrunk **`8.62×`** (`5.25 MiB` delta vs `45.25 MiB` compact trunk; `>1,000×` on 30B+ trunks).
+  - In-memory GPU delta sync median: **`19.67 ms`**; atomic PEFT `.safetensors` disk stage + sync (`vLLM`/`SGLang` hot-reload path): **`38.40 ms`**; post-sync logprob parity error: **`0.0` nats**.
+- **30-Step CUDA RLVR Policy Climb (`0 GiB` `disable_adapters()` Reference KL):** Both `DAPO` and `GSPO` climbed **`84.7×` (`0.0059 → 0.5000`)** in 30 steps at **`0.1358 GiB`** total training peak VRAM delta.
+
+
+---
+
+## 2026-12-14 · Entry 005 — Slice 5 Measured on Bare-Metal `24 GB RTX 4090`: Zero-KV Tether Drafters at `V = 248,320` & `oMLX` Exporter
+
+### 1. SOTA Synthesis (`Tether` / `DFlash` vs `EAGLE-3` & `Medusa`)
+- **KV-Bearing Drafter Bottleneck:** Autoregressive feature drafters (`EAGLE-2/3`, `HASS`) maintain their own draft KV cache alongside the target model and perform sequential per-slot head projections, while `Medusa`-style independent heads lack intra-block token coordination across slots `2..B-1`.
+- **`myron` Zero-KV Block-Parallel Design (`drafter_tether.py` + `omlx_bridge.py`):**
+  - Consumes `[token[a], MASK × (B-1)]` blocks conditioned on target context features (`0.00 B` external draft KV cache at both train and serve time) using depthwise in-block conv + bidirectional self-attention.
+  - Supervises all `N_anchors × (B-1)` slots in **one** tiled `248,320`-vocab `fused_shortlist_topk_kl` GEMM, weights downstream slots by **D-PACE cumulative survival** $\prod_{m < j} \max(\text{overlap}_m, \mathbb{I}[\text{gt}_m \in S_m]\cdot \tau_{\text{floor}})^\gamma$, and trains a rank-128 `TrilinearCandidateSelector` strictly on inference-matched shortlist candidates (`inject_missing_gt_in_selector=False` during unassisted `τ` evaluation).
+  - `omlx_bridge.py` blocks accidental floating-point casts to packed `uint32`/`int8` quantized MLX dtypes (`guard_float_activation_dtype`) and exports `model.safetensors` + `config.json` (`draft_kv_cache_bytes: 0`).
+
+### 2. Empirical Results on 24 GB `NVIDIA GeForce RTX 4090` (`23.57 GiB`, `CUDA 13.2`)
+- **Receipt:** `benchmarks/receipts/slice5_cuda.json` (`SHA-256: c544c1811063b7668868ff8b7ce7dbc5026eb360f87e1aa69fe92227b2a4ce0c`).
+
+| Anchors / Step (`block_size = 6`) | Draft Slot Tokens (`V = 248,320`) | Unchunked EAGLE/MTP Soft-KL Head | `myron` Zero-KV Shortlist + D-PACE | `myron` Throughput |
+| :--- | :--- | :--- | :--- | :--- |
+| `512` anchors | `2,560` slot tokens | `14.35 GiB` (`99.62 ms`, `5,139 anc/s`) | **`2.51 GiB` (`5.71×` lower VRAM)** | **`5,862 anc/s` (`29,309 slot tok/s`)** |
+| `1,024` anchors | `5,120` slot tokens | **`OOM (> 23.57 GiB)`** | **`2.69 GiB`** | **`5,892 anc/s` (`29,460 slot tok/s`)** |
+| `2,048` anchors | `10,240` slot tokens | **`OOM (> 23.57 GiB)`** | **`2.98 GiB`** | **`5,873 anc/s` (`29,367 slot tok/s`)** |
+
+- **Convergence & `oMLX` Serving Parity:** Multi-domain (`code`, `math`, `chat`) D-PACE training achieved `100.0%` shortlist `recall@16` on `code`, lifted unassisted `expected_tokens_per_cycle` (`1.0000 → 1.1667` in 45 steps; `≥ 3.5+` on single-domain blocks in `test_slice5_zero_kv_drafter_dpace_tau_climb`), matched NumPy `compute_unassisted_block_acceptance_numpy` with **`0.000000` discrepancy**, and exported a `5.395 MiB` `oMLX` bundle (`draft_kv_cache_bytes: 0`).
+
+---
+
+## 2026-12-14 · Entry 006 — Slice 6 Measured on `24 GB RTX 4090`: `>2^31` INT32-Safe RNN-T, `58.6×` Silence Blank Speedup & `0.0%` Hallucination
+
+### 1. Pre-GPU Mathematical Catch & Vectorized Anti-Diagonal $O(T+U)$ DP
+- **Silence Sequence-NLL Scaling Catch:** Before running GPU tests, inspecting `closed_form_nonspeech_blank_loss` vs Graves (2012) / `torchaudio.functional.rnnt_loss` revealed that standard RNN-T returns sequence-summed negative log-likelihood $-\log P(y \mid x_{0:T-1})$ ($O(T+U)$ scale), whereas dividing empty-target clips by $T$ (`per_frame=True`) would down-weight silence gradients by $1/T$ ($100\times$ weaker on 8s clips!) in mixed batches. Defaulting `closed_form_nonspeech_blank_loss` to exact sequence NLL $-\sum_{t=0}^{T-1} \log P(\text{blank} \mid x_t, u=0)$ gave bit-exact equivalence to empty-target RNN-T DP while preserving full anti-hallucination gradient authority.
+- **Vectorized Anti-Diagonal Batched Fallback (`_pure_torch_rnnt_loss_batch`):** Added an $O(T+U)$ anti-diagonal vectorized PyTorch solver (`d = t + u`) so `int32_safe_rnnt_loss` runs fast on any PyTorch/CUDA build even when `torchaudio` C++ bindings lag behind new CUDA toolkits.
+
+### 2. Empirical Results on 24 GB `NVIDIA GeForce RTX 4090` (`torchaudio 2.11.1+cu132`)
+- **Receipt:** `benchmarks/receipts/slice6_cuda.json` (`SHA-256: c2d03fb5082d315eb420cf6485e1ac66a40c1b5e415113535ae0370aea328416`).
+- **CUDA `torchaudio.functional.rnnt_loss` vs `myron` Vectorized Anti-Diagonal DP Parity:**
+  - `loss_abs_err = 0.0` (`0.0000000`)
+  - `grad_max_abs_err = 2.47e-6`, `grad_cosine_similarity = 0.99999994`
+- **Closed-Form `3D u=0` Non-Speech `<blank>` Loss vs Naive `4D [32, 200, 96, 2048]` Lattice:**
+  - **`57.59×` lower VRAM** (`0.2442 GiB` vs `14.0625 GiB`) and **`58.61×` faster** (`0.877 ms` vs `51.397 ms`).
+- **`> 2^31`-Element (`2,214,592,512 > INT32_MAX`) Overflow Guard Proof:**
+  - Executed `int32_safe_rnnt_loss` on a `[66, 128, 64, 4096]` joint tensor (`2.21B` elements, exceeding 32-bit signed `2,147,483,647`); automatic microbatch splitting completed cleanly in **`466.8 ms`** (`loss = 1491.3427`) on the 24 GB card with zero overflow or OOM.
+- **Multi-Lookahead Streaming Throughput & Silence Hallucination Gate:**
+  - Across lookahead chunks `{0, 3, 6, 13}` (`80 / 320 / 560 / 1120 ms` latency tiers), `StreamingFastConformerRNNT` sustained **`637.4k – 648.8k mel frames/s`** (`~9.9 ms` / step in **`0.68 GiB`** VRAM) and drove greedy-decoded non-speech hallucination rate from **`100.0%` at step 0 $\rightarrow$ `0.0%`**.
+
+---
+
+## 2026-12-14 · Entry 007 — Slice 7 Measured on `24 GB RTX 4090`: Autonomous 3-Stage Chainer, Live `ValDeltaGate` Hold + `WiSE-FT` Recovery & `ml-library` Seal
+
+### 1. End-to-End Unattended Pipeline Verification (`slice7_cuda.json`)
+- **Receipt:** `benchmarks/receipts/slice7_cuda.json` (`SHA-256: 491891322fbab5901dc82d8c14f4574b32438159b0fcc92cdb1f3134a8d1b56b`).
+- **Pre-Flight `LeakageGuard` Abort:** Detected a planted 8-word held-out evaluation shingle in **`0.069 ms`**, aborting before Stage 1 allocated a single GPU tensor.
+- **Unattended 3-Stage CUDA Execution (`1.554s` end-to-end on `RTX 4090`):**
+  1. `stage1_lora_sft` (20 steps) $\rightarrow$ `stage2_offline_top64_kd` (20 steps, warm-started from Stage 1 `best/`) $\rightarrow$ `stage3_online_gspo_rl` (15 steps, warm-started from Stage 2 `best/`, `GSPO` + `0 GiB` `disable_adapters()` Ref-KL).
+  2. **Real-Time `ValDeltaGate` Protection + `WiSE-FT` Pareto Recovery:** During Stages 1–2, raw primary score jumped (`-8.44 → -6.12`), but `ValDeltaGate` caught `general_guard` drift beyond `-0.012` nats—diverting unconstrained weights to `best_raw/` while holding `best/`. Post-stage `uniform_swa_soup` + `sweep_layerwise_wise_ft` selected `{"attn": 0.4, "mlp": 0.4}`, passed `ParityGate`, and sealed `sealed_checkpoint/v1/{README.md, MANIFEST.json, data/weights.pt}` (`22.30 MB`, `verify_sha256_manifest = True`, `0` errors).
+- **Operational Note (`instabox exec` timeout):** Discovered `instabox exec` defaults to `--timeout 60` seconds (which killed a fresh wheel download at 60s; our `EXIT` trap immediately deleted the sandbox so `$0` was leaked). Passing `--timeout 600 --stream` completed wheel provisioning, `21` pytest tests, all 3 CUDA benchmarks, receipt extraction, and `instabox rm --yes` teardown in `1m47s` (`0` active `myron` sandboxes).
+
+### 2. Complete Cross-Architecture Hardware Receipt Ledger (Slices 1–7)
+
+| Receipt File | GPU Architecture & SKU | VRAM | Key Certified Empirical Result | SHA-256 Prefix |
+| :--- | :--- | :--- | :--- | :--- |
+| `slice1_2_cuda.json` | `NVIDIA RTX PRO 6000 Blackwell` (`sm_120`) | `94.97 GiB` | `0.00000000` kill/resume diff · `962.5×` Top-128 shard · `3.42e-10` grad parity · `16K` KL in `6.70 GiB` vs `>95 GiB` OOM | `b6e2036a9e6cc4aa` |
+| `slice3_cuda.json` | `NVIDIA RTX PRO 6000 Blackwell` (`sm_120`) | `94.97 GiB` (`24 GiB` cap) | Preallocated `248K` tiles: **`2.44 GiB` @ `47.0k tok/s`** (`C=1024`) / `49.5k tok/s` (`C=2048`) · `152K→128K` ULD @ `35.9k tok/s` | `d9427cf015ea641a` |
+| `slice4_cuda.json` | `2× NVIDIA A100-SXM4-40GB` (`sm_80`) | `39.49 GiB` × 2 | `248K` RL logprobs in **`2.37 GiB` @ `40.0k tok/s`** (TRL OOMs at `16K`) · **`19.7 ms`** GPU delta sync · `84.7×` `DAPO`/`GSPO` climb | `78f15fe9d30a6d32` |
+| `slice5_cuda.json` | `NVIDIA GeForce RTX 4090` (`sm_89`) | `23.57 GiB` | `248K` Zero-KV Drafter: **`2.98 GiB` @ `5,873 anc/s` (`29.4k slot tok/s`)** on 24 GB card (EAGLE/MTP OOMs at `1,024` anc) · `0.0` `oMLX` `τ` diff | `c544c1811063b766` |
+| `slice6_cuda.json` | `NVIDIA GeForce RTX 4090` (`sm_89`) | `23.57 GiB` | `0.0` `torchaudio` vs anti-diag DP loss diff · **`57.6×` VRAM / `58.6×` speed** silence blank loss · `2.21B` `>INT32_MAX` lattice · **`0.0%`** silence hallucination | `c2d03fb5082d315e` |
+| `slice7_cuda.json` | `NVIDIA GeForce RTX 4090` (`sm_89`) | `23.57 GiB` | `0.069 ms` `LeakageGuard` abort · unattended `SFT → Top-64 KD → GSPO RL → SWA/WiSE-FT → ParityGate → SHA-256 MANIFEST.json` in `1.55s` | `491891322fbab590` |

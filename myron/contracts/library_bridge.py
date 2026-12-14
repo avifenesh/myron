@@ -58,3 +58,30 @@ def build_sha256_manifest(
         json.dumps(manifest, indent=2, sort_keys=False) + "\n", encoding="utf-8"
     )
     return manifest
+
+
+def verify_sha256_manifest(asset_dir: Path) -> tuple[bool, list[str]]:
+    """Verify every file recorded in MANIFEST.json matches its size and SHA-256 digest on disk."""
+    manifest_path = asset_dir / "MANIFEST.json"
+    if not manifest_path.exists():
+        return False, ["Missing MANIFEST.json"]
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    if manifest.get("held_out") and not (asset_dir / "NEVER-TRAIN.txt").exists():
+        errors.append("Held-out asset missing NEVER-TRAIN.txt")
+
+    for entry in manifest.get("files", []):
+        rel = entry["path"]
+        target = asset_dir / rel
+        if not target.exists():
+            errors.append(f"Missing file: {rel}")
+            continue
+        actual_sz = target.stat().st_size
+        if actual_sz != int(entry["bytes"]):
+            errors.append(f"Size mismatch for {rel}: expected {entry['bytes']}, got {actual_sz}")
+        actual_sha = sha256_file(target)
+        if actual_sha != entry["sha256"]:
+            errors.append(f"SHA-256 mismatch for {rel}: expected {entry['sha256']}, got {actual_sha}")
+
+    return len(errors) == 0, errors

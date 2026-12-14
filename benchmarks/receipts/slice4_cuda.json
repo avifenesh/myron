@@ -1,0 +1,88 @@
+{
+  "timestamp_utc": "2026-12-14T12:38:16Z",
+  "hardware": {
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "compute_capability": "8.0",
+    "total_vram_gib": 39.49,
+    "cpu_count": 22,
+    "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2"
+  },
+  "elapsed_seconds": 33.91,
+  "rl_248k_token_logprobs": [
+    {
+      "n_tokens": 4096,
+      "vocab_size": 248320,
+      "unchunked_trl_style_logprobs": {
+        "status": "ok",
+        "peak_delta_gib": 15.1563,
+        "median_ms": 66.826,
+        "tok_per_s": 61294
+      },
+      "myron_chunked_token_logprobs": {
+        "status": "ok",
+        "peak_delta_gib": 2.3682,
+        "median_ms": 102.399,
+        "tok_per_s": 40000
+      },
+      "vram_reduction_x": 6.4
+    },
+    {
+      "n_tokens": 8192,
+      "vocab_size": 248320,
+      "unchunked_trl_style_logprobs": {
+        "status": "ok",
+        "peak_delta_gib": 30.3125,
+        "median_ms": 132.514,
+        "tok_per_s": 61820
+      },
+      "myron_chunked_token_logprobs": {
+        "status": "ok",
+        "peak_delta_gib": 2.3682,
+        "median_ms": 206.625,
+        "tok_per_s": 39647
+      },
+      "vram_reduction_x": 12.8
+    },
+    {
+      "n_tokens": 16384,
+      "vocab_size": 248320,
+      "unchunked_trl_style_logprobs": {
+        "status": "oom",
+        "peak_delta_gib": null,
+        "median_ms": null
+      },
+      "myron_chunked_token_logprobs": {
+        "status": "ok",
+        "peak_delta_gib": 2.3683,
+        "median_ms": 409.498,
+        "tok_per_s": 40010
+      }
+    }
+  ],
+  "delta_sync_and_rlvr": {
+    "delta_weight_sync": {
+      "full_model_mib": 45.25,
+      "adapter_delta_mib": 5.251,
+      "payload_reduction_x": 8.62,
+      "in_memory_gpu_sync_median_ms": 19.6688,
+      "peft_safetensors_stage_and_sync_ms": 38.3977,
+      "post_sync_parity_max_logprob_err": 0.0
+    },
+    "rlvr_modes_30steps": {
+      "dapo": {
+        "step1_reward": 0.0059,
+        "step30_reward": 0.5,
+        "final_kl_div": 6.00108,
+        "peak_vram_gib_with_0gib_ref_kl": 0.1358
+      },
+      "gspo": {
+        "step1_reward": 0.0059,
+        "step30_reward": 0.5,
+        "final_kl_div": 6.00108,
+        "peak_vram_gib_with_0gib_ref_kl": 0.1358
+      }
+    }
+  }
+}

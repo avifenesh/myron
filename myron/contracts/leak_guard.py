@@ -126,7 +126,7 @@ class LeakageGuard:
                 if lic not in self.allowed_licenses:
                     bad_lic[lic] = bad_lic.get(lic, 0) + 1
 
-            txt = str(row.get("text", "") or "")
+            txt = str(row.get("text") or row.get("prompt") or "")
             if row.get("is_nonspeech", False):
                 if txt.strip():
                     nonspeech_nonempty += 1

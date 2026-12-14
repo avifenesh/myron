@@ -1,0 +1,88 @@
+{
+  "timestamp_utc": "2026-12-14T12:58:12Z",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 4090",
+    "compute_capability": "8.9",
+    "total_vram_gib": 23.57,
+    "cpu_count": 12,
+    "platform": "Linux-6.18.60-instabox-gpu-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "torchaudio_version": "2.11.1+cu132",
+    "cuda_version": "13.2"
+  },
+  "elapsed_seconds": 2.67,
+  "torchaudio_cuda_vs_pure_dp_parity": {
+    "comparison_mode": "torchaudio_cuda_vs_vectorized_antidiag_dp",
+    "torchaudio_rnnt_available": true,
+    "loss_abs_err": 0.0,
+    "grad_max_abs_err": 2.473592758178711e-06,
+    "grad_cosine_similarity": 0.9999999403953552
+  },
+  "nonspeech_closed_form_vs_4d_lattice": {
+    "shape_4d": [
+      32,
+      200,
+      96,
+      2048
+    ],
+    "closed_form_3d_u0": {
+      "peak_delta_gib": 0.2442,
+      "median_ms": 0.877
+    },
+    "naive_4d_lattice": {
+      "status": "ok",
+      "peak_delta_gib": 14.0625,
+      "median_ms": 51.397
+    },
+    "vram_reduction_x": 57.59,
+    "speedup_x": 58.61
+  },
+  "int32_overflow_guard_proof": {
+    "joint_shape": [
+      66,
+      128,
+      64,
+      4096
+    ],
+    "total_elements": 2214592512,
+    "exceeds_int32_max": true,
+    "loss_value": 1491.3427,
+    "elapsed_ms": 466.8
+  },
+  "multichunk_lookahead_throughput": [
+    {
+      "lookahead_frames": 0,
+      "chunk_plus_lookahead_ms_at_80ms_stride": 80,
+      "peak_delta_gib": 0.6791,
+      "median_ms": 9.865,
+      "mel_frames_per_s": 648758
+    },
+    {
+      "lookahead_frames": 3,
+      "chunk_plus_lookahead_ms_at_80ms_stride": 320,
+      "peak_delta_gib": 0.6791,
+      "median_ms": 9.917,
+      "mel_frames_per_s": 645356
+    },
+    {
+      "lookahead_frames": 6,
+      "chunk_plus_lookahead_ms_at_80ms_stride": 560,
+      "peak_delta_gib": 0.6791,
+      "median_ms": 10.041,
+      "mel_frames_per_s": 637387
+    },
+    {
+      "lookahead_frames": 13,
+      "chunk_plus_lookahead_ms_at_80ms_stride": 1120,
+      "peak_delta_gib": 0.6791,
+      "median_ms": 9.982,
+      "mel_frames_per_s": 641154
+    }
+  ],
+  "hallucination_suppression_convergence": {
+    "step0_score": 0.0,
+    "best_score": 0.5,
+    "step0_nonspeech_hallucination_rate": 1.0,
+    "final_nonspeech_hallucination_rate": 0.0
+  }
+}

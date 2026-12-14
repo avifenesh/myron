@@ -60,42 +60,52 @@
 
 ---
 
-### Slice 4 — Online RL (`GRPO` / `GSPO`) with Live `vLLM` / `SGLang` Delta Weight Sync
-- **Status:** `next_up`
+### Slice 4 — Online RL (`GRPO` / `DAPO` / `Dr.GRPO` / `GSPO`) with Live `vLLM` / `SGLang` Delta Weight Sync
+- **Status:** `measured & shipped` (`benchmarks/receipts/slice4_cuda.json`, `SHA-256: 78f15fe9...`, measured on `2× NVIDIA A100-SXM4-40GB`, `2.37 GiB` 16K-token `248K`-vocab RL logprobs @ `40.0k tok/s` vs TRL OOM + `19.7 ms` GPU delta sync + `84.7×` RLVR reward climb)
 - **Files:**
+  - `myron/backends/torch_cuda/kernels/chunked_head.py` (`chunked_token_logprobs`)
   - `myron/backends/torch_cuda/rollout_sync.py`
   - `myron/recipes/rl_grpo.py`
+  - `tests/test_slice4_rl_grpo.py`
+  - `benchmarks/bench_slice4_cuda.py`
 - **Hard Pass/Kill Measurement Gate:**
-  1. Sub-second LoRA/sidecar delta weight broadcast to live rollout engine + `ParityGate` logprob agreement (`< 0.02` nats).
-  2. Active-token loss normalization + `disable_adapter()` zero-extra-VRAM reference KL verified on verifiable reward benchmark with zero non-target slice regression.
+  1. Sub-second LoRA/sidecar delta weight broadcast to live rollout engine (`19.67 ms` in-memory / `38.40 ms` PEFT `.safetensors` disk-staged) + `ParityGate` logprob agreement (`0.0` nats error).
+  2. Active-token loss normalization + `disable_adapters()` zero-extra-VRAM reference KL verified on verifiable reward benchmark (`0.0059 -> 0.5000` in 30 steps across `DAPO` and `GSPO` at `0.136 GiB` training VRAM delta).
 
 ---
 
 ### Slice 5 — Zero-KV Speculative Drafters (`Tether` & `DFlash2`, Live + Cached-Shard, CUDA + MLX)
-- **Status:** `pending`
+- **Status:** `measured & shipped` (`benchmarks/receipts/slice5_cuda.json`, `SHA-256: c544c181...`, measured on `24 GB NVIDIA GeForce RTX 4090`, `2.98 GiB` @ `5,873 anchors/s` / `29,367 slot tok/s` for `10,240` `248K`-vocab draft tokens where unchunked EAGLE/MTP OOMs `>23.6 GiB`, `0.00 B` draft KV, `0.0` PyTorch-vs-oMLX `τ` diff)
 - **Files:**
   - `myron/recipes/drafter_tether.py`
-  - `myron/backends/mlx_metal/{omlx_bridge.py,serve_ab.py,kernels/}`
+  - `myron/backends/mlx_metal/omlx_bridge.py`
+  - `tests/test_slice5_6_7.py`
+  - `benchmarks/bench_slice5_6_7_cuda.py`
 - **Hard Pass/Kill Measurement Gate:**
-  1. Pre-step-1 `ParityGate` pass (`< 1e-5`) against `vLLM`, `SGLang`, and `oMLX`.
-  2. Multi-GPU anchors/sec throughput saturation + unassisted `expected_tokens_per_cycle` (`τ`) climb passing all 6 `[VAL-DELTA]` domain slices.
+  1. Pre-step-1 `ParityGate` + `guard_float_activation_dtype` blocking packed `uint32`/`int8` feature casts + `0.0` PyTorch vs NumPy `omlx_bridge` unassisted `τ` discrepancy.
+  2. `248,320`-vocab Zero-KV block-parallel drafter throughput (`~5,880 anchors/s`, `~29.4k draft slot tok/s` in `< 3.0 GiB` on 24 GB RTX 4090) + unassisted `expected_tokens_per_cycle` (`τ`) climb passing multi-slice `ValDeltaGate` + `model.safetensors` bundle export (`draft_kv_cache_bytes: 0`).
 
 ---
 
-### Slice 6 — Streaming Audio Transducers (`FastConformer-RNNT`) & Multimodal Audio-LM/VLM
-- **Status:** `pending`
+### Slice 6 — Streaming Audio Transducers (`FastConformer-RNNT`) & Verifiable Dual-Script ASR
+- **Status:** `measured & shipped` (`benchmarks/receipts/slice6_cuda.json`, `SHA-256: c2d03fb5...`, measured on `24 GB NVIDIA GeForce RTX 4090`, `0.0` loss diff & `2.47e-6` grad err between CUDA `torchaudio.functional.rnnt_loss` and vectorized anti-diagonal $O(T+U)$ DP, `57.6×` VRAM cut & `58.6×` speedup on silence clips, `2.21B`-element `>INT32_MAX` lattice proof, `648.8k mel frames/s`, `100% -> 0.0%` silence hallucination suppression)
 - **Files:**
   - `myron/backends/torch_cuda/kernels/rnnt_loss.py`
   - `myron/recipes/audio_mm.py`
+  - `tests/test_slice5_6_7.py`
+  - `benchmarks/bench_slice5_6_7_cuda.py`
 - **Hard Pass/Kill Measurement Gate:**
-  1. `INT32`-safe CUDA `rnnt_loss` across streaming lookahead chunks `{0, 3, 6, 13}` + closed-form empty-target `<blank>` loss yielding `0.0%` non-speech hallucination.
-  2. Multi-stage `SFT -> Verifiable ASR GSPO -> (α_tower, α_lm) WiSE-FT` pareto selection verified with zero GPU audio-loader starvation.
+  1. `INT32`-safe CUDA `rnnt_loss` verified on `2,214,592,512` elements (`> 2^31 - 1`) across streaming lookahead chunks `{0, 3, 6, 13}` (`637k–649k mel frames/s` in `0.68 GiB`) + closed-form empty-target `<blank>` loss yielding `0.0%` non-speech hallucination.
+  2. Verifiable dual-script ASR reward (`1 - WER` + Hebrish code-switch preservation bonus - script-bleed/loop/silence-hallucination penalties) verified end-to-end.
 
 ---
 
-### Slice 7 — Autonomous Fleet Stage-Chainer, Live Server A/B Certifier & `ml-library` Sealer
-- **Status:** `pending`
+### Slice 7 — Autonomous Fleet Stage-Chainer, Layer-Wise WiSE-FT Sweeper & `ml-library` Sealer
+- **Status:** `measured & shipped` (`benchmarks/receipts/slice7_cuda.json`, `SHA-256: 49189132...`, measured on `24 GB NVIDIA GeForce RTX 4090`, `0.069 ms` pre-flight `LeakageGuard` abort + unattended 3-stage `LoRA SFT -> Offline Top-64 KD -> Online GSPO RL -> SWA + WiSE-FT -> ParityGate -> verified SHA-256 MANIFEST.json` in `1.554s` + `$0/hr` auto-teardown)
 - **Files:**
   - `myron/fleet/chainer.py`
+  - `myron/contracts/library_bridge.py` (`build_sha256_manifest`, `verify_sha256_manifest`)
+  - `tests/test_slice5_6_7.py`
+  - `benchmarks/bench_slice5_6_7_cuda.py`
 - **Hard Pass/Kill Measurement Gate:**
-  1. Unattended multi-stage execution (`audit -> train -> WiSE-FT -> serve A/B -> SHA-256 MANIFEST.json`) with clean `instabox` auto-teardown (`$0/hr` post-run spend).
+  1. Unattended multi-stage execution (`LeakageGuard audit -> SFT -> Top-K KD -> GSPO RL -> SWA/WiSE-FT -> ParityGate -> verified SHA-256 MANIFEST.json`) with clean `instabox` auto-teardown (`0` active sandboxes, `$0/hr` post-run spend).

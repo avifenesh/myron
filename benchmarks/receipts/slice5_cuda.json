@@ -1,0 +1,84 @@
+{
+  "timestamp_utc": "2026-12-14T12:58:10Z",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 4090",
+    "compute_capability": "8.9",
+    "total_vram_gib": 23.57,
+    "cpu_count": 12,
+    "platform": "Linux-6.18.60-instabox-gpu-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "torchaudio_version": "2.11.1+cu132",
+    "cuda_version": "13.2"
+  },
+  "elapsed_seconds": 8.64,
+  "giant_vocab_248k_drafter_roofline": [
+    {
+      "n_anchors": 512,
+      "n_draft_slot_tokens": 2560,
+      "vocab_size": 248320,
+      "unchunked_eagle_mtp_head": {
+        "status": "ok",
+        "peak_delta_gib": 14.3475,
+        "median_ms": 99.623,
+        "anchors_per_s": 5139,
+        "draft_slot_tok_per_s": 25697
+      },
+      "myron_zero_kv_shortlist_dpace": {
+        "status": "ok",
+        "peak_delta_gib": 2.5141,
+        "median_ms": 87.344,
+        "anchors_per_s": 5862,
+        "draft_slot_tok_per_s": 29309,
+        "draft_kv_cache_bytes": 0
+      },
+      "vram_reduction_x": 5.71
+    },
+    {
+      "n_anchors": 1024,
+      "n_draft_slot_tokens": 5120,
+      "vocab_size": 248320,
+      "unchunked_eagle_mtp_head": {
+        "status": "oom",
+        "peak_delta_gib": null,
+        "median_ms": null
+      },
+      "myron_zero_kv_shortlist_dpace": {
+        "status": "ok",
+        "peak_delta_gib": 2.6875,
+        "median_ms": 173.793,
+        "anchors_per_s": 5892,
+        "draft_slot_tok_per_s": 29460,
+        "draft_kv_cache_bytes": 0
+      }
+    },
+    {
+      "n_anchors": 2048,
+      "n_draft_slot_tokens": 10240,
+      "vocab_size": 248320,
+      "unchunked_eagle_mtp_head": {
+        "status": "oom",
+        "peak_delta_gib": null,
+        "median_ms": null
+      },
+      "myron_zero_kv_shortlist_dpace": {
+        "status": "ok",
+        "peak_delta_gib": 2.9787,
+        "median_ms": 348.685,
+        "anchors_per_s": 5873,
+        "draft_slot_tok_per_s": 29367,
+        "draft_kv_cache_bytes": 0
+      }
+    }
+  ],
+  "dpace_convergence_and_omlx_export": {
+    "block_size": 6,
+    "step0_unassisted_tau": 1.0,
+    "best_unassisted_tau": 1.1667,
+    "code_slice_recall_at_16": 1.0,
+    "code_slice_slot1_accept": 0.25,
+    "code_slice_full_block_accept": 0.0,
+    "torch_vs_omlx_tau_abs_diff": 0.0,
+    "exported_safetensors_mib": 5.395,
+    "draft_kv_cache_bytes": 0
+  }
+}
