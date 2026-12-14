@@ -1,11 +1,10 @@
-"""Single-GEMM tiled Top-K Soft-KL + Hard CE + Shortlist & D-PACE survival kernel."""
+"""Preallocated-scratch single-GEMM Top-K Soft-KL + Hard CE + Shortlist & D-PACE kernel."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 
@@ -36,6 +35,7 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
     ):
         orig_shape = hidden.shape[:-1]
         d_model = hidden.shape[-1]
+        vocab_size = weight.shape[0]
         h_2d = hidden.reshape(-1, d_model)
         t_1d = targets.reshape(-1)
         tk_ids = topk_ids.reshape(h_2d.shape[0], -1)
@@ -52,8 +52,8 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
         overlap_out = torch.zeros((n_rows,), device=h_2d.device, dtype=torch.float32)
 
         if n_valid == 0:
-            zero_gh = torch.zeros_like(h_2d) if hidden.requires_grad else None
-            zero_gw = torch.zeros_like(weight) if weight.requires_grad else None
+            zero_gh = torch.zeros_like(h_2d) if ctx.needs_input_grad[0] else None
+            zero_gw = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
             ctx.save_for_backward(zero_gh, zero_gw)
             ctx.orig_shape = orig_shape
             z0 = h_2d.new_zeros((), dtype=torch.float32)
@@ -64,6 +64,23 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
         need_grad = need_gh or need_gw
         grad_h = torch.zeros_like(h_2d) if need_gh else None
         grad_w = torch.zeros_like(weight, dtype=torch.float32) if need_gw else None
+
+        # Preallocate reusable tile buffers (zero per-iteration [C, V] allocations!)
+        tile_rows = min(n_rows, chunk_size)
+        same_fp32 = weight.dtype == torch.float32
+        buf_io = torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=weight.dtype)
+        buf_fp32 = buf_io if same_fp32 else torch.empty(
+            (tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32
+        )
+        buf_qt = (
+            torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32)
+            if (need_grad and temperature != 1.0 and (1.0 - alpha_kl) != 0.0)
+            else None
+        )
+        neg_wce = torch.full(
+            (tile_rows, 1), -(1.0 - alpha_kl), device=h_2d.device, dtype=torch.float32
+        )
+        w_t = weight.t()
 
         inv_valid = 1.0 / float(n_valid)
         w_ce = 1.0 - alpha_kl
@@ -84,9 +101,12 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
             lp_c = tk_lp[s:e]
             ptail_c = t_tail[s:e]
 
-            # Single [C, V] GEMM serving shortlist, D-PACE overlap, CE, and Top-K Soft-KL
-            z = F.linear(h_c, weight).float()
-            _, topm_idx = torch.topk(z, k=min(shortlist_m, z.shape[-1]), dim=-1)
+            h_w = h_c if h_c.dtype == weight.dtype else h_c.to(weight.dtype)
+            io_slice = buf_io[:c_len]
+            torch.mm(h_w, w_t, out=io_slice)
+            z = io_slice if same_fp32 else buf_fp32[:c_len].copy_(io_slice)
+
+            _, topm_idx = torch.topk(z, k=min(shortlist_m, vocab_size), dim=-1)
             shortlist_out[s:e] = topm_idx
 
             if not bool(v_c.any().item()):
@@ -95,24 +115,26 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
             v_f = v_c.float()
             safe_t = t_c.clamp(min=0)
 
-            # 1. Hard-label Cross-Entropy at T = 1.0
             lse_1 = torch.logsumexp(z, dim=-1)
             gold_z = z.gather(1, safe_t.unsqueeze(1)).squeeze(1)
-            ce_row = lse_1 - gold_z
-            ce_acc = ce_acc + (ce_row * v_f).sum()
+            ce_acc = ce_acc + ((lse_1 - gold_z) * v_f).sum()
 
-            # 2. Bucketed Top-K + Residual Tail-Mass KL at temperature T
-            u = z * inv_temp if temperature != 1.0 else z
-            lse_t = torch.logsumexp(u, dim=-1)  # [C]
-            u_topk = u.gather(1, ids_c)  # [C, K]
-            logq_topk = u_topk - lse_t.unsqueeze(1)  # [C, K]
-            q_topk = torch.exp(logq_topk.clamp(min=-80.0))  # [C, K]
-            p_topk = torch.exp(lp_c.clamp(min=-80.0))  # [C, K]
+            if temperature == 1.0:
+                lse_t = lse_1
+                u_topk = z.gather(1, ids_c)
+            else:
+                # Compute lse_t and topk without allocating a separate [C, V] tensor during forward
+                z.mul_(inv_temp)
+                lse_t = torch.logsumexp(z, dim=-1)
+                u_topk = z.gather(1, ids_c)
+
+            logq_topk = u_topk - lse_t.unsqueeze(1)
+            q_topk = torch.exp(logq_topk.clamp(min=-80.0))
+            p_topk = torch.exp(lp_c.clamp(min=-80.0))
 
             q_tail = (1.0 - q_topk.sum(dim=-1)).clamp(min=1e-7, max=1.0)
             p_tail_safe = ptail_c.clamp(min=0.0, max=1.0)
 
-            # D-PACE total-variation acceptance overlap: 1 - 0.5 * L1(P, Q) = sum min(P, Q)
             overlap_out[s:e] = torch.minimum(p_topk, q_topk).sum(dim=-1) + torch.minimum(
                 p_tail_safe, q_tail
             )
@@ -127,56 +149,46 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
             kl_acc = kl_acc + (kl_row * v_f).sum()
 
             if need_grad:
-                # Analytical gradient dL/dz assembled in one [C, V] buffer:
-                #   d(CE)/dz_m = q^{(1)}_m - 1[m == y]
-                #   d(T^2 KL)/dz_m = T * (q^{(T)}_m * (1 - p_tail / q_tail))  for m not in S
-                #                  = T * (q^{(T)}_m - p_m)                    for m in S
                 row_scale = (v_f * inv_valid).unsqueeze(1)
-
                 if temperature == 1.0:
-                    # Share single exp() across both CE and KL when T == 1.0!
-                    q1 = z.sub_(lse_1.unsqueeze(1)).exp_()
-                    tail_scale = (1.0 - (p_tail_safe / q_tail)).unsqueeze(1)  # [C, 1]
-                    grad_z = q1.mul_(w_ce + w_kl * tail_scale)
-                    if w_ce != 0.0:
-                        grad_z.scatter_add_(
-                            1,
-                            safe_t.unsqueeze(1),
-                            torch.full((c_len, 1), -w_ce, device=z.device, dtype=torch.float32),
-                        )
-                    if w_kl != 0.0:
-                        # Replace complement factor q*(1 - p_tail/q_tail) on S with (q_S - p_S):
-                        # delta on S = w_kl * ((q_S - p_S) - q_S * (1 - p_tail/q_tail))
-                        #            = w_kl * (q_S * (p_tail / q_tail) - p_S)
-                        corr_s = w_kl * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
-                        grad_z.scatter_add_(1, ids_c, corr_s)
-                else:
-                    q_t = torch.exp(u - lse_t.unsqueeze(1))
+                    z.sub_(lse_1.unsqueeze(1)).exp_()
                     tail_scale = (1.0 - (p_tail_safe / q_tail)).unsqueeze(1)
-                    grad_z = q_t.mul_(w_kl * temperature * tail_scale)
+                    z.mul_(w_ce + w_kl * tail_scale)
+                    if w_ce != 0.0:
+                        z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce[:c_len])
+                    if w_kl != 0.0:
+                        corr_s = w_kl * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
+                        z.scatter_add_(1, ids_c, corr_s)
+                else:
+                    # z currently holds u = raw_z / T
+                    if w_ce != 0.0 and buf_qt is not None:
+                        q1_buf = buf_qt[:c_len]
+                        torch.mul(z, temperature, out=q1_buf)
+                        q1_buf.sub_(lse_1.unsqueeze(1)).exp_()
+                    z.sub_(lse_t.unsqueeze(1)).exp_()
+                    tail_scale = (1.0 - (p_tail_safe / q_tail)).unsqueeze(1)
+                    z.mul_(w_kl * temperature * tail_scale)
                     corr_s = (
                         w_kl
                         * temperature
                         * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
                     )
-                    grad_z.scatter_add_(1, ids_c, corr_s)
+                    z.scatter_add_(1, ids_c, corr_s)
+                    if w_ce != 0.0 and buf_qt is not None:
+                        z.add_(buf_qt[:c_len], alpha=w_ce)
+                        z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce[:c_len])
 
-                    if w_ce != 0.0:
-                        q1 = z.sub_(lse_1.unsqueeze(1)).exp_()
-                        grad_z.add_(q1, alpha=w_ce)
-                        grad_z.scatter_add_(
-                            1,
-                            safe_t.unsqueeze(1),
-                            torch.full((c_len, 1), -w_ce, device=z.device, dtype=torch.float32),
-                        )
-
-                grad_z.mul_(row_scale)
-                gz_cast = grad_z.to(weight.dtype)
+                z.mul_(row_scale)
+                gz_cast = z if same_fp32 else io_slice.copy_(z)
                 if grad_h is not None:
-                    grad_h[s:e] = (gz_cast @ weight).to(h_2d.dtype)
+                    if h_2d.dtype == weight.dtype:
+                        torch.mm(gz_cast, weight, out=grad_h[s:e])
+                    else:
+                        grad_h[s:e] = (gz_cast @ weight).to(h_2d.dtype)
                 if grad_w is not None:
-                    grad_w.add_((gz_cast.t() @ h_c.to(weight.dtype)).float())
+                    grad_w.add_((gz_cast.t() @ h_w).float())
 
+        del buf_qt, buf_fp32, buf_io
         ce_mean = ce_acc * inv_valid
         kl_mean = kl_acc * inv_valid
         total_loss = w_ce * ce_mean + w_kl * kl_mean
@@ -219,9 +231,9 @@ def fused_shortlist_topk_kl(
     temperature: float = 1.0,
     shortlist_m: int = 16,
     ignore_index: int = -100,
-    chunk_size: int = 2048,
+    chunk_size: int = 1024,
 ) -> ShortlistKLOutput:
-    """Single-GEMM tiled Top-K Soft-KL + CE + Top-M shortlist + D-PACE survival overlap."""
+    """Single-GEMM preallocated-tile Top-K Soft-KL + CE + Top-M shortlist + D-PACE overlap."""
     tot, ce, kl, sl, ov = _FusedShortlistTopKKL.apply(
         hidden,
         weight,

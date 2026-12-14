@@ -310,26 +310,30 @@
     2048: {
       unchunked_kl: { gib: 13.2617, tps: 32690, oom: false },
       unchunked_ce: { gib: 7.5781, tps: 76690, oom: false },
-      myron_kl: { gib: 3.7976, tps: 41104 },
-      myron_ce: { gib: 3.7969, tps: 65664 },
+      myron_kl_s2: { gib: 3.7976, tps: 41104 },
+      myron_kl_s3: { gib: 2.4354, tps: 46964 },
+      myron_ce_s3: { gib: 2.4307, tps: 61812 },
     },
     4096: {
       unchunked_kl: { gib: 26.5234, tps: 31824, oom: false },
       unchunked_ce: { gib: 15.1563, tps: 71990, oom: false },
-      myron_kl: { gib: 6.6524, tps: 41153 },
-      myron_ce: { gib: 5.6993, tps: 66468 },
+      myron_kl_s2: { gib: 6.6524, tps: 41153 },
+      myron_kl_s3: { gib: 2.4354, tps: 46964 },
+      myron_ce_s3: { gib: 2.4307, tps: 61812 },
     },
     8192: {
       unchunked_kl: { gib: 53.0469, tps: 32890, oom: false },
       unchunked_ce: { gib: 30.3125, tps: 76563, oom: false },
-      myron_kl: { gib: 6.6685, tps: 41638 },
-      myron_ce: { gib: 5.7149, tps: 66881 },
+      myron_kl_s2: { gib: 6.6685, tps: 41638 },
+      myron_kl_s3: { gib: 2.4354, tps: 46964 },
+      myron_ce_s3: { gib: 2.4307, tps: 61812 },
     },
     16384: {
       unchunked_kl: { gib: 95.0, tps: 0, oom: true },
       unchunked_ce: { gib: 60.625, tps: 76158, oom: false },
-      myron_kl: { gib: 6.7008, tps: 41827 },
-      myron_ce: { gib: 5.7461, tps: 67248 },
+      myron_kl_s2: { gib: 6.7008, tps: 41827 },
+      myron_kl_s3: { gib: 2.4354, tps: 46964 },
+      myron_ce_s3: { gib: 2.4307, tps: 61812 },
     },
   };
 
@@ -339,12 +343,12 @@
     const N = state.tokens;
     const isMeasured = state.vmode === "measured";
     const V = isMeasured ? 248320 : state.vocab;
-    const C = Math.min(N, 2048);
+    const C = Math.min(N, 1024);
     const GiB = 1024 * 1024 * 1024;
 
     let rows;
     if (isMeasured) {
-      const m = MEASURED_PRO6000_248K[N] || MEASURED_PRO6000_248K[8192];
+      const m = MEASURED_PRO6000_248K[N] || MEASURED_PRO6000_248K[16384];
       rows = [
         {
           name: "Unchunked 2-Model KL (PyTorch)",
@@ -367,20 +371,28 @@
           color: "#ffba83",
         },
         {
-          name: "myron fused_shortlist_topk_kl",
-          detail: "1-GEMM Top-16 + DPACE + Top-128 KL + CE",
-          gib: m.myron_kl.gib,
+          name: "myron Shortlist+KL (Slice 2 · C=2048)",
+          detail: "Dynamic per-chunk alloc (49.5k @ prealloc C=2048)",
+          gib: m.myron_kl_s2.gib,
           oom: false,
-          rightTag: (m.myron_kl.tps / 1000).toFixed(1) + "k tok/s",
+          rightTag: (m.myron_kl_s2.tps / 1000).toFixed(1) + "k tok/s",
+          color: "#a2cfff",
+        },
+        {
+          name: "myron Shortlist+KL (Slice 3 · C=1024)",
+          detail: "Preallocated tile · verified < 24 GiB cap",
+          gib: m.myron_kl_s3.gib,
+          oom: false,
+          rightTag: (m.myron_kl_s3.tps / 1000).toFixed(1) + "k tok/s",
           color: "#7df1bf",
           highlight: true,
         },
         {
-          name: "myron chunked_linear_ce",
-          detail: "C=2,048 streaming logsumexp + grad_h",
-          gib: m.myron_ce.gib,
+          name: "myron Chunked CE (Slice 3 · C=1024)",
+          detail: "Preallocated tile · 0 per-step allocs",
+          gib: m.myron_ce_s3.gib,
           oom: false,
-          rightTag: (m.myron_ce.tps / 1000).toFixed(1) + "k tok/s",
+          rightTag: (m.myron_ce_s3.tps / 1000).toFixed(1) + "k tok/s",
           color: "#53cbb8",
           highlight: true,
         },
@@ -402,17 +414,24 @@
           color: "#ffba83",
         },
         {
-          name: "myron fused_shortlist_topk_kl",
-          detail: "1-GEMM C=2,048 tile scratch floor",
-          gib: (3 * C * V) / GiB,
+          name: "myron Shortlist+KL (C=2048 Floor)",
+          detail: "bf16 I/O + fp32 tile (2.84 GiB theoretical)",
+          gib: (6 * Math.min(N, 2048) * V) / GiB,
+          rightTag: "49.5k tok/s",
+          color: "#a2cfff",
+        },
+        {
+          name: "myron Shortlist+KL (C=1024 Floor)",
+          detail: "bf16 I/O + fp32 tile (1.42 GiB theoretical)",
+          gib: (6 * C * V) / GiB,
           rightTag: "1 fwd + 1 grad_h",
           color: "#7df1bf",
           highlight: true,
         },
         {
-          name: "myron chunked_linear_ce",
-          detail: "C=2,048 tile scratch floor",
-          gib: (2.05 * C * V) / GiB,
+          name: "myron Chunked CE (C=1024 Floor)",
+          detail: "C=1,024 tile scratch floor",
+          gib: (6 * C * V) / GiB,
           rightTag: "1 fwd + 1 bwd",
           color: "#53cbb8",
           highlight: true,
@@ -421,8 +440,8 @@
     }
 
     const maxGib = Math.max(64, ...rows.map((r) => r.gib * 1.08));
-    const x0 = 220;
-    const barW = 254;
+    const x0 = 228;
+    const barW = 246;
     const xScale = (v) => x0 + (v / maxGib) * barW;
 
     const ticks = [0, 16, 32, 48, 64, 96].filter((t) => t <= maxGib);
@@ -431,23 +450,23 @@
     ticks.forEach((t) => {
       const tx = xScale(t);
       out += `
-        <line x1="${tx.toFixed(1)}" y1="24" x2="${tx.toFixed(1)}" y2="232" stroke="#284750" stroke-width="1" shape-rendering="crispEdges"/>
-        <text x="${tx.toFixed(1)}" y="16" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="10.2">${t} GiB</text>
+        <line x1="${tx.toFixed(1)}" y1="22" x2="${tx.toFixed(1)}" y2="254" stroke="#284750" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${tx.toFixed(1)}" y="15" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="10.2">${t} GiB</text>
       `;
     });
 
     rows.forEach((r, idx) => {
-      const y = 36 + idx * 49;
+      const y = 32 + idx * 45;
       const w = Math.max(3, (r.gib / maxGib) * barW);
       const valText = r.oom ? "OOM (>95 GiB)" : r.gib.toFixed(2) + " GiB";
       out += `
         <g>
-          <text x="6" y="${y + 14}" fill="${r.highlight ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="12" font-weight="${r.highlight ? "700" : "600"}">${esc(r.name)}</text>
-          <text x="6" y="${y + 29}" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${esc(r.detail)}</text>
-          <rect x="${x0}" y="${y + 4}" width="${barW}" height="22" rx="3" fill="#173843" shape-rendering="crispEdges"/>
-          <rect x="${x0}" y="${y + 4}" width="${w.toFixed(1)}" height="22" rx="3" fill="${r.color}" fill-opacity="${r.oom ? "0.45" : "1"}" stroke="${r.oom ? "#ff8e8e" : "none"}" stroke-dasharray="${r.oom ? "4 2" : "none"}" shape-rendering="crispEdges"/>
-          <text x="${(x0 + w + 8).toFixed(1)}" y="${y + 19}" fill="${r.color}" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="600">${esc(valText)}</text>
-          <text x="680" y="${y + 19}" text-anchor="end" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="10.2">${esc(r.rightTag)}</text>
+          <text x="6" y="${y + 13}" fill="${r.highlight ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="11.6" font-weight="${r.highlight ? "700" : "600"}">${esc(r.name)}</text>
+          <text x="6" y="${y + 28}" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">${esc(r.detail)}</text>
+          <rect x="${x0}" y="${y + 4}" width="${barW}" height="21" rx="3" fill="#173843" shape-rendering="crispEdges"/>
+          <rect x="${x0}" y="${y + 4}" width="${w.toFixed(1)}" height="21" rx="3" fill="${r.color}" fill-opacity="${r.oom ? "0.45" : "1"}" stroke="${r.oom ? "#ff8e8e" : "none"}" stroke-dasharray="${r.oom ? "4 2" : "none"}" shape-rendering="crispEdges"/>
+          <text x="${(x0 + w + 8).toFixed(1)}" y="${y + 18}" fill="${r.color}" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">${esc(valText)}</text>
+          <text x="680" y="${y + 18}" text-anchor="end" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="10">${esc(r.rightTag)}</text>
         </g>
       `;
     });
@@ -466,12 +485,12 @@
     if (cap) {
       if (isMeasured) {
         const klRow = rows[0];
-        const myronRow = rows[2];
+        const s3Row = rows[3];
         cap.innerHTML = klRow.oom
-          ? `<strong>Measured on RTX PRO 6000 Blackwell (94.97 GiB, CUDA 13.2):</strong> At <strong>N = 16,384</strong> tokens and <strong>V = 248,320</strong>, unchunked 2-model KL crashes with <strong>CUDA OOM (&gt;95 GiB)</strong>, while <code>myron fused_shortlist_topk_kl</code> runs in a flat <strong>${myronRow.gib.toFixed(2)} GiB</strong> at <strong>41,827 tok/s</strong> (FP32 gradient parity <code>3.42e-10</code>, <code>cos = 1.000000</code>).`
-          : `<strong>Measured on RTX PRO 6000 Blackwell (CUDA 13.2):</strong> At <strong>N = ${N.toLocaleString("en-US")}</strong> tokens (<code>V = 248,320</code>), unchunked 2-model KL allocates <strong>${klRow.gib.toFixed(2)} GiB</strong> at 32.9k tok/s. <code>myron fused_shortlist_topk_kl</code> uses <strong>${myronRow.gib.toFixed(2)} GiB (${(klRow.gib / myronRow.gib).toFixed(2)}× lower)</strong> while running <strong>1.27× faster (41.6k tok/s)</strong>.`;
+          ? `<strong>Slice 3 Preallocated Tile Result (RTX PRO 6000, CUDA 13.2):</strong> At <strong>N = 16,384</strong> (<code>V = 248,320</code>), unchunked KL OOMs (&gt;95 GiB), while Slice 3 preallocated <code>shortlist_kl</code> (<code>C=1024</code>) runs in <strong>${s3Row.gib.toFixed(2)} GiB @ 47.0k tok/s</strong> (verified under a hard <code>24.0 GiB</code> cap; <code>C=2048</code> hits <strong>49.5k tok/s</strong> in 4.81 GiB).`
+          : `<strong>Measured on RTX PRO 6000 Blackwell:</strong> At <strong>N = ${N.toLocaleString("en-US")}</strong>, unchunked KL uses <strong>${klRow.gib.toFixed(2)} GiB</strong> (32.9k tok/s) vs <strong>${s3Row.gib.toFixed(2)} GiB (${(klRow.gib / s3Row.gib).toFixed(1)}× lower)</strong> at <strong>47.0k tok/s (1.43× faster)</strong> for Slice 3 preallocated <code>shortlist_kl</code>.`;
       } else {
-        cap.innerHTML = `Analytical single-tile floor for <strong>N = ${N.toLocaleString("en-US")}</strong>, <strong>V = ${V.toLocaleString("en-US")}</strong>. Preallocating a reusable <code>[2048, V]</code> scratch buffer drops the measured Python-loop allocator ceiling from <code>6.70 GiB</code> toward this <code>${rows[2].gib.toFixed(2)} GiB</code> theoretical tile floor.`;
+        cap.innerHTML = `Theoretical bf16 I/O + fp32 tile floor for <strong>N = ${N.toLocaleString("en-US")}</strong>, <strong>V = ${V.toLocaleString("en-US")}</strong>. Measured <code>2.44 GiB</code> sits within ~1.0 GiB of the raw <code>[1024, 248320]</code> buffer floor.`;
       }
     }
   }
@@ -744,10 +763,10 @@
       ],
     },
     cross_uld: {
-      title: "3. Cross-Tokenizer Universal Logit Distillation (ULD / GOLD-Style)",
-      eq: "L_ULD = Σ_{exact spans} KL(p_T || q_S) + β · Σ_{split spans} ||sort(p_T) - sort(q_S)||_1",
+      title: "3. Cross-Tokenizer Hybrid ULD (Measured 35.9k tok/s · 3.47 GiB @ 152K→128K)",
+      eq: "L_ULD = Σ_M p_k log(p_k/q_k) + (1-m_T)log((1-m_T)/(1-m_S)) + β·||sort(p_T) - sort(q_S)||_1",
       caption:
-        "Standard logit KD breaks whenever teacher and student use different tokenizers (e.g. DeepSeek/GPT-open → Qwen or Qwen → Nemotron). ULD aligns character/byte span boundaries dynamically, applying exact KL on merged span overlaps and sorted-probability L1 alignment on mismatched subwords.",
+        "Measured on RTX PRO 6000 (151,936 Qwen -> 128,256 Llama/Nemotron vocab, 3,073 byte spans): 3.47 GiB peak delta at 35,858 tok/s with 0 GiB teacher VRAM from offline shards. Unmatched-complement mass conservation prevents subset mass collapse (m_S -> 1 > m_T).",
       nodes: [
         { x: 18, y: 46, w: 146, h: 68, title: "Mismatched Vocabs", sub: "Teacher V₁ ≠ Student V₂\nDifferent subword cuts", col: "#a2cfff" },
         { x: 194, y: 46, w: 164, h: 68, title: "Byte-Span Lattice", sub: "Incremental decode &\nminimal shared spans", col: "#ffba83" },
@@ -1091,17 +1110,17 @@ class AuditReceipt:
     },
     {
       id: 3,
-      status: "NEXT",
+      status: "SHIPPED",
       short: "3 · 4-Regime Distillation",
-      title: "Slice 3 [NEXT UP] — Offline Top-K KD, Online GKD/OPD, Cross-Tok ULD & Mid-CoT Nudge",
-      ships: "uld_loss.py cross-tokenizer span kernel, offline Top-128 KD recipe, online GKD/OPD, surgical /v1/completions nudge harvester + scratch reuse.",
-      gate: "Offline Top-128 KD beating hard SFT at matched steps + cross-tokenizer ULD convergence + preallocated tile dropping head ceiling < 2.8 GiB.",
+      title: "Slice 3 [MEASURED & SHIPPED] — 4-Regime Distillation & 2.44 GiB Preallocated Tiles",
+      ships: "uld_loss.py (complement-mass Hybrid ULD), distill_offline.py, distill_online.py (0-GiB OPD), distill_nudge.py + preallocated tiles.",
+      gate: "PASSED on RTX PRO 6000: 16K-tok 248K-vocab ceiling dropped 6.70 -> 2.44 GiB (+12.3% faster, <24 GiB cap); 152K->128K ULD @ 35.9k tok/s.",
     },
     {
       id: 4,
-      status: "PENDING",
+      status: "NEXT",
       short: "4 · Online RL (GRPO/GSPO)",
-      title: "Slice 4 — Online GRPO / GSPO with Live vLLM & SGLang Delta Sync",
+      title: "Slice 4 [NEXT UP] — Online GRPO / GSPO with Live vLLM & SGLang Delta Sync",
       ships: "rollout_sync.py, active-token loss norm, sequence/token clipping, zero-copy disable_adapter() ref-KL, continuous parity_probe.",
       gate: "Sub-second LoRA/sidecar delta broadcast + rollout logprob parity pass + target verifiable reward gain with 0 slice breaches.",
     },

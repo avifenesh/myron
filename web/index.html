@@ -253,7 +253,7 @@
           </div>
 
           <div class="svg-scroll">
-            <svg id="vocab-svg" viewBox="0 0 690 242" role="img"></svg>
+            <svg id="vocab-svg" viewBox="0 0 690 264" role="img"></svg>
           </div>
 
           <figcaption id="vocab-caption"></figcaption>
@@ -447,6 +447,19 @@
       </p>
 
       <div class="journal-list">
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-14 · Entry 003 · Slice 3 Shipped: 2.44 GiB Preallocated 248K Tiles (&lt;24 GiB Cap) &amp; Hybrid ULD Subset-Mass Fix</span>
+            <span>Receipt SHA-256: d9427cf015ea641a...</span>
+          </div>
+          <p>
+            <strong>2.44 GiB 16K-Token Ceiling &amp; +18.3% Speedup:</strong> Preallocating reusable <code>buf_io</code> + <code>buf_fp32</code> scratch tiles in <code>chunked_head.py</code> and <code>shortlist_kl.py</code> eliminated Python loop reference retention. At <code>N = 16,384</code> tokens (<code>V = 248,320</code>), <code>C = 1,024</code> dropped peak head VRAM from <code>6.70 GiB → 2.44 GiB</code> (<strong>2.75× lower</strong>, passing under a strict <code>24.0 GiB</code> CUDA allocator cap) while running <strong>12.3% faster (<code>46,964 tok/s</code>)</strong>; <code>C = 2,048</code> hit <strong><code>49,483 tok/s</code> (+18.3%)</strong> in <code>4.81 GiB</code>.
+          </p>
+          <p>
+            <strong>Cross-Tokenizer Hybrid ULD Subset-Mass Collapse Caught &amp; Fixed:</strong> Naive partial-support KL over shared vocabulary pieces collapsed student mass onto matched tokens (<code>m_S → 1.0 &gt; m_T</code>), inflating Optimal-Transport sorted-L1 error (<code>0.648 → 1.015</code>). Adding exact unmatched-complement conservation <code>(1 − m_T) log((1 − m_T)/(1 − m_S))</code> made both terms converge monotonically; measured <strong><code>3.47 GiB</code> @ <code>35,858 tok/s</code></strong> distilling <code>151,936 → 128,256</code> vocabularies across <code>3,073</code> byte spans. Also noted that random-weight synthetic teachers sit near uniform noise (<code>0.252</code> nats KL); real pretrained checkpoints are required for downstream perplexity deltas.
+          </p>
+        </article>
+
         <article class="journal-entry">
           <div class="journal-meta">
             <span>2026-12-14 · Entry 002 · Slices 1 &amp; 2 Measured on RTX PRO 6000 Blackwell (94.97 GiB · CUDA 13.2 · torch 2.15.0)</span>

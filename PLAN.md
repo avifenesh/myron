@@ -49,7 +49,7 @@
 ---
 
 ### Slice 3 — Complete 4-Regime White-Box Distillation Suite
-- **Status:** `next_up`
+- **Status:** `measured & shipped` (`benchmarks/receipts/slice3_cuda.json`, `2.44 GiB` 16K-token `248K`-vocab ceiling under hard `24 GiB` cap + `152K -> 128K` Hybrid ULD @ `35.9k tok/s` + `14/14` tests)
 - **Files:**
   - `myron/backends/torch_cuda/kernels/uld_loss.py`
   - `myron/recipes/{distill_offline.py,distill_online.py,distill_nudge.py}`
@@ -61,7 +61,7 @@
 ---
 
 ### Slice 4 — Online RL (`GRPO` / `GSPO`) with Live `vLLM` / `SGLang` Delta Weight Sync
-- **Status:** `pending`
+- **Status:** `next_up`
 - **Files:**
   - `myron/backends/torch_cuda/rollout_sync.py`
   - `myron/recipes/rl_grpo.py`

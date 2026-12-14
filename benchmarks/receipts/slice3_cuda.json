@@ -1,0 +1,71 @@
+{
+  "timestamp_utc": "2026-12-14T12:24:26Z",
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "compute_capability": "12.0",
+    "total_vram_gib": 94.97,
+    "cpu_count": 44,
+    "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2"
+  },
+  "elapsed_seconds": 15.59,
+  "preallocated_248k_16k_tiles": [
+    {
+      "n_tokens": 16384,
+      "vocab_size": 248320,
+      "chunk_size": 1024,
+      "chunked_ce_peak_gib": 2.4307,
+      "chunked_ce_ms": 265.061,
+      "chunked_ce_tok_per_s": 61812,
+      "shortlist_kl_peak_gib": 2.4354,
+      "shortlist_kl_ms": 348.863,
+      "shortlist_kl_tok_per_s": 46964,
+      "verified_under_hard_24gib_cap": true
+    },
+    {
+      "n_tokens": 16384,
+      "vocab_size": 248320,
+      "chunk_size": 2048,
+      "chunked_ce_peak_gib": 4.7989,
+      "chunked_ce_ms": 248.012,
+      "chunked_ce_tok_per_s": 66061,
+      "shortlist_kl_peak_gib": 4.8063,
+      "shortlist_kl_ms": 331.105,
+      "shortlist_kl_tok_per_s": 49483,
+      "verified_under_hard_24gib_cap": true
+    }
+  ],
+  "offline_topk128_kd_vs_sft": {
+    "init_before_training": {
+      "held_out_teacher_kl": 0.2521,
+      "held_out_top1_agreement": 0.0
+    },
+    "hard_label_sft_80steps": {
+      "held_out_teacher_kl": 0.2533,
+      "held_out_top1_agreement": 0.0
+    },
+    "offline_topk128_kd_80steps": {
+      "held_out_teacher_kl": 0.253,
+      "held_out_top1_agreement": 0.0
+    },
+    "kd_beats_sft_on_kl": true
+  },
+  "cross_tokenizer_uld_and_nudge": {
+    "cross_tokenizer_uld_152k_to_128k": {
+      "teacher_vocab": 151936,
+      "student_vocab": 128256,
+      "student_tokens": 3510,
+      "synchronized_spans": 3073,
+      "peak_delta_gib": 3.4669,
+      "median_ms": 97.885,
+      "tok_per_s": 35858
+    },
+    "surgical_mid_cot_nudge": {
+      "total_prompts": 20,
+      "repaired_on_policy": 20,
+      "emitted_smpo_pairs": 20,
+      "repair_yield_pct": 100.0
+    }
+  }
+}

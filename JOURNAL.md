@@ -69,3 +69,34 @@ Before provisioning cloud GPU compute, two subtle correctness traps surfaced in 
 
 ### 4. Engineering Follow-Up Note (Python Loop Tensor Lifetime)
 Peak head delta stabilized at a flat `5.75 GiB` (`chunked_ce`) and `6.70 GiB` (`fused_shortlist_kl`) independent of `N` from `4K` to `16K`, ~3× the raw `1.90 GiB` `[2048, 248320]` fp32 tile because Python keeps the previous loop iteration's `z` / `grad_z` / `gz_cast` references alive until reassigned in the next iteration. Reusing a preallocated `[chunk_size, V]` scratch buffer (or explicitly freeing temporaries at the end of each tile iteration) in Slice 3 will drop the flat ceiling below `~2.8 GiB` for 16–24 GB consumer GPUs (`rtx4090`).
+
+---
+
+## 2026-12-14 · Entry 003 — Slice 3 Measured: Preallocated `2.44 GiB` 248K-Vocab Tiles & 4-Regime Distillation (`ULD` Subset-Mass Fix)
+
+### 1. Mathematical Bug Caught in Literature-Style Cross-Tokenizer Hybrid ULD
+While unit-testing `hybrid_cross_tokenizer_uld_loss` (`myron/backends/torch_cuda/kernels/uld_loss.py`) across mismatched vocabularies (`V_teacher = 180`, `V_student = 120`, 40 shared surface pieces), naive partial-support KL $\sum_{k \in M} p_k (\log p_k - \log q_{\pi(k)})$ drove `matched_kl_loss` to `0.0` while *increasing* the Optimal-Transport sorted-$L_1$ error (`0.648 → 1.015`).
+
+**Root cause (Subset Mass Collapse):**
+- Gibbs' inequality ($\operatorname{KL}(P \| Q) \ge 0$) only holds over a full probability simplex summing to `1.0`. Over a proper matched subset $M$ with teacher mass $m_T = \sum_{k \in M} p_k < 1$, the student can push its matched subset mass $m_S = \sum_{k \in M} q_{\pi(k)} \to 1.0 > m_T$, making $p_k(\log p_k - \log q_{\pi(k)})$ negative and starving all unmatched subwords.
+- **Fix:** Added exact unmatched-complement mass conservation $(1 - m_T)\log\frac{1 - m_T}{1 - m_S}$ so $(p_{k \in M}, 1 - m_T) \| (q_{\pi(k) \in M}, 1 - m_S)$ forms a proper 2-partition simplex divergence. Both `matched_kl_loss` and `ot_l1_loss` then decreased monotonically together (`14/14` tests passing in `0.84s`).
+
+### 2. Hardware Environment & Sandbox Lifecycle
+- **GPU Cascade:** Checked `rtx4090` (`no_capacity`) $\rightarrow$ `rtx5090` (`1 queued`) $\rightarrow$ provisioned `myron-bench-s3` on `pro6000` (`NVIDIA RTX PRO 6000 Blackwell`, `94.97 GiB`, `CUDA 13.2`, `torch 2.15.0+cu132`) in 6s, and enforced a hard `24.0 GiB` per-process allocator cap (`torch.cuda.set_per_process_memory_fraction`) to certify 24 GB consumer-GPU viability alongside apples-to-apples Blackwell timings.
+- **Receipt:** `benchmarks/receipts/slice3_cuda.json` (`SHA-256: d9427cf015ea641a7a666ad851474a49c5e1e8899dfc77fdaa83d6d5f0b26e8a`).
+- **Hygiene:** Receipt pulled and `myron-bench-s3` deleted immediately (`$0/hr` idle spend).
+
+### 3. Empirical Results (`V = 248,320`, `N = 16,384` Active Tokens, `D = 2,048`)
+
+| Kernel Configuration (`N = 16,384`, `V = 248,320`) | Peak Head VRAM Delta | Median Step Time | Throughput (`tok/s`) | Hard `24.0 GiB` Cap |
+| :--- | :--- | :--- | :--- | :--- |
+| **Unchunked 2-Model KL** *(Slice 2 baseline)* | **`OOM (> 94.97 GiB)`** | — | — | Fails (`>95 GiB`) |
+| **`myron` Slice 2 Dynamic-Alloc `shortlist_kl` (`C=2048`)** | `6.70 GiB` | `391.71 ms` | `41,827` | Passes |
+| **`myron` Slice 3 Preallocated `shortlist_kl` (`C=2048`)** | **`4.81 GiB` (`-28.3%`)** | **`331.11 ms`** | **`49,483` (`+18.3%`)** | **Passes** |
+| **`myron` Slice 3 Preallocated `shortlist_kl` (`C=1024`)** | **`2.44 GiB` (`2.75×` lower)** | **`348.86 ms`** | **`46,964` (`+12.3%`)** | **Passes (`2.44 GiB`)** |
+| **`myron` Slice 3 Preallocated `chunked_ce` (`C=1024`)** | **`2.43 GiB` (`24.9×` vs unchunked CE)** | `265.06 ms` | `61,812` | **Passes (`2.43 GiB`)** |
+
+**Cross-Tokenizer Hybrid ULD & Mid-CoT Surgical Nudge Measurements:**
+- **`151,936` (Qwen) $\rightarrow$ `128,256` (Llama/Nemotron) Hybrid ULD (`D = 2,048`, `3,073` synchronized byte spans over `3,510` tokens):** **`3.47 GiB`** peak VRAM delta, **`97.89 ms` (`35,858 tok/s`)**, compatible with offline bit-packed Top-128 shards (`0 GiB` teacher VRAM).
+- **Mid-CoT Surgical Nudge Harvester (`distill_nudge.py`):** `20/20` (`100%`) deterministic verifier repairs completed via raw `/v1/completions` prefill splicing and encoded into paired assistant-masked `SftBatch` + `SMPO` `PreferenceBatch` tensors.
+- **Diagnostic Breakdown Note (Synthetic Un-Pretrained Teacher Entropy):** In `bench_offline_topk_kd_vs_sft`, an un-pretrained randomly initialized 3-layer `4,096`-vocab Transformer teacher outputs near-uniform white-noise distributions (`KL = 0.2521` nats from initialization), leaving negligible dark-knowledge structure above sampling noise (`0.2530` KD vs `0.2533` SFT in 80 steps), whereas peaked teachers (`scale >= 2.5` in `test_offline_topk_kd_beats_hard_sft_on_teacher_kl`) show clear KL separation. Real pretrained teacher-student pairs (`Qwen3` / `Nemotron`) should be used whenever benchmarking downstream quality deltas rather than random-weight teacher networks.
