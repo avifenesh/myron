@@ -1,0 +1,81 @@
+{
+  "device": "RTX 5090 Laptop GPU",
+  "target": "Avifenesh/Qwen4-35B-A3B-EXL3-24GB@0f66aed15f29b6cba390ec5a219482f2245baba8",
+  "target_manifest_sha256": "4e8f6e748ae644b773321b11501eb954c24095cdac506a6bba83fc08dbaf4571",
+  "draft": "Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
+  "unit": "bytes",
+  "target_used": 20320412296,
+  "loaded_used": 21107541256,
+  "sha256": {
+    "tether_parity": "de36bfd14076577033fc41499ee3b5e0675a6886e5a6585d78c9ece258ffc789",
+    "qwen4exp_ids": "7de8fb2091d50f710d87da79655cdd3ebc681a7415933b2325b8b3443ac8d3e9",
+    "test-k2.jsonl": "f85bcfc02b583ae9a879bf11151cadb216a36f167faba65b0e63d85c1daa30c3",
+    "measure.jsonl": "bbf5ebf5772cd74917eb1cd512c1be640624747dea99fd882567e1dde94798e1"
+  },
+  "rollback": [
+    {
+      "width": 2,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20538032272,
+      "rollback_bytes": 139493384
+    },
+    {
+      "width": 3,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20601962644,
+      "rollback_bytes": 203423756
+    },
+    {
+      "width": 4,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20665893016,
+      "rollback_bytes": 267354128
+    },
+    {
+      "width": 5,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20729823388,
+      "rollback_bytes": 331284500
+    },
+    {
+      "width": 6,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20793753760,
+      "rollback_bytes": 395214872
+    },
+    {
+      "width": 7,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20857684132,
+      "rollback_bytes": 459145244
+    },
+    {
+      "width": 8,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20921614504,
+      "rollback_bytes": 523075616
+    },
+    {
+      "width": 9,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20985544876,
+      "rollback_bytes": 587005988
+    }
+  ]
+}

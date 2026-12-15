@@ -44,6 +44,12 @@ I ran the [24 GB checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3
 
 Both runs completed 16 uncached generations of 192 tokens. The prompts were 41–70 tokens long. This checks that the model loads and generates with that cache reservation. The 64K measurements above still come from the workstation.
 
+### Tether memory check
+
+I measured the CUDA pool on an RTX 5090 Laptop GPU with the 24 GB checkpoint in Memra. Loading [Tether v4](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether/tree/c394ae253056d411d9d504c40720f21747ad2074) added 787,128,960 live bytes. The separate host codebooks are outside the CUDA pool.
+
+With capacity fixed at 1,100 tokens and a 256-row residual ring, I measured the [extra storage for rolling back rejected tokens](tether-pool.json). At two verification rows it was 139,493,384 bytes. At nine it was 587,005,988 bytes. The planner matched every width in between. One row holds the known next token, so nine rows test eight proposals. These figures isolate rollback storage, not peak generation memory.
+
 ### DGX Spark fit check
 
 On one 128 GB DGX Spark, I loaded the 6.0 bpw build with a 1,048,576-token cache and generated short replies. CUDA allocated 49.56 GiB and Linux reported 63.89 GiB available. I haven't tested a million-token prompt.

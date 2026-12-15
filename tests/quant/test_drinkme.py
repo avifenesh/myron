@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 import pytest
 
 from drinkme.allocator import (
@@ -146,6 +147,16 @@ def test_block_draft_cli_binds_target_layout_and_sidecar(tmp_path):
     assert plan["ledger"]["host_pinned_gib"] * 2**30 == 508_559_360 * 4 + 254_279_680
     assert plan["ledger"]["nvme_mmap_gib"] * 2**30 == 20_800_491_544
     assert plan["ledger"]["dense_gib_per_rank"] * 2**30 == (40 * 48_000_000 + 32_000_000) * 2
+
+
+def test_tether_matches_measured_cuda_pool_deltas():
+    data = json.loads((Path(__file__).resolve().parents[1] / "docs/tether-pool.json").read_text())
+    draft = qwen4_tether().block_draft
+    assert draft.device_weight_bytes == data["loaded_used"] - data["target_used"]
+    assert [row["width"] for row in data["rollback"]] == list(range(2, draft.block_rows + 1))
+    for row in data["rollback"]:
+        door = replace(DOORS["rtx4090-24g"], verify_tokens=row["width"], max_concurrent_seqs=1)
+        assert draft.rollback_bytes(door) == row["after"] - row["before"]
 
 
 def test_tether_charges_live_state_only_as_traffic(tmp_path):
