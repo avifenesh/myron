@@ -1,11 +1,22 @@
 """Composable post-training recipes implementing TaskRecipe."""
 
+from myron.recipes.asr_nbest import (
+    AsrNBestRecipe,
+    NBestBatch,
+    NBestHypothesis,
+    NBestInputs,
+    NBestRescorer,
+    expected_word_edit_loss,
+    prepare_nbest_batch,
+    prepare_nbest_inputs,
+)
 from myron.recipes.audio_mm import (
     AudioRnntBatch,
     StreamingFastConformerRNNT,
     StreamingRnntRecipe,
     build_multichunk_streaming_mask,
     compute_verifiable_asr_reward,
+    word_edit_count,
     word_error_rate_tokens,
 )
 from myron.recipes.distill_nudge import (
@@ -40,9 +51,14 @@ from myron.recipes.rl_grpo import (
 from myron.recipes.sft_pref import PreferenceBatch, SftBatch, SftPreferenceRecipe, compute_smpo_loss
 
 __all__ = [
+    "AsrNBestRecipe",
     "AudioRnntBatch",
     "DrafterAnchorBatch",
     "GrpoGroupPromptBatch",
+    "NBestBatch",
+    "NBestHypothesis",
+    "NBestInputs",
+    "NBestRescorer",
     "NudgeHarvestSummary",
     "NudgePromptItem",
     "OfflineTopKBatch",
@@ -68,8 +84,12 @@ __all__ = [
     "compute_smpo_loss",
     "compute_verifiable_asr_reward",
     "encode_repaired_traces_to_batches",
+    "expected_word_edit_loss",
     "make_hf_kv_rollout_generator",
     "mask_post_eos_labels",
+    "prepare_nbest_batch",
+    "prepare_nbest_inputs",
     "shard_to_offline_batch",
+    "word_edit_count",
     "word_error_rate_tokens",
 ]

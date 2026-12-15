@@ -53,8 +53,16 @@ def _shingles(words: list[str], k: int) -> set[bytes]:
 
 
 def pcm16_md5(samples: np.ndarray) -> str:
-    arr = np.asarray(samples, dtype=np.int16)
+    # FLAC STREAMINFO digests use interleaved, signed little-endian samples.
+    arr = np.asarray(samples, dtype="<i2")
     return hashlib.md5(arr.tobytes()).hexdigest()
+
+
+def _pcm_digest(value: object) -> str:
+    # An all-zero STREAMINFO digest means "unknown".
+    if not isinstance(value, str) or not re.fullmatch("[a-fA-F0-9]{32}", value) or value == "0" * 32:
+        raise ValueError("expected a nonzero, 32-hex-digit PCM16 MD5")
+    return value.lower()
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,7 @@ class AuditReceipt:
     never_train_marker_found: bool
     disallowed_licenses: Mapping[str, int] = field(default_factory=dict)
     unauditable_rows: int = 0
+    invalid_audio_hashes: int = 0
 
 
 class LeakageGuard:
@@ -150,7 +159,11 @@ class LeakageGuard:
             self._banned_groups.add(str(group_id).strip())
 
     def register_held_out_audio(self, pcm16: np.ndarray, group_id: str | None = None) -> None:
-        self._banned_pcm_md5.add(pcm16_md5(pcm16))
+        self.register_held_out_audio_md5(pcm16_md5(pcm16), group_id)
+
+    def register_held_out_audio_md5(self, digest: str, group_id: str | None = None) -> None:
+        """Register the hash of decoded PCM16, never of the container file."""
+        self._banned_pcm_md5.add(_pcm_digest(digest))
         self.register_held_out_group(group_id)
 
     def is_text_leaked(self, text: str) -> tuple[bool, bool]:
@@ -181,6 +194,9 @@ class LeakageGuard:
         shingle_hits = 0
         exact_hits = 0
         pcm_hits = 0
+        invalid_audio = 0
+        train_audio: set[str] = set()
+        val_audio: set[str] = set()
         nonspeech_nonempty = 0
         banned_group_hits = 0
         unauditable = 0
@@ -188,12 +204,18 @@ class LeakageGuard:
 
         for row in rows:
             total += 1
-            split = str(row.get("split", "train"))
+            if row.get("never_train") or row.get("held_out"):
+                never_train = True
+            split = str(row.get("split", row.get("role", "train"))).strip().lower()
+            is_train = split in ("train", "fit")
+            is_eval = split in (
+                "val", "valid", "validate", "validation", "eval", "test", "dev", "calibrate", "reserved"
+            )
             grp = group_key(row)
             if grp:
-                if split == "train":
+                if is_train:
                     train_groups.add(grp)
-                elif split in ("val", "valid", "eval", "test"):
+                elif is_eval:
                     val_groups.add(grp)
                 if grp in self._banned_groups:
                     banned_group_hits += 1
@@ -211,13 +233,35 @@ class LeakageGuard:
                 exact_hits += any(ex for ex, _ in hits)
                 shingle_hits += any(sh for _, sh in hits)
 
-            audio_key = row.get("audio_id") or row.get("audio")
-            has_audio = audio_lookup is not None and audio_key in audio_lookup
-            if has_audio and pcm16_md5(audio_lookup[audio_key]) in self._banned_pcm_md5:
-                pcm_hits += 1
-            if not (grp or prompts or outputs or has_audio or self.allowed_licenses is not None):
-                unauditable += 1
+            audio_key = row.get("audio_id")
+            if audio_key is None:
+                audio_key = row.get("audio")
+            if audio_key is None and "audio_md5" not in row and "pcm_md5" not in row:
+                if not (grp or prompts or outputs or self.allowed_licenses is not None
+                        or "never_train" in row or "held_out" in row):
+                    unauditable += 1
+                continue
 
+            hashes: set[str] = set()
+            malformed = False
+            for field_name in ("audio_md5", "pcm_md5"):
+                if field_name in row:
+                    try:
+                        hashes.add(_pcm_digest(row[field_name]))
+                    except ValueError:
+                        malformed = True
+            if audio_lookup is not None and audio_key is not None and audio_key in audio_lookup:
+                hashes.add(pcm16_md5(audio_lookup[audio_key]))
+            if malformed or len(hashes) > 1 or (self._banned_pcm_md5 and not hashes):
+                invalid_audio += 1
+            if not hashes.isdisjoint(self._banned_pcm_md5):
+                pcm_hits += 1
+            elif is_train:
+                train_audio.update(hashes)
+            elif is_eval:
+                val_audio.update(hashes)
+
+        pcm_hits += len(train_audio & val_audio)
         group_overlap = len(train_groups & val_groups) + banned_group_hits
         passed = (
             total > 0
@@ -227,6 +271,7 @@ class LeakageGuard:
             and shingle_hits == 0
             and exact_hits == 0
             and pcm_hits == 0
+            and invalid_audio == 0
             and nonspeech_nonempty == 0
             and len(bad_lic) == 0
         )
@@ -241,4 +286,5 @@ class LeakageGuard:
             never_train_marker_found=never_train,
             disallowed_licenses=bad_lic,
             unauditable_rows=unauditable,
+            invalid_audio_hashes=invalid_audio,
         )
