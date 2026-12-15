@@ -31,7 +31,9 @@ Open `plan.json` and look at `ledger` for the memory breakdown and `layers` for 
 | [Qwen4 · 6.0 bpw](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-6.0bpw) | Closest to BF16 on my Qwen4 panel | 28.01 GiB at 64K |
 | [DeepSeek V4.1 Flash 1214 · 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | Two DGX Sparks with a custom vLLM loader | 189.67 GiB of core weights, plus Engram on disk |
 
-The Qwen4 figures are CUDA allocations after loading the model and cache on an RTX PRO 6000 Blackwell. The 24 GB and 32 GB targets used allocator limits. I haven't tested them on a physical 4090 or 5090. All three also need **20.8 GB of host memory** for the embedding table. On Spark that comes from the same pool as the GPU allocation.
+I measured the Qwen4 figures on an RTX PRO 6000 Blackwell with the model and cache loaded. I used allocator limits for the 24 GB and 32 GB targets. I also [ran the 24 GB build on an RTX 4090](docs/results.md#rtx-4090-fit-check) with a 16K cache. The 32 GB build still needs a physical 5090 test.
+
+All three Qwen4 builds use a **20.8 GB embedding table**. On a discrete GPU you can keep it in host RAM or map the file from disk. On Spark, resident pages share memory with the GPU.
 
 [Compare the checkpoints](docs/results.md) for peak memory, public baselines, per-domain results and the tests I ran on Spark.
 

@@ -38,6 +38,14 @@ On multilingual text, turboderp 4.17 had lower KL than my 24 GB build. At 64K, m
 
 My first 24 GB attempt measured 0.05378 mean KL. The next build improved to 0.03864 but still assigned 3 bits to gate and up in some late layers. Raising the minimum to 3.5 and redistributing bits brought KL to 0.03504 at the same measured allocation. The [allocator](../src/drinkme/allocator.py) now limits how far a layer can fall below the target.
 
+### RTX 4090 fit check
+
+I ran the [24 GB checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-24GB/tree/0f66aed15f29b6cba390ec5a219482f2245baba8) on an RTX 4090 in ExLlamaV3 1.7.4. I reserved a 16,384-token, 16-bit cache for one sequence and mapped the embedding table from disk. The highest device memory reading from `nvidia-smi` was 19,739 MiB with the base model and 20,137 MiB with the two-token draft enabled. I sampled every 250 ms, so a shorter peak could fall between readings.
+
+Both runs completed 16 uncached generations of 192 tokens. The prompts were 41–70 tokens long. This checks that the model loads and generates with that cache reservation. The 64K measurements above still come from the workstation.
+
+### DGX Spark fit check
+
 On one 128 GB DGX Spark, I loaded the 6.0 bpw build with a 1,048,576-token cache and generated short replies. CUDA allocated 49.56 GiB and Linux reported 63.89 GiB available. I haven't tested a million-token prompt.
 
 ## DeepSeek-V4.1-Flash-1214
