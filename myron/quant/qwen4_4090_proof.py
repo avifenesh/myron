@@ -557,7 +557,9 @@ def build_drinkme_qwen4_4090(
     quant = cfg_out.setdefault("quantization_config", {})
     quant.pop("avg_bits", None)
     quant.pop("calibration", None)
-    quant.update(bits=round(actual_routed_bpw, 4), head_bits=head_k, drinkme_calibration_tokens=cal_ids.numel())
+    # The Hub reserves `bits` for a single integer width. EXL3 layers can mix widths.
+    quant.pop("bits", None)
+    quant.update(routed_bpw=round(actual_routed_bpw, 4), head_bits=head_k, drinkme_calibration_tokens=cal_ids.numel())
     cfg_out["quantization_config"]["drinkme_2d_staircase_plan"] = {str(l): list(layer_plan[l]) for l in range(40)}
     with open(os.path.join(out_ckpt_dir, "config.json"), "w") as f:
         json.dump(cfg_out, f, indent=2)
