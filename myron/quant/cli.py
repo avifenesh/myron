@@ -8,7 +8,7 @@ from dataclasses import asdict, replace
 
 from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
 from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats
-from .doors import DOORS, MODELS, qwen4_dflash2
+from .doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from .solver import RecursiveQuantSolver
 
 
@@ -26,8 +26,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
     model = MODELS[args.model]
     if args.verify_tokens is not None:
         door = replace(door, verify_tokens=args.verify_tokens)
-    if args.dflash2:
-        model = qwen4_dflash2(args.dflash2)
+    if args.dflash2 or args.tether:
+        model = qwen4_tether() if args.tether else qwen4_dflash2(args.dflash2)
         # Match the Memra BF16 probe: reconstructed trunk, F32 embedding
         # gathers on the host, and mapped n-grams on discrete GPUs.
         door = replace(door, resident_dense_bits=16, resident_embedding_bits=32,
@@ -124,6 +124,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             payload["recipe"]["block_draft"] = {
                 **asdict(model.block_draft), "target_layers": model.drafter_reads_layers,
                 "verify_tokens": door.verify_tokens, "kv_bytes": model.block_draft.kv_bytes(door),
+                "target_read_bytes_per_round": model.block_draft.target_read_bytes(door),
             }
         with open(args.out, "w") as f:
             json.dump(payload, f, indent=2)
@@ -187,8 +188,10 @@ def main(argv=None) -> int:
     p_solve.add_argument("--model", default="dsv41-flash-1214", choices=sorted(MODELS.keys()))
     p_solve.add_argument("--rounds", type=int, default=3)
     p_solve.add_argument("--verify-tokens", type=int, help="Verification width including the known token")
-    p_solve.add_argument("--dflash2", choices=("q4", "q8", "mixed", "bf16"),
-                         help="Plan the Qwen4 Memra block drafter instead of MTP")
+    draft = p_solve.add_mutually_exclusive_group()
+    draft.add_argument("--dflash2", choices=("q4", "q8", "mixed", "bf16"),
+                       help="Plan causal DFlash2 instead of MTP")
+    draft.add_argument("--tether", action="store_true", help="Plan Tether v4 with shared target state")
     p_solve.add_argument("--eps", default="", help="Empirical 1D eps(K) table, e.g. 2:0.024,3:0.0041,4:0.00055,5:0.00009")
     p_solve.add_argument("--eps2d-json", default="", help="Empirical 2D eps(K_gu/K_d) JSON from `drinkme probe-2d`")
     p_solve.add_argument("--alpha-json", default="", help="Measured per-layer output-KL sensitivity alpha_l JSON")
@@ -223,10 +226,12 @@ def main(argv=None) -> int:
         width = DOORS[args.door].verify_tokens if args.verify_tokens is None else args.verify_tokens
         if width < 1:
             ap.error("--verify-tokens must be positive")
-        if args.dflash2 and (args.model != "qwen4-35b-a3b" or DOORS[args.door].tp_ranks != 1
-                             or "exl3" not in DOORS[args.door].allowed_schemes
-                             or not 2 <= width <= 8):
-            ap.error("--dflash2 requires qwen4-35b-a3b, a single EXL3 rank and --verify-tokens 2..8")
+        if args.dflash2 or args.tether:
+            draft = qwen4_tether() if args.tether else qwen4_dflash2(args.dflash2)
+            limit = draft.block_draft.block_rows
+            if (args.model != draft.id or DOORS[args.door].tp_ranks != 1
+                    or "exl3" not in DOORS[args.door].allowed_schemes or not 2 <= width <= limit):
+                ap.error(f"block drafting requires {draft.id}, a single EXL3 rank and --verify-tokens 2..{limit}")
     return args.func(args)
 
 

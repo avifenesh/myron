@@ -56,6 +56,8 @@ Four verification rows mean one known token and three proposals. This estimates 
 
 `--dflash2` accepts `q4`, `q8`, `mixed` or `bf16`. These settings change draft storage. Measure acceptance and peak memory on the target device before choosing a plan.
 
+Replace `--dflash2 q4` with `--tether` to plan for [Tether v4](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether). Memra reads the target’s recurrent state, last residual and up to 1,024 Q8 cache rows per tap. The plan counts those reads as traffic and allocates no separate draft KV. The BF16 drafter requires about 751 MiB on device and 243 MiB of host codebooks.
+
 ## Development
 
 ```bash

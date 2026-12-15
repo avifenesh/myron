@@ -17,7 +17,7 @@ from drinkme.allocator import (
 )
 from drinkme.cli import main as cli_main
 from drinkme.contracts import CandidateRecipe
-from drinkme.doors import DOORS, MODELS, qwen4_dflash2
+from drinkme.doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from drinkme.killtests import eval_fusion_tax_killtest, eval_headroom_killtest, eval_proxy_rank_killtest, kendall_tau
 from drinkme.ledger import evaluate_recipe, expected_unique_experts
 from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw, seed_candidates_for_door
@@ -146,6 +146,30 @@ def test_block_draft_cli_binds_target_layout_and_sidecar(tmp_path):
     assert plan["ledger"]["host_pinned_gib"] * 2**30 == 508_559_360 * 4 + 254_279_680
     assert plan["ledger"]["nvme_mmap_gib"] * 2**30 == 20_800_491_544
     assert plan["ledger"]["dense_gib_per_rank"] * 2**30 == (40 * 48_000_000 + 32_000_000) * 2
+
+
+def test_tether_charges_live_state_only_as_traffic(tmp_path):
+    model = qwen4_tether()
+    door = replace(DOORS["rtx4090-24g"], verify_tokens=4, max_concurrent_seqs=3)
+    rec = replace(seed_candidates_for_door(door, model)[-1], include_drafter=True)
+    full = evaluate_recipe(rec, door, model)
+    short = evaluate_recipe(rec, replace(door, context_tokens=128), model)
+    assert full.drafter_gib_per_rank * 2**30 == 787_128_960
+    assert full.kv_gib_per_rank == short.kv_gib_per_rank == door.kv_pool_gib_per_rank
+    assert full.est_verify_step_ms > short.est_verify_step_ms
+    assert full.est_verify_step_ms == evaluate_recipe(rec, replace(door, context_tokens=1024), model).est_verify_step_ms
+    output = tmp_path / "plan.json"
+    args = ["solve", "--model", model.id, "--door", door.id, "--rounds", "1",
+            "--verify-tokens", "9", "--tether", "-o", str(output)]
+    with pytest.raises(SystemExit):
+        cli_main(args + ["--dflash2", "q4"])
+    assert cli_main(args) == 0
+    plan = json.loads(output.read_text())
+    block = plan["recipe"]["block_draft"]
+    assert block["block_rows"] == block["verify_tokens"] == 9
+    assert block["kv_bytes"] == 0 and block["host_weight_bytes"] == 254_279_680
+    assert block["target_read_bytes_per_round"] == 16_089_088
+    assert len(block["target_layers"]) == 10 and "drafter" not in plan["exl3_moe_plan"]
 
 
 def test_block_draft_shared_head_is_read_once_per_round():

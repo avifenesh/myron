@@ -35,12 +35,13 @@ def dense_resident_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, wo_a_
 
 def drafter_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, expert_k: float,
                   overhead_bpw: float, head_bytes: float) -> Tuple[float, float]:
-    """Resident bytes and one draft forward's weight traffic, excluding KV."""
+    """Resident weights and one draft forward's weights plus shared target reads."""
     if not model.drafter_layers:
         return 0.0, 0.0
     if model.block_draft:
         dense = model.block_draft.device_weight_bytes
-        return dense, dense + (head_bytes if model.drafter_shares_head else 0)
+        reads = dense + model.block_draft.target_read_bytes(door)
+        return dense, reads + (head_bytes if model.drafter_shares_head else 0)
     if door.resident_dense_bits is not None:
         dense = model.drafter_dense_params * door.resident_dense_bits / 8
     elif model.drafter_packed_dense_bytes is not None:

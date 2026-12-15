@@ -27,6 +27,27 @@ def qwen4_dflash2(precision: str = "q4", *, ring: bool = True) -> ModelSpec:
                    drafter_routed_experts=0, drafter_top_k=0, drafter_expert_params_each=0,
                    drafter_reads_layers=(19, 23, 27, 31, 35))
 
+
+def qwen4_tether() -> ModelSpec:
+    """Memra v4: BF16 projections, F32 norms/gates and target Q8_0 KV."""
+    # 143 tensors: matrices, expanded scalars and two host selector tables.
+    matrices, scalars = 393_019_392, 270_368
+    draft = BlockDraft(
+        source="Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
+        precision="bf16", block_rows=9,  # known bonus + all eight learned slots
+        device_weight_bytes=2 * matrices + 4 * (scalars + 2048 + 128),
+        host_weight_bytes=2 * 248_320 * 256 * 2, kv_bytes_per_row=0,
+        # Five recurrent matrices and the anchor's four residual streams.
+        target_state_bytes=(5 * 32 * 128 * 128 + 4 * 2048) * 4,
+        target_kv_bytes_per_row=5 * 2 * 2 * (256 // 32) * 34,
+        target_kv_window=1024,
+    )
+    return replace(MODELS["qwen4-35b-a3b"], block_draft=draft, drafter_layers=5,
+                   drafter_dense_params=matrices + scalars, drafter_packed_dense_bytes=None,
+                   drafter_routed_experts=0, drafter_top_k=0, drafter_expert_params_each=0,
+                   drafter_reads_layers=(10, 11, 18, 19, 26, 27, 34, 35, 38, 39))
+
+
 DOORS: Dict[str, DoorSpec] = {
     "2x-spark-1m": DoorSpec(
         id="2x-spark-1m",

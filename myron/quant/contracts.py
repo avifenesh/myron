@@ -64,12 +64,20 @@ class BlockDraft:
     kv_bytes_per_row: int
     kv_extra_rows: int = 0
     kv_max_rows: Optional[int] = None  # physical cap including scratch rows
+    # Reads of state already resident in the target. Count the distinct bytes
+    # touched per round, not extra allocations or device-specific rereads.
+    target_state_bytes: int = 0
+    target_kv_bytes_per_row: int = 0
+    target_kv_window: Optional[int] = None
 
     def __post_init__(self):
         if self.block_rows < 2 or self.device_weight_bytes <= 0:
             raise ValueError("invalid proposal block or weight size")
-        if min(self.host_weight_bytes, self.kv_bytes_per_row, self.kv_extra_rows) < 0:
+        if min(self.host_weight_bytes, self.kv_bytes_per_row, self.kv_extra_rows,
+               self.target_state_bytes, self.target_kv_bytes_per_row) < 0:
             raise ValueError("invalid block draft allocation")
+        if self.target_kv_window is not None and self.target_kv_window < 1:
+            raise ValueError("invalid target read window")
         if self.kv_max_rows is not None and self.kv_max_rows < self.block_rows:
             raise ValueError("draft KV cap smaller than one block")
 
@@ -78,6 +86,10 @@ class BlockDraft:
         if self.kv_max_rows is not None:
             rows = min(rows, self.kv_max_rows)
         return rows * self.kv_bytes_per_row * door.max_concurrent_seqs
+
+    def target_read_bytes(self, door: DoorSpec) -> int:
+        rows = min(door.context_tokens, self.target_kv_window or door.context_tokens)
+        return self.target_state_bytes + rows * self.target_kv_bytes_per_row
 
 
 @dataclass(frozen=True)
