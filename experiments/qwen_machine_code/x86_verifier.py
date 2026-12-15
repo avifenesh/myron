@@ -791,13 +791,21 @@ def run_silicon_harness(mode: str, code_bytes: bytes, vector_lines: Sequence[str
         for ln in vector_lines:
             tf.write(ln + "\n")
         tf.flush()
-        proc = subprocess.run(
-            [str(runner), mode, tf.name],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [str(runner), mode, tf.name],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "crash": "TIMEOUT_INFINITE_LOOP",
+                "passed": 0,
+                "total": max(1, len(vector_lines)),
+            }
     out = proc.stdout.strip()
     if not out:
         return {"ok": False, "crash": f"EXIT_{proc.returncode}", "passed": 0, "total": max(1, len(vector_lines))}

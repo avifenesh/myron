@@ -644,3 +644,156 @@ def test_two_rank_gloo_ddp_bit_exact_weight_and_gate_sync(tmp_path: Path) -> Non
         for k in r0["weights"]
     )
     assert max_param_diff == 0.0, f"Rank 0 vs Rank 1 trained parameter drift: {max_param_diff}"
+
+
+def test_cross_family_vlm_exclude_modules_multitoken_think_and_dapo_rl_helpers(tmp_path: Path) -> None:
+    """Verify VLM `.language_model` scoping + `exclude_modules`, multi-token `</think>`, system folding, and RL post-EOS / DAPO helpers."""
+    from myron.data import _render_chat_text, compute_payload_token_weights, compute_selective_token_alpha_kl
+    from myron.recipes import apply_dapo_overlong_penalty, mask_post_eos_labels
+
+    # 1. Multimodal VLM wrapper with sibling `vision_tower` sharing `q_proj`/`v_proj` leaf names
+    class _VlmContainer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision_tower = _TinyAttention(16)
+            self.language_model = _TinyDecoderTrunk(vocab=64, d=24)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, use_cache: bool = False) -> _FakeTrunkOut:
+            return self.language_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache)
+
+    class _Gemma3StyleVLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _VlmContainer()
+            self.lm_head = nn.Linear(24, 64, bias=False)
+
+        def forward(self, input_ids: torch.Tensor) -> Any:
+            h = self.model(input_ids=input_ids).last_hidden_state
+            return type("Out", (), {"logits": self.lm_head(h)})()
+
+    vlm = _Gemma3StyleVLM()
+    w_vlm = wrap_hf_causal_lm(
+        vlm,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_targets="all-linear",
+        dtype=torch.float32,
+        device="cpu",
+        gradient_checkpointing=False,
+        load_tokenizer=False,
+    )
+    assert w_vlm.split_parity_max_err < 1e-5
+    # `vision_tower.q_proj` MUST NOT be LoRA-wrapped; `language_model.attn.q_proj` MUST be LoRALinear
+    assert not isinstance(vlm.model.vision_tower.q_proj, LoRALinear)
+    assert isinstance(vlm.model.language_model.attn.q_proj, LoRALinear)
+
+    vlm_peft = tmp_path / "vlm_peft"
+    w_vlm.save_peft_pretrained(vlm_peft)
+    acfg = json.loads((vlm_peft / "adapter_config.json").read_text(encoding="utf-8"))
+    assert "exclude_modules" in acfg
+    assert any("vision_tower" in p for p in acfg["exclude_modules"])
+
+    # 2. Multi-token `</think>` sequence (e.g. Gemma-3 [954, 36345, 236813] / Mistral [1885, 74045, 1062])
+    ids = torch.tensor([[10, 11, 95, 36, 23, 44, 45, 106]])
+    lbl = torch.tensor([[-100, -100, 95, 36, 23, 44, 45, 106]])
+    tw = compute_payload_token_weights(ids, lbl, think_end_id=(95, 36, 23), payload_weight=4.5)
+    assert tw is not None
+    assert tw[0].tolist() == [0.0, 0.0, 1.0, 1.0, 1.0, 4.5, 4.5, 4.5]
+    ta = compute_selective_token_alpha_kl(
+        ids, lbl, think_end_id=(95, 36, 23), target_think_alpha=0.05, target_payload_alpha=0.25, replay_alpha=0.45
+    )
+    assert ta is not None
+    assert [round(x, 2) for x in ta[0].tolist()] == [0.05, 0.05, 0.05, 0.05, 0.05, 0.25, 0.25, 0.25]
+
+    # 3. Silent `system`-role dropping chat template fallback (Mistral/Gemma-2 style)
+    class _SysDroppingTokenizer:
+        def apply_chat_template(self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False) -> str:
+            _ = (tokenize, add_generation_prompt)
+            return "".join(f"[{m['role']}]{m['content']}" for m in messages if m["role"] != "system")
+
+    rendered = _render_chat_text(
+        _SysDroppingTokenizer(),
+        [{"role": "system", "content": "CRITICAL_ABI_SYSTEM_RULE"}, {"role": "user", "content": "Write ret."}],
+        add_generation_prompt=True,
+    )
+    assert "CRITICAL_ABI_SYSTEM_RULE" in rendered
+
+    # 4. RL post-EOS right-padding mask & DAPO soft overlong penalty
+    comp = torch.tensor([[12, 13, 106, 0, 0], [21, 22, 23, 24, 25]])
+    masked, hit_eos, act_lens = mask_post_eos_labels(comp, [1, 106])
+    assert masked[0].tolist() == [12, 13, 106, -100, -100]
+    assert masked[1].tolist() == [21, 22, 23, 24, 25]
+    assert hit_eos == [True, False] and act_lens == [3, 5]
+    assert apply_dapo_overlong_penalty(1.0, 4, True, 10, overlong_buffer=4, max_penalty=0.5) == pytest.approx(1.0)
+    assert apply_dapo_overlong_penalty(1.0, 8, True, 10, overlong_buffer=4, max_penalty=0.5) == pytest.approx(0.75)
+    assert apply_dapo_overlong_penalty(1.0, 10, False, 10, overlong_buffer=4, max_penalty=0.5) == pytest.approx(0.5)
+
+    # 5. Template-wrapped benchmark LeakageGuard (`spec_text` + `raw_hex` + ubiquitous boilerplate df filter)
+    from myron.cli import run_leak_audit
+
+    abi_prefix = (
+        "Synthesize raw 64-bit x86-64 Linux System V ABI machine code implementing C signature "
+        "int64_t f(const int32_t *arr, int64_t n). Specification: "
+    )
+    fmt_suffix = " Put the exact final integer answer inside \\boxed{...} with no units or prose."
+    eval_tmpl_p = tmp_path / "eval_tmpl.jsonl"
+    train_clean_p = tmp_path / "train_tmpl_clean.jsonl"
+    train_leak_p = tmp_path / "train_tmpl_leak.jsonl"
+
+    eval_rows = [
+        {
+            "task_id": "ev_syn_1",
+            "prompt": abi_prefix + "Count strictly decreasing adjacent pairs across all signed 32-bit array elements.",
+            "spec_text": "Count strictly decreasing adjacent pairs across all signed 32-bit array elements.",
+        }
+    ] + [
+        {
+            "task_id": f"ev_math_{k}",
+            "prompt": f"Compute distinct lattice paths on grid {k}x{k+3} avoiding diagonal {k*7 + 11}." + fmt_suffix,
+        }
+        for k in range(1, 10)
+    ]
+    eval_tmpl_p.write_text("\n".join(json.dumps(r) for r in eval_rows) + "\n", encoding="utf-8")
+
+    clean_train = [
+        {
+            "task_id": "tr_syn_1",
+            "prompt": abi_prefix + "Count non-zero even elements inside the signed 32-bit input buffer.",
+            "spec_text": "Count non-zero even elements inside the signed 32-bit input buffer.",
+        },
+        {
+            "task_id": "tr_math_1",
+            "prompt": "Find modular inverse of 37 modulo 1009 using extended Euclidean reduction." + fmt_suffix,
+        },
+    ]
+    train_clean_p.write_text("\n".join(json.dumps(r) for r in clean_train) + "\n", encoding="utf-8")
+    rec_clean = run_leak_audit([train_clean_p], [eval_tmpl_p])
+    assert rec_clean.passed and rec_clean.shingle_hits == 0 and rec_clean.exact_text_hits == 0
+
+    leaked_train = clean_train + [
+        {
+            "task_id": "tr_leaked",
+            "prompt": abi_prefix + "Count strictly decreasing adjacent pairs across all signed 32-bit array elements.",
+            "spec_text": "Count strictly decreasing adjacent pairs across all signed 32-bit array elements.",
+        }
+    ]
+    train_leak_p.write_text("\n".join(json.dumps(r) for r in leaked_train) + "\n", encoding="utf-8")
+    rec_leak = run_leak_audit([train_leak_p], [eval_tmpl_p])
+    assert not rec_leak.passed and (rec_leak.shingle_hits >= 1 or rec_leak.exact_text_hits >= 1)
+
+    # 6. `eval_cot_stub=True` masks `<think>\n</think>\n` prefix on answer-only CoT validation rows
+    from myron.data import tokenize_chat_dataset
+
+    tok_stub = _DeterministicWordTokenizer()
+    bare_eval = [
+        {
+            "id": "ev_bare",
+            "system": "Reason inside <think>...</think> and after closing </think> output ONLY <hex>...</hex>.",
+            "prompt": "Emit ret.",
+            "response": "<hex>c3</hex>",
+        }
+    ]
+    ex_plain = tokenize_chat_dataset(tok_stub, bare_eval, eval_cot_stub=False)[0]
+    ex_stub = tokenize_chat_dataset(tok_stub, bare_eval, eval_cot_stub=True)[0]
+    assert len(ex_stub.input_ids) > len(ex_plain.input_ids)
+    assert ex_stub.active_tokens == ex_plain.active_tokens

@@ -825,3 +825,50 @@ def test_unified_thinking_plus_answer_max_tokens_and_stale_stop_guard(tmp_path: 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+
+def test_harvester_isolates_verifier_timeout_exception_without_dropping_siblings(tmp_path: Path) -> None:
+    """Ensure an unhandled TimeoutExpired/RuntimeError in verifier_fn never crashes sibling workers."""
+    import subprocess as _sp
+
+    class _FakeClient:
+        model_cascade = ("qwen4-max",)
+
+        def complete(self, messages, **kwargs) -> ChatCompletionResult:
+            usr = messages[-1]["content"]
+            return ChatCompletionResult(
+                content=f"<think>ok</think><hex>89f8c3</hex><!--{usr}-->",
+                reasoning_content="",
+                model_used="qwen4-max",
+                prompt_tokens=20,
+                completion_tokens=15,
+                latency_ms=5.0,
+            )
+
+    def _flaky_verifier(spec: HarvestItemSpec, resp: str):
+        if spec.task_id == "infinite_loop_task" and "turn2" not in resp:
+            raise _sp.TimeoutExpired(cmd=["x86_runner"], timeout=2.0)
+        return True, {"ok": True}
+
+    harvester = VerifiedDistillHarvester(
+        client=_FakeClient(),  # type: ignore[arg-type]
+        verifier_fn=_flaky_verifier,
+        diagnostic_fn=lambda sp, r, m: f"retry:{m.get('reason')}",
+        policy=HarvestPolicyConfig(
+            max_concurrency=4,
+            temperature_ladder=(0.0,),
+            fallback_policy="strict_teacher_only",
+            min_tok_per_s=0.0,
+        ),
+    )
+    items = [
+        HarvestItemSpec("good_1", "mc", "sys", "p1"),
+        HarvestItemSpec("infinite_loop_task", "mc", "sys", "p_hang"),
+        HarvestItemSpec("good_2", "mc", "sys", "p2"),
+    ]
+    traces, rec = harvester.harvest(items, cache_jsonl=tmp_path / "cache.jsonl")
+    assert len(traces) == 3
+    assert rec.verified_admitted == 2
+    assert rec.rejected_unsolved == 1
+    assert [t.verified for t in traces] == [True, False, True]

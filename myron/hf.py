@@ -106,11 +106,7 @@ def discover_hf_trunk_and_head(model: nn.Module) -> tuple[nn.Module, nn.Linear]:
     for t_attr in ("model", "transformer", "gpt_neox", "backbone", "decoder"):
         cand_t = getattr(model, t_attr, None)
         if isinstance(cand_t, nn.Module) and cand_t is not head_mod:
-            # Handle VLM where model.model holds `.language_model`
-            if hasattr(cand_t, "language_model") and isinstance(getattr(cand_t, "language_model"), nn.Module):
-                trunk_mod = getattr(cand_t, "language_model")
-            else:
-                trunk_mod = cand_t
+            trunk_mod = cand_t
             break
 
     if trunk_mod is None:
@@ -125,18 +121,27 @@ def discover_hf_trunk_and_head(model: nn.Module) -> tuple[nn.Module, nn.Linear]:
     return trunk_mod, head_mod
 
 
+def _resolve_lora_text_root(trunk: nn.Module) -> nn.Module:
+    """On multimodal VLM trunks (e.g. Gemma3Model, Qwen2_5_VLModel), scope LoRA injection to `.language_model`."""
+    lm_sub = getattr(trunk, "language_model", None)
+    if isinstance(lm_sub, nn.Module):
+        return lm_sub
+    return trunk
+
+
 def _discover_all_linear_leaf_names(
     trunk: nn.Module,
     exclude_Module: nn.Module | None = None,
 ) -> tuple[str, ...]:
-    """Collect all linear projection leaf names inside `trunk` (excluding MoE router `.gate` & embeddings/head)."""
+    """Collect all linear projection leaf names inside text trunk (excluding MoE router `.gate` & embeddings/head)."""
+    scan_root = _resolve_lora_text_root(trunk)
     leaves: list[str] = []
-    for name, mod in trunk.named_modules():
+    for name, mod in scan_root.named_modules():
         if mod is exclude_Module or not isinstance(mod, nn.Linear):
             continue
         leaf = name.split(".")[-1]
-        # Exclude MoE router linear gates (`mlp.gate`) and classifier heads (`lm_head` / `embed_out`)
-        if leaf in ("gate", "lm_head", "embed_out", "head"):
+        # Exclude MoE router linear gates (`mlp.gate`), multimodal projectors, and classifier heads
+        if leaf in ("gate", "lm_head", "embed_out", "head", "mm_input_projection_weight"):
             continue
         if leaf not in leaves:
             leaves.append(leaf)
@@ -235,14 +240,15 @@ def wrap_hf_causal_lm(
             model.train()
 
     model.requires_grad_(False)
+    lora_root = _resolve_lora_text_root(trunk)
     if lora_r > 0:
         resolved_targets = (
-            _discover_all_linear_leaf_names(trunk, exclude_Module=head_linear)
+            _discover_all_linear_leaf_names(lora_root, exclude_Module=head_linear)
             if lora_targets == "all-linear"
             else tuple(lora_targets)
         )
         n_inj = inject_lora(
-            trunk,
+            lora_root,
             target_suffixes=resolved_targets,
             rank=lora_r,
             alpha=lora_alpha,
@@ -252,7 +258,7 @@ def wrap_hf_causal_lm(
         )
         if n_inj == 0:
             raise ValueError(
-                f"inject_lora matched 0 linear layers inside {type(trunk).__name__} for targets={resolved_targets}"
+                f"inject_lora matched 0 linear layers inside {type(lora_root).__name__} for targets={resolved_targets}"
             )
 
     if gradient_checkpointing:
@@ -344,8 +350,19 @@ def save_peft_pretrained(
     if peft_tensors and sidecar_tensors:
         save_file(sidecar_tensors, str(tmp_dir / "myron_sidecars.safetensors"))
 
+    # Detect un-adapted linear layers matching `targets` (e.g. VLM `vision_tower` / `multi_modal_projector`)
+    # so `peft.PeftModel.from_pretrained` excludes them cleanly with zero missing-key warnings.
+    adapted_base_ids = {id(m.base) for m in model.modules() if isinstance(m, LoRALinear)}
+    excluded_paths: list[str] = []
+    target_set = set(targets)
+    for mod_name, mod in model.named_modules():
+        if isinstance(mod, nn.Linear) and id(mod) not in adapted_base_ids:
+            leaf = mod_name.split(".")[-1]
+            if leaf in target_set:
+                excluded_paths.append(mod_name)
+
     # Pure HuggingFace `peft.LoraConfig` schema (no extraneous keys that break `LoraConfig(**cfg)`)
-    adapter_cfg = {
+    adapter_cfg: dict[str, Any] = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
         "base_model_name_or_path": base_model_name_or_path,
@@ -359,6 +376,8 @@ def save_peft_pretrained(
         "use_rslora": bool(use_rslora),
         "use_dora": bool(use_dora),
     }
+    if excluded_paths:
+        adapter_cfg["exclude_modules"] = excluded_paths
     (tmp_dir / "adapter_config.json").write_text(
         json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8"
     )
@@ -395,6 +414,7 @@ def load_peft_pretrained(
                 target_root, _ = discover_hf_trunk_and_head(model)
             except ValueError:
                 target_root = model
+        target_root = _resolve_lora_text_root(target_root)
         inject_lora(
             target_root,
             target_suffixes=tuple(cfg.get("target_modules", DEFAULT_LORA_TARGETS)),
@@ -409,6 +429,15 @@ def load_peft_pretrained(
     lora_mods: dict[str, LoRALinear] = {
         name: mod for name, mod in model.named_modules() if isinstance(mod, LoRALinear)
     }
+    if has_lora and lora_mods:
+        new_alpha = float(cfg.get("lora_alpha", 32.0))
+        new_rslora = bool(cfg.get("use_rslora", False))
+        for mod in lora_mods.values():
+            if "r" in cfg and int(cfg["r"]) != mod.rank:
+                raise ValueError(f"Cannot hot-load rank-{cfg['r']} adapter into rank-{mod.rank} LoRALinear")
+            mod.alpha = new_alpha
+            mod.use_rslora = new_rslora
+            mod.scaling = mod.alpha / (math.sqrt(mod.rank) if mod.use_rslora else float(mod.rank))
 
     loaded_tensors = 0
     with torch.no_grad():

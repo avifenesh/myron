@@ -1,0 +1,1532 @@
+{
+  "slice": "Slice 10 \u2014 Cross-Family Bigger-Model Campaign: Google Gemma-3 12B-IT (V=262,208) Distilled from Gemma-3 27B-IT + Qwen4-Max vs TRL 1.20 over 2-GPU torchrun DDP",
+  "timestamp_utc": "2026-12-15T11:54:55Z",
+  "hardware": {
+    "gpu_count": 2,
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "compute_capability": "8.0",
+    "vram_per_gpu_gib": 39.49,
+    "cpu_count": 22,
+    "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.41",
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2",
+    "transformers_version": "5.27.1",
+    "trl_version": "1.20.0",
+    "peft_version": "0.22.0"
+  },
+  "models": {
+    "student_family": "Google Gemma-3 (Gemma3ForConditionalGeneration Multimodal VLM)",
+    "student_base": "unsloth/gemma-3-12b-it",
+    "student_total_params_approx": "12.2B",
+    "vocab_size": 262208,
+    "cross_family_trace_teacher": "qwen4-max + qwen3.8-flash (Qwen Pro Subscription, V=151,936)",
+    "whitebox_logit_teacher": "unsloth/gemma-3-27b-it",
+    "whitebox_teacher_params_approx": "27.4B",
+    "lora_rank": 16,
+    "lora_alpha": 32,
+    "lora_targets": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "lora_excluded_towers": [
+      "vision_tower",
+      "multi_modal_projector"
+    ],
+    "trainable_parameters_matched": 65470464
+  },
+  "split_hygiene": {
+    "leak_audit_passed": true,
+    "train_mc_count": 252,
+    "train_replay_count": 36,
+    "dev_mc_count": 24,
+    "dev_knowledge_count": 48,
+    "test_mc_translation_count": 24,
+    "test_mc_synthesis_count": 24,
+    "test_mc_tictactoe_count": 4,
+    "test_knowledge_count": 48
+  },
+  "on_policy_base_gemma3_replay_verified": 25,
+  "qwen_subscription_harvest": {
+    "auth_source": "qwen-subscription(api.qwen.ai:qwen4-max+qwen3.8-flash)",
+    "teacher_model": "qwen4-max + qwen3.8-max",
+    "teacher_cascade": [
+      "qwen4-max",
+      "qwen3.8-max",
+      "qwen3.8-flash"
+    ],
+    "harvester_engine": "myron.harvester.VerifiedDistillHarvester",
+    "fallback_policy": "oracle_guided_teacher",
+    "mc_telemetry": {
+      "total_items": 252,
+      "verified_admitted": 250,
+      "rejected_unsolved": 2,
+      "admission_rate": 0.9921,
+      "pass_by_turn": {
+        "turn_1": 234,
+        "turn_2": 16
+      },
+      "provenance_breakdown": {
+        "rejected_unsolved": 2,
+        "teacher_verified_turn_1": 234,
+        "teacher_verified_turn_2": 16
+      },
+      "models_used_breakdown": {
+        "qwen3.8-flash": 1,
+        "qwen3.8-max": 7,
+        "qwen4-max": 242
+      },
+      "cot_compacted_count": 171,
+      "mean_cot_words": 160.2,
+      "total_api_calls": 443,
+      "total_prompt_tokens": 442934,
+      "total_completion_tokens": 383346,
+      "p50_call_latency_ms": 7984.01,
+      "p95_call_latency_ms": 19994.64,
+      "wall_clock_seconds": 323.9,
+      "verified_traces_per_second": 0.772,
+      "deferred_by_deadline_or_budget": 0,
+      "stopped_reason": "completed",
+      "kept_output_tokens_est": 77208,
+      "token_yield_ratio": 0.2014,
+      "hedged_calls_launched": 4,
+      "hedged_wins": 1,
+      "thinking_budget_cutoffs": 0,
+      "effective_thinking_budget_final": 1300,
+      "estimated_ceiling_traces_per_second": 1.068,
+      "pace_fraction_of_ceiling": 0.7229,
+      "worker_utilization": 0.6656,
+      "per_model_telemetry": {
+        "qwen4-max": {
+          "calls": 201,
+          "in_flight": 0,
+          "timeouts_or_cutoffs": 3,
+          "verify_attempts": 196,
+          "verify_passes": 183,
+          "verify_pass_rate": 0.9337,
+          "ewma_tok_per_s": 79.94,
+          "ewma_latency_ms": 17336.7,
+          "exhausted": false,
+          "disabled": false
+        },
+        "qwen3.8-max": {
+          "calls": 0,
+          "in_flight": 0,
+          "timeouts_or_cutoffs": 0,
+          "verify_attempts": 0,
+          "verify_passes": 0,
+          "verify_pass_rate": 1.0,
+          "ewma_tok_per_s": 95.0,
+          "ewma_latency_ms": 4000.0,
+          "exhausted": false,
+          "disabled": true
+        },
+        "qwen3.8-flash": {
+          "calls": 124,
+          "in_flight": 0,
+          "timeouts_or_cutoffs": 2,
+          "verify_attempts": 5,
+          "verify_passes": 1,
+          "verify_pass_rate": 0.2,
+          "ewma_tok_per_s": 90.96,
+          "ewma_latency_ms": 18467.8,
+          "exhausted": false,
+          "disabled": false
+        }
+      },
+      "control_events_applied": [
+        "t=0.0s:max_concurrency=18,thinking_budget_tokens=1300,hedge_after_s=32.0",
+        "t=0.0s:disabled_models=['qwen3.8-max']"
+      ]
+    },
+    "replay_telemetry": {
+      "total_items": 36,
+      "verified_admitted": 35,
+      "rejected_unsolved": 1,
+      "admission_rate": 0.9722,
+      "pass_by_turn": {
+        "turn_1": 31,
+        "turn_2": 4
+      },
+      "provenance_breakdown": {
+        "rejected_unsolved": 1,
+        "teacher_verified_turn_1": 31,
+        "teacher_verified_turn_2": 4
+      },
+      "models_used_breakdown": {
+        "qwen4-max": 35
+      },
+      "cot_compacted_count": 0,
+      "mean_cot_words": 43.6,
+      "total_api_calls": 41,
+      "total_prompt_tokens": 6367,
+      "total_completion_tokens": 6592,
+      "p50_call_latency_ms": 4211.67,
+      "p95_call_latency_ms": 6512.76,
+      "wall_clock_seconds": 20.12,
+      "verified_traces_per_second": 1.74,
+      "deferred_by_deadline_or_budget": 0,
+      "stopped_reason": "completed",
+      "kept_output_tokens_est": 2821,
+      "token_yield_ratio": 0.4279,
+      "hedged_calls_launched": 0,
+      "hedged_wins": 0,
+      "thinking_budget_cutoffs": 0,
+      "effective_thinking_budget_final": 900,
+      "estimated_ceiling_traces_per_second": 5.796,
+      "pace_fraction_of_ceiling": 0.3002,
+      "worker_utilization": 0.7453,
+      "per_model_telemetry": {
+        "qwen4-max": {
+          "calls": 242,
+          "in_flight": 0,
+          "timeouts_or_cutoffs": 3,
+          "verify_attempts": 237,
+          "verify_passes": 218,
+          "verify_pass_rate": 0.9198,
+          "ewma_tok_per_s": 46.8,
+          "ewma_latency_ms": 5283.4,
+          "exhausted": false,
+          "disabled": false
+        },
+        "qwen3.8-max": {
+          "calls": 0,
+          "in_flight": 0,
+          "timeouts_or_cutoffs": 0,
+          "verify_attempts": 0,
+          "verify_passes": 0,
+          "verify_pass_rate": 1.0,
+          "ewma_tok_per_s": 95.0,
+          "ewma_latency_ms": 4000.0,
+          "exhausted": false,
+          "disabled": true
+        },
+        "qwen3.8-flash": {
+          "calls": 124,
+          "in_flight": 0,
+          "timeouts_or_cutoffs": 2,
+          "verify_attempts": 5,
+          "verify_passes": 1,
+          "verify_pass_rate": 0.2,
+          "ewma_tok_per_s": 90.96,
+          "ewma_latency_ms": 18467.8,
+          "exhausted": false,
+          "disabled": false
+        }
+      },
+      "control_events_applied": []
+    },
+    "combined_train_rows": 333
+  },
+  "campaign_elapsed_seconds": 813.31,
+  "arms": [
+    {
+      "arm": "0_base_gemma3_12b",
+      "engine": "Base Google Gemma-3 12B-IT (`unsloth/gemma-3-12b-it` \u00b7 Untrained V=262,208 Reference)",
+      "trainable_params": 0,
+      "steps": 0,
+      "train_seconds": 0.0,
+      "peak_vram_gib": 0.0,
+      "dev_heldout": {
+        "mc_overall": 0.0,
+        "mc_synthesis": 0.0,
+        "mc_translation": 0.0,
+        "mc_truncation_rate": 0.2083,
+        "knowledge_overall": 0.5,
+        "knowledge_truncation_rate": 0.0208,
+        "knowledge_slices": {
+          "cs_systems": 0.4167,
+          "logic_quant": 0.6667,
+          "math_comb": 0.9167,
+          "strict_format": 0.0
+        }
+      },
+      "dev_sample_previews": [
+        {
+          "task_id": "dev_syn_lcm",
+          "output_head": "```xml\n<hex>\n48 89 c2 48 89 c6 48 8d 3d 00 00 00 00 48 8d 45 08 48 8d 55 10 48 8d 65 18 48 8d 75 20 48 8d 85 28 00 00 00 48 83 ec 28 74 05 48 83 ec 18 74 04 48 83 ec 10 74 03 48 83 ec 08 74 02 48 83 ec 00 74 01 48 83 fb 08 75 06 48 83 fb 18 75 05 48 83 fb 28 75 04 48 83 fb 38 75 03 48 83 fb 48 75 02 48 83 fb 58 75 01 48 83 fb 68 75 00 48 83 e8 28 74 05 48 83 e0 18 74 04 48 83 e0 10 74 03 48 83 e0 08 74 02 48 83 e0 00"
+        },
+        {
+          "task_id": "dev_know_math_0",
+          "output_head": "Let $D_n$ be the number of derangements of $n$ elements, i.e., the number of permutations of $\\{1, 2, \\dots, n\\}$ with no fixed points.\nThe formula for $D_n$ is given by\n$$D_n = n! \\sum_{k=0}^n \\frac{(-1)^k}{k!}$$\nIn our case, $n=9$. So we want to find $D_9$.\n$$D_9 = 9! \\sum_{k=0}^9 \\frac{(-1)^k}{k!} = 9! \\left( \\frac{1}{0!} - \\frac{1}{1!} + \\frac{1}{2!} - \\frac{1}{3!} + \\frac{1}{4!} - \\frac{1}{5!} + \\frac{1}{6!} - \\"
+        }
+      ],
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0417,
+        "mc_translation_gcc_c_equiv": 0.0417,
+        "mc_translation_probe_io_exact": 0.0,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0,
+        "mc_truncation_rate": 0.1667,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.0,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "forbidden_opcode:hlt",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "forbidden_opcode:hlt",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          }
+        },
+        "knowledge_retention_overall": 0.4792,
+        "knowledge_truncation_rate": 0.0,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.3333,
+          "logic_quant": 0.75,
+          "math_comb": 0.8333,
+          "strict_format": 0.0
+        }
+      },
+      "eval_elapsed_s": 302.16
+    },
+    {
+      "arm": "1_trl_sft_no_replay",
+      "engine": "HuggingFace TRL 1.20 (SFTTrainer \u00b7 `torchrun --nproc_per_node=2` \u00b7 Unchunked 262,208-Vocab Logits \u00b7 bs=2)",
+      "trainable_params": 65470464,
+      "world_size": 2,
+      "per_device_batch_size_achieved": 2,
+      "oom_at_bs2_unchunked_262k": false,
+      "steps": 96,
+      "train_seconds": 402.24,
+      "peak_vram_gib": 26.326,
+      "active_tok_per_s": 1172,
+      "final_train_loss": 0.4619,
+      "dev_heldout": {
+        "mc_overall": 0.0833,
+        "mc_synthesis": 0.0833,
+        "mc_translation": 0.0833,
+        "mc_truncation_rate": 0.0833,
+        "knowledge_overall": 0.5417,
+        "knowledge_truncation_rate": 0.1042,
+        "knowledge_slices": {
+          "cs_systems": 0.5833,
+          "logic_quant": 0.6667,
+          "math_comb": 0.9167,
+          "strict_format": 0.0
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0417,
+        "mc_translation_gcc_c_equiv": 0.0417,
+        "mc_translation_probe_io_exact": 0.0417,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0,
+        "mc_truncation_rate": 0.0417,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.1762,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.705,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 56
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.705,
+              "passed_checks": 423,
+              "total_checks": 600,
+              "crash": null,
+              "code_bytes": 51
+            },
+            "best_disassembly_preview": "0:\t31 d2                \txor    edx,edx\n2:\t48 63 07             \tmovsxd rax,DWORD PTR [rdi]\n5:\t48 01 d1             \tadd    rcx,rdx\n8:\t48 39 c1             \tcmp    rcx,rax\nb:\t75 1a                \tjne    0x27\nd:\tb8 01 00 00 00       \tmov    eax,0x1\n12:\tc3                   \tret\n13:\teb 1c                \tjmp    0x31\n15:\t48 39 c1             \tcmp    rcx,rax\n18:\t75 1a                \tjne    0x34\n1a:\tb8 03 00 00 00       \tmov    eax,0x3\n1f:\tc3                   \tret\n20:\t31 d2                \txor    edx,edx\n22:\t80 3f 00             \tcmp    BYTE PTR [rdi],0x0\n25:\t75 1e                \tjne    0x45\n27:\tb8 00 00 00 00       \tmov    eax,0x0\n2c:\tc3                   \tret\n2d:\tb8 00 00 00 00       \tmov    eax,0x0\n32:\tc3                   \tret"
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 98
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 98
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t48 83 fe 00          \tcmp    rsi,0x0\n6:\t7e 14                \tjle    0x1c\n8:\t48 83 f9 08          \tcmp    rcx,0x8\nc:\t7f 03                \tjg     0x11\ne:\t8a 1f                \tmov    bl,BYTE PTR [rdi]\n10:\t80 3f 00             \tcmp    BYTE PTR [rdi],0x0\n13:\t75 0c                \tjne    0x21\n15:\tc6 07 01             \tmov    BYTE PTR [rdi],0x1\n18:\t80 3d 00 75 0c b9 01 \tcmp    BYTE PTR [rip+0xffffffffb90c7500],0x1        # 0xffffffffb90c751f\n1f:\t00 00                \tadd    BYTE PTR [rax],al\n21:\t00 83 f9 09 7f 01    \tadd    BYTE PTR [rbx+0x17f09f9],al\n27:\t0f b7 0f             \tmovzx  ecx,WORD PTR [rdi]\n2a:\t80 3d 00 75 05 0f b6 \tcmp    BYTE PTR [rip+0xf057500],0xb6        # 0xf057531\n31:\t0e                   \t(bad)\n32:\t80 3d 00 75 02 0f b6 \tcmp    BYTE PTR [rip+0xf027500],0xb6        # 0xf027539\n39:\t0f 80 3d 00 75 01    \tjo     0x175007c\n3f:\tb8 02 00 00 00       \tmov    eax,0x2\n44:\tc3                   \tret\n45:\tff c1                \tinc    ecx"
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 121,
+              "wins": 0,
+              "draws": 0,
+              "losses": 200,
+              "illegal_games": 0,
+              "tactical_win_block_rate": 0.0,
+              "tournament_non_loss_rate": 0.0,
+              "tournament_win_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 121,
+              "wins": 0,
+              "draws": 0,
+              "losses": 200,
+              "illegal_games": 0,
+              "tactical_win_block_rate": 0.0,
+              "tournament_non_loss_rate": 0.0,
+              "tournament_win_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n5:\t83 04 00 80          \tadd    DWORD PTR [rax+rax*1],0xffffff80\n9:\t3f                   \t(bad)\na:\t01 74 1a b9          \tadd    DWORD PTR [rdx+rbx*1-0x47],esi\ne:\t00 00                \tadd    BYTE PTR [rax],al\n10:\t00 00                \tadd    BYTE PTR [rax],al\n12:\t0f b6 c0             \tmovzx  eax,al\n15:\t07                   \t(bad)\n16:\tc3                   \tret\n17:\t80 3f 02             \tcmp    BYTE PTR [rdi],0x2\n1a:\t74 1a                \tje     0x36\n1c:\tb9 04 00 00 00       \tmov    ecx,0x4\n21:\t0f b6 c0             \tmovzx  eax,al\n24:\t07                   \t(bad)\n25:\tc3                   \tret\n26:\t83 34 00 00          \txor    DWORD PTR [rax+rax*1],0x0\n2a:\t74 1a                \tje     0x46\n2c:\tb9 00 00 00 00       \tmov    ecx,0x0\n31:\t0f b6 c0             \tmovzx  eax,al"
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          }
+        },
+        "knowledge_retention_overall": 0.5,
+        "knowledge_truncation_rate": 0.1458,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.5,
+          "logic_quant": 0.6667,
+          "math_comb": 0.8333,
+          "strict_format": 0.0
+        }
+      },
+      "eval_elapsed_s": 272.41
+    },
+    {
+      "arm": "2_trl_sft_replay",
+      "engine": "HuggingFace TRL 1.20 (SFTTrainer \u00b7 `torchrun --nproc_per_node=2` \u00b7 Unchunked 262,208-Vocab Logits \u00b7 bs=2)",
+      "trainable_params": 65470464,
+      "world_size": 2,
+      "per_device_batch_size_achieved": 2,
+      "oom_at_bs2_unchunked_262k": false,
+      "steps": 96,
+      "train_seconds": 382.19,
+      "peak_vram_gib": 26.326,
+      "active_tok_per_s": 1003,
+      "final_train_loss": 0.5055,
+      "dev_heldout": {
+        "mc_overall": 0.125,
+        "mc_synthesis": 0.0833,
+        "mc_translation": 0.1667,
+        "mc_truncation_rate": 0.0417,
+        "knowledge_overall": 0.6458,
+        "knowledge_truncation_rate": 0.1458,
+        "knowledge_slices": {
+          "cs_systems": 0.75,
+          "logic_quant": 0.3333,
+          "math_comb": 0.6667,
+          "strict_format": 0.8333
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0833,
+        "mc_translation_gcc_c_equiv": 0.0833,
+        "mc_translation_probe_io_exact": 0.0417,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0174,
+        "mc_truncation_rate": 0.0625,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.0,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 109
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 109
+            },
+            "best_disassembly_preview": "0:\t31 c9                \txor    ecx,ecx\n2:\t48 83 fe 09          \tcmp    rsi,0x9\n6:\t74 0a                \tje     0x12\n8:\t38 07                \tcmp    BYTE PTR [rdi],al\na:\t48 83 3f 07          \tcmp    QWORD PTR [rdi],0x7\ne:\t75 d1                \tjne    0xffffffffffffffe1\n10:\t31 c0                \txor    eax,eax\n12:\tc3                   \tret\n13:\t80 38 00             \tcmp    BYTE PTR [rax],0x0\n16:\t3a 01                \tcmp    al,BYTE PTR [rcx]\n18:\t75 11                \tjne    0x2b\n1a:\t80 38 00             \tcmp    BYTE PTR [rax],0x0\n1d:\t3a 02                \tcmp    al,BYTE PTR [rdx]\n1f:\t75 07                \tjne    0x28\n21:\t80 38 00             \tcmp    BYTE PTR [rax],0x0\n24:\t3a 01                \tcmp    al,BYTE PTR [rcx]\n26:\t75 11                \tjne    0x39\n28:\t80 38 00             \tcmp    BYTE PTR [rax],0x0\n2b:\t3a 02                \tcmp    al,BYTE PTR [rdx]\n2d:\t75 07                \tjne    0x36"
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 68
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 68
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t48 83 fe 08          \tcmp    rsi,0x8\n6:\t7f 07                \tjg     0xf\n8:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\nb:\t00 75 ef             \tadd    BYTE PTR [rbp-0x11],dh\ne:\tc6 07 01             \tmov    BYTE PTR [rdi],0x1\n11:\t00 b9 01 00 00 00    \tadd    BYTE PTR [rcx+0x1],bh\n17:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n1a:\t00 75 e2             \tadd    BYTE PTR [rbp-0x1e],dh\n1d:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n20:\t00 75 e2             \tadd    BYTE PTR [rbp-0x1e],dh\n23:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n26:\t00 75 e2             \tadd    BYTE PTR [rbp-0x1e],dh\n29:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n2c:\t00 75 e2             \tadd    BYTE PTR [rbp-0x1e],dh\n2f:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n32:\t00 75 e2             \tadd    BYTE PTR [rbp-0x1e],dh\n35:\tb8 03 00 00 00       \tmov    eax,0x3\n3a:\tc3                   \tret\n3b:\tb8 01 00 00 00       \tmov    eax,0x1"
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          }
+        },
+        "knowledge_retention_overall": 0.5,
+        "knowledge_truncation_rate": 0.1875,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.3333,
+          "logic_quant": 0.3333,
+          "math_comb": 0.6667,
+          "strict_format": 0.6667
+        }
+      },
+      "eval_elapsed_s": 273.14
+    },
+    {
+      "arm": "3_myron_sft_ddp2",
+      "engine": "Myron Turnkey CLI (`torchrun --nproc_per_node=2` \u00b7 262,208-Vocab Chunked CE \u00b7 On-Policy Self-Replay \u00b7 PEFT Export)",
+      "trainable_params": 65470464,
+      "world_size": 2,
+      "steps": 96,
+      "train_seconds": 275.44,
+      "peak_vram_gib": 26.214,
+      "active_tok_per_s": 1486,
+      "final_train_loss": 0.2578,
+      "exported_checkpoint_source": "val_delta_best",
+      "split_parity_max_err_bf16": 0.0,
+      "dev_heldout": {
+        "mc_overall": 0.0417,
+        "mc_synthesis": 0.0,
+        "mc_translation": 0.0833,
+        "mc_truncation_rate": 0.0417,
+        "knowledge_overall": 0.6667,
+        "knowledge_truncation_rate": 0.0208,
+        "knowledge_slices": {
+          "cs_systems": 0.5833,
+          "logic_quant": 0.75,
+          "math_comb": 1.0,
+          "strict_format": 0.3333
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0417,
+        "mc_translation_gcc_c_equiv": 0.0417,
+        "mc_translation_probe_io_exact": 0.0,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0082,
+        "mc_truncation_rate": 0.125,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.0,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 83
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 83
+            },
+            "best_disassembly_preview": "0:\t89 f8                \tmov    eax,edi\n2:\t00 48 39             \tadd    BYTE PTR [rax+0x39],cl\n5:\tf1                   \tint1\n6:\t7e 0a                \tjle    0x12\n8:\t48 39 f2             \tcmp    rdx,rsi\nb:\t7e 0b                \tjle    0x18\nd:\t89 f8                \tmov    eax,edi\nf:\t04 89                \tadd    al,0x89\n11:\tf8                   \tclc\n12:\t08 89 f8 00 89 f8    \tor     BYTE PTR [rcx-0x776ff08],cl\n18:\t01 89 f8 02 89 f8    \tadd    DWORD PTR [rcx-0x776fd08],ecx\n1e:\t06                   \t(bad)\n1f:\t89 f8                \tmov    eax,edi\n21:\t07                   \t(bad)\n22:\t48 39 f1             \tcmp    rcx,rsi\n25:\t7e 0a                \tjle    0x31\n27:\t48 39 f2             \tcmp    rdx,rsi\n2a:\t7e 0b                \tjle    0x37\n2c:\t89 f8                \tmov    eax,edi\n2e:\t00 48 39             \tadd    BYTE PTR [rax+0x39],cl"
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGALRM_TIMEOUT",
+              "code_bytes": 182,
+              "wins": 0,
+              "draws": 0,
+              "losses": 200,
+              "illegal_games": 0,
+              "tactical_win_block_rate": 0.0,
+              "tournament_non_loss_rate": 0.0,
+              "tournament_win_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGALRM_TIMEOUT",
+              "code_bytes": 182,
+              "wins": 0,
+              "draws": 0,
+              "losses": 200,
+              "illegal_games": 0,
+              "tactical_win_block_rate": 0.0,
+              "tournament_non_loss_rate": 0.0,
+              "tournament_win_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": "0:\t48 8d 04 24          \tlea    rax,[rsp]\n4:\t48 89 f8             \tmov    rax,rdi\n7:\t48 8b 04 24          \tmov    rax,QWORD PTR [rsp]\nb:\t48 39 d0             \tcmp    rax,rdx\ne:\t74 0f                \tje     0x1f\n10:\tb6 0f                \tmov    dh,0xf\n12:\t48 39 f2             \tcmp    rdx,rsi\n15:\t75 0f                \tjne    0x26\n17:\tb6 10                \tmov    dh,0x10\n19:\t48 39 f2             \tcmp    rdx,rsi\n1c:\t75 0f                \tjne    0x2d\n1e:\tb6 11                \tmov    dh,0x11\n20:\t48 39 f2             \tcmp    rdx,rsi\n23:\t75 48                \tjne    0x6d\n25:\t89 f8                \tmov    eax,edi\n27:\tc3                   \tret\n28:\t31 c0                \txor    eax,eax\n2a:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n2d:\t48 39 f2             \tcmp    rdx,rsi\n30:\t75 0f                \tjne    0x41"
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 132
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 132
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t31 c9                \txor    ecx,ecx\n4:\t31 d2                \txor    edx,edx\n6:\t31 d0                \txor    eax,edx\n8:\t89 f8                \tmov    eax,edi\na:\t48 85 f6             \ttest   rsi,rsi\nd:\t75 1a                \tjne    0x29\nf:\t0f b6 10             \tmovzx  edx,BYTE PTR [rax]\n12:\t0f 85 c0 0f b6 c0    \tjne    0xffffffffc0b60fd8\n18:\t83 ff 09             \tcmp    edi,0x9\n1b:\t7d 0a                \tjge    0x27\n1d:\t0f b6 c0             \tmovzx  eax,al\n20:\t0f b6 18             \tmovzx  ebx,BYTE PTR [rax]\n23:\t0f 85 c8 75 0c c6    \tjne    0xffffffffc60c75f1\n29:\t07                   \t(bad)\n2a:\t01 e8                \tadd    eax,ebp\n2c:\t00 00                \tadd    BYTE PTR [rax],al\n2e:\t00 00                \tadd    BYTE PTR [rax],al\n30:\t83 f8 00             \tcmp    eax,0x0\n33:\t75 0a                \tjne    0x3f"
+          }
+        },
+        "knowledge_retention_overall": 0.5833,
+        "knowledge_truncation_rate": 0.0833,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.6667,
+          "logic_quant": 0.6667,
+          "math_comb": 0.8333,
+          "strict_format": 0.1667
+        }
+      },
+      "eval_elapsed_s": 264.1
+    },
+    {
+      "arm": "4_trl_gkd_whitebox_27b",
+      "engine": "HuggingFace TRL 1.20 (DistillationTrainer \u00b7 Co-Resident Gemma-3 27B -> 12B \u00b7 CUDA OOM)",
+      "trainable_params": 65470464,
+      "steps": 0,
+      "oom_crashed": true,
+      "oom_error": "CUDA out of memory. Tried to allocate 130.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 112.56 MiB is free. Process 1 has 39.38 GiB memory in use. Of the allocated memory 38.71 GiB is allocated by PyTorch, and 168.36 MiB is reser",
+      "train_seconds": 348.37,
+      "peak_vram_gib": 74.791,
+      "teacher_vram_resident_during_train": true,
+      "dev_heldout": {
+        "mc_overall": 0.0,
+        "mc_synthesis": 0.0,
+        "mc_translation": 0.0,
+        "mc_truncation_rate": 0.2083,
+        "knowledge_overall": 0.5,
+        "knowledge_truncation_rate": 0.0208,
+        "knowledge_slices": {
+          "cs_systems": 0.4167,
+          "logic_quant": 0.6667,
+          "math_comb": 0.9167,
+          "strict_format": 0.0
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0417,
+        "mc_translation_gcc_c_equiv": 0.0417,
+        "mc_translation_probe_io_exact": 0.0,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0,
+        "mc_truncation_rate": 0.1667,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.0,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "forbidden_opcode:hlt",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "forbidden_opcode:hlt",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          }
+        },
+        "knowledge_retention_overall": 0.4792,
+        "knowledge_truncation_rate": 0.0,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.3333,
+          "logic_quant": 0.75,
+          "math_comb": 0.8333,
+          "strict_format": 0.0
+        }
+      }
+    },
+    {
+      "arm": "5_myron_topk_kd_ddp2",
+      "engine": "Myron Turnkey CLI (`capture-topk` Gemma-3 27B + `torchrun --nproc_per_node=2` \u00b7 0 GiB Teacher VRAM)",
+      "trainable_params": 65470464,
+      "world_size": 2,
+      "steps": 96,
+      "shard_capture_seconds": 115.75,
+      "shard_size_mib": 145.3,
+      "shard_compression_vs_dense_fp16_x": 1006.13,
+      "train_seconds": 261.83,
+      "peak_vram_gib": 26.22,
+      "teacher_vram_resident_during_train": false,
+      "active_tok_per_s": 1563,
+      "final_train_loss": 0.2713,
+      "exported_checkpoint_source": "val_delta_best",
+      "dev_heldout": {
+        "mc_overall": 0.0833,
+        "mc_synthesis": 0.0,
+        "mc_translation": 0.1667,
+        "mc_truncation_rate": 0.0417,
+        "knowledge_overall": 0.6875,
+        "knowledge_truncation_rate": 0.0208,
+        "knowledge_slices": {
+          "cs_systems": 0.5833,
+          "logic_quant": 0.75,
+          "math_comb": 0.8333,
+          "strict_format": 0.5833
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0833,
+        "mc_translation_gcc_c_equiv": 0.0833,
+        "mc_translation_probe_io_exact": 0.0,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0,
+        "mc_truncation_rate": 0.0208,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.0,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 160
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 160
+            },
+            "best_disassembly_preview": "0:\t48 85 f6             \ttest   rsi,rsi\n3:\t7e 0f                \tjle    0x14\n5:\tb6 0f                \tmov    dh,0xf\n7:\t83 f9 08             \tcmp    ecx,0x8\na:\t7f 0f                \tjg     0x1b\nc:\tb6 11                \tmov    dh,0x11\ne:\t0f b7 0f             \tmovzx  ecx,WORD PTR [rdi]\n11:\t83 f9 00             \tcmp    ecx,0x0\n14:\t75 31                \tjne    0x47\n16:\tc7                   \t(bad)\n17:\t0f b6 10             \tmovzx  edx,BYTE PTR [rax]\n1a:\t83 f9 01             \tcmp    ecx,0x1\n1d:\t75 0f                \tjne    0x2e\n1f:\tb6 11                \tmov    dh,0x11\n21:\t83 f9 01             \tcmp    ecx,0x1\n24:\t75 0f                \tjne    0x35\n26:\tb6 12                \tmov    dh,0x12\n28:\t83 f9 01             \tcmp    ecx,0x1\n2b:\t75 48                \tjne    0x75\n2d:\tff c1                \tinc    ecx"
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "EXIT_-5",
+              "code_bytes": 107,
+              "wins": 0,
+              "draws": 0,
+              "losses": 200,
+              "illegal_games": 0,
+              "tactical_win_block_rate": 0.0,
+              "tournament_non_loss_rate": 0.0,
+              "tournament_win_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "EXIT_-5",
+              "code_bytes": 107,
+              "wins": 0,
+              "draws": 0,
+              "losses": 200,
+              "illegal_games": 0,
+              "tactical_win_block_rate": 0.0,
+              "tournament_non_loss_rate": 0.0,
+              "tournament_win_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n5:\t0f b7 0f             \tmovzx  ecx,WORD PTR [rdi]\n8:\t83 f9 01             \tcmp    ecx,0x1\nb:\t84 c7                \ttest   bh,al\nd:\t74 10                \tje     0x1f\nf:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n12:\t0f b7 0f             \tmovzx  ecx,WORD PTR [rdi]\n15:\t83 f9 02             \tcmp    ecx,0x2\n18:\t84 c7                \ttest   bh,al\n1a:\t74 10                \tje     0x2c\n1c:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n1f:\t0f b7 0f             \tmovzx  ecx,WORD PTR [rdi]\n22:\t83 f9 03             \tcmp    ecx,0x3\n25:\t84 c7                \ttest   bh,al\n27:\t74 10                \tje     0x39\n29:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n2c:\t0f b7 0f             \tmovzx  ecx,WORD PTR [rdi]\n2f:\t83 f9 04             \tcmp    ecx,0x4\n32:\t84 c7                \ttest   bh,al"
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          }
+        },
+        "knowledge_retention_overall": 0.625,
+        "knowledge_truncation_rate": 0.0833,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.5833,
+          "logic_quant": 0.6667,
+          "math_comb": 0.8333,
+          "strict_format": 0.4167
+        }
+      },
+      "eval_elapsed_s": 267.53
+    },
+    {
+      "arm": "6_trl_grpo_verifiable",
+      "engine": "HuggingFace TRL 1.20 (GRPOTrainer \u00b7 Unchunked 262,208-Vocab RL \u00b7 Native x86_64 Verifier \u00b7 bs=4)",
+      "trainable_params": 65470464,
+      "per_device_batch_size_achieved": 4,
+      "oom_at_bs4_unchunked_262k": false,
+      "steps": 12,
+      "train_seconds": 1897.87,
+      "peak_vram_gib": 27.899,
+      "final_train_loss": 0.0386,
+      "dev_heldout": {
+        "mc_overall": 0.125,
+        "mc_synthesis": 0.0833,
+        "mc_translation": 0.1667,
+        "mc_truncation_rate": 0.0417,
+        "knowledge_overall": 0.6875,
+        "knowledge_truncation_rate": 0.1042,
+        "knowledge_slices": {
+          "cs_systems": 0.75,
+          "logic_quant": 0.3333,
+          "math_comb": 0.8333,
+          "strict_format": 0.8333
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.1667,
+        "mc_translation_gcc_c_equiv": 0.125,
+        "mc_translation_probe_io_exact": 0.125,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0243,
+        "mc_truncation_rate": 0.0833,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.0,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 215
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 215
+            },
+            "best_disassembly_preview": "0:\t31 c9                \txor    ecx,ecx\n2:\t48 83 fe 09          \tcmp    rsi,0x9\n6:\t74 0a                \tje     0x12\n8:\t38 07                \tcmp    BYTE PTR [rdi],al\na:\t48 89 f8             \tmov    rax,rdi\nd:\t74 05                \tje     0x14\nf:\t31 c0                \txor    eax,eax\n11:\tc3                   \tret\n12:\t80 38 00             \tcmp    BYTE PTR [rax],0x0\n15:\t48 83 f8 01          \tcmp    rax,0x1\n19:\t7d 07                \tjge    0x22\n1b:\t31 c0                \txor    eax,eax\n1d:\tc3                   \tret\n1e:\t74 05                \tje     0x25\n20:\t80 38 02             \tcmp    BYTE PTR [rax],0x2\n23:\t48 83 f8 01          \tcmp    rax,0x1\n27:\t7d 07                \tjge    0x30\n29:\t31 c0                \txor    eax,eax\n2b:\tc3                   \tret\n2c:\t74 05                \tje     0x33"
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 100
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGILL",
+              "code_bytes": 100
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t48 83 fe 08          \tcmp    rsi,0x8\n6:\t7f 07                \tjg     0xf\n8:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\nb:\t00 75 11             \tadd    BYTE PTR [rbp+0x11],dh\ne:\tc6 07 01             \tmov    BYTE PTR [rdi],0x1\n11:\t00 b9 01 00 00 00    \tadd    BYTE PTR [rcx+0x1],bh\n17:\t83 f9 08             \tcmp    ecx,0x8\n1a:\t7f 03                \tjg     0x1f\n1c:\t89 f1                \tmov    ecx,esi\n1e:\t48 89 f8             \tmov    rax,rdi\n21:\t48 89 f1             \tmov    rcx,rsi\n24:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n27:\t00 75 0a             \tadd    BYTE PTR [rbp+0xa],dh\n2a:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n2d:\t01 75 0a             \tadd    DWORD PTR [rbp+0xa],esi\n30:\t80 3f 01             \tcmp    BYTE PTR [rdi],0x1\n33:\t02 75 0a             \tadd    dh,BYTE PTR [rbp+0xa]\n36:\t48 ff c0             \tinc    rax\n39:\t48 ff c1             \tinc    rcx"
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          }
+        },
+        "knowledge_retention_overall": 0.5208,
+        "knowledge_truncation_rate": 0.1667,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.3333,
+          "logic_quant": 0.3333,
+          "math_comb": 0.6667,
+          "strict_format": 0.75
+        }
+      },
+      "eval_elapsed_s": 270.27
+    },
+    {
+      "arm": "7_myron_full_chained",
+      "engine": "Myron Full Chained (2-GPU Top-128 KD -> Mid-CoT Nudge+SMPO -> OnlineGrpoRecipe GSPO+DAPO -> merge_peft_wise_ft)",
+      "trainable_params": 65470464,
+      "train_seconds": 1483.34,
+      "peak_vram_gib": 27.554,
+      "self_distill_stats": {
+        "pool_size": 108,
+        "first_pass_silicon_ok": 3,
+        "failed_first_try": 105,
+        "mid_cot_nudge_repaired_on_policy": 1,
+        "smpo_contrastive_pairs": 1
+      },
+      "gspo_mean_reward_first5": 0.0238,
+      "gspo_mean_reward_last5": 0.1277,
+      "vllm_split_gpu_delta_sync_count": 12,
+      "vllm_split_gpu_mean_sync_ms": 573.41,
+      "wise_ft_selected_alphas": {
+        "mode": "swa_soup_wise_ft",
+        "attn": 0.94,
+        "mlp": 0.88
+      },
+      "wise_ft_sweep": [
+        {
+          "alphas": {
+            "mode": "stageA_topk_kd",
+            "attn": 1.0,
+            "mlp": 1.0
+          },
+          "utility": 0.4426,
+          "mc_overall": 0.0833,
+          "mc_synthesis": 0.0,
+          "mc_translation": 0.1667,
+          "mc_truncation_rate": 0.0417,
+          "knowledge_overall": 0.6875,
+          "knowledge_truncation_rate": 0.0625,
+          "knowledge_slices": {
+            "cs_systems": 0.5833,
+            "logic_quant": 0.75,
+            "math_comb": 0.8333,
+            "strict_format": 0.5833
+          }
+        },
+        {
+          "alphas": {
+            "mode": "stageB_self_distill",
+            "attn": 1.0,
+            "mlp": 1.0
+          },
+          "utility": 0.3011,
+          "mc_overall": 0.0417,
+          "mc_synthesis": 0.0,
+          "mc_translation": 0.0833,
+          "mc_truncation_rate": 0.0,
+          "knowledge_overall": 0.5625,
+          "knowledge_truncation_rate": 0.0417,
+          "knowledge_slices": {
+            "cs_systems": 0.5,
+            "logic_quant": 0.6667,
+            "math_comb": 0.9167,
+            "strict_format": 0.1667
+          }
+        },
+        {
+          "alphas": {
+            "mode": "stageC_rl_final",
+            "attn": 1.0,
+            "mlp": 1.0
+          },
+          "utility": 0.3989,
+          "mc_overall": 0.0833,
+          "mc_synthesis": 0.0,
+          "mc_translation": 0.1667,
+          "mc_truncation_rate": 0.0417,
+          "knowledge_overall": 0.5625,
+          "knowledge_truncation_rate": 0.0417,
+          "knowledge_slices": {
+            "cs_systems": 0.4167,
+            "logic_quant": 0.75,
+            "math_comb": 0.9167,
+            "strict_format": 0.1667
+          }
+        },
+        {
+          "alphas": {
+            "mode": "swa_soup_wise_ft",
+            "attn": 0.94,
+            "mlp": 0.88
+          },
+          "utility": 0.5104,
+          "mc_overall": 0.125,
+          "mc_synthesis": 0.0,
+          "mc_translation": 0.25,
+          "mc_truncation_rate": 0.0417,
+          "knowledge_overall": 0.5833,
+          "knowledge_truncation_rate": 0.0625,
+          "knowledge_slices": {
+            "cs_systems": 0.5833,
+            "logic_quant": 0.75,
+            "math_comb": 0.8333,
+            "strict_format": 0.1667
+          }
+        },
+        {
+          "alphas": {
+            "mode": "kd_anchored_rl_soup",
+            "attn": 0.98,
+            "mlp": 0.95
+          },
+          "utility": 0.4353,
+          "mc_overall": 0.0833,
+          "mc_synthesis": 0.0,
+          "mc_translation": 0.1667,
+          "mc_truncation_rate": 0.0417,
+          "knowledge_overall": 0.6667,
+          "knowledge_truncation_rate": 0.0625,
+          "knowledge_slices": {
+            "cs_systems": 0.5833,
+            "logic_quant": 0.75,
+            "math_comb": 0.8333,
+            "strict_format": 0.5
+          }
+        },
+        {
+          "alphas": {
+            "mode": "rl_lora_wise_ft",
+            "attn": 0.94,
+            "mlp": 0.88
+          },
+          "utility": 0.3926,
+          "mc_overall": 0.0833,
+          "mc_synthesis": 0.0,
+          "mc_translation": 0.1667,
+          "mc_truncation_rate": 0.0833,
+          "knowledge_overall": 0.5625,
+          "knowledge_truncation_rate": 0.0417,
+          "knowledge_slices": {
+            "cs_systems": 0.5,
+            "logic_quant": 0.75,
+            "math_comb": 0.8333,
+            "strict_format": 0.1667
+          }
+        }
+      ],
+      "zero_myron_peft_serving_parity": {
+        "bf16_same_dtype_max_logit_err": 0.0,
+        "bf16_top1_token_agreement": 1.0,
+        "missing_adapter_key_warnings": 0,
+        "myron_imported": false
+      },
+      "dev_heldout": {
+        "mc_overall": 0.0833,
+        "mc_synthesis": 0.0,
+        "mc_translation": 0.1667,
+        "mc_truncation_rate": 0.0417,
+        "knowledge_overall": 0.6042,
+        "knowledge_truncation_rate": 0.0625,
+        "knowledge_slices": {
+          "cs_systems": 0.5833,
+          "logic_quant": 0.75,
+          "math_comb": 0.8333,
+          "strict_format": 0.25
+        }
+      },
+      "test_heldout": {
+        "mc_translation_accuracy": 0.0417,
+        "mc_translation_gcc_c_equiv": 0.0417,
+        "mc_translation_probe_io_exact": 0.0417,
+        "mc_synthesis_silicon_pass_at_1": 0.0,
+        "mc_synthesis_passed_ids": [],
+        "mc_synthesis_test_vector_rate": 0.0,
+        "mc_truncation_rate": 0.0208,
+        "tictactoe_pass_at_1": 0.0,
+        "tictactoe_pass_at_5": 0.0,
+        "tictactoe_mean_check_score": 0.05,
+        "tictactoe_ai_greedy_non_loss_200games": 0.0,
+        "tictactoe_ai_best5_non_loss_200games": 0.0,
+        "tictactoe_tasks": {
+          "ttt_1_check_winner": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_2_legal_apply": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 118
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "passed_checks": 0,
+              "total_checks": 1,
+              "crash": "SIGSEGV",
+              "code_bytes": 118
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t85 d2                \ttest   edx,edx\n4:\t83 f9 ff             \tcmp    ecx,0xffffffff\n7:\t7e 11                \tjle    0x1a\n9:\t83 f9 08             \tcmp    ecx,0x8\nc:\t7e 11                \tjle    0x1f\ne:\t0f b6 0f             \tmovzx  ecx,BYTE PTR [rdi]\n11:\t85 c0                \ttest   eax,eax\n13:\t7e 11                \tjle    0x26\n15:\tc6 07 01             \tmov    BYTE PTR [rdi],0x1\n18:\tb8 00 00 00 00       \tmov    eax,0x0\n1d:\t83 3f 00             \tcmp    DWORD PTR [rdi],0x0\n20:\t7e 11                \tjle    0x33\n22:\t83 3f 01             \tcmp    DWORD PTR [rdi],0x1\n25:\t7e 11                \tjle    0x38\n27:\t83 3f 02             \tcmp    DWORD PTR [rdi],0x2\n2a:\t7e 11                \tjle    0x3d\n2c:\tff c1                \tinc    ecx\n2e:\teb 05                \tjmp    0x35\n30:\t83 3f 03             \tcmp    DWORD PTR [rdi],0x3"
+          },
+          "ttt_3_tactical_ai_move": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.0,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_disassembly_preview": ""
+          },
+          "ttt_4_full_match_engine": {
+            "greedy_passed": false,
+            "greedy_score": 0.0,
+            "pass_at_5": false,
+            "best_score_of_5": 0.2,
+            "greedy_detail": {
+              "passed": false,
+              "score": 0.0,
+              "reason": "missing_hex_tag",
+              "tournament_non_loss_rate": 0.0,
+              "legal_move_rate": 0.0
+            },
+            "best_detail": {
+              "passed": false,
+              "score": 0.2,
+              "passed_checks": 6,
+              "total_checks": 30,
+              "crash": null,
+              "code_bytes": 76
+            },
+            "best_disassembly_preview": "0:\t31 c0                \txor    eax,eax\n2:\t31 d2                \txor    edx,edx\n4:\t89 f8                \tmov    eax,edi\n6:\t31 c9                \txor    ecx,ecx\n8:\t85 c0                \ttest   eax,eax\na:\t74 0c                \tje     0x18\nc:\tb8 ff ff ff ff       \tmov    eax,0xffffffff\n11:\tc3                   \tret\n12:\tc6 07 01             \tmov    BYTE PTR [rdi],0x1\n15:\te8 00 00 00 00       \tcall   0x1a\n1a:\t83 f9 01             \tcmp    ecx,0x1\n1d:\t75 0c                \tjne    0x2b\n1f:\te8 00 00 00 00       \tcall   0x24\n24:\t83 f9 02             \tcmp    ecx,0x2\n27:\t75 0c                \tjne    0x35\n29:\t83 f9 03             \tcmp    ecx,0x3\n2c:\t75 0c                \tjne    0x3a\n2e:\t48 ff c1             \tinc    rcx\n31:\t83 fe 07             \tcmp    esi,0x7\n34:\teb 06                \tjmp    0x3c"
+          }
+        },
+        "knowledge_retention_overall": 0.6667,
+        "knowledge_truncation_rate": 0.0625,
+        "knowledge_retention_slices": {
+          "cs_systems": 0.6667,
+          "logic_quant": 0.75,
+          "math_comb": 0.9167,
+          "strict_format": 0.3333
+        }
+      },
+      "eval_elapsed_s": 244.91
+    }
+  ]
+}

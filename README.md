@@ -1,141 +1,169 @@
-# myron
+<p align="center">
+  <img src="docs/assets/myron-header.svg" alt="myron — Standalone dual-runtime post-training and distillation engine for PyTorch CUDA and Apple MLX Metal" width="100%">
+</p>
 
-**myron** is a standalone dual-backend (`PyTorch CUDA` + `Apple MLX`) post-training and distillation engine for language, multimodal, speech, and speculative-drafting models.
+**myron** is a standalone post-training, white-box distillation, and verifiable reinforcement learning engine with native execution backends for **PyTorch CUDA** (Blackwell, Hopper, Ampere, Ada) and **Apple MLX Metal** (M-series).
 
-It eliminates the four systemic failure modes of monolithic `AutoModelForCausalLM` trainer loops:
-1. **Giant-vocabulary logit OOMs (`152K–256K` tokens):** Separates `(backbone_fn, lm_head_weight)` automatically on any HuggingFace CausalLM and streams cross-entropy, Top-$K$ tail-mass KL distillation, SMPO/DPO, and GSPO/RL through `chunk_size`-tiled vocabulary kernels without materializing `[B, T, V]` logits.
-2. **Co-resident white-box teacher VRAM tax:** Captures bit-packed `uint32` Top-$K$ teacher shards once (`~580×–985×` smaller than `fp16` logits), unloads the teacher completely (`0 GiB` teacher VRAM during student training), and supports region-selective `token_alpha_kl` across `<think>`, answer payload, and replay slices.
-3. **Catastrophic forgetting & checkpoint promotion regressions:** Enforces pre-flight 12-gram shingle/exact/group `LeakageGuard` checks, multi-slice `ValDeltaGate` promotion with CPU EMA shadow evaluation, Base-Student On-Policy Replay, and exact linear decoupled `lora_wise_ft` (`B_scaled = alpha_g * B`).
-4. **Trainer lock-in at serve time:** Exports and imports canonical HuggingFace `PEFT` directories (`adapter_config.json` + `adapter_model.safetensors`) loadable directly by `peft.PeftModel.from_pretrained()`, `transformers`, `vLLM`, and `SGLang` with zero `myron` runtime dependency.
+Off-the-shelf post-training frameworks couple their distributed outer loop, checkpointing, and promotion logic to `AutoModelForCausalLM(input_ids)` and dense `[B, T, V]` float32 logits. That coupling breaks on giant `152K–262K` vocabularies, co-resident `27B+` white-box teachers, non-causal speculative drafters, and streaming audio transducers. `myron` separates the execution engine from model inheritance through a five-hook `TaskRecipe` protocol and exports standard HuggingFace `PEFT` bundles that load directly into `peft.PeftModel`, `transformers`, `vLLM`, `SGLang`, and `oMLX` with zero `myron` dependency at serve time.
 
 ---
 
-## Measured Benchmarks (`Qwen/Qwen3-1.7B` vs HuggingFace `TRL 1.20.0`)
+## Architecture
 
-Measured on `NVIDIA RTX PRO 6000 Blackwell` (`94.97 GiB`, `CUDA 13.2`, `PyTorch 2.15.0+cu132`, identical `17,432,576` trainable `all-linear` LoRA `r=16, alpha=32` parameters, `V = 151,936`, `seq_len = 2,048`):
+<p align="center">
+  <img src="docs/assets/myron-architecture.svg" alt="myron three-strata architecture" width="100%">
+</p>
 
-| Workload | `TRL 1.20.0` | `myron` | Delta |
-| :--- | :---: | :---: | :---: |
-| **LoRA SFT (`120` steps)** | `5.062 GiB` · `5,375 tok/s` · `66.8 s` | **`4.745 GiB` · `10,975 tok/s` · `32.7 s`** | **`2.04×` faster, `-317 MiB` VRAM** |
-| **White-Box KD (`Qwen3-4B -> 1.7B`, `120` steps)** | `13.282 GiB` · `278 tok/s` · `1,292.7 s` (`GKD`/`DistillationTrainer`) | **`4.745 GiB` · `3,626 tok/s` · `99.1 s` train (`+6.7 s` shard capture)** | **`12.2×` end-to-end faster, `2.80×` lower VRAM** |
-| **`V = 248,320` Shortlist Top-128 + Tail-KL (`[2, 2048]`)** | `16.297 GiB` (dense `[B, T, V]` CE+KL) | **`0.556 GiB` (`shortlist_topk_kl_ce`)** | **`96.59%` (`29.3×`) VRAM reduction** |
-| **Frontier Teacher Harvesting (`24` x86-64 tasks, silicon-verified)** | `169.08 s` · `8.52 items/min` · `3.67×` token waste | **`38.36 s` · `37.54 items/min` · `1.04×` waste (`62.4%` Roofline)** | **`4.41×` faster, live `control.json` steering** |
+Four design choices distinguish `myron` from monolithic CausalLM wrappers:
 
-### When to use `myron` vs `TRL` / `Unsloth`
-- Use **`TRL` / `Unsloth`** if you need legacy DeepSpeed ZeRO-3 full-parameter 70B YAML recipes or built-in reward-model PPO trainers out of the box.
-- Use **`myron`** when you want **fast 1-GPU or multi-GPU LoRA/RsLoRA/DoRA post-training**, **`0 GiB`-teacher white-box Top-$K$ distillation** on `128K–256K`-vocab models, **anti-forgetting multi-slice `ValDeltaGate` + `lora_wise_ft`**, **verifier-gated teacher harvesting**, **Apple Silicon `MLX` local execution**, or **non-CausalLM `TaskRecipe` training** (CTC/RNNT speech, multimodal sidecars, EAGLE drafters).
+1. **Tiled giant-vocabulary heads (`128K–262K` tokens):** [`myron/hf.py`](myron/hf.py) splits `(backbone_fn, lm_head_weight)` automatically across CausalLM and multimodal VLM checkpoints (verifying `0.0` split forward error before step 1) and streams CE, Top-$K$ tail-mass KL, Hybrid ULD, SMPO/DPO, and RL logprobs through a reusable `[C, V]` tile buffer with zero `[N, V]` autograd graph.
+2. **Decoupled `0 GiB`-teacher white-box distillation:** [`ShardFormat`](myron/contracts/shard_format.py) bit-packs `uint24` token IDs, error-diffused `int8` logprobs, and exact `fp16` residual tail mass (`583×–1,006×` smaller than `fp16` logits). The teacher is unloaded before student training begins, while selective per-token `token_alpha_kl` supervises `<think>`, post-`</think>` answers, and replay slices at independent KL strengths.
+3. **Anti-forgetting contracts & linear adapter geometry:** Pre-flight [`LeakageGuard`](myron/contracts/leak_guard.py) blocks `12`-gram text, `24`-byte binary, and PCM16 audio leaks; On-Policy Base-Student Self-Replay prevents cross-family CoT distribution collapse; [`ValDeltaGate`](myron/contracts/val_delta.py) holds `best/` whenever any non-target slice regresses; and [`lora_wise_ft`](myron/weight_ops/wise_ft.py) scales `lora_B` alone (`B_scaled = alpha_g * B`) for exact linear weight-space interpolation without quadratic $\alpha^2$ damping.
+4. **Zero-wrapper `torchrun` DDP & zero-dependency serving:** [`DistContext`](myron/backends/torch_cuda/dist.py) synchronizes unwrapped models via a single coalesced `fp32` `all_reduce` per step (`0.0` rank drift, full multi-forward `SMPO`/`GSPO` compatibility). Exported `PEFT` directories include automatic VLM `exclude_modules` (`vision_tower`, `multi_modal_projector`) and achieve `0.0` same-dtype `bf16` and `fp32` logit error in vanilla `peft.PeftModel`.
+
+---
+
+## Empirical Measurements
+
+<p align="center">
+  <img src="docs/assets/myron-benchmarks.svg" alt="myron empirical benchmarks across Qwen3-1.7B and Gemma-3 12B/27B vs HuggingFace TRL 1.20.0" width="100%">
+</p>
+
+Every number below is backed by a committed JSON hardware receipt in [`benchmarks/receipts/`](benchmarks/README.md) across **Blackwell SM120** (`RTX PRO 6000 96 GB`), **Ampere SM80** (`2× A100-SXM4-40GB`), and **Ada SM89** (`RTX 4090 24 GB`).
+
+### 1. Cross-Family Campaign A — Google `Gemma-3 12B-IT` VLM (`V = 262,208`, `2× A100-40GB`)
+
+Matched `65,470,464` language-trunk `all-linear` LoRA parameters (`r = 16, alpha = 32`, `vision_tower` excluded), distilling `Gemma-3 27B-IT` (`27.4B`, `V = 262,208`) + silicon-verified `qwen4-max` `x86-64` traces ([`slice10_gemma3_12b_vs_trl_cuda.json`](benchmarks/receipts/slice10_gemma3_12b_vs_trl_cuda.json)):
+
+| Arm (`2× A100-SXM4-40GB`) | Peak VRAM | Train Time (`tok/s`) | Dev MC | Dev Retention | Test Retention (`cs` / `logic` / `math` / `fmt`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `0 · Untrained Gemma-3 12B-IT` | — | — | `0.0%` | `50.0%` | `47.9%` (`33.3 / 75.0 / 83.3 / 0.0%`) |
+| `2 · TRL 1.20 SFTTrainer (+25% Qwen replay, 2×DDP)` | `26.33 GiB` | `382.2 s` (`1,003/s`) | `12.5%` | `64.6%` | `50.0%` (`33.3 / 33.3 / 66.7 / 66.7%`) |
+| **`3 · myron SFT (2×DDP, 262K Chunked CE + Self-Replay)`** | **`26.21 GiB`** | **`275.4 s` (`1,486/s`, `1.48×`)** | `4.2%` | **`66.7%`** | **`58.3%`** (`66.7 / 66.7 / 83.3 / 16.7%`) |
+| `4 · TRL 1.20 DistillationTrainer (live 27B → 12B)` | `74.79 GiB` | **CUDA OOM (`step 0`)** | OOM | OOM | OOM (`>78.98 GiB` across `2× A100`) |
+| **`5 · myron Top-128 KD (1,006× 27B shards, 0 GiB teacher)`** | **`26.22 GiB`** | **`261.8 s` (`1,563/s`, `+115.8s` cap)** | `8.3%` | **`68.8%`** | **`62.5%`** (`58.3 / 66.7 / 83.3 / 41.7%`) |
+| `6 · TRL 1.20 GRPOTrainer (12 silicon RL steps)` | `27.90 GiB` | `1,897.9 s` (`31.6 m`) | `12.5%` | `68.8%` | `52.1%` (`33.3 / 33.3 / 66.7 / 75.0%`) |
+| **`7 · myron Chained (KD → Nudge+SMPO → Split-GPU vLLM+GSPO → SWA WiSE-FT)`** | **`27.55 GiB`** | **`970.1 s` train (`1,483s` w/ sweep)** | **`8.3%` (`12.5%` soup)** | `60.4%` | **`66.7%` (`66.7 / 75.0 / 91.7 / 33.3%` · `+18.8 pp`)** |
+
+### 2. Cross-Family Campaign B — `Qwen/Qwen3-1.7B` (`V = 151,936`, `RTX PRO 6000 Blackwell`)
+
+Matched `17,432,576` `all-linear` LoRA parameters (`r = 16, alpha = 32`), distilling `Qwen/Qwen3-4B` + `qwen4-max` `x86-64` traces ([`slice8_qwen_vs_trl_cuda.json`](benchmarks/receipts/slice8_qwen_vs_trl_cuda.json)):
+
+| Workload | `TRL 1.20.0` | `myron` | Measured Delta |
+| :--- | :---: | :---: | :--- |
+| **LoRA SFT + Replay (`200` steps)** | `5.062 GiB` · `5,389 tok/s` · `31.3%` test retention | **`4.745 GiB` · `10,975 tok/s` · `50.0–56.3%` retention** | **`2.04×` faster · `+18.8 to +25.0 pp` retention** |
+| **White-Box KD (`Qwen3-4B → 1.7B`)** | `13.282 GiB` · `1,292.7 s` · `0.0%` MC (`100%` trunc) | **`4.745 GiB` · `99.1 s` (`583×` shards) · `68.8%` dev know** | **`13.0×` faster · `2.80×` lower VRAM (`0 GiB` teacher)** |
+| **Chained Self-Distill + Silicon RL** | `5.456 GiB` · `849.3 s` · `0.0%` raw-hex synthesis | **`6.130 GiB` · `12.5%` dev MC · `8.3%` raw-hex `pass@1`** | **Unlocks 20-vector `PROT_EXEC` synthesis · `3.4×` test vec** |
+| **Teacher Harvesting (`24` x86-64 tasks)** | `169.1 s` · `3.7%` Roofline · `3.67×` token waste | **`38.4 s` · `62.4%` Roofline · `1.04×` token waste** | **`4.41×` faster · `<0.5s` live `control.json` steering** |
+
+### 3. Non-CausalLM & Kernel Roofline Proofs
+
+| Workload & Hardware | Baseline Failure Mode | `myron` Measured Result | Receipt |
+| :--- | :--- | :--- | :--- |
+| **`248,320`-Vocab Shortlist + Top-128 KL (`16,384` tok, Blackwell)** | Unchunked dual-logit KL OOMs (`>94.97 GiB`) | **`2.44 GiB` @ `46,964 tok/s`** (`3.4e-10` fp32 grad err) | [`slice3_cuda.json`](benchmarks/receipts/slice3_cuda.json) |
+| **`248,320`-Vocab RL Per-Token Logprobs (`16,384` tok, A100-40GB)** | Unchunked `log_softmax` OOMs (`>39.49 GiB`) | **`2.37 GiB` @ `40,010 tok/s` · `19.7 ms` GPU delta sync** | [`slice4_cuda.json`](benchmarks/receipts/slice4_cuda.json) |
+| **Zero-KV Block Drafter (`2,048` anchors = `10,240` `248K` slot tok, RTX 4090)** | EAGLE/MTP full-vocab KL OOMs at `1,024` anchors | **`2.98 GiB` @ `5,873 anc/s` · `0.00 B` KV · `0.0` oMLX `τ` diff** | [`slice5_cuda.json`](benchmarks/receipts/slice5_cuda.json) |
+| **Streaming `FastConformer-RNNT` (`2.21B`-elem lattice + silence, RTX 4090)** | `>2^31` `INT32` index overflow & `14.1 GiB` 4D silence lattice | **`0.24 GiB` (`57.6×` cut / `58.6×` faster) · `0.0%` hallucination** | [`slice6_cuda.json`](benchmarks/receipts/slice6_cuda.json) |
+
+### Scope: When to Choose `myron` vs `TRL` / `Axolotl`
+
+- Choose **`TRL` / `Axolotl`** when you need DeepSpeed ZeRO-3 full-parameter `70B+` YAML training pipelines or multi-critic reward-model PPO out of the box.
+- Choose **`myron`** when you want single- or multi-GPU `LoRA`/`RsLoRA`/`DoRA`/`DeltaSidecar` post-training on `128K–262K` vocabularies, `0 GiB`-teacher white-box Top-$K$ or cross-tokenizer ULD distillation, multi-slice `ValDeltaGate` + linear `lora_wise_ft` anti-forgetting protection, Roofline-governed teacher harvesting, Apple Silicon `MLX` parity with `oMLX`, or non-CausalLM `TaskRecipe` workloads (speculative drafters, streaming RNN-T speech, multimodal sidecars).
 
 ---
 
 ## Installation
 
 ```bash
-# Linux / CUDA + HuggingFace Transformers & PEFT interoperability
+# PyTorch CUDA + HuggingFace Transformers / PEFT interoperability
 pip install -e ".[hf]"
 
 # Apple Silicon (M-series Metal / MLX backend)
 pip install -e ".[mlx]"
 
-# Run deterministic unit & gradient-parity test suite
+# Deterministic unit, contract, and analytical gradient-parity suite
 pytest tests/ -q
 ```
 
 ---
 
-## Quickstart 1: 8-Line Python Training + Zero-Dependency `PEFT` Serving
+## Quickstarts
+
+### 1. Eight-Line Python API + Zero-Dependency `PEFT` & `vLLM` Serving
 
 ```python
 from myron import train_causal_lm
 
 receipt, peft_dir = train_causal_lm(
-    "Qwen/Qwen3-1.7B",
-    out_dir="runs/qwen3_sft",
+    "unsloth/gemma-3-12b-it",        # works on CausalLMs (Qwen3, Llama) & VLMs (Gemma-3)
+    out_dir="runs/gemma3_sft",
     mode="sft",                      # "sft" | "smpo" | "dpo" | "topk_kd"
     train_jsonl="data/train.jsonl",  # accepts `messages`, `prompt`/`response`, or `instruction`/`output`
-    eval_jsonl="data/val.jsonl",     # optional `slice` field activates multi-slice ValDeltaGate
+    eval_jsonl="data/val.jsonl",     # `slice` column activates multi-slice ValDeltaGate
+    eval_cot_stub=True,              # masks `<think>\n</think>\n` prefix on answer-only eval slices
     lora_r=16,
     lora_alpha=32.0,
     total_steps=120,
-    payload_weight=3.0,              # upweight post-</think> answer tokens on non-replay rows
-    wise_ft_attn_alpha=0.94,         # optional decoupled linear LoRA WiSE-FT
-    wise_ft_mlp_alpha=0.88,
+    payload_weight=3.0,              # upweight post-</think> answer tokens on target rows
+    wise_ft_attn_alpha=0.98,
+    wise_ft_mlp_alpha=0.95,
 )
 ```
 
-Load the exported `peft_dir` anywhere **without importing `myron`**:
+Load the exported `peft_dir` directly in `transformers` / `peft` or `vLLM` **without importing `myron`**:
 
 ```python
 from peft import PeftModel
 from transformers import AutoModelForCausalLM
 
-base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-1.7B", torch_dtype="auto", device_map="auto")
-model = PeftModel.from_pretrained(base, "runs/qwen3_sft/peft_adapter")
+base = AutoModelForCausalLM.from_pretrained("unsloth/gemma-3-12b-it", dtype="auto", device_map="auto")
+model = PeftModel.from_pretrained(base, "runs/gemma3_sft/peft_adapter")
 ```
 
-Or serve directly in `vLLM` / `SGLang`:
-
 ```bash
-vllm serve Qwen/Qwen3-1.7B --enable-lora --lora-modules my-adapter=runs/qwen3_sft/peft_adapter
+vllm serve unsloth/gemma-3-12b-it --enable-lora --lora-modules specialist=runs/gemma3_sft/peft_adapter
 ```
 
----
-
-## Quickstart 2: Offline Top-128 White-Box Distillation CLI (`0 GiB` Teacher VRAM)
+### 2. Decoupled `27B → 12B` Top-128 White-Box Distillation (`0 GiB` Teacher VRAM + `torchrun` DDP)
 
 ```bash
-# 1. Certify zero 12-gram shingle, exact-text, or group overlap against held-out evals
-myron audit-leak --train-jsonl data/train.jsonl --eval-jsonl data/dev_eval.jsonl data/test_eval.jsonl
+# 1. Certify zero 12-gram semantic, 24-byte hex, or group_id overlap against held-out evals
+myron audit-leak --train-jsonl data/train.jsonl --eval-jsonl evals/dev.jsonl evals/test.jsonl
 
-# 2. Capture bit-packed Top-128 teacher shards once (~580x-985x smaller than fp16 logits), then unload teacher
+# 2. Capture bit-packed Top-128 teacher shards once (1,006× smaller than fp16 262K logits), then unload teacher
 myron capture-topk \
-  --teacher Qwen/Qwen3-4B \
+  --teacher unsloth/gemma-3-27b-it \
   --train-jsonl data/train.jsonl \
-  --shard-dir runs/topk128_shards \
+  --shard-dir runs/gemma3_27b_topk128 \
   --top-k 128 \
-  --batch-size 4
+  --batch-size 2
 
-# 3. Distill into student with selective KL weights across <think>, post-</think> payload, and replay rows
-myron train \
-  --model Qwen/Qwen3-1.7B \
+# 3. Distill across 2 GPUs with length-matched rank sharding & selective per-region KL weights
+torchrun --nproc_per_node=2 -m myron.cli train \
+  --model unsloth/gemma-3-12b-it \
   --mode topk_kd \
-  --shard-dir runs/topk128_shards \
-  --eval-jsonl data/dev_eval.jsonl \
-  --out-dir runs/qwen3_kd \
-  --steps 120 \
-  --payload-weight 4.5 \
+  --shard-dir runs/gemma3_27b_topk128 \
+  --eval-jsonl evals/dev.jsonl \
+  --eval-cot-stub \
+  --primary-metric dev_target \
+  --out-dir runs/gemma3_12b_kd \
+  --steps 96 \
+  --batch-size 2 \
+  --grad-accum 2 \
+  --payload-weight 3.5 \
   --target-think-alpha 0.05 \
   --target-payload-alpha 0.25 \
   --replay-alpha 0.45
 
-# 4. Optional SWA checkpoint soup + exact linear decoupled LoRA WiSE-FT
+# 4. Uniform SWA soup + exact linear decoupled LoRA WiSE-FT
 myron wise-ft \
-  --adapters runs/qwen3_kd/peft_adapter \
-  --out-dir runs/qwen3_kd/peft_wise_ft \
+  --adapters runs/gemma3_12b_kd/peft_adapter runs/gemma3_12b_rl/peft_adapter \
+  --out-dir runs/gemma3_12b_wise_ft \
   --attn-alpha 0.94 \
   --mlp-alpha 0.88
 ```
 
----
-
-## Quickstart 3: Multi-GPU Zero-Straggler DDP (`torchrun`)
-
-`CudaEngineRunner` auto-detects `torchrun` (`WORLD_SIZE`, `RANK`, `LOCAL_RANK`), shards length-matched batch super-groups across ranks (`LengthMatchedGroupSampler`), and synchronizes trainable LoRA/DoRA/Sidecar gradients via a single coalesced `fp32` `all_reduce` per optimizer step — with zero `.module.` key drift and full support for multi-forward recipes (`SMPO`/`DPO`/`GSPO`):
-
-```bash
-torchrun --nproc_per_node=2 -m myron.cli train \
-  --model Qwen/Qwen3-1.7B \
-  --mode topk_kd \
-  --shard-dir runs/topk128_shards \
-  --eval-jsonl data/dev_eval.jsonl \
-  --out-dir runs/qwen3_kd_ddp2 \
-  --steps 120 \
-  --batch-size 2 \
-  --grad-accum 1
-```
-
----
-
-## Quickstart 4: Verifier-Gated Teacher Harvesting with Live `control.json`
+### 3. Roofline-Governed Teacher Harvesting with Live `control.json`
 
 ```bash
 myron harvest \
@@ -143,43 +171,26 @@ myron harvest \
   --output-jsonl data/verified_traces.jsonl \
   --qwen-subscription \
   --model qwen4-max \
-  --compaction-models qwen3.5-flash,qwen3.5-plus \
-  --thinking-budget 900 \
-  --concurrency 8 \
+  --compaction-models qwen3.8-flash \
+  --thinking-budget 1100 \
+  --concurrency 12 \
   --boxed-exact \
   --status-file runs/harvest_status.json \
   --control-file runs/harvest_control.json
 ```
 
-Mutate `runs/harvest_control.json` atomically while the harvest is running (`max_concurrency`, `thinking_budget_tokens`, `pause`, `skip_task_ids`, `abort`) without restarting or losing cached completions.
+Edit `runs/harvest_control.json` atomically mid-flight (`max_concurrency`, `thinking_budget_tokens`, `pause`, `skip_task_ids`, `abort`) without restarting or dropping in-flight completions.
 
 ---
 
-## Quickstart 5: Custom Non-CausalLM `TaskRecipe` (5-Hook Protocol)
+## Repository Guide
 
-Every workload implements `myron.protocol.TaskRecipe` (`build_state`, `parity_gate`, `build_data`, `forward_and_loss`, `evaluate_slice`) without inheriting from HuggingFace `PreTrainedModel`:
-- `myron.recipes.sft_pref.SftPreferenceRecipe` — chunked CausalLM SFT + reference-free SMPO / `disable_adapters()` zero-VRAM DPO
-- `myron.recipes.distill_offline.OfflineTopKDistillRecipe` — bit-packed Top-$K$ + tail-mass KL distillation
-- `myron.recipes.distill_onpolicy.OnPolicySelfDistillRecipe` — GKD + Context-to-Weights OPSDC + privilege-annealed teacher hints
-- `myron.recipes.rl_online.OnlineGrpoRecipe` — token/sequence GSPO + OPD dense token hints + replay anchor
-- `myron.recipes.speech_seq.SpeechSeqRecipe` — `fp32` CTC + `INT32`-safe tiled CUDA RNN-Transducer (`rnnt_loss`)
-- `myron.recipes.drafter_eagle.EagleDrafterRecipe` — frozen-trunk EAGLE-3 hidden-feature regression + shortlist Top-$K$ KL
-
----
-
-## Repository Layout
-
-```text
-myron/
-  protocol.py                 # 5-hook TaskRecipe, EngineRunner, RunConfig, StageReceipt
-  hf.py                       # Zero-glue HF CausalLM trunk/head splitter + bidirectional PEFT & WiSE-FT I/O
-  data.py                     # Chat JSONL tokenization, ValDelta slice builders, Top-K shard capture, replay
-  cli.py                      # `myron` CLI & 1-call `train_causal_lm` / `run_leak_audit`
-  harvester/                  # Roofline token-bucket governor, Qwen OAuth provider, live control.json harvester
-  contracts/                  # LeakageGuard (12-gram), ParityGate, ValDeltaGate, bit-packed safetensors shards
-  adapters/                   # fp32-master LoRA / RsLoRA / DoRA, DeltaSidecar, lora_wise_ft, checkpoint soup
-  recipes/                    # SFT/SMPO/DPO, Offline Top-K KD, On-Policy GKD/OPSDC, GSPO/OPD, CTC/RNNT, EAGLE-3
-  backends/
-    torch_cuda/               # CudaEngineRunner, DistContext (torchrun DDP), Cut-CE & Top-K KL kernels, samplers
-    mlx_metal/                # MlxEngineRunner, Metal chunked-CE & shortlist Top-K KL, oMLX hot-swap sync
-```
+| Directory / Document | Contents |
+| :--- | :--- |
+| [`myron/`](myron/README.md) | Core engine package: `protocol.py` (`TaskRecipe`), Layer 0 `contracts/`, `backends/torch_cuda/` & `backends/mlx_metal/`, `adapters/`, `weight_ops/`, `recipes/`, `hf.py`, `data.py`, `harvester.py`, `fleet/`, and `cli.py`. |
+| [`benchmarks/`](benchmarks/README.md) | Multi-architecture CUDA benchmark scripts (`Blackwell SM120`, `Ampere SM80`, `Ada SM89`) and SHA-256-verified JSON hardware receipts. |
+| [`experiments/qwen_machine_code/`](experiments/qwen_machine_code/README.md) | Cross-family raw `x86-64` System V machine-code specialization benchmark, `PROT_EXEC` `mmap` silicon harness, 200-game Tic-Tac-Toe referee, and 8-arm `Qwen3-1.7B` & `Gemma-3 12B` campaigns against `TRL 1.20.0`. |
+| [`web/`](web/README.md) | Self-contained interactive architecture and empirical data-visualization monograph (`python3 -m http.server 8765 -d web`). |
+| [`tests/`](tests/) | Deterministic CPU/GPU unit, contract, shingling, VLM `PEFT` interop, harvester control, and analytical gradient-parity test suite (`42 passed`). |
+| [`PLAN.md`](PLAN.md) | Ordered 10-slice continuous delivery plan and hard pass/kill verification gates. |
+| [`JOURNAL.md`](JOURNAL.md) | Chronological engineering lab notebook documenting SOTA baselines, mathematical & kernel catches, and hardware receipts. |

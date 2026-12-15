@@ -269,3 +269,41 @@ In Slice 8 (`experiments/qwen_machine_code/run_campaign_cuda.py`), `myron`'s ker
   - **2-GPU Iso-Global-Batch (`grad_accum=1`, 8 seqs/step):** **`2,769.9 tok/s` (`19.564 s` train loop = `1.68×` strong-scaling wall-clock speedup**, `2.031 GiB`/rank).
   - **2-GPU Weak Scaling (`grad_accum=2`, 16 seqs/step):** **`3,193.5 tok/s` (`1.94×` throughput scaling = `96.8%` parallel efficiency**, `2.068 GiB`/rank).
   - **2-GPU NCCL Rank-0 vs Rank-1 Weight Identity (`12` steps, skewed initial RNG):** **`max_rank_weight_diff == 0.0` and `rank_loss_abs_diff == 0.0`**.
+
+
+---
+
+## 2026-12-15 · Entry 010 — Slice 10 Shipped on `2× NVIDIA A100-SXM4-40GB`: Cross-Family Google `Gemma-3 12B-IT` / `27B-IT` (`V = 262,208` VLM) vs `TRL 1.20.0` & Multi-Package Documentation Suite
+
+### 1. Cross-Family Architecture Expansion (`7.2×` Parameter Scale, Multimodal VLM Trunk, `262,208` SentencePiece Vocab)
+To prove `myron`'s turnkey CLI, `myron.hf` PEFT bridge, `myron.data` shard builders, `DistContext` 2-GPU `torchrun` DDP, and `OnlineGrpoRecipe` generalize cleanly outside the Qwen family, we ran an 8-arm matched-parameter (`65,470,464` trainable `all-linear` text-trunk LoRA params, `r=16, alpha=32`) campaign on **Google `Gemma-3 12B-IT`** (`unsloth/gemma-3-12b-it`, `Gemma3ForConditionalGeneration` multimodal VLM, `12.2B` params, `48` hybrid sliding-window/global attention layers, `H = 3,840`, **`V = 262,208`**) distilled from white-box **Google `Gemma-3 27B-IT`** (`27.4B` params, `V = 262,208`) and cross-family **`qwen4-max` + `qwen3.8-flash`** silicon-verified `x86-64` traces (`250/252 = 99.21%` verified).
+
+### 2. Six Cross-Family Stop-and-Perfect Catches Promoted into `myron/` (`42 passed, 1 skipped` in `pytest`)
+1. **Multimodal VLM `.language_model` Scoping & `exclude_modules` (`myron/hf.py`):**
+   - On `Gemma3ForConditionalGeneration`, `discover_hf_trunk_and_head` retains outer `model.model` (`Gemma3Model`) so hybrid sliding/global causal masks match `model(ids).logits` (`split_parity_max_err = 0.0`), while `_resolve_lora_text_root` scopes `all-linear` LoRA strictly to `.language_model` (`65,470,464` params, matching `TRL`) and `save_peft_pretrained` populates `"exclude_modules"` for un-adapted `vision_tower` and `multi_modal_projector` projections. Also updated `load_peft_pretrained` to synchronize `alpha`, `use_rslora`, and `scaling` on hot adapter swaps.
+   - Certified **`bf16_same_dtype_max_logit_err == 0.0`**, **`100.0%` top-1 agreement**, **`0` missing-key warnings**, and **`myron_imported == False`** in an isolated `/tmp` `peft.PeftModel` + `vLLM 0.35.0` `LoRARequest` check.
+2. **Multi-Token `</think>` Subword Matching, System Folding & `eval_cot_stub` (`myron/data.py`, `myron/cli.py`):**
+   - Unlike Qwen3 (`1` special token for `</think>`), Gemma-3's `262,208` SentencePiece tokenizer splits `</think>` into `3` tokens (`[954, 36345, 236813]`). Replaced single-token boundary lookup with general contiguous subsequence matching + character-prefix fallback, added silent `system`-role folding for templates rejecting `system`, added `device_map="auto"` multi-GPU teacher pipelining in `capture_topk_shards`, and shipped **`eval_cot_stub=True` (`--eval-cot-stub`)** so answer-only validation slices score $P(\text{answer} \mid \text{prompt}, \text{<think>\n</think>\n})$ instead of penalizing CoT-trained models at token 0.
+3. **Boilerplate-Safe `run_leak_audit` (`myron/cli.py`):**
+   - Full-prompt 12-word sliding windows straddled the shared 30-word System V ABI wrapper into the first word of disjoint specs (`shingle_hits = 750` despite `exact_text_hits = 0, group_overlap = 0`). Upgraded `run_leak_audit` (`--audit-field`) to combine full-prompt exact-match & `group_id` checks with `spec_text` 12-gram shingling, `raw_hex` 24-byte `.text` opcode shingling, and eval document-frequency boilerplate filtering (`boilerplate_min_eval_df=4`), certifying `0` leaks across `916` train rows while blocking 100% of single-item leaks.
+4. **Post-EOS RL Token Masking, DAPO Overlong Shaping & Split-GPU `vLLM` Rollout Sync (`myron/recipes/rl_grpo.py`):**
+   - Added `mask_post_eos_labels` (handling multi-EOS `[1, 106]` `<eos>` / `<end_of_turn>`), `apply_dapo_overlong_penalty`, and `make_hf_kv_rollout_generator`, paired in Stage C with a persistent `GPU-1 vLLM 0.35.0` rollout daemon receiving per-step `PEFT` LoRA deltas (`12` syncs, `573.4 ms` mean disk stage+load on `65.5M`-param VLM adapters) while `GPU-0` ran `OnlineGrpoRecipe` (`GSPO` + `262K` `chunked_token_logprobs` + `0-GiB` `disable_adapters()` Ref-KL).
+
+### 3. Eight-Arm Hardware Measurements on `2× NVIDIA A100-SXM4-40GB` (`benchmarks/receipts/slice10_gemma3_12b_vs_trl_cuda.json`)
+- **Environment:** `2× NVIDIA A100-SXM4-40GB` (`39.49 GiB × 2`, `SM80`, `CUDA 13.2`, `torch 2.15.0+cu132`, `transformers 5.27.1`, `trl 1.20.0`, `peft 0.22.0`, `vLLM 0.35.0`). Receipt `SHA-256: f96d1a8f5e422f602610bb88f8d4177b7a88cccc2c63acd5249307c7dbcdfff1`; `myron-gemma3-w2` deleted immediately upon pull (`0` active `myron` sandboxes, `$0/hr` idle).
+
+| Arm (`65,470,464` Matched LoRA Params) | Peak VRAM | Train Time (`tok/s`) | Dev MC | Dev Know | Test Trans | Test Know (`cs` / `logic` / `math` / `fmt`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`0_base_gemma3_12b`** | `0.0 GiB` | `0.0 s` | `0.00%` | `50.00%` | `4.17%` | `47.92%` (`33.3 / 75.0 / 83.3 / 0.0%`, `0.0%` trunc) |
+| **`1_trl_sft_no_replay`** (`torchrun` 2-GPU) | `26.326 GiB` | `402.24 s` (`1,172/s`) | `8.33%` (`8.3%` syn) | `54.17%` | `4.17%` (`70.5%` `ttt_1`) | `50.00%` (`50.0 / 66.7 / 83.3 / 0.0%`, `14.6%` trunc) |
+| **`2_trl_sft_replay`** (`+25%` Qwen replay) | `26.326 GiB` | `382.19 s` (`1,003/s`) | `12.50%` (`8.3%` syn) | `64.58%` | `8.33%` | `50.00%` (`33.3 / 33.3 / 66.7 / 66.7%`, `18.8%` trunc) |
+| **`3_myron_sft_ddp2`** (`262K` Chunked CE + Self-Replay) | **`26.214 GiB`** | **`275.44 s` (`1,486/s`, `1.48×`)** | `4.17%` | **`66.67%`** | `4.17%` | **`58.33%`** (`66.7 / 66.7 / 83.3 / 16.7%`, `8.3%` trunc) |
+| **`4_trl_gkd_whitebox_27b`** (live `27B → 12B`) | **`74.791 GiB` (OOM)** | `348.37 s` (`step 0` OOM) | `0.00%` (OOM) | `50.00%` (OOM) | `4.17%` (OOM) | `47.92%` (CUDA OOM crash across `2× A100`) |
+| **`5_myron_topk_kd_ddp2`** (`1,006.1×` 27B shards, `0G` teacher) | **`26.220 GiB`** | **`261.83 s` (`1,563/s`, `+115.8s` cap)** | `8.33%` (`16.7%` tr) | **`68.75%`** | `8.33%` | **`62.50%`** (`58.3 / 66.7 / 83.3 / 41.7%`, **`+14.6 pp`**) |
+| **`6_trl_grpo_verifiable`** (`12` silicon RL steps) | `27.899 GiB` | `1,897.87 s` (`31.6 m`) | `12.50%` (`8.3%` syn) | `68.75%` | **`16.67%`** (`2.43%` vec) | `52.08%` (`33.3 / 33.3 / 66.7 / 75.0%`, `16.7%` trunc) |
+| **`7_myron_full_chained`** (KD → Nudge+SMPO → vLLM+GSPO → SWA WiSE-FT) | **`27.554 GiB`** | **`970.09 s` B+C (`1,483.3s` total)** | **`8.33%` (`12.5%` sweep)** | `60.42%` | `4.17%` (`20%` `ttt_4`) | **`66.67%` (`66.7 / 75.0 / 91.7 / 33.3%`, `+18.8 pp` vs Base)** |
+
+- **Key Finding — Cross-Family Off-Policy Replay Collapse vs Hybrid On-Policy Self-Replay:** Feeding off-policy `qwen4-max` `<think>...</think>` replay traces into `Gemma-3 12B` (`Arms 2 & 6`) unlocked `strict_format` (`0% → 66.7–75.0%`) **at the cost of collapsing unseen `logic_quant` `75.0% → 33.3%` (`-41.7 pp`) and `math_comb` `83.3% → 66.7%` while inflating truncation `0% → 18.8%`**. `myron`'s hybrid On-Policy Base-Student Self-Replay (`25/35` verified native `Gemma-3 12B` traces + `10/35` format fallback) + `Gemma-3 27B` Top-128 selective `token_alpha_kl` (`Arm 5`) + `swa_soup_wise_ft(0.94, 0.88)` (`Arm 7`) preserved `logic_quant` (`75.0%`), lifted `math_comb` (`83.3% → 91.7%`) and `cs_systems` (`33.3% → 66.7%`), and unlocked `strict_format` (`33.3–41.7%`), reaching **`66.67%` unseen test retention (`+18.75 pp` above untrained `Gemma-3 12B`)**.
+
+### 4. Repository Documentation & Vector Plate Suite
+Authored precision dark-slate SVG plates (`docs/assets/{myron-header.svg,myron-architecture.svg,myron-benchmarks.svg}`) and a cohesive five-README documentation suite (`README.md`, `myron/README.md`, `benchmarks/README.md`, `experiments/qwen_machine_code/README.md`, `web/README.md`), plus interactive cross-family `Gemma-3 12B` / `Qwen3-1.7B` visualization toggles and 10-slice verification gates in `web/`.

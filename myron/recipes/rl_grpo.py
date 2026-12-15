@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from myron.adapters.lora import disable_adapters
+from myron.adapters.lora import disable_adapters, merged_lora
 from myron.backends.torch_cuda.kernels.chunked_head import (
     chunked_linear_cross_entropy,
     chunked_token_logprobs,
@@ -138,6 +138,97 @@ def compute_rl_policy_loss(
     }
 
 
+def mask_post_eos_labels(
+    comp_ids: Tensor,
+    eos_token_ids: int | Sequence[int] | None,
+) -> tuple[Tensor, list[bool], list[int]]:
+    """Keep tokens up to and including the first EOS token per row; mask trailing pad tokens to `-100`."""
+    masked = comp_ids.clone()
+    bsz, seq_len = comp_ids.shape
+    if eos_token_ids is None:
+        return masked, [True] * bsz, [seq_len] * bsz
+
+    eos_set = {int(eos_token_ids)} if isinstance(eos_token_ids, int) else {int(x) for x in eos_token_ids}
+    hit_eos_list: list[bool] = []
+    act_lens: list[int] = []
+    for bi in range(bsz):
+        row = comp_ids[bi].tolist()
+        first_eos: int | None = None
+        for ti, tok_id in enumerate(row):
+            if tok_id in eos_set:
+                first_eos = ti
+                break
+        if first_eos is not None:
+            hit_eos_list.append(True)
+            act_lens.append(first_eos + 1)
+            if first_eos + 1 < seq_len:
+                masked[bi, first_eos + 1 :] = -100
+        else:
+            hit_eos_list.append(False)
+            act_lens.append(seq_len)
+    return masked, hit_eos_list, act_lens
+
+
+def apply_dapo_overlong_penalty(
+    raw_reward: float,
+    active_gen_tokens: int,
+    hit_eos: bool,
+    max_gen_tokens: int,
+    *,
+    overlong_buffer: int = 256,
+    max_penalty: float = 0.5,
+) -> float:
+    """DAPO (Yu et al., 2025 Sec. 3.4) soft linear overlong buffer + unterminated-generation penalty."""
+    if max_penalty <= 0.0 or max_gen_tokens <= 0:
+        return raw_reward
+    if not hit_eos:
+        return raw_reward - max_penalty
+    eff_buf = max(1, min(overlong_buffer, max_gen_tokens // 2))
+    soft_start = max_gen_tokens - eff_buf
+    if active_gen_tokens <= soft_start:
+        return raw_reward
+    frac = min(1.0, float(active_gen_tokens - soft_start) / float(eff_buf))
+    return raw_reward - max_penalty * frac
+
+
+def make_hf_kv_rollout_generator(
+    model: nn.Module,
+    *,
+    pad_token_id: int,
+    eos_token_ids: int | Sequence[int],
+    temperature: float = 0.65,
+    top_p: float = 0.92,
+) -> Callable[[Callable[..., Tensor], Tensor, Tensor, int], Tensor]:
+    """Build a fast KV-cached rollout generator folding LoRA/DoRA via `merged_lora(model)` for `OnlineGrpoRecipe`."""
+    eos_arg = int(eos_token_ids) if isinstance(eos_token_ids, int) else [int(x) for x in eos_token_ids]
+
+    @torch.inference_mode()
+    def _gen(_backbone_fn: Callable[..., Tensor], _lm_head_w: Tensor, expanded_prompts: Tensor, gen_len: int) -> Tensor:
+        att_mask = (expanded_prompts != pad_token_id).long()
+        # Ensure at least the final prompt token is attended even if pad_token_id == bos/eos
+        att_mask[:, -1] = 1
+        in_len = int(expanded_prompts.shape[1])
+        with merged_lora(model):
+            gen_kw = dict(
+                input_ids=expanded_prompts,
+                attention_mask=att_mask,
+                max_new_tokens=gen_len,
+                do_sample=(temperature > 0.0),
+                temperature=max(1e-4, temperature),
+                top_p=top_p,
+                pad_token_id=pad_token_id,
+                eos_token_id=eos_arg,
+                use_cache=True,
+            )
+            try:
+                out = model.generate(**gen_kw, cache_implementation="dynamic", logits_to_keep=1)  # type: ignore[operator]
+            except TypeError:
+                out = model.generate(**gen_kw)  # type: ignore[operator]
+        return out[:, in_len:]
+
+    return _gen
+
+
 class OnlineGrpoRecipe:
     """5-hook TaskRecipe running Online GRPO / DAPO / Dr.GRPO / GSPO with live rollout delta sync."""
 
@@ -160,6 +251,9 @@ class OnlineGrpoRecipe:
         replay_batches: Sequence[SftBatch] = (),
         replay_weight: float = 0.0,
         slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
+        eos_token_ids: int | Sequence[int] | None = None,
+        overlong_buffer: int = 256,
+        overlong_max_penalty: float = 0.0,
     ) -> None:
         self.model_builder = model_builder
         self.prompt_batches = prompt_batches
@@ -178,6 +272,9 @@ class OnlineGrpoRecipe:
         self.replay_batches = tuple(replay_batches)
         self.replay_weight = replay_weight
         self.slice_evaluator = slice_evaluator
+        self.eos_token_ids = eos_token_ids
+        self.overlong_buffer = overlong_buffer
+        self.overlong_max_penalty = overlong_max_penalty
         self._replay_cursor = 0
         self._last_synced_step = -1
 
@@ -244,9 +341,11 @@ class OnlineGrpoRecipe:
                 seq = torch.cat([seq, nxt], dim=1)
             comp_ids = torch.cat(toks, dim=1)
 
-        full_ids = torch.cat([expanded_prompts, comp_ids], dim=1)  # [P*G, L_p + gen_len]
-        labels = full_ids.clone()
-        labels[:, :p_len] = -100
+        masked_comp, hit_eos_flags, act_lens = mask_post_eos_labels(comp_ids, self.eos_token_ids)
+        full_ids = torch.cat([expanded_prompts, comp_ids], dim=1)  # [P*G, L_p + gen_x]
+        labels = torch.cat(
+            [torch.full_like(expanded_prompts, -100), masked_comp], dim=1
+        )
 
         h_old = backbone_fn(full_ids[:, :-1])
         old_lp = chunked_token_logprobs(
@@ -260,7 +359,18 @@ class OnlineGrpoRecipe:
             meta = batch.prompt_meta[p_idx] if p_idx < len(batch.prompt_meta) else None
             for g_idx in range(self.group_size):
                 row_idx = p_idx * self.group_size + g_idx
-                rewards[p_idx, g_idx] = float(self.reward_verifier(comp_ids[row_idx], meta))
+                valid_slice = comp_ids[row_idx, : act_lens[row_idx]]
+                raw_r = float(self.reward_verifier(valid_slice, meta))
+                if self.overlong_max_penalty > 0.0:
+                    raw_r = apply_dapo_overlong_penalty(
+                        raw_r,
+                        active_gen_tokens=act_lens[row_idx],
+                        hit_eos=hit_eos_flags[row_idx],
+                        max_gen_tokens=self.gen_len,
+                        overlong_buffer=self.overlong_buffer,
+                        max_penalty=self.overlong_max_penalty,
+                    )
+                rewards[p_idx, g_idx] = raw_r
 
         return RolloutTrajectoryGroup(
             full_ids=full_ids,

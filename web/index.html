@@ -24,7 +24,7 @@
       <a href="#gaps">Why Frameworks Break</a>
       <a href="#gating">Pareto Gating &amp; WiSE-FT</a>
       <a href="#distillation">Distillation &amp; Saturation</a>
-      <a href="#dogfood">Qwen3-1.7B vs TRL</a>
+      <a href="#dogfood">Cross-Family vs TRL</a>
       <a href="#blueprint">Blueprint &amp; Delivery</a>
       <a href="#journal">Lab Journal</a>
     </nav>
@@ -381,25 +381,29 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- SECTION 4B: REAL QWEN3-1.7B X86-64 DOGFOOD CAMPAIGN (MYRON VS TRL)  -->
+    <!-- SECTION 4B: CROSS-FAMILY X86-64 DOGFOOD CAMPAIGNS (MYRON VS TRL)    -->
     <!-- =================================================================== -->
     <section id="dogfood" class="section-block">
-      <h2>Real Qwen3-1.7B Machine-Code Specialization Against TRL 1.20</h2>
+      <h2>Cross-Family Machine-Code Specialization Against TRL 1.20</h2>
       <p>
-        Kernel microbenchmarks prove memory ceilings, not end-to-end training hygiene. We therefore ran a matched 8-arm post-training campaign on real <code>Qwen/Qwen3-1.7B</code> (<code>V = 151,936</code>, <code>17,432,576</code> matched LoRA parameters across all 7 linear projections) specializing in raw 64-bit <code>x86-64</code> Linux System V ABI hexadecimal <code>.text</code> machine code executed directly in <code>PROT_EXEC</code> silicon memory, evaluated alongside four non-saturated general-knowledge slices protected by <code>NEVER-TRAIN.txt</code> and <code>LeakageGuard</code> (<code>0</code> 12-word text shingle and <code>0</code> 24-byte <code>.text</code> binary collisions).
+        Kernel microbenchmarks prove memory ceilings, not end-to-end training hygiene. We therefore ran two matched 8-arm post-training campaigns specializing in raw 64-bit <code>x86-64</code> Linux System V ABI hexadecimal <code>.text</code> machine code executed directly in <code>PROT_EXEC</code> silicon memory: <strong>Google <code>Gemma-3 12B-IT</code></strong> (<code>V = 262,208</code> multimodal VLM, <code>65,470,464</code> matched LoRA parameters across <code>2× A100-SXM4-40GB</code>, distilled from <code>Gemma-3 27B-IT</code> + <code>qwen4-max</code>) and <strong><code>Qwen/Qwen3-1.7B</code></strong> (<code>V = 151,936</code>, <code>17,432,576</code> matched LoRA parameters on <code>RTX PRO 6000 Blackwell</code>, distilled from <code>Qwen3-4B</code> + <code>qwen4-max</code>), evaluated alongside four non-saturated general-knowledge slices protected by <code>NEVER-TRAIN.txt</code> and <code>LeakageGuard</code>.
       </p>
 
       <div class="two-plate">
         <figure class="plate">
           <div class="plate-top">
-            <span class="plate-meta">8-Arm Head-to-Head · Qwen3-1.7B vs HuggingFace TRL 1.20.0</span>
+            <span id="dogfood-plate-title" class="plate-meta">8-Arm Head-to-Head · Gemma-3 12B VLM vs HuggingFace TRL 1.20.0</span>
             <div style="display:flex;gap:8px;align-items:center;">
-              <span class="badge-tag measured">Measured · RTX PRO 6000 Blackwell</span>
+              <span id="dogfood-hw-badge" class="badge-tag measured">Measured · 2× A100-SXM4-40GB</span>
               <button type="button" class="svg-export-btn" data-export-svg="dogfood-svg">Export SVG</button>
             </div>
           </div>
 
           <div class="plate-controls">
+            <div class="seg-group" role="group" aria-label="Model family campaign">
+              <button type="button" class="seg-btn" data-dfmodel-btn="gemma3_12b" aria-pressed="true">Gemma-3 12B · 262K VLM</button>
+              <button type="button" class="seg-btn" data-dfmodel-btn="qwen3_1_7b" aria-pressed="false">Qwen3-1.7B · 152K</button>
+            </div>
             <div class="seg-group" role="group" aria-label="Head-to-head view mode">
               <button type="button" class="seg-btn" data-dfview-btn="pareto_dev" aria-pressed="true">Dev Pareto</button>
               <button type="button" class="seg-btn" data-dfview-btn="pareto_test" aria-pressed="false">Test Pareto</button>
@@ -408,7 +412,7 @@
           </div>
 
           <div class="svg-scroll">
-            <svg id="dogfood-svg" viewBox="0 0 620 296" role="img" aria-label="Eight-arm comparison between Base Qwen3-1.7B, four HuggingFace TRL 1.20.0 arms, and three Myron arms across raw x86-64 machine-code specialization, four-slice knowledge retention, VRAM, and wall-clock training time."></svg>
+            <svg id="dogfood-svg" viewBox="0 0 620 296" role="img" aria-label="Eight-arm cross-family comparison between Untrained Base, four HuggingFace TRL 1.20.0 arms, and three Myron arms across raw x86-64 machine-code specialization, four-slice knowledge retention, VRAM, and wall-clock training time."></svg>
           </div>
 
           <div class="path-readout" aria-live="polite">
@@ -473,12 +477,12 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 9-SLICE CONTINUOUS DELIVERY    -->
+    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 10-SLICE CONTINUOUS DELIVERY   -->
     <!-- =================================================================== -->
     <section id="blueprint" class="section-block">
       <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
       <p>
-        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in nine consecutive vertical slices—from core contracts and kernels through the 8-arm <code>Qwen3-1.7B</code> vs <code>TRL 1.20.0</code> campaign and turnkey <code>PEFT</code> / <code>torchrun</code> multi-GPU packaging. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in ten consecutive vertical slices—from core contracts and kernels through dual cross-family 8-arm campaigns (<code>Qwen3-1.7B</code> <code>152K</code> and <code>Gemma-3 12B / 27B</code> <code>262K</code> VLM) against <code>TRL 1.20.0</code>. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
       </p>
 
       <div class="explorer-shell">
@@ -509,12 +513,12 @@
       <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
       <figure class="plate" style="margin-top:14px;">
         <div class="plate-top">
-          <span class="plate-meta">9 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <span class="plate-meta">10 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
           <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
         </div>
 
         <div class="svg-scroll">
-          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1126 94" role="img" aria-label="Nine sequential delivery slices from core contracts and dual runners through the Qwen3-1.7B vs TRL 1.20.0 campaign and turnkey CLI, PEFT, and 2-GPU torchrun DDP verification."></svg>
+          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1250 94" role="img" aria-label="Ten sequential delivery slices from core contracts and dual runners through Qwen3-1.7B, turnkey CLI/PEFT/2xDDP, and cross-family Gemma-3 12B/27B VLM verification."></svg>
         </div>
 
         <div class="slice-detail" aria-live="polite">
@@ -614,11 +618,30 @@
               <td>Clean-room CLI + <code>0</code>-<code>myron</code> <code>peft.PeftModel</code>: <strong><code>0.0</code> fp32 &amp; bf16 logit err (<code>3.8e-5</code> DoRA in <code>2.03 GiB</code>) · <code>0.0</code> NCCL Rank-0/1 diff · <code>1.94×</code> 2-GPU KD scaling (<code>96.8%</code> eff)</strong></td>
               <td><code>f02cfe392cb1...</code></td>
             </tr>
+            <tr>
+              <td><code>slice10_gemma3_12b_vs_trl_cuda.json</code></td>
+              <td class="col-ours">2× A100-SXM4-40GB (SM80)</td>
+              <td><code>39.49 GiB × 2</code></td>
+              <td>8-arm <code>Gemma-3 12B/27B</code> VLM (<code>V = 262,208</code>, <code>65.5M</code> LoRA): <strong><code>1,006.1×</code> Top-128 shards in <code>26.22 GiB</code>/rank vs TRL <code>74.79 GiB</code> OOM · <code>0.0</code> bf16 PEFT err · <code>66.7%</code> unseen test retention (<code>+18.8 pp</code> vs Base)</strong></td>
+              <td><code>f96d1a8f5e42...</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-15 · Entry 010 · Slice 10 Shipped on 2× A100-SXM4-40GB: Cross-Family Google Gemma-3 12B-IT / 27B-IT (V = 262,208 VLM) vs TRL 1.20.0</span>
+            <span>Receipt SHA-256: f96d1a8f5e422f60...</span>
+          </div>
+          <p>
+            <strong>262,208-Vocab 27B → 12B VLM Distillation &amp; Zero-<code>myron</code> PEFT Fidelity:</strong> Across <code>2× A100-SXM4-40GB</code> (<code>65,470,464</code> matched <code>all-linear</code> text-trunk LoRA parameters on <code>Gemma3ForConditionalGeneration</code>), co-resident <code>TRL 1.20 DistillationTrainer</code> (<code>4_trl_gkd_whitebox_27b</code>) crashed at <code>step 0</code> with <strong><code>74.791 GiB</code> CUDA OOM</strong> even at <code>batch_size = 1</code>. <code>myron capture-topk</code> packed <code>Gemma-3 27B-IT</code>'s <code>262,208</code>-vocab logits at <strong><code>1,006.13×</code> compression (<code>145.30 MiB</code> in <code>115.75 s</code>)</strong> and 2-GPU <code>torchrun</code> <code>topk_kd</code> (<code>5_myron_topk_kd_ddp2</code>) trained <code>Gemma-3 12B</code> in <strong><code>26.220 GiB</code>/rank (<code>0 GiB</code> teacher VRAM, <code>+6 MiB</code> vs hard-CE SFT) at <code>1,563 tok/s</code> (<code>1.56×</code> TRL SFT)</strong>. Scoping LoRA strictly to <code>.language_model</code> and writing VLM <code>exclude_modules</code> (<code>vision_tower</code>, <code>multi_modal_projector</code>) into <code>adapter_config.json</code> certified <strong><code>0.0</code> same-dtype <code>bf16</code> logit error, <code>100.0%</code> top-1 agreement, and <code>0</code> warnings</strong> in an isolated zero-<code>myron</code> <code>peft.PeftModel</code> + <code>vLLM 0.35.0</code> check.
+          </p>
+          <p>
+            <strong>Cross-Family Off-Policy Replay Collapse Solved &amp; Split-GPU <code>vLLM</code> + <code>GSPO</code> RL:</strong> Feeding cross-family <code>qwen4-max</code> <code>&lt;think&gt;</code> replay traces into <code>Gemma-3 12B</code> (<code>2_trl_sft_replay</code> &amp; <code>6_trl_grpo_verifiable</code>) unlocked <code>strict_format</code> (<code>0% → 66.7–75.0%</code>) <strong>at the cost of collapsing unseen <code>logic_quant</code> <code>75.0% → 33.3%</code> (<code>-41.7 pp</code>) and <code>math_comb</code> <code>83.3% → 66.7%</code></strong> while unmerged <code>TRL GRPOTrainer</code> took <code>1,897.9 s</code> for 12 RL steps. <code>myron</code>'s hybrid On-Policy Base-Student Self-Replay (<code>25/35</code> native verified <code>Gemma-3 12B</code> traces) + multi-token <code>&lt;/think&gt;</code> <code>token_alpha_kl</code> + split-GPU <code>GPU-1 vLLM</code> rollout daemon / <code>GPU-0 OnlineGrpoRecipe GSPO</code> (Stages B+C in <strong><code>970.1 s</code>, <code>1.96×</code> faster than TRL RL alone</strong>) + <code>swa_soup_wise_ft(0.94, 0.88)</code> reached <strong><code>12.50%</code> dev MC (<code>25.0%</code> dev translation)</strong> in sweep and <strong><code>66.67%</code> unseen test retention (<code>+18.75 pp</code> above Base <code>Gemma-3 12B</code>: <code>91.7%</code> <code>math_comb</code>, <code>75.0%</code> <code>logic_quant</code>, <code>66.7%</code> <code>cs_systems</code>)</strong>.
+          </p>
+        </article>
         <article class="journal-entry">
           <div class="journal-meta">
             <span>2026-12-15 · Entry 009 · Slice 9 Shipped on 2× A100-SXM4-40GB: Turnkey HF/PEFT Bridge, Data/Shard Builders, CLI &amp; Zero-Wrapper torchrun DDP</span>

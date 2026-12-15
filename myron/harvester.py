@@ -1485,7 +1485,10 @@ class VerifiedDistillHarvester:
             call_lats.append(res.latency_ms)
 
             combined = _wrap_tagless_derivation_in_think(res.combined_think_response())
-            ok, v_meta = self.verifier_fn(item, combined)
+            try:
+                ok, v_meta = self.verifier_fn(item, combined)
+            except Exception as v_exc:
+                ok, v_meta = False, {"reason": f"verifier_exception:{type(v_exc).__name__}:{v_exc}"}
             if hasattr(self.client, "record_verify_outcome"):
                 self.client.record_verify_outcome(res.model_used, ok)  # type: ignore[attr-defined]
 
@@ -1841,7 +1844,10 @@ class VerifiedDistillHarvester:
                     )
                     for fut in concurrent.futures.as_completed(fut_list):
                         self._poll_control_and_budgets(t0)
-                        tr_opt, lats = fut.result()
+                        try:
+                            tr_opt, lats = fut.result()
+                        except Exception:
+                            continue
                         if tr_opt is None:
                             continue
                         with write_lock:

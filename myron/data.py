@@ -94,19 +94,54 @@ def normalize_chat_messages(
     return msgs
 
 
+def _fold_system_into_first_user(messages: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+    msgs = [{"role": str(m["role"]), "content": str(m["content"])} for m in messages]
+    if len(msgs) >= 2 and msgs[0]["role"] == "system" and msgs[1]["role"] == "user":
+        sys_txt = msgs[0]["content"].strip()
+        if sys_txt:
+            return [{"role": "user", "content": f"{sys_txt}\n\n{msgs[1]['content']}"}] + msgs[2:]
+        return msgs[1:]
+    return msgs
+
+
 def _render_chat_text(
     tokenizer: Any,
     messages: Sequence[Mapping[str, str]],
     add_generation_prompt: bool,
 ) -> str:
     if hasattr(tokenizer, "apply_chat_template"):
-        return str(
-            tokenizer.apply_chat_template(
-                list(messages),
-                tokenize=False,
-                add_generation_prompt=add_generation_prompt,
+        msg_list = list(messages)
+        has_sys = bool(msg_list and msg_list[0].get("role") == "system" and str(msg_list[0].get("content", "")).strip())
+        try:
+            rendered = str(
+                tokenizer.apply_chat_template(
+                    msg_list,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
             )
-        )
+            if has_sys:
+                sys_probe = str(msg_list[0]["content"]).strip()[:18]
+                if sys_probe and sys_probe not in rendered:
+                    # Template silently ignored `role == "system"` (e.g. Ministral/Mistral v3) -> fold into user turn
+                    rendered = str(
+                        tokenizer.apply_chat_template(
+                            _fold_system_into_first_user(msg_list),
+                            tokenize=False,
+                            add_generation_prompt=add_generation_prompt,
+                        )
+                    )
+            return rendered
+        except Exception:
+            if has_sys:
+                return str(
+                    tokenizer.apply_chat_template(
+                        _fold_system_into_first_user(msg_list),
+                        tokenize=False,
+                        add_generation_prompt=add_generation_prompt,
+                    )
+                )
+            raise
     # Fallback deterministic ChatML formatting for lightweight test tokenizers
     parts: list[str] = []
     for m in messages:
@@ -131,18 +166,43 @@ def _encode_raw_text(tokenizer: Any, text: str) -> list[int]:
     raise TypeError(f"Unsupported tokenizer type: {type(tokenizer).__name__}")
 
 
-def _resolve_pad_and_think_end_id(tokenizer: Any) -> tuple[int, int | None]:
+def _resolve_pad_and_think_end_id(tokenizer: Any) -> tuple[int, tuple[int, ...] | None]:
     pad_id = getattr(tokenizer, "pad_token_id", None)
     if pad_id is None:
-        pad_id = getattr(tokenizer, "eos_token_id", 0) or 0
-    think_end_id: int | None = None
+        eos_cand = getattr(tokenizer, "eos_token_id", 0)
+        pad_id = eos_cand[0] if isinstance(eos_cand, Sequence) and eos_cand else (eos_cand or 0)
+    think_end_seq: tuple[int, ...] | None = None
     try:
         cand = _encode_raw_text(tokenizer, "</think>")
-        if len(cand) == 1:
-            think_end_id = int(cand[0])
+        if 1 <= len(cand) <= 8:
+            think_end_seq = tuple(int(x) for x in cand)
     except Exception:
-        think_end_id = None
-    return int(pad_id), think_end_id
+        think_end_seq = None
+    return int(pad_id), think_end_seq
+
+
+def _find_last_think_end_pos(
+    row_ids: Tensor,
+    think_end: int | Sequence[int] | None,
+) -> int | None:
+    """Locate inclusive ending index of last `</think>` token or multi-token subword sequence (Gemma/Mistral/Llama/Qwen)."""
+    if think_end is None:
+        return None
+    if isinstance(think_end, int):
+        pos = (row_ids == think_end).nonzero(as_tuple=True)[0]
+        return int(pos[-1].item()) if len(pos) > 0 else None
+    seq = [int(x) for x in think_end]
+    m = len(seq)
+    if m == 0:
+        return None
+    if m == 1:
+        pos = (row_ids == seq[0]).nonzero(as_tuple=True)[0]
+        return int(pos[-1].item()) if len(pos) > 0 else None
+    vals = row_ids.tolist()
+    for start in range(len(vals) - m, -1, -1):
+        if vals[start : start + m] == seq:
+            return start + m - 1
+    return None
 
 
 def tokenize_chat_dataset(
@@ -152,8 +212,15 @@ def tokenize_chat_dataset(
     max_length: int = 2048,
     default_system: str = "",
     preserve_think_end: bool = True,
+    eval_cot_stub: bool = False,
 ) -> list[EncodedChatExample]:
-    """Tokenize single- or multi-turn chat rows with exact assistant-only `-100` masking and `</think>`-safe truncation."""
+    """Tokenize single- or multi-turn chat rows with exact assistant-only `-100` masking and `</think>`-safe truncation.
+
+    When `eval_cot_stub=True` (or `row.get('eval_cot_stub')`), answer-only reference responses without `</think>`
+    under a `</think>`-instructed system/user prompt are conditioned on a masked `<think>\\n</think>\\n` prefix so
+    teacher-forced validation NLL scores $P(\\text{payload} \\mid \\text{prompt}, \\text{</think>})$ instead of
+    penalizing CoT models for emitting `<think>` at token 0.
+    """
     raw_rows = load_jsonl_rows(rows_or_path)
     encoded_out: list[EncodedChatExample] = []
 
@@ -161,6 +228,15 @@ def tokenize_chat_dataset(
         msgs = normalize_chat_messages(row, default_system=default_system)
         if not any(m["role"] == "assistant" for m in msgs):
             continue
+
+        use_stub = False
+        cot_stub_str = "<think>\n</think>\n"
+        if (eval_cot_stub or bool(row.get("eval_cot_stub", False))) and msgs[-1]["role"] == "assistant":
+            if "</think>" not in msgs[-1]["content"]:
+                prior_txt = " ".join(m["content"] for m in msgs[:-1])
+                if "</think>" in prior_txt or "<think>" in prior_txt:
+                    msgs = list(msgs[:-1]) + [{"role": "assistant", "content": cot_stub_str + msgs[-1]["content"]}]
+                    use_stub = True
 
         # Smart `</think>`-preserving trim on final assistant message if sequence exceeds `max_length`
         full_txt = _render_chat_text(tokenizer, msgs, add_generation_prompt=False)
@@ -196,6 +272,8 @@ def tokenize_chat_dataset(
             if m["role"] != "assistant":
                 continue
             start_txt = _render_chat_text(tokenizer, msgs[:m_i], add_generation_prompt=True)
+            if use_stub and m_i == len(msgs) - 1:
+                start_txt = start_txt + cot_stub_str
             end_txt = _render_chat_text(tokenizer, msgs[: m_i + 1], add_generation_prompt=False)
             s_idx = len(_encode_raw_text(tokenizer, start_txt))
             e_idx = min(len(raw_full_ids), len(_encode_raw_text(tokenizer, end_txt)))
@@ -272,7 +350,7 @@ def _collate_encoded_examples(
 def compute_payload_token_weights(
     input_ids: Tensor,
     labels: Tensor,
-    think_end_id: int | None,
+    think_end_id: int | Sequence[int] | None,
     payload_weight: float = 1.0,
     is_replay_flags: Sequence[bool] | None = None,
 ) -> Tensor | None:
@@ -283,9 +361,8 @@ def compute_payload_token_weights(
     for bi in range(input_ids.shape[0]):
         if is_replay_flags is not None and bool(is_replay_flags[bi]):
             continue
-        pos = (input_ids[bi] == think_end_id).nonzero(as_tuple=True)[0]
-        if len(pos) > 0:
-            p_end = int(pos[-1].item())
+        p_end = _find_last_think_end_pos(input_ids[bi], think_end_id)
+        if p_end is not None:
             weights[bi, p_end + 1 :] = torch.where(
                 labels[bi, p_end + 1 :] != -100, float(payload_weight), 0.0
             )
@@ -295,7 +372,7 @@ def compute_payload_token_weights(
 def compute_selective_token_alpha_kl(
     input_ids: Tensor,
     labels: Tensor,
-    think_end_id: int | None,
+    think_end_id: int | Sequence[int] | None,
     *,
     target_think_alpha: float = 0.05,
     target_payload_alpha: float = 0.25,
@@ -314,12 +391,10 @@ def compute_selective_token_alpha_kl(
         if is_rep:
             alphas[bi, :] = float(replay_alpha)
             continue
-        if think_end_id is not None:
-            pos = (input_ids[bi] == think_end_id).nonzero(as_tuple=True)[0]
-            if len(pos) > 0:
-                p_end = int(pos[-1].item())
-                alphas[bi, p_end + 1 :] = float(target_payload_alpha)
-        else:
+        p_end = _find_last_think_end_pos(input_ids[bi], think_end_id)
+        if p_end is not None:
+            alphas[bi, p_end + 1 :] = float(target_payload_alpha)
+        elif think_end_id is None:
             alphas[bi, :] = float(target_payload_alpha)
     return alphas
 
@@ -380,10 +455,15 @@ def build_eval_slices(
     batch_size: int = 4,
     max_length: int = 2048,
     default_system: str = "",
+    eval_cot_stub: bool = False,
 ) -> dict[str, list[SftBatch]]:
     """Group validation JSONL rows by `row['slice']` (defaulting to `'val'`) into per-slice `SftBatch` streams for `ValDeltaGate`."""
     encoded = tokenize_chat_dataset(
-        tokenizer, eval_rows_or_path, max_length=max_length, default_system=default_system
+        tokenizer,
+        eval_rows_or_path,
+        max_length=max_length,
+        default_system=default_system,
+        eval_cot_stub=eval_cot_stub,
     )
     by_slice: dict[str, list[EncodedChatExample]] = {}
     for ex in encoded:
@@ -459,11 +539,15 @@ def capture_topk_shards(
     seed: int = 42,
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str | None = None,
+    device_map: str | None = None,
     tile_tokens: int = 512,
 ) -> TopKCaptureReceipt:
-    """One-call offline Top-K bit-packed teacher shard builder (~580x-985x smaller than fp16 logits, unloading teacher after capture)."""
+    """One-call offline Top-K bit-packed teacher shard builder (~580x-1016x smaller than fp16 logits, unloading teacher after capture)."""
     t0 = time.perf_counter()
-    dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_auto_map = device_map == "auto" or (
+        device_map is None and device is None and torch.cuda.is_available() and torch.cuda.device_count() > 1
+    )
+    dev = torch.device(device) if device is not None else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     out_dir = Path(shard_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -481,15 +565,22 @@ def capture_topk_shards(
     if owns_teacher:
         from transformers import AutoModelForCausalLM
 
-        teacher = AutoModelForCausalLM.from_pretrained(
-            str(teacher_or_id), dtype=dtype, attn_implementation="sdpa"
-        ).to(dev)
+        if use_auto_map:
+            teacher = AutoModelForCausalLM.from_pretrained(
+                str(teacher_or_id), dtype=dtype, attn_implementation="sdpa", device_map="auto"
+            )
+        else:
+            teacher = AutoModelForCausalLM.from_pretrained(
+                str(teacher_or_id), dtype=dtype, attn_implementation="sdpa"
+            ).to(dev)
     else:
-        teacher = teacher_or_id.to(dev)
+        teacher = teacher_or_id if use_auto_map else teacher_or_id.to(dev)
     teacher.eval()
 
     trunk, head_lin = discover_hf_trunk_and_head(teacher)
+    in_dev = next(trunk.parameters()).device
     t_w = head_lin.weight
+    head_dev = t_w.device
     vocab_sz = int(t_w.shape[0])
     eff_k = min(int(top_k), vocab_sz)
 
@@ -501,10 +592,9 @@ def capture_topk_shards(
         sub = [encoded[i] for i in order[b0 : b0 + batch_size]]
         ids, att, lbl = _collate_encoded_examples(sub, pad_id=pad_id)
         bsz, seq_len = ids.shape
-        seq_m1 = seq_len - 1
 
-        ids_dev = ids[:, :-1].to(dev)
-        att_dev = att[:, :-1].to(dev)
+        ids_dev = ids[:, :-1].to(in_dev)
+        att_dev = att[:, :-1].to(in_dev)
         if trunk is teacher and callable(getattr(teacher, "backbone", None)):
             t_hid = teacher.backbone(ids_dev)  # type: ignore[operator]
         else:
@@ -514,7 +604,7 @@ def capture_topk_shards(
                 t_out = trunk(ids_dev)
             t_hid = t_out.last_hidden_state if hasattr(t_out, "last_hidden_state") else t_out[0]
 
-        flat_h = t_hid.reshape(-1, t_hid.shape[-1])
+        flat_h = t_hid.reshape(-1, t_hid.shape[-1]).to(head_dev)
         id_chunks: list[np.ndarray] = []
         lp_chunks: list[np.ndarray] = []
         for c0 in range(0, flat_h.shape[0], tile_tokens):
@@ -693,12 +783,13 @@ def harvest_on_policy_replay(
                 sub_txt, return_tensors="pt", padding=True, truncation=True, max_length=1536, add_special_tokens=False
             ).to(dev)
             in_l = enc["input_ids"].shape[1]
+            gen_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None) or tokenizer.eos_token_id
             gen_ids = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
                 pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=tokenizer.eos_token_id,
+                eos_token_id=gen_eos,
                 use_cache=True,
             )
             decoded = tokenizer.batch_decode(gen_ids[:, in_l:], skip_special_tokens=True)

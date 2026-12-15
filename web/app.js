@@ -21,10 +21,11 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: clampInt(parseInt(params.get("slice"), 10), 1, 9, 9),
+    slice: clampInt(parseInt(params.get("slice"), 10), 1, 10, 10),
+    dfmodel: params.get("dfmodel") === "qwen3_1_7b" ? "qwen3_1_7b" : "gemma3_12b",
     dfview: ["pareto_dev", "pareto_test", "resources"].includes(params.get("dfview"))
       ? params.get("dfview")
-      : "pareto_dev",
+      : "pareto_test",
     dfarm: clampInt(parseInt(params.get("dfarm"), 10), 0, 7, 7),
   };
 
@@ -46,8 +47,9 @@
     if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
-    if (state.slice !== 9) p.set("slice", String(state.slice));
-    if (state.dfview !== "pareto_dev") p.set("dfview", state.dfview);
+    if (state.slice !== 10) p.set("slice", String(state.slice));
+    if (state.dfmodel !== "gemma3_12b") p.set("dfmodel", state.dfmodel);
+    if (state.dfview !== "pareto_test") p.set("dfview", state.dfview);
     if (state.dfarm !== 7) p.set("dfarm", String(state.dfarm));
     const qs = p.toString();
     const next = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
@@ -1062,22 +1064,209 @@
     },
   ];
 
+  // Measured in benchmarks/receipts/slice10_gemma3_12b_vs_trl_cuda.json (2x NVIDIA A100-SXM4-40GB)
+  const SLICE10_ARMS = [
+    {
+      idx: 0,
+      id: "0_base_gemma3_12b",
+      short: "0 · Base 12B",
+      family: "base",
+      color: "#a2cfff",
+      oom: false,
+      vram: 0.0,
+      timeS: 0.0,
+      tokS: null,
+      devMc: 0.0,
+      devSyn: 0.0,
+      devTr: 0.0,
+      devKnow: 50.0,
+      testTr: 4.17,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 47.92,
+      strictFmtDev: 0.0,
+      note: "Untrained unsloth/gemma-3-12b-it VLM (V = 262,208): 0.0% dev MC, 4.17% test translation, 50.0% dev / 47.92% test 4-slice knowledge (0.0% strict_format, 75.0% logic_quant, 83.3% math_comb).",
+    },
+    {
+      idx: 1,
+      id: "1_trl_sft_no_replay",
+      short: "1 · TRL SFT",
+      family: "trl",
+      color: "#ff8e8e",
+      oom: false,
+      vram: 26.326,
+      timeS: 402.24,
+      tokS: 1172,
+      devMc: 8.33,
+      devSyn: 8.33,
+      devTr: 8.33,
+      devKnow: 54.17,
+      testTr: 4.17,
+      testVec: 0.0,
+      tttScore: 17.62,
+      testKnow: 50.0,
+      strictFmtDev: 0.0,
+      note: "TRL 1.20 SFTTrainer (torchrun 2-GPU, no replay): 26.326 GiB, 402.2s (1,172 tok/s), 8.33% dev MC (8.33% raw-hex syn), 70.5% ttt_1 board checks, 50.0% test knowledge (14.6% truncation).",
+    },
+    {
+      idx: 2,
+      id: "2_trl_sft_replay",
+      short: "2 · TRL SFT+Rp",
+      family: "trl",
+      color: "#ffba83",
+      oom: false,
+      vram: 26.326,
+      timeS: 382.19,
+      tokS: 1003,
+      devMc: 12.5,
+      devSyn: 8.33,
+      devTr: 16.67,
+      devKnow: 64.58,
+      testTr: 8.33,
+      testVec: 1.74,
+      tttScore: 0.0,
+      testKnow: 50.0,
+      strictFmtDev: 83.33,
+      note: "TRL 1.20 SFTTrainer (+25% off-policy qwen4-max replay): unlocks strict_format (66.7%), but cross-family CoTs collapse unseen logic_quant 75.0% → 33.3% (-41.7 pp) & math_comb 83.3% → 66.7%.",
+    },
+    {
+      idx: 3,
+      id: "3_myron_sft_ddp2",
+      short: "3 · myron SFT",
+      family: "myron",
+      color: "#53cbb8",
+      oom: false,
+      vram: 26.214,
+      timeS: 275.44,
+      tokS: 1486,
+      devMc: 4.17,
+      devSyn: 0.0,
+      devTr: 8.33,
+      devKnow: 66.67,
+      testTr: 4.17,
+      testVec: 0.82,
+      tttScore: 0.0,
+      testKnow: 58.33,
+      strictFmtDev: 33.33,
+      note: "myron 2-GPU torchrun CLI (262K Chunked CE + On-Policy Self-Replay): 26.214 GiB, 275.4s (1,486 tok/s, 1.48× TRL), 66.7% dev / 58.33% unseen test retention (+10.4 pp above Base 12B).",
+    },
+    {
+      idx: 4,
+      id: "4_trl_gkd_whitebox_27b",
+      short: "4 · TRL 27B OOM",
+      family: "trl",
+      color: "#ff8e8e",
+      oom: true,
+      vram: 74.791,
+      timeS: 348.37,
+      tokS: null,
+      devMc: 0.0,
+      devSyn: 0.0,
+      devTr: 0.0,
+      devKnow: 50.0,
+      testTr: 4.17,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 47.92,
+      strictFmtDev: 0.0,
+      note: "TRL 1.20 DistillationTrainer (co-resident Gemma-3 27B → 12B @ V = 262,208, bs=1): CRASHED AT STEP 0 with 74.791 GiB CUDA OOM across 2× A100-40GB (78.98 GiB total HBM).",
+    },
+    {
+      idx: 5,
+      id: "5_myron_topk_kd_ddp2",
+      short: "5 · myron Top128",
+      family: "myron",
+      color: "#7df1bf",
+      oom: false,
+      vram: 26.22,
+      timeS: 261.83,
+      tokS: 1563,
+      devMc: 8.33,
+      devSyn: 0.0,
+      devTr: 16.67,
+      devKnow: 68.75,
+      testTr: 8.33,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 62.5,
+      strictFmtDev: 58.33,
+      note: "myron capture-topk (Gemma-3 27B → 145.3 MiB = 1,006.1× shards) + 2-GPU topk_kd: 26.220 GiB/rank (0 GiB teacher!), 261.8s (1,563 tok/s, 1.56× TRL), 68.8% dev / 62.50% test retention (+14.6 pp vs Base).",
+    },
+    {
+      idx: 6,
+      id: "6_trl_grpo_verifiable",
+      short: "6 · TRL GRPO",
+      family: "trl",
+      color: "#ffba83",
+      oom: false,
+      vram: 27.899,
+      timeS: 1897.87,
+      tokS: null,
+      devMc: 12.5,
+      devSyn: 8.33,
+      devTr: 16.67,
+      devKnow: 68.75,
+      testTr: 16.67,
+      testVec: 2.43,
+      tttScore: 0.0,
+      testKnow: 52.08,
+      strictFmtDev: 83.33,
+      note: "TRL 1.20 GRPOTrainer (12 silicon RL steps, unmerged PeftModel.generate): 27.899 GiB, 1,897.9s (31.6m), 16.67% test translation, but unseen logic_quant remains collapsed at 33.3% (52.08% test know).",
+    },
+    {
+      idx: 7,
+      id: "7_myron_full_chained",
+      short: "7 · myron Chained",
+      family: "myron",
+      color: "#7df1bf",
+      oom: false,
+      vram: 27.554,
+      timeS: 1483.34,
+      tokS: null,
+      devMc: 8.33,
+      devSyn: 0.0,
+      devTr: 16.67,
+      devKnow: 60.42,
+      testTr: 4.17,
+      testVec: 0.0,
+      tttScore: 5.0,
+      testKnow: 66.67,
+      strictFmtDev: 25.0,
+      note: "myron Chained (27B Top-128 KD → Mid-CoT Nudge+SMPO → Split-GPU vLLM+GSPO in 970.1s [1.96× < TRL RL] → SWA WiSE-FT 0.94/0.88): 0.0 bf16 PEFT err & highest unseen test retention 66.67% (+18.8 pp vs Base: 91.7% math, 75.0% logic, 66.7% CS).",
+    },
+  ];
+
   function renderDogfoodSvg() {
     const svg = document.getElementById("dogfood-svg");
     if (!svg) return;
 
+    const isGemma = state.dfmodel === "gemma3_12b";
+    const arms = isGemma ? SLICE10_ARMS : SLICE8_ARMS;
     const mode = state.dfview;
-    const sel = SLICE8_ARMS[state.dfarm] || SLICE8_ARMS[7];
+    const sel = arms[state.dfarm] || arms[7];
     let out = "";
 
+    const titleEl = document.getElementById("dogfood-plate-title");
+    if (titleEl) {
+      titleEl.textContent = isGemma
+        ? "8-Arm Head-to-Head · Gemma-3 12B VLM (262K) vs TRL 1.20.0"
+        : "8-Arm Head-to-Head · Qwen3-1.7B (152K) vs TRL 1.20.0";
+    }
+    const badgeEl = document.getElementById("dogfood-hw-badge");
+    if (badgeEl) {
+      badgeEl.textContent = isGemma
+        ? "Measured · 2× A100-SXM4-40GB"
+        : "Measured · RTX PRO 6000 Blackwell";
+    }
+
     if (mode === "resources") {
-      const trained = SLICE8_ARMS.filter((a) => a.idx > 0);
-      const maxVram = 14.5;
-      const maxTime = 1600;
+      const trained = arms.filter((a) => a.idx > 0);
+      const maxVram = isGemma ? 78.0 : 14.5;
+      const maxTime = isGemma ? 1950 : 1600;
       const xV0 = 148;
-      const wV = 186;
+      const wV = 180;
       const xT0 = 404;
-      const wT = 152;
+      const wT = 148;
 
       out += `
         <text x="${xV0}" y="18" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">TRAIN PEAK VRAM (GiB)</text>
@@ -1089,16 +1278,18 @@
         const isSel = a.idx === sel.idx;
         const vw = Math.max(4, (a.vram / maxVram) * wV);
         const tw = Math.max(4, (a.timeS / maxTime) * wT);
+        const vLabel = a.oom ? `${a.vram.toFixed(1)}G OOM` : `${a.vram.toFixed(2)}G`;
+        const tLabel = a.oom ? "step 0 OOM" : `${Math.round(a.timeS)}s`;
         out += `
           <g class="svg-interactive-node" data-dfarm-pick="${a.idx}" tabindex="0" role="button" aria-label="Select ${esc(a.short)}">
             <rect x="4" y="${y - 4}" width="612" height="31" rx="4" fill="${isSel ? "#194856" : "transparent"}" stroke="${isSel ? "#7df1bf" : "none"}" stroke-width="1"/>
-            <text x="12" y="${y + 15}" fill="${isSel ? "#ffffff" : a.color}" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="${a.family === "myron" ? "700" : "500"}">${esc(a.short)}</text>
+            <text x="12" y="${y + 15}" fill="${isSel ? "#ffffff" : a.color}" font-family="JetBrains Mono, monospace" font-size="10.4" font-weight="${a.family === "myron" ? "700" : "500"}">${esc(a.short)}</text>
             <rect x="${xV0}" y="${y + 3}" width="${wV}" height="16" rx="2" fill="#153540"/>
             <rect x="${xV0}" y="${y + 3}" width="${vw.toFixed(1)}" height="16" rx="2" fill="${a.color}"/>
-            <text x="${(xV0 + vw + 6).toFixed(1)}" y="${y + 15}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${a.vram.toFixed(2)}G</text>
+            <text x="${(xV0 + vw + 6).toFixed(1)}" y="${y + 15}" fill="${a.oom ? "#ff8e8e" : "#e6f2f0"}" font-family="JetBrains Mono, monospace" font-size="9.5">${vLabel}</text>
             <rect x="${xT0}" y="${y + 3}" width="${wT}" height="16" rx="2" fill="#153540"/>
             <rect x="${xT0}" y="${y + 3}" width="${tw.toFixed(1)}" height="16" rx="2" fill="${a.color}"/>
-            <text x="${(xT0 + tw + 6).toFixed(1)}" y="${y + 15}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${Math.round(a.timeS)}s</text>
+            <text x="${(xT0 + tw + 6).toFixed(1)}" y="${y + 15}" fill="${a.oom ? "#ff8e8e" : "#e6f2f0"}" font-family="JetBrains Mono, monospace" font-size="9.6">${tLabel}</text>
           </g>
         `;
       });
@@ -1109,18 +1300,22 @@
       const yT = 24;
       const yB = 246;
       const yPlotB = 232;
-      const xOf = (kn) => xL + (Math.max(10, Math.min(75, kn) - 10) / 65) * (xR - xL);
-      const yMax = 15;
+      const xMin = isGemma ? 40 : 10;
+      const xSpan = isGemma ? 35 : 65;
+      const xTicks = isGemma ? [45, 52, 60, 67, 74] : [15, 30, 45, 60, 75];
+      const xOf = (kn) => xL + (Math.max(xMin, Math.min(xMin + xSpan, kn)) - xMin) / xSpan * (xR - xL);
+      const yMax = isGemma && !isDev ? 18 : 15;
+      const yTicks = isGemma && !isDev ? [0, 4, 8, 12, 17] : [0, 4, 8, 12, 15];
       const yOf = (mc) => yPlotB - (Math.max(0, Math.min(yMax, mc)) / yMax) * (yPlotB - yT);
 
-      [15, 30, 45, 60, 75].forEach((kx) => {
+      xTicks.forEach((kx) => {
         const px = xOf(kx);
         out += `
           <line x1="${px.toFixed(1)}" y1="${yT}" x2="${px.toFixed(1)}" y2="${yB}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
           <text x="${px.toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${kx}%</text>
         `;
       });
-      [0, 4, 8, 12, 15].forEach((my) => {
+      yTicks.forEach((my) => {
         const py = yOf(my);
         out += `
           <line x1="${xL}" y1="${py.toFixed(1)}" x2="${xR}" y2="${py.toFixed(1)}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
@@ -1128,10 +1323,9 @@
         `;
       });
 
-      // Chained trajectory arrow inside Myron: Arm 0 -> Arm 5 -> Arm 7
-      const p0 = SLICE8_ARMS[0];
-      const p5 = SLICE8_ARMS[5];
-      const p7 = SLICE8_ARMS[7];
+      const p0 = arms[0];
+      const p5 = arms[5];
+      const p7 = arms[7];
       const getXY = (a) => [
         xOf(isDev ? a.devKnow : a.testKnow),
         yOf(isDev ? a.devMc : a.testTr),
@@ -1143,29 +1337,51 @@
         <polyline points="${x0.toFixed(1)},${y0.toFixed(1)} ${x5.toFixed(1)},${y5.toFixed(1)} ${x7.toFixed(1)},${y7.toFixed(1)}" fill="none" stroke="#53cbb8" stroke-width="1.6" stroke-dasharray="4 3"/>
       `;
 
-      const labelOffsets = isDev
-        ? {
-            0: [0, -11, "middle"],
-            1: [9, -6, "start"],
-            2: [-9, -8, "end"],
-            3: [9, -8, "start"],
-            4: [-9, -9, "end"],
-            5: [-9, -9, "end"],
-            6: [9, 13, "start"],
-            7: [-10, 4, "end"],
-          }
-        : {
-            0: [-8, -10, "end"],
-            1: [9, 4, "start"],
-            2: [9, -7, "start"],
-            3: [-9, -10, "end"],
-            4: [0, -11, "middle"],
-            5: [9, -8, "start"],
-            6: [9, 5, "start"],
-            7: [-9, 13, "end"],
-          };
+      const labelOffsets = isGemma
+        ? isDev
+          ? {
+              0: [0, -12, "middle"],
+              1: [-8, -9, "end"],
+              2: [-9, -8, "end"],
+              3: [9, 5, "start"],
+              4: [9, 4, "start"],
+              5: [9, 5, "start"],
+              6: [9, -8, "start"],
+              7: [0, -12, "middle"],
+            }
+          : {
+              0: [-7, -11, "end"],
+              1: [8, 13, "start"],
+              2: [-9, -8, "end"],
+              3: [0, -11, "middle"],
+              4: [-7, 14, "end"],
+              5: [9, -8, "start"],
+              6: [9, 4, "start"],
+              7: [0, 15, "middle"],
+            }
+        : isDev
+          ? {
+              0: [0, -11, "middle"],
+              1: [9, -6, "start"],
+              2: [-9, -8, "end"],
+              3: [9, -8, "start"],
+              4: [-9, -9, "end"],
+              5: [-9, -9, "end"],
+              6: [9, 13, "start"],
+              7: [-10, 4, "end"],
+            }
+          : {
+              0: [-8, -10, "end"],
+              1: [9, 4, "start"],
+              2: [9, -7, "start"],
+              3: [-9, -10, "end"],
+              4: [0, -11, "middle"],
+              5: [9, -8, "start"],
+              6: [9, 5, "start"],
+              7: [-9, 13, "end"],
+            };
 
-      SLICE8_ARMS.forEach((a) => {
+      arms.forEach((a) => {
         const [cx, cy] = getXY(a);
         const isSel = a.idx === sel.idx;
         const off = labelOffsets[a.idx] || [8, -6, "start"];
@@ -1200,6 +1416,9 @@
       });
     });
 
+    document.querySelectorAll("[data-dfmodel-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-dfmodel-btn") === state.dfmodel ? "true" : "false");
+    });
     document.querySelectorAll("[data-dfview-btn]").forEach((b) => {
       b.setAttribute("aria-pressed", b.getAttribute("data-dfview-btn") === state.dfview ? "true" : "false");
     });
@@ -1208,7 +1427,9 @@
     document.getElementById("df-ro-res").textContent =
       sel.idx === 0
         ? "Untrained Reference"
-        : `${sel.vram.toFixed(3)} GiB · ${sel.timeS.toFixed(1)}s` + (sel.tokS ? ` (${(sel.tokS / 1000).toFixed(1)}k/s)` : "");
+        : sel.oom
+          ? `${sel.vram.toFixed(2)} GiB · CUDA OOM (step 0)`
+          : `${sel.vram.toFixed(3)} GiB · ${sel.timeS.toFixed(1)}s` + (sel.tokS ? ` (${(sel.tokS / 1000).toFixed(2)}k/s)` : "");
     document.getElementById("df-ro-mc").textContent =
       `Dev ${sel.devMc.toFixed(1)}% (Syn ${sel.devSyn.toFixed(1)}%) · Test Tr ${sel.testTr.toFixed(1)}%`;
     document.getElementById("df-ro-know").textContent =
@@ -1266,9 +1487,9 @@
     const xMut = xOf(13.1);
     out += `
       <line x1="${xMut.toFixed(1)}" y1="${yT}" x2="${xMut.toFixed(1)}" y2="${yB}" stroke="#ffba83" stroke-width="1.5" stroke-dasharray="3 3"/>
-      <rect x="${(xMut + 6).toFixed(1)}" y="46" width="212" height="36" rx="4" fill="#0c232b" stroke="#ffba83" stroke-width="1"/>
-      <text x="${(xMut + 13).toFixed(1)}" y="61" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">t=13.1s control.json hot-applied</text>
-      <text x="${(xMut + 13).toFixed(1)}" y="75" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.3">concurrency 12→14 · budget→1400</text>
+      <rect x="${(xL + 6).toFixed(1)}" y="54" width="144" height="36" rx="4" fill="#0c232b" stroke="#ffba83" stroke-width="1"/>
+      <text x="${(xL + 12).toFixed(1)}" y="69" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.0" font-weight="600">t=13.1s control.json</text>
+      <text x="${(xL + 12).toFixed(1)}" y="83" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="8.8">conc 12→14 · bud→1400</text>
     `;
 
     // Controlled v3 flight-recorder polyline
@@ -1688,6 +1909,14 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "hf.py (auto trunk/head split + canonical PEFT & WiSE-FT I/O), data.py (chat tokenizer + Top-K shard builder), dist.py (coalesced fp32 all_reduce DDP), cli.py + README.md.",
       gate: "PASSED on 2× A100-SXM4-40GB (clean-room /tmp install): 0.0 fp32 & 0.0 bf16 vanilla peft.PeftModel logit error (0 myron imports; 3.8e-5 DoRA in 2.03 GiB); 0.0 NCCL Rank-0/1 weight diff; 1.68× iso-batch & 1.94× weak-scale 2-GPU KD throughput (96.8% eff).",
     },
+    {
+      id: 10,
+      status: "SHIPPED",
+      short: "10 · Gemma-3 12B/27B VLM",
+      title: "Slice 10 [MEASURED & SHIPPED] — Cross-Family Google Gemma-3 12B/27B VLM (V = 262,208) vs TRL 1.20 over 2-GPU DDP",
+      ships: "VLM .language_model scoping + exclude_modules, multi-token </think> matching, eval_cot_stub, template-safe run_leak_audit, post-EOS/DAPO RL, split-GPU vLLM rollout sync, SVG + 5-README suite.",
+      gate: "PASSED on 2× A100-SXM4-40GB (65.5M matched LoRA params): 1,006.1× 27B Top-128 shards in 26.22 GiB/rank @ 1,563 tok/s where TRL DistillationTrainer OOMs at 74.79 GiB (step 0); 0.0 bf16 zero-myron PEFT err; 66.67% unseen test retention (+18.75 pp vs Base).",
+    },
   ];
 
   function renderSlicesSvg() {
@@ -1708,6 +1937,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
         ["Autonomous", "Fleet Sealer"],
         ["Qwen3-1.7B", "vs TRL 1.20"],
         ["Turnkey CLI,", "PEFT & 2×DDP"],
+        ["Gemma-3 12B", "262K VLM"],
       ][idx];
       const shipped = s.status === "SHIPPED";
       const isNext = s.status === "NEXT";
@@ -1840,6 +2070,14 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
         state.distill = tab.getAttribute("data-distill-tab");
         syncUrl();
         renderDistillSvg();
+      });
+    });
+
+    document.querySelectorAll("[data-dfmodel-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.dfmodel = btn.getAttribute("data-dfmodel-btn");
+        syncUrl();
+        renderDogfoodSvg();
       });
     });
 

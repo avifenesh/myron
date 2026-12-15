@@ -31,8 +31,11 @@ from myron.recipes.drafter_tether import (
 from myron.recipes.rl_grpo import (
     GrpoGroupPromptBatch,
     OnlineGrpoRecipe,
+    apply_dapo_overlong_penalty,
     compute_group_advantages,
     compute_rl_policy_loss,
+    make_hf_kv_rollout_generator,
+    mask_post_eos_labels,
 )
 from myron.recipes.sft_pref import PreferenceBatch, SftBatch, SftPreferenceRecipe, compute_smpo_loss
 
@@ -57,6 +60,7 @@ __all__ = [
     "TrilinearCandidateSelector",
     "ZeroKvDrafterRecipe",
     "ZeroKvTetherDrafter",
+    "apply_dapo_overlong_penalty",
     "build_multichunk_streaming_mask",
     "compute_dpace_drafter_loss",
     "compute_group_advantages",
@@ -64,6 +68,8 @@ __all__ = [
     "compute_smpo_loss",
     "compute_verifiable_asr_reward",
     "encode_repaired_traces_to_batches",
+    "make_hf_kv_rollout_generator",
+    "mask_post_eos_labels",
     "shard_to_offline_batch",
     "word_error_rate_tokens",
 ]

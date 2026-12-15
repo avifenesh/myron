@@ -1,0 +1,53 @@
+# `myron/benchmarks` — Hardware Benchmark Suite & Receipt Ledger
+
+Every kernel, distributed collective, serving bridge, and full-model campaign in `myron` is certified on physical silicon across three GPU microarchitectures—**NVIDIA Blackwell (`SM120`)**, **NVIDIA Ampere (`SM80`)**, and **NVIDIA Ada Lovelace (`SM89`)**—plus an x86-64 Linux subscription harvesting control plane.
+
+Machine-readable JSON receipts live in [`receipts/`](receipts/) and drive the charts in [`../web/`](../web/README.md) directly.
+
+---
+
+## Certified Receipt Ledger
+
+| Receipt File | Hardware & Stack | Primary Measured Proof | SHA-256 Digest |
+| :--- | :--- | :--- | :--- |
+| [`receipts/slice1_2_cuda.json`](receipts/slice1_2_cuda.json) | `1× RTX PRO 6000 Blackwell` (`94.97 GiB`, `CUDA 13.2`, `torch 2.15.0+cu132`) | `0.00000000` mid-run kill/resume diff (`DoRA` + `DeltaSidecar` + `EMA`); `26.61×` straggler bubble reduction (`66.93% → 2.52%`); `962.48×` Top-128 shard compression (`0.0235` nat MAE); `3.42e-10` `fp32` grad parity (`cos 1.0`). | `b6e2036a9e6cc4aa...` |
+| [`receipts/slice3_cuda.json`](receipts/slice3_cuda.json) | `1× RTX PRO 6000 Blackwell` (`24.0 GiB` hard allocator cap verified) | Preallocated `V = 248,320` tiles at `N = 16,384`: **`2.44 GiB` @ `46,964 tok/s`** (`C=1024`) & **`49,483 tok/s`** (`C=2048`) vs `>95 GiB` unchunked KL OOM; `152K → 128K` Hybrid ULD in **`3.47 GiB` @ `35,858 tok/s`**. | `d9427cf015ea641a...` |
+| [`receipts/slice4_cuda.json`](receipts/slice4_cuda.json) | `2× A100-SXM4-40GB` (`39.49 GiB × 2`, `SM80`) | `V = 248,320` RL per-token logprobs (`N = 16,384`): **`2.37 GiB` @ `40,010 tok/s`** (TRL unchunked `log_softmax` OOMs `>39.5 GiB`); **`19.67 ms`** in-memory / **`38.40 ms`** PEFT disk delta sync (`0.0` nat drift); **`84.7×`** `DAPO`/`GSPO` climb (`0 GiB` Ref-KL). | `78f15fe9d30a6d32...` |
+| [`receipts/slice5_cuda.json`](receipts/slice5_cuda.json) | `1× GeForce RTX 4090` (`23.57 GiB`, `SM89`) | Zero-KV Tether drafter (`V = 248,320`, `2,048` anchors = `10,240` draft tokens): **`2.98 GiB` @ `5,873 anc/s`** (EAGLE/MTP OOMs at `1,024` anchors); `0.00 B` draft KV; **`0.0`** PyTorch-vs-`oMLX` `τ` diff. | `c544c1811063b766...` |
+| [`receipts/slice6_cuda.json`](receipts/slice6_cuda.json) | `1× GeForce RTX 4090` (`23.57 GiB`, `torchaudio 2.11.1+cu132`) | `0.0` loss diff & `2.47e-6` grad err vs CUDA `torchaudio` `rnnt_loss`; **`57.59×` lower VRAM (`14.06 → 0.24 GiB`) & `58.61×` speedup** on `U=0` silence; **`2.21B`-element (`>INT32_MAX`)** lattice without overflow; **`100% → 0.0%`** silence hallucination. | `c2d03fb5082d315e...` |
+| [`receipts/slice7_cuda.json`](receipts/slice7_cuda.json) | `1× GeForce RTX 4090` (`23.57 GiB`, `SM89`) | **`0.069 ms`** pre-flight `LeakageGuard` abort; unattended 3-stage `SFT → Top-64 KD → GSPO RL → SWA + WiSE-FT → ParityGate → SHA-256 MANIFEST.json`. | `491891322fbab590...` |
+| [`receipts/slice8_harvester_control.json`](receipts/slice8_harvester_control.json) | x86-64 Linux Control Plane (`api.qwen.ai`, `qwen4-max` + `qwen3.8-flash`) | Uncached 24-task silicon harvest: **`24/24` Turn-1 passes in `38.36 s` (`4.41×` faster, `62.44%` Roofline ceiling, `3.53×` lower token waste)** + live `control.json` hot-mutation at `t = 13.1 s`. | `3745fc3a784119ba...` |
+| [`receipts/slice8_harvest_full144.json`](receipts/slice8_harvest_full144.json) | x86-64 Linux (`PROT_EXEC` silicon verifier + `gcc` C-equivalence) | Full training pool harvest: **`249/252` (`98.81%`, `94.05%` Turn-1)** verified `x86-64` traces + **`36/36` (`100%`)** replay traces (`332` admitted rows). | `8c529757ec155502...` |
+| [`receipts/slice8_step0_base_qwen3_1.7b.json`](receipts/slice8_step0_base_qwen3_1.7b.json) | `1× RTX PRO 6000 Blackwell` (`94.97 GiB`) | Pre-training Step-0 calibration of `Qwen/Qwen3-1.7B` (`0.0%` raw `x86-64` MC due to `100%` `<think>` truncation; `62.5%` dev / `66.7%` test 4-slice knowledge). | `02fafdc8f29e783a...` |
+| [`receipts/slice8_qwen_vs_trl_cuda.json`](receipts/slice8_qwen_vs_trl_cuda.json) | `1× RTX PRO 6000 Blackwell` (`TRL 1.20.0`, `17,432,576` matched LoRA params) | 8-arm `Qwen3-1.7B` (`V = 151,936`): **`2.04×` faster SFT** (`4.745 GiB`), **`13.04×` faster & `2.80×` lower-VRAM KD** (`583.1×` Top-128 shards), **`56.3%` unseen retention** vs `14.6–31.3%` TRL, **`12.5%` dev MC (`8.3%` raw-hex synthesis `pass@1`)**. | `23bf3426530ec992...` |
+| [`receipts/slice9_usability_ddp_cuda.json`](receipts/slice9_usability_ddp_cuda.json) | `2× A100-SXM4-40GB` (`peft 0.22.0`, clean-room `/tmp` install) | **`0.0` `fp32` & `0.0` `bf16` vanilla `peft.PeftModel` error** (`0` `myron` imports; `3.77e-5` DoRA in `2.033 GiB`); **`0.0` NCCL Rank-0/1 weight diff**; **`1.68×` strong-scale & `1.94×` weak-scale (`96.8%` eff)** 2-GPU KD. | `f02cfe392cb1b1aa...` |
+| [`receipts/slice10_gemma3_12b_vs_trl_cuda.json`](receipts/slice10_gemma3_12b_vs_trl_cuda.json) | `2× A100-SXM4-40GB` (`TRL 1.20.0`, `vLLM 0.35.0`, `65,470,464` matched VLM LoRA params) | 8-arm `Gemma-3 12B-IT` (`V = 262,208`) distilled from `Gemma-3 27B-IT` + `qwen4-max`: **`1,006.13×` Top-128 shards (`145.3 MiB`) in `26.22 GiB`/rank** where `TRL DistillationTrainer` OOMs at **`74.79 GiB` (`step 0`)**; **`0.0` `bf16` zero-`myron` `PEFT` error**; **`66.67%` unseen test retention (`+18.75 pp` vs Base)**. | `f96d1a8f5e422f60...` |
+
+---
+
+## Reproducing Microbenchmarks
+
+Run any benchmark script on a CUDA workstation or sandbox and emit a fresh JSON receipt:
+
+```bash
+# Slices 1 & 2: 248,320-vocab head roofline, fp32 gradient parity, Top-128 shard compression, kill/resume
+python3 benchmarks/bench_slice1_2_cuda.py --out benchmarks/receipts/slice1_2_cuda.json
+
+# Slice 3: Preallocated 2.44 GiB 16K-token tiles (<24 GiB cap), Cross-Tokenizer Hybrid ULD, Mid-CoT Nudge
+python3 benchmarks/bench_slice3_cuda.py --out benchmarks/receipts/slice3_cuda.json
+
+# Slice 4: 248K RL token logprobs, 19.7 ms GPU delta weight sync, GRPO / DAPO / Dr.GRPO / GSPO
+python3 benchmarks/bench_slice4_cuda.py --out benchmarks/receipts/slice4_cuda.json
+
+# Slices 5, 6 & 7: Zero-KV 248K drafters + oMLX bundle, >2^31 INT32-safe RNN-T + silence blank, 3-stage chainer
+python3 benchmarks/bench_slice5_6_7_cuda.py --out-dir benchmarks/receipts
+
+# Slice 9: Clean-room CLI, 0-myron PEFT round-trip (RsLoRA + DoRA), and 2-GPU torchrun NCCL scaling
+python3 benchmarks/bench_slice9_usability_ddp_cuda.py --out benchmarks/receipts/slice9_usability_ddp_cuda.json
+```
+
+Verify receipt checksums at any time with:
+
+```bash
+shasum -a 256 benchmarks/receipts/*.json
+```

@@ -1,0 +1,45 @@
+# `myron` — Core Package Reference
+
+This package implements the three-strata post-training engine: **Layer 0** pure-Python and `safetensors` contracts, **Layer 1** native hardware runners (`torch_cuda` and `mlx_metal`) with tiled giant-vocabulary kernels, and **Layer 2** composable algorithms plugged into a five-hook `TaskRecipe` protocol.
+
+Nothing in `myron` requires a workload to subclass `transformers.PreTrainedModel` or emit `[B, T, V]` float32 logits.
+
+---
+
+## Package Topology
+
+| Module | Stratum | Responsibility |
+| :--- | :--- | :--- |
+| [`protocol.py`](protocol.py) | Seam | Typed 5-hook `TaskRecipe` (`build_state`, `build_data`, `parity_gate`, `forward_and_loss`, `evaluate_slice`), `RunConfig`, `SliceMetric`, `StageReceipt`. |
+| [`contracts/leak_guard.py`](contracts/leak_guard.py) | Layer 0 | Pre-flight 12-word semantic shingling, 24-byte `.text` opcode-block shingling, PCM16 MD5 audio hashing, `group_id` split checks, and `NEVER-TRAIN.txt` enforcement. |
+| [`contracts/shard_format.py`](contracts/shard_format.py) | Layer 0 | Zero-copy `safetensors` layout for bit-packed `uint24` Top-$K$ teacher distributions (`~583×–1,006×` smaller than `fp16` logits) and multi-layer hidden/GDN states. |
+| [`contracts/val_delta.py`](contracts/val_delta.py) | Layer 0 | Sample-size-scaled multi-slice Pareto promotion gate separating regression-free `best/` weights from unconstrained `best_raw/`. |
+| [`contracts/parity.py`](contracts/parity.py) | Layer 0 | Pre-step-1 forward numerical verification between training graphs and quantized/compiled serving runtimes (`vLLM`, `SGLang`, `oMLX`). |
+| [`contracts/library_bridge.py`](contracts/library_bridge.py) | Layer 0 | Cryptographic SHA-256 `MANIFEST.json` builder and verifier for immutable artifact sealing. |
+| [`backends/torch_cuda/`](backends/torch_cuda/) | Layer 1A | `CudaEngineRunner`, `DistContext` (zero-wrapper `torchrun` NCCL/Gloo DDP), `LengthMatchedGroupSampler`, `AdapterDeltaSyncManager`, and fused vocabulary/transducer kernels. |
+| [`backends/mlx_metal/`](backends/mlx_metal/) | Layer 1B | `MlxEngineRunner` (`fp32` master parameters over borrowed quantized `oMLX` targets with `lockf` GPU mutex) and `omlx_bridge.py` (`uint32` packed-weight cast guard + Zero-KV bundle export). |
+| [`adapters/`](adapters/) | Layer 1 | `LoRALinear` (`fp32` master LoRA, RsLoRA, detached-norm DoRA without `[B, T, D_out]` base weight cast copies) and zero-initialized residual `DeltaSidecar`. |
+| [`weight_ops/`](weight_ops/) | Layer 1 | Zero-VRAM host-RAM `CpuEmaTracker`, `uniform_swa_soup`, trunk `sweep_layerwise_wise_ft`, and exact linear `lora_wise_ft` (`B_scaled = alpha_g * B`). |
+| [`recipes/`](recipes/) | Layer 2 | `SftPreferenceRecipe` (`SFT`/`SMPO`/`0-GiB DPO`), `OfflineTopKDistillRecipe`, `OnlineOnPolicyDistillRecipe`, `SurgicalMidCotNudgeHarvester`, `OnlineGrpoRecipe` (`GRPO`/`DAPO`/`Dr.GRPO`/`GSPO`), `ZeroKvTetherDrafterRecipe`, and `StreamingRnntRecipe`. |
+| [`hf.py`](hf.py) | Interop | Automatic `(trunk, lm_head)` discovery across CausalLM and multimodal VLM families (`.language_model` scoping + `exclude_modules`), pre-step-1 split parity check, and canonical HuggingFace `PEFT` export/import. |
+| [`data.py`](data.py) | Interop | Multi-schema chat tokenization, binary-searched `</think>`-preserving truncation, multi-token `</think>` boundary matching, `eval_cot_stub` answer-only CoT validation masking, and 1-call `capture_topk_shards`. |
+| [`harvester.py`](harvester.py) | Fleet | Verifier-gated asynchronous teacher harvester with 3-constraint Roofline pace telemetry, unified `thinking + answer` budgets, CoT compaction, and live `control.json` hot-mutation. |
+| [`fleet/chainer.py`](fleet/chainer.py) | Fleet | Unattended multi-stage runner chaining `LeakageGuard -> SFT -> Top-K KD -> GSPO RL -> SWA/WiSE-FT -> ParityGate -> MANIFEST.json`. |
+| [`cli.py`](cli.py) | Entry | `myron` CLI (`audit-leak`, `capture-topk`, `train`, `wise-ft`, `harvest`) and 1-call `train_causal_lm` Python API. |
+
+---
+
+## Key Kernel & Numerical Invariants
+
+### 1. Preallocated-Tile Giant-Vocabulary Heads (`V = 128,256 .. 262,208`)
+Materializing float32 logits and gradients of shape `[N, V]` at `N = 16,384, V = 262,208` consumes `> 51 GiB` for dual-distribution KL alone.
+- [`chunked_head.py`](backends/torch_cuda/kernels/chunked_head.py) and [`shortlist_kl.py`](backends/torch_cuda/kernels/shortlist_kl.py) preallocate a single reusable `[C, V]` (`C = 512..2,048`) tile buffer, compute exact online log-sum-exp, per-token `token_weights`, selective per-region `token_alpha_kl` Top-$K$ + residual tail-mass KL, speculative Top-16 shortlists, and analytical `grad_h` in one pass with **zero `[N, V]` autograd tape**.
+- Certified gradient parity against dense `fp32` autograd: `max_abs_err = 3.42e-10`, cosine similarity `1.000000`.
+
+### 2. Multimodal VLM & Zero-Dependency `PEFT` Fidelity
+- On multimodal checkpoints (`Gemma3ForConditionalGeneration`, etc.), [`hf.py`](hf.py) preserves the outer mask/RoPE trunk for forward parity (`split_parity_max_err = 0.0`), scopes `all-linear` LoRA injection strictly to `.language_model` (excluding MoE `.gate` routers and sibling `vision_tower` / `multi_modal_projector` modules), and writes regex `exclude_modules` into `adapter_config.json`.
+- Exported adapters load into vanilla `peft.PeftModel.from_pretrained()` and `vLLM` `LoRARequest` with **`0` `myron` imports, `0` missing-key warnings, and `0.0` same-dtype logit error**.
+
+### 3. Zero-Wrapper `torchrun` Distributed Data Parallelism
+- Standard `DistributedDataParallel` wraps models in `.module.` (mutating `state_dict` keys) and breaks when a single step runs multiple uneven forward passes (`SMPO` chosen/rejected, `OnlineGrpoRecipe` reference pass via `disable_adapters()`).
+- [`DistContext`](backends/torch_cuda/dist.py) leaves the model unwrapped, broadcasts Rank-0 weights at step 0, shards length-matched batch super-groups across ranks, coalesces trainable gradients into a single `fp32` buffer for `dist.all_reduce(AVG)`, and broadcasts Rank-0 `ValDeltaGate` decisions (`0.0` Rank-0 vs Rank-1 parameter drift).

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 196" width="960" height="196" role="img" aria-label="myron: Standalone dual-runtime post-training and distillation engine for PyTorch CUDA and Apple MLX Metal">
+  <rect x="0" y="0" width="960" height="196" rx="10" fill="#0d262f"/>
+  <rect x="1" y="1" width="958" height="194" rx="9.5" fill="none" stroke="#2c4a53" stroke-width="1.2"/>
+
+  <!-- Subtle left specification mark -->
+  <g transform="translate(36, 36)">
+    <rect x="0" y="0" width="44" height="44" rx="8" fill="#143a46" stroke="#53cbb8" stroke-width="1.5"/>
+    <rect x="9" y="9" width="26" height="6.5" rx="1.6" fill="#7df1bf"/>
+    <rect x="9" y="18.8" width="16" height="6.5" rx="1.6" fill="#7df1bf"/>
+    <rect x="28" y="18.8" width="7" height="6.5" rx="1.6" fill="#ffba83"/>
+    <rect x="9" y="28.6" width="26" height="6.5" rx="1.6" fill="#53cbb8"/>
+  </g>
+
+  <!-- Title & thesis -->
+  <text x="94" y="57" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="27" font-weight="700" letter-spacing="-0.4">myron</text>
+  <text x="192" y="56" fill="#8fb3bc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="500">PyTorch CUDA  +  Apple MLX Metal</text>
+
+  <text x="94" y="81" fill="#d7e7ea" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400">
+    Post-training, white-box distillation, and verifiable RL without CausalLM lock-in.
+  </text>
+
+  <!-- Right hardware provenance block -->
+  <g transform="translate(684, 32)">
+    <rect x="0" y="0" width="240" height="54" rx="6" fill="#12323d" stroke="#284953" stroke-width="1"/>
+    <text x="14" y="21" fill="#7df1bf" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4">CERTIFIED SILICON</text>
+    <text x="14" y="39" fill="#d7e7ea" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">SM120 · SM80 · SM89 · M-Series</text>
+  </g>
+
+  <!-- Divider -->
+  <line x1="36" y1="108" x2="924" y2="108" stroke="#23424b" stroke-width="1"/>
+
+  <!-- 5-Hook TaskRecipe Contract Strip -->
+  <text x="36" y="131" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">FIVE-HOOK TASKRECIPE SEAM</text>
+  <text x="924" y="131" text-anchor="end" fill="#8fb3bc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">0 myron imports required at serve time (PEFT · vLLM · SGLang · oMLX)</text>
+
+  <g transform="translate(36, 143)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">
+    <rect x="0" y="0" width="164" height="30" rx="5" fill="#153a46" stroke="#3b6b75" stroke-width="1"/>
+    <text x="82" y="19" text-anchor="middle" fill="#e9f5f3">build_state()</text>
+
+    <rect x="176" y="0" width="164" height="30" rx="5" fill="#153a46" stroke="#3b6b75" stroke-width="1"/>
+    <text x="258" y="19" text-anchor="middle" fill="#e9f5f3">build_data()</text>
+
+    <rect x="352" y="0" width="164" height="30" rx="5" fill="#153a46" stroke="#3b6b75" stroke-width="1"/>
+    <text x="434" y="19" text-anchor="middle" fill="#e9f5f3">parity_gate()</text>
+
+    <rect x="528" y="0" width="184" height="30" rx="5" fill="#174452" stroke="#7df1bf" stroke-width="1.2"/>
+    <text x="620" y="19" text-anchor="middle" fill="#7df1bf">forward_and_loss()</text>
+
+    <rect x="724" y="0" width="164" height="30" rx="5" fill="#153a46" stroke="#3b6b75" stroke-width="1"/>
+    <text x="806" y="19" text-anchor="middle" fill="#e9f5f3">evaluate_slice()</text>
+  </g>
+</svg>
