@@ -12,11 +12,17 @@ The owner is the only author of this codebase and its contributions.
 
 ---
 
-## 2. Mandatory 5-Step Continuous Engineering Loop
+## 2. Mandatory 6-Step Continuous Engineering & Dogfood Loop
 
-Every feature, kernel, adapter, or recipe in `myron` follows **deliver and measure** — no `v1 / v2 / v3` deferrals, no unmeasured claims, and no `AutoModelForCausalLM` inheritance lock-in.
+Every feature, kernel, harvester, adapter, or recipe in `myron` follows **deliver, dogfood, and measure** — no `v1 / v2 / v3` deferrals, no unmeasured claims, no throwaway script hacks masking engine gaps, and no `AutoModelForCausalLM` inheritance lock-in.
 
-Before and after every slice or substantive change, execute all five steps in order:
+**HARD DOGFOOD GATE (Stop & Perfect at Every Step):**
+At **every individual stage** of a real training or evaluation pipeline (1. Benchmark/Eval calibration, 2. Teacher harvesting, 3. SFT/Replay, 4. White-Box KD, 5. On-policy Self-Distillation & RL, 6. WiSE-FT & Final Eval):
+- **STOP** and inspect the raw outputs, failure reasons, truncation rates, VRAM, and throughput.
+- Explicitly ask: **"What is NOT perfect at this step, and what do I need to build or fix inside `myron` itself to perfect it?"**
+- If an experiment script works around a missing engine capability, or if an evaluation has a truncation/formatting artifact, **fix and promote the capability into `myron/` with unit tests and re-verify that step** before proceeding to the next stage.
+
+Before and after every slice or substantive change, execute all steps in order:
 
 1. **Research SOTA (`research sota`):**
    - Check the strongest current literature and open-source implementations (e.g., Apple Cut Cross-Entropy, Liger-Kernel, DistillKit, TRL GKD/GOLD, verl OPD, Flash-Linear-Attention, torchaudio CUDA RNNT) before writing code.

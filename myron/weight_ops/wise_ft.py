@@ -41,6 +41,36 @@ def layerwise_wise_ft(
     return merged
 
 
+@torch.no_grad()
+def lora_wise_ft(
+    lora_sd: Mapping[str, Tensor],
+    group_alphas: Mapping[str, float],
+    group_classifier: Callable[[str], str],
+    out_dtype: torch.dtype | None = None,
+) -> dict[str, Tensor]:
+    """Exact linear WiSE-FT in effective weight space `(1 - alpha) W_0 + alpha (W_0 + s B A) = W_0 + s (alpha B) A`.
+
+    Scales only `lora_b` (keeping `lora_a` unscaled) to avoid the quadratic `alpha^2` attenuation bug
+    that occurs when naively interpolating both `lora_a` and `lora_b` toward zero.
+    """
+    merged: dict[str, Tensor] = {}
+    for k, v in lora_sd.items():
+        if not v.is_floating_point():
+            merged[k] = v.detach().cpu().clone()
+            continue
+        dt = out_dtype if out_dtype is not None else v.dtype
+        v_f = v.detach().to(device="cpu", dtype=torch.float32)
+        if k.endswith("lora_b") or ".lora_b." in k or k.endswith("lora_B.weight"):
+            grp = group_classifier(k)
+            if grp not in group_alphas:
+                raise KeyError(f"No WiSE-FT alpha provided for parameter group '{grp}' (key '{k}')")
+            alpha = float(group_alphas[grp])
+            merged[k] = (alpha * v_f).to(dtype=dt)
+        else:
+            merged[k] = v_f.to(dtype=dt)
+    return merged
+
+
 def sweep_layerwise_wise_ft(
     base_sd: Mapping[str, Tensor],
     soup_sd: Mapping[str, Tensor],

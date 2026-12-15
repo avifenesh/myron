@@ -109,3 +109,26 @@
   - `benchmarks/bench_slice5_6_7_cuda.py`
 - **Hard Pass/Kill Measurement Gate:**
   1. Unattended multi-stage execution (`LeakageGuard audit -> SFT -> Top-K KD -> GSPO RL -> SWA/WiSE-FT -> ParityGate -> verified SHA-256 MANIFEST.json`) with clean `instabox` auto-teardown (`0` active sandboxes, `$0/hr` post-run spend).
+
+---
+
+### Slice 8 — Real `Qwen/Qwen3-1.7B` x86-64 Machine-Code Specialization: `myron` vs HuggingFace `TRL` Head-to-Head Campaign & Harvester Control Plane
+- **Status:** `measured & shipped` (`benchmarks/receipts/slice8_qwen_vs_trl_cuda.json` `SHA-256: 23bf3426...`, `slice8_harvester_control.json` `SHA-256: 3745fc3a...`, `slice8_harvest_full144.json` `SHA-256: 8c529757...`; `34` unit tests passing)
+- **Workload & Models:**
+  - **Student Base:** Real `Qwen/Qwen3-1.7B` (`Qwen3ForCausalLM`, `151,936` vocabulary, matched LoRA `r=16, alpha=32` across all 7 attention + MLP projections = `17,432,576` trainable parameters).
+  - **Subscription Teacher Distillation & Live Control Plane (`myron/harvester.py`):** `qwen4-max` + `qwen3.8-flash` CoT compaction via Qwen Pro OAuth subscription (`api.qwen.ai/compatible-mode/v1`), `249 / 252` (`98.81%`, `94.05%` Turn-1) machine-code traces silicon-verified on native `x86_64` execution (`PROT_EXEC` `mmap` + `gcc` C-equivalence), `4.41×` faster pace (`62.44%` of 3-constraint Roofline ceiling vs `3.7%` uncontrolled) and `3.53×` lower token waste with `< 0.5 s` live `control.json` hot-mutation.
+  - **White-Box Logit Teacher:** `Qwen/Qwen3-4B` (`TRL DistillationTrainer` live 2-model on-policy JSD @ `13.28 GiB`, `1,292.7 s` vs `myron` `ShardFormat` bit-packed Top-128 offline shards `162.86 MiB = 583.14×` compression + selective per-token `token_alpha_kl` `fused_shortlist_topk_kl` @ **`4.745 GiB`**, `99.1 s`, `0 GiB` teacher VRAM).
+  - **Self-Distillation & RLVR:** `myron` on-policy mid-`<think>` surgical nudge self-distillation + contrastive `SMPO` (`dev_mc_target` `6.81% → 12.93%` in 16 steps, `100%` win rate) + `GSPO` (`0 GiB` `disable_adapters()` Ref-KL) + `uniform_swa_soup` + exact linear `lora_wise_ft` (`12.50%` dev MC, unlocking `8.33%` raw-hex synthesis `pass@1` on `dev_heldout`) vs `TRL GRPOTrainer` (`5.46 GiB`, `849.3 s`).
+  - **Anti-Forgetting & Replay:** `25%` off-policy teacher replay in `TRL` (`31.25%` unseen knowledge retention vs `14.58%` no-replay, Base `66.67%`) vs On-Policy Base-Student Self-Replay + Selective `token_alpha_kl` + `ValDeltaGate` + `lora_wise_ft` in `myron` (`50.00%–56.25%` unseen test knowledge, `68.75%` dev knowledge in `5_myron_topk_kd`).
+- **Strict Split Isolation (`NEVER-TRAIN.txt` + `LeakageGuard` Pre-Flight):**
+  - **`evals/dev_heldout/` (`NEVER-TRAIN.txt`):** `24` unseen machine-code translation & synthesis tasks + **4 non-saturated general knowledge slices** (`48` items across `math_comb`, `cs_systems`, `logic_quant`, `strict_format`, `62.50%` Base `Qwen3-1.7B` accuracy).
+  - **`evals/test_heldout/` (`NEVER-TRAIN.txt`):** `24` unseen raw `x86-64` hex translations (`gcc` + 20 hidden test vectors), `24` unseen raw `x86-64` hex syntheses (`PROT_EXEC` silicon execution), **`4` Capstone Tic-Tac-Toe in Raw x86-64 Machine Code tasks** (`TTT-1..4`, zero Tic-Tac-Toe in train/dev), and `48` unseen non-saturated general knowledge items (`66.67%` Base `Qwen3-1.7B` accuracy).
+- **Files:**
+  - `myron/harvester.py`
+  - `myron/adapters/lora.py`, `myron/backends/torch_cuda/kernels/{chunked_head.py,shortlist_kl.py}`, `myron/recipes/{sft_pref.py,distill_offline.py,rl_grpo.py}`, `myron/weight_ops/wise_ft.py`, `myron/contracts/val_delta.py`
+  - `experiments/qwen_machine_code/{x86_verifier.py,build_benchmarks.py,harvest_qwen_sub.py,run_campaign_cuda.py}`
+  - `tests/test_slice8_harvester.py`
+  - `benchmarks/receipts/{slice8_harvester_control.json,slice8_harvest_full144.json,slice8_qwen_vs_trl_cuda.json}`
+- **Hard Pass/Kill Measurement Gate:**
+  1. `LeakageGuard` certified `0` 12-word text shingle & `0` 24-byte `.text` binary overlap between `train_pool` (`332` rows) and both `dev_heldout` & `test_heldout` (`NEVER-TRAIN.txt` enforced).
+  2. Verified 8-arm matched-parameter (`17,432,576`) head-to-head campaign on `NVIDIA RTX PRO 6000 Blackwell` (`CUDA 13.2`, `torch 2.15.0+cu132`, `trl 1.20.0`), pulling all JSON receipts and tearing down compute to `$0/hr` (`0` active `myron` sandboxes).

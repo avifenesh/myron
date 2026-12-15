@@ -21,7 +21,11 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: clampInt(parseInt(params.get("slice"), 10), 1, 7, 1),
+    slice: clampInt(parseInt(params.get("slice"), 10), 1, 8, 8),
+    dfview: ["pareto_dev", "pareto_test", "resources"].includes(params.get("dfview"))
+      ? params.get("dfview")
+      : "pareto_dev",
+    dfarm: clampInt(parseInt(params.get("dfarm"), 10), 0, 7, 7),
   };
 
   function clampNum(v, lo, hi, fallback) {
@@ -42,7 +46,9 @@
     if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
-    if (state.slice !== 1) p.set("slice", String(state.slice));
+    if (state.slice !== 8) p.set("slice", String(state.slice));
+    if (state.dfview !== "pareto_dev") p.set("dfview", state.dfview);
+    if (state.dfarm !== 7) p.set("dfarm", String(state.dfarm));
     const qs = p.toString();
     const next = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
     window.history.replaceState(null, "", next);
@@ -889,6 +895,402 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 4C. Slice 8 Real Qwen3-1.7B vs TRL 1.20.0 8-Arm Dogfood & Harvester Plates
+  //     Measured in benchmarks/receipts/slice8_qwen_vs_trl_cuda.json &
+  //     benchmarks/receipts/slice8_harvester_control.json
+  // ---------------------------------------------------------------------------
+  const SLICE8_ARMS = [
+    {
+      idx: 0,
+      id: "0_base_qwen3_1.7b",
+      short: "0 · Base 1.7B",
+      family: "base",
+      color: "#a2cfff",
+      vram: 0.0,
+      timeS: 0.0,
+      tokS: null,
+      devMc: 0.0,
+      devSyn: 0.0,
+      devTr: 0.0,
+      devKnow: 62.5,
+      testTr: 0.0,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 66.67,
+      strictFmtDev: 58.33,
+      note: "Untrained Qwen/Qwen3-1.7B: 0.0% raw x86-64 translation/synthesis (100% <think> truncation) · 62.5% dev / 66.7% test 4-slice knowledge.",
+    },
+    {
+      idx: 1,
+      id: "1_trl_sft_no_replay",
+      short: "1 · TRL SFT",
+      family: "trl",
+      color: "#ff8e8e",
+      vram: 5.062,
+      timeS: 156.33,
+      tokS: 6029,
+      devMc: 4.17,
+      devSyn: 0.0,
+      devTr: 8.33,
+      devKnow: 18.75,
+      testTr: 8.33,
+      testVec: 0.89,
+      tttScore: 5.0,
+      testKnow: 14.58,
+      strictFmtDev: 0.0,
+      note: "TRL 1.20 SFTTrainer (200 steps, no replay): 8.33% test translation, but catastrophic forgetting crashes unseen knowledge 66.67% → 14.58% (-52.1 pp).",
+    },
+    {
+      idx: 2,
+      id: "2_trl_sft_replay",
+      short: "2 · TRL SFT+Rp",
+      family: "trl",
+      color: "#ffba83",
+      vram: 5.062,
+      timeS: 145.17,
+      tokS: 5389,
+      devMc: 8.33,
+      devSyn: 0.0,
+      devTr: 16.67,
+      devKnow: 27.08,
+      testTr: 12.5,
+      testVec: 0.3,
+      tttScore: 0.0,
+      testKnow: 31.25,
+      strictFmtDev: 0.0,
+      note: "TRL 1.20 SFTTrainer (+25% off-policy compact teacher replay): 12.50% test translation, but short teacher CoTs still collapse retention to 31.25% (-35.4 pp).",
+    },
+    {
+      idx: 3,
+      id: "3_myron_sft_replay",
+      short: "3 · myron SFT",
+      family: "myron",
+      color: "#53cbb8",
+      vram: 4.745,
+      timeS: 108.55,
+      tokS: 10975,
+      devMc: 8.33,
+      devSyn: 0.0,
+      devTr: 16.67,
+      devKnow: 54.17,
+      testTr: 8.33,
+      testVec: 0.0,
+      tttScore: 0.88,
+      testKnow: 50.0,
+      strictFmtDev: 0.0,
+      note: "myron SftPreferenceRecipe (152K Chunked CE + On-Policy Self-Replay): 4.745 GiB (< TRL 5.062 GiB), up to 10,975 tok/s (2.04× TRL) & 50.0%–56.3% test retention (100% math_comb).",
+    },
+    {
+      idx: 4,
+      id: "4_trl_gkd_whitebox",
+      short: "4 · TRL Distill",
+      family: "trl",
+      color: "#ff8e8e",
+      vram: 13.282,
+      timeS: 1292.68,
+      tokS: null,
+      devMc: 0.0,
+      devSyn: 0.0,
+      devTr: 0.0,
+      devKnow: 50.0,
+      testTr: 0.0,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 50.0,
+      strictFmtDev: 25.0,
+      note: "TRL 1.20 DistillationTrainer (live 2-model Qwen3-4B → 1.7B on-policy JSD): 13.282 GiB VRAM, 1,292.7s (21.5m / 45 steps), 0.0% MC (100% truncation).",
+    },
+    {
+      idx: 5,
+      id: "5_myron_topk_kd",
+      short: "5 · myron Top128",
+      family: "myron",
+      color: "#7df1bf",
+      vram: 4.745,
+      timeS: 99.1,
+      tokS: 10399,
+      devMc: 4.17,
+      devSyn: 0.0,
+      devTr: 8.33,
+      devKnow: 68.75,
+      testTr: 8.33,
+      testVec: 0.0,
+      tttScore: 13.38,
+      testKnow: 52.08,
+      strictFmtDev: 66.67,
+      note: "myron OfflineTopKDistillRecipe (583× Top-128 shards + selective token_alpha_kl): 4.745 GiB (2.80× < TRL, 0 GiB teacher), 99.1s (13.0× faster), 68.8% dev / 52.1% test retention (66.7% strict_format).",
+    },
+    {
+      idx: 6,
+      id: "6_trl_grpo_verifiable",
+      short: "6 · TRL GRPO",
+      family: "trl",
+      color: "#ffba83",
+      vram: 5.456,
+      timeS: 849.32,
+      tokS: null,
+      devMc: 8.33,
+      devSyn: 0.0,
+      devTr: 16.67,
+      devKnow: 31.25,
+      testTr: 4.17,
+      testVec: 0.46,
+      tttScore: 31.0,
+      testKnow: 33.33,
+      strictFmtDev: 0.0,
+      note: "TRL 1.20 GRPOTrainer (32 Silicon RL steps from Arm 2): 5.456 GiB, 849.3s, 31.0% partial TTT board checks (0% pass@1/AI non-loss), regresses test translation 12.5%→4.2% & knowledge to 33.3%.",
+    },
+    {
+      idx: 7,
+      id: "7_myron_full_chained",
+      short: "7 · myron Chained",
+      family: "myron",
+      color: "#7df1bf",
+      vram: 6.13,
+      timeS: 1531.2,
+      tokS: null,
+      devMc: 12.5,
+      devSyn: 8.33,
+      devTr: 16.67,
+      devKnow: 52.08,
+      testTr: 8.33,
+      testVec: 1.56,
+      tttScore: 0.83,
+      testKnow: 43.75,
+      strictFmtDev: 16.67,
+      note: "myron Chained (Top-128 KD → Mid-CoT Nudge+SMPO → GSPO 0-GiB Ref-KL → lora_wise_ft 0.94/0.88): highest dev MC (12.50%), unlocks 8.33% raw-hex synthesis pass@1 & 3.4× TRL RL test vector rate.",
+    },
+  ];
+
+  function renderDogfoodSvg() {
+    const svg = document.getElementById("dogfood-svg");
+    if (!svg) return;
+
+    const mode = state.dfview;
+    const sel = SLICE8_ARMS[state.dfarm] || SLICE8_ARMS[7];
+    let out = "";
+
+    if (mode === "resources") {
+      const trained = SLICE8_ARMS.filter((a) => a.idx > 0);
+      const maxVram = 14.5;
+      const maxTime = 1600;
+      const xV0 = 148;
+      const wV = 186;
+      const xT0 = 404;
+      const wT = 152;
+
+      out += `
+        <text x="${xV0}" y="18" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">TRAIN PEAK VRAM (GiB)</text>
+        <text x="${xT0}" y="18" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">WALL-CLOCK (SECONDS)</text>
+      `;
+
+      trained.forEach((a, i) => {
+        const y = 32 + i * 37;
+        const isSel = a.idx === sel.idx;
+        const vw = Math.max(4, (a.vram / maxVram) * wV);
+        const tw = Math.max(4, (a.timeS / maxTime) * wT);
+        out += `
+          <g class="svg-interactive-node" data-dfarm-pick="${a.idx}" tabindex="0" role="button" aria-label="Select ${esc(a.short)}">
+            <rect x="4" y="${y - 4}" width="612" height="31" rx="4" fill="${isSel ? "#194856" : "transparent"}" stroke="${isSel ? "#7df1bf" : "none"}" stroke-width="1"/>
+            <text x="12" y="${y + 15}" fill="${isSel ? "#ffffff" : a.color}" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="${a.family === "myron" ? "700" : "500"}">${esc(a.short)}</text>
+            <rect x="${xV0}" y="${y + 3}" width="${wV}" height="16" rx="2" fill="#153540"/>
+            <rect x="${xV0}" y="${y + 3}" width="${vw.toFixed(1)}" height="16" rx="2" fill="${a.color}"/>
+            <text x="${(xV0 + vw + 6).toFixed(1)}" y="${y + 15}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${a.vram.toFixed(2)}G</text>
+            <rect x="${xT0}" y="${y + 3}" width="${wT}" height="16" rx="2" fill="#153540"/>
+            <rect x="${xT0}" y="${y + 3}" width="${tw.toFixed(1)}" height="16" rx="2" fill="${a.color}"/>
+            <text x="${(xT0 + tw + 6).toFixed(1)}" y="${y + 15}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${Math.round(a.timeS)}s</text>
+          </g>
+        `;
+      });
+    } else {
+      const isDev = mode === "pareto_dev";
+      const xL = 56;
+      const xR = 594;
+      const yT = 24;
+      const yB = 246;
+      const yPlotB = 232;
+      const xOf = (kn) => xL + (Math.max(10, Math.min(75, kn) - 10) / 65) * (xR - xL);
+      const yMax = 15;
+      const yOf = (mc) => yPlotB - (Math.max(0, Math.min(yMax, mc)) / yMax) * (yPlotB - yT);
+
+      [15, 30, 45, 60, 75].forEach((kx) => {
+        const px = xOf(kx);
+        out += `
+          <line x1="${px.toFixed(1)}" y1="${yT}" x2="${px.toFixed(1)}" y2="${yB}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+          <text x="${px.toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${kx}%</text>
+        `;
+      });
+      [0, 4, 8, 12, 15].forEach((my) => {
+        const py = yOf(my);
+        out += `
+          <line x1="${xL}" y1="${py.toFixed(1)}" x2="${xR}" y2="${py.toFixed(1)}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+          <text x="${xL - 8}" y="${py + 4}" text-anchor="end" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${my}%</text>
+        `;
+      });
+
+      // Chained trajectory arrow inside Myron: Arm 0 -> Arm 5 -> Arm 7
+      const p0 = SLICE8_ARMS[0];
+      const p5 = SLICE8_ARMS[5];
+      const p7 = SLICE8_ARMS[7];
+      const getXY = (a) => [
+        xOf(isDev ? a.devKnow : a.testKnow),
+        yOf(isDev ? a.devMc : a.testTr),
+      ];
+      const [x5, y5] = getXY(p5);
+      const [x7, y7] = getXY(p7);
+      const [x0, y0] = getXY(p0);
+      out += `
+        <polyline points="${x0.toFixed(1)},${y0.toFixed(1)} ${x5.toFixed(1)},${y5.toFixed(1)} ${x7.toFixed(1)},${y7.toFixed(1)}" fill="none" stroke="#53cbb8" stroke-width="1.6" stroke-dasharray="4 3"/>
+      `;
+
+      const labelOffsets = isDev
+        ? {
+            0: [0, -11, "middle"],
+            1: [9, -6, "start"],
+            2: [-9, -8, "end"],
+            3: [9, -8, "start"],
+            4: [-9, -9, "end"],
+            5: [-9, -9, "end"],
+            6: [9, 13, "start"],
+            7: [-10, 4, "end"],
+          }
+        : {
+            0: [-8, -10, "end"],
+            1: [9, 4, "start"],
+            2: [9, -7, "start"],
+            3: [-9, -10, "end"],
+            4: [0, -11, "middle"],
+            5: [9, -8, "start"],
+            6: [9, 5, "start"],
+            7: [-9, 13, "end"],
+          };
+
+      SLICE8_ARMS.forEach((a) => {
+        const [cx, cy] = getXY(a);
+        const isSel = a.idx === sel.idx;
+        const off = labelOffsets[a.idx] || [8, -6, "start"];
+        const r = isSel ? 7.5 : a.family === "myron" ? 6 : 5;
+        out += `
+          <g class="svg-interactive-node" data-dfarm-pick="${a.idx}" tabindex="0" role="button" aria-label="Inspect ${esc(a.short)}">
+            <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${a.color}" stroke="${isSel ? "#ffffff" : "#0c232b"}" stroke-width="${isSel ? "2.4" : "1.5"}"/>
+            <text x="${(cx + off[0]).toFixed(1)}" y="${(cy + off[1]).toFixed(1)}" text-anchor="${off[2]}" fill="${isSel ? "#ffffff" : a.color}" font-family="JetBrains Mono, monospace" font-size="10" font-weight="${a.family === "myron" || isSel ? "700" : "500"}">${esc(a.short)}</text>
+          </g>
+        `;
+      });
+
+      out += `
+        <text x="${(xL + xR) / 2}" y="284" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">${isDev ? "Dev Held-Out 4-Slice Non-Saturated Knowledge Retention (%)" : "Unseen Test Held-Out 4-Slice Knowledge Retention (%)"}</text>
+        <text x="15" y="${(yT + yB) / 2}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11" transform="rotate(-90 15 ${(yT + yB) / 2})">${isDev ? "Dev Silicon MC Pass (%)" : "Test x86-64 Translation (%)"}</text>
+      `;
+    }
+
+    svg.innerHTML = out;
+    svg.querySelectorAll("[data-dfarm-pick]").forEach((node) => {
+      const pick = () => {
+        state.dfarm = Number(node.getAttribute("data-dfarm-pick"));
+        syncUrl();
+        renderDogfoodSvg();
+      };
+      node.addEventListener("click", pick);
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          pick();
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-dfview-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-dfview-btn") === state.dfview ? "true" : "false");
+    });
+
+    document.getElementById("df-ro-arm").textContent = sel.short;
+    document.getElementById("df-ro-res").textContent =
+      sel.idx === 0
+        ? "Untrained Reference"
+        : `${sel.vram.toFixed(3)} GiB · ${sel.timeS.toFixed(1)}s` + (sel.tokS ? ` (${(sel.tokS / 1000).toFixed(1)}k/s)` : "");
+    document.getElementById("df-ro-mc").textContent =
+      `Dev ${sel.devMc.toFixed(1)}% (Syn ${sel.devSyn.toFixed(1)}%) · Test Tr ${sel.testTr.toFixed(1)}%`;
+    document.getElementById("df-ro-know").textContent =
+      `Dev ${sel.devKnow.toFixed(1)}% · Test ${sel.testKnow.toFixed(1)}%`;
+    document.getElementById("dogfood-caption").textContent = sel.note;
+  }
+
+  function renderHarvesterSvg() {
+    const svg = document.getElementById("harvester-svg");
+    if (!svg) return;
+
+    // Measured flight-recorder trajectory from benchmarks/receipts/slice8_harvester_control.json
+    const samples = [
+      { t: 0.0, frac: 0.0 },
+      { t: 2.25, frac: 0.0 },
+      { t: 12.7, frac: 17.26 },
+      { t: 13.07, frac: 16.77 },
+      { t: 18.54, frac: 37.46 },
+      { t: 22.57, frac: 72.65 },
+      { t: 38.36, frac: 62.44 },
+    ];
+
+    const xL = 52;
+    const xR = 524;
+    const yT = 26;
+    const yB = 238;
+    const xOf = (t) => xL + (t / 40) * (xR - xL);
+    const yOf = (pct) => yB - (pct / 100) * (yB - yT);
+
+    let out = "";
+    [0, 10, 20, 30, 40].forEach((tx) => {
+      const px = xOf(tx);
+      out += `
+        <line x1="${px.toFixed(1)}" y1="${yT}" x2="${px.toFixed(1)}" y2="${yB}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${px.toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${tx}s</text>
+      `;
+    });
+    [0, 25, 50, 75, 100].forEach((py) => {
+      const yy = yOf(py);
+      out += `
+        <line x1="${xL}" y1="${yy.toFixed(1)}" x2="${xR}" y2="${yy.toFixed(1)}" stroke="${py === 100 ? "#53cbb8" : "#24434c"}" stroke-width="${py === 100 ? "1.4" : "1"}" stroke-dasharray="${py === 100 ? "4 3" : "none"}" shape-rendering="crispEdges"/>
+        <text x="${xL - 8}" y="${yy + 4}" text-anchor="end" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${py}%</text>
+      `;
+    });
+
+    // Uncontrolled baseline horizontal reference at 3.7% of ceiling
+    const yBase = yOf(3.7);
+    out += `
+      <line x1="${xL}" y1="${yBase.toFixed(1)}" x2="${xR}" y2="${yBase.toFixed(1)}" stroke="#ff8e8e" stroke-width="1.6" stroke-dasharray="5 3"/>
+      <text x="${xR - 4}" y="${(yBase - 6).toFixed(1)}" text-anchor="end" fill="#ff8e8e" font-family="JetBrains Mono, monospace" font-size="9.8">Uncontrolled baseline: 3.7% ceiling (0.142/s · 544.7s tail)</text>
+      <text x="${xL + 6}" y="${yOf(100) + 14}" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="9.8">3-Constraint Roofline Physical Ceiling (1.002 traces/s)</text>
+    `;
+
+    // Live control.json hot-mutation vertical marker at t = 13.1s
+    const xMut = xOf(13.1);
+    out += `
+      <line x1="${xMut.toFixed(1)}" y1="${yT}" x2="${xMut.toFixed(1)}" y2="${yB}" stroke="#ffba83" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <rect x="${(xMut + 6).toFixed(1)}" y="46" width="212" height="36" rx="4" fill="#0c232b" stroke="#ffba83" stroke-width="1"/>
+      <text x="${(xMut + 13).toFixed(1)}" y="61" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">t=13.1s control.json hot-applied</text>
+      <text x="${(xMut + 13).toFixed(1)}" y="75" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.3">concurrency 12→14 · budget→1400</text>
+    `;
+
+    // Controlled v3 flight-recorder polyline
+    const pts = samples.map((s) => `${xOf(s.t).toFixed(1)},${yOf(s.frac).toFixed(1)}`).join(" ");
+    out += `<polyline points="${pts}" fill="none" stroke="#7df1bf" stroke-width="2.4"/>`;
+    samples.forEach((s, idx) => {
+      const px = xOf(s.t);
+      const py = yOf(s.frac);
+      out += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${idx === 5 || idx === 6 ? "5" : "3.5"}" fill="#7df1bf" stroke="#0c232b" stroke-width="1.5"/>`;
+    });
+
+    out += `
+      <text x="${(xOf(22.57) + 8).toFixed(1)}" y="${(yOf(72.65) - 6).toFixed(1)}" fill="#7df1bf" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">72.7% peak (0.798/s)</text>
+      <text x="${(xOf(38.36) - 8).toFixed(1)}" y="${(yOf(62.44) - 9).toFixed(1)}" text-anchor="end" fill="#ffffff" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">24/24 Turn-1 @ 38.36s (62.4%)</text>
+      <text x="${(xL + xR) / 2}" y="282" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">Harvest Elapsed Wall-Clock (s) · Qwen Pro Subscription (qwen4-max + qwen3.8-flash)</text>
+      <text x="14" y="${(yT + yB) / 2}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11" transform="rotate(-90 14 ${(yT + yB) / 2})">Pace (% of Roofline Ceiling)</text>
+    `;
+
+    svg.innerHTML = out;
+  }
+
+  // ---------------------------------------------------------------------------
   // 5A. Clean-Sheet Repository File-Tree & Protocol Inspector
   // ---------------------------------------------------------------------------
   const REPO_MODULES = [
@@ -978,13 +1380,13 @@ class AuditReceipt:
       group: "Native Execution Backends",
       path: "backends/torch_cuda/kernels/shortlist_kl.py",
       tag: "1-GEMM Vocab",
-      summary: "Single-pass 2,048-row tiled 248K-vocab projection computing shortlist, D-PACE, Top-128 Soft-KL, and analytical grad_h.",
-      code: `class FusedShortlistAndBaseKL(torch.autograd.Function):
-    # Forward: chunks [N, D] in 2,048-row tiles -> 1 GEMM against frozen lm_head.weight
-    # Extracts Top-16 candidates, D-PACE survival weights, Top-128 Soft-KL, and writes
-    # analytical grad_logits -> 1 backward GEMM (skips grad_h GEMM under torch.no_grad).`,
-      invariants: "2.3e-10 gradient parity against 2-GEMM reference at ~21x lower peak head memory.",
-      provenance: "Lifted from tether-qwen4/src/qwen4_tether.py (_FusedShortlistAndBaseKL).",
+      summary: "Single-pass preallocated-tile 248K-vocab projection computing shortlist, D-PACE, selective per-token token_alpha_kl Soft-KL, payload token_weights, and analytical grad_h.",
+      code: `class _FusedShortlistTopKKL(torch.autograd.Function):
+    # Preallocates reusable [C, V] scratch tile -> 1 GEMM against frozen lm_head.weight
+    # Supports per-token token_weights & selective token_alpha_kl (e.g. 0.45 replay, 0.04 <think>,
+    # 0.22 post-</think> opcodes) + analytical in-place grad_logits -> 0 [N, V] autograd tape.`,
+      invariants: "3.4e-10 gradient parity against dense autograd; dropped Qwen3-1.7B hybrid-KD truncation 100% -> 14.58% in 4.745 GiB.",
+      provenance: "Lifted from tether-qwen4/src/qwen4_tether.py + Slice 8 hybrid frontier/proxy KD dogfooding.",
     },
     {
       group: "Native Execution Backends",
@@ -1046,13 +1448,12 @@ class AuditReceipt:
       group: "Weight Ops & Recipes",
       path: "weight_ops/wise_ft.py",
       tag: "Soup + WiSE-FT",
-      summary: "Builds uniform SWA soup across top checkpoints, then sweeps module-group Layer-Wise WiSE-FT alphas.",
-      code: `def sweep_layerwise_wise_ft(base_sd: StateDict, ft_ckpts: list[Path], groups: dict[str, list[float]]):
-    # 1. theta_soup = (1 / K) * sum(theta_ft_k) in fp32
-    # 2. theta_merged[m] = (1 - alpha_group(m)) * theta_base[m] + alpha_group(m) * theta_soup[m]
-    # 3. Picks pareto winner passing ValDeltaGate across all held-out slices.`,
-      invariants: "Prevents acoustic/vision tower or general English forgetting when pushing domain SOTA.",
-      provenance: "Generalizes stt_pipeline/merge_wise_ft.py across LLM, VLM, and ASR parameter groups.",
+      summary: "Builds uniform SWA soup across top checkpoints, then sweeps decoupled trunk Layer-Wise WiSE-FT and exact linear lora_wise_ft.",
+      code: `def lora_wise_ft(lora_sd: StateDict, group_alphas: Mapping[str, float], classifier):
+    # Scales ONLY lora_b by alpha_g (keeping lora_a intact) so W_0 + s*(alpha_g*B)@A
+    # equals exact linear (1 - alpha_g)*W_0 + alpha_g*W_ft (avoiding quadratic alpha^2 damping).`,
+      invariants: "Recovered over-stepped RL in Slice 8 (dev MC 0.0% -> 12.50%, unlocking 8.33% raw-hex synthesis pass@1).",
+      provenance: "Generalizes stt_pipeline/merge_wise_ft.py + Slice 8 LoRA linear interpolation fix.",
     },
     {
       group: "Weight Ops & Recipes",
@@ -1099,6 +1500,18 @@ class AuditReceipt:
 # compute_verifiable_asr_reward: 1 - WER + Hebrish dual-script bonus - bleed/loop penalty.`,
       invariants: "648.8k mel frames/s in 0.68 GiB VRAM on RTX 4090; zero NeMo container dependency.",
       provenance: "Generalizes train_nemotron35_asr.py + train_qwen3_asr.py + train_qwen3_asr_rl.py.",
+    },
+    {
+      group: "Autonomous Fleet & Sealing",
+      path: "harvester.py",
+      tag: "4.41× Control",
+      summary: "Verifier-gated async teacher harvester with Qwen Pro OAuth auto-refresh, unified thinking+answer token budgets, CoT compaction, and live control.json hot-mutation.",
+      code: `class VerifiedDistillHarvester:
+    # 1. Couples http_max_tokens = max_tokens + thinking_budget_tokens for api.qwen.ai
+    # 2. 3-constraint Roofline ceiling estimator (stream_concurrency vs sliding RPM vs TPM)
+    # 3. Polls control.json every 0.45s for live concurrency/budget/model mutations & <0.5s stop.`,
+      invariants: "24/24 Turn-1 qwen4-max silicon passes in 38.36s (62.4% ceiling, 4.41x faster, 3.53x less token waste); 249/252 full pool.",
+      provenance: "Built and dogfooded in Slice 8 over Qwen Pro subscription (qwen4-max + qwen3.8-flash).",
     },
     {
       group: "Autonomous Fleet & Sealing",
@@ -1215,6 +1628,14 @@ class AuditReceipt:
       ships: "fleet/chainer.py + verify_sha256_manifest (0.069 ms pre-flight LeakageGuard -> LoRA SFT -> Top-64 KD -> GSPO RL -> SWA + WiSE-FT -> ParityGate -> MANIFEST.json).",
       gate: "PASSED on 24 GB RTX 4090: unattended 3-stage CUDA chain + real-time ValDeltaGate general_guard hold + WiSE-FT recovery + verified SHA-256 MANIFEST.json + $0/hr auto-teardown.",
     },
+    {
+      id: 8,
+      status: "SHIPPED",
+      short: "8 · Qwen3-1.7B vs TRL",
+      title: "Slice 8 [MEASURED & SHIPPED] — Real Qwen3-1.7B x86-64 Machine-Code Campaign vs TRL 1.20 & Harvester Control Plane",
+      ships: "harvester.py (4.41× pace, 62.4% ceiling, live control.json), LoRALinear 4.745 GiB fix, token_weights, selective token_alpha_kl, On-Policy Self-Replay, lora_wise_ft.",
+      gate: "PASSED on RTX PRO 6000 Blackwell (8 matched arms, 17.43M LoRA params): 2.80× lower KD VRAM & 13.04× faster than TRL DistillationTrainer; 68.8% dev / 56.3% test retention vs TRL 31.3%/14.6%; 12.50% dev MC (8.33% raw-hex synthesis).",
+    },
   ];
 
   function renderSlicesSvg() {
@@ -1233,6 +1654,7 @@ class AuditReceipt:
         ["Zero-KV", "Drafters"],
         ["Audio RNNT", "& Multimodal"],
         ["Autonomous", "Fleet Sealer"],
+        ["Qwen3-1.7B", "vs TRL 1.20"],
       ][idx];
       const shipped = s.status === "SHIPPED";
       const isNext = s.status === "NEXT";
@@ -1368,6 +1790,14 @@ class AuditReceipt:
       });
     });
 
+    document.querySelectorAll("[data-dfview-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.dfview = btn.getAttribute("data-dfview-btn");
+        syncUrl();
+        renderDogfoodSvg();
+      });
+    });
+
     document.querySelectorAll("[data-export-svg]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = btn.getAttribute("data-export-svg");
@@ -1404,6 +1834,8 @@ class AuditReceipt:
     renderWiseFtChart();
     renderDistillSvg();
     renderSaturationSvg();
+    renderDogfoodSvg();
+    renderHarvesterSvg();
     renderRepoExplorer();
     renderSlicesSvg();
   }

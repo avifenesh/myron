@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Iterable, Literal, Mapping
+from typing import Callable, Iterable, Literal, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -157,6 +157,9 @@ class OnlineGrpoRecipe:
         eps_high: float = 0.28,
         kl_beta: float = 0.02,
         chunk_size: int = 1024,
+        replay_batches: Sequence[SftBatch] = (),
+        replay_weight: float = 0.0,
+        slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
     ) -> None:
         self.model_builder = model_builder
         self.prompt_batches = prompt_batches
@@ -172,6 +175,10 @@ class OnlineGrpoRecipe:
         self.eps_high = eps_high
         self.kl_beta = kl_beta
         self.chunk_size = chunk_size
+        self.replay_batches = tuple(replay_batches)
+        self.replay_weight = replay_weight
+        self.slice_evaluator = slice_evaluator
+        self._replay_cursor = 0
         self._last_synced_step = -1
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
@@ -210,14 +217,16 @@ class OnlineGrpoRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        dev = lm_head_w.device
 
         if self.sync_manager is not None:
             rec = self.sync_manager.sync(state.model)
             state.extra["sync_calls"] = int(state.extra["sync_calls"]) + 1
             state.extra["last_sync_ms"] = rec.elapsed_ms
 
-        n_prompts, p_len = batch.prompt_ids.shape
-        expanded_prompts = batch.prompt_ids.repeat_interleave(self.group_size, dim=0)  # [P*G, L_p]
+        p_ids_dev = batch.prompt_ids.to(dev) if batch.prompt_ids.device != dev else batch.prompt_ids
+        n_prompts, p_len = p_ids_dev.shape
+        expanded_prompts = p_ids_dev.repeat_interleave(self.group_size, dim=0)  # [P*G, L_p]
 
         was_train = state.model.training
         state.model.eval()
@@ -302,8 +311,31 @@ class OnlineGrpoRecipe:
             kl_beta=self.kl_beta,
             dr_grpo_length_cap=self.gen_len,
         )
+        replay_ce_val = 0.0
+        if self.replay_batches and self.replay_weight > 0.0:
+            dev = lm_head_w.device
+            rp_b = self.replay_batches[self._replay_cursor % len(self.replay_batches)]
+            self._replay_cursor += 1
+            rp_ids = rp_b.input_ids.to(dev) if rp_b.input_ids.device != dev else rp_b.input_ids
+            rp_lbl = rp_b.labels.to(dev) if rp_b.labels.device != dev else rp_b.labels
+            rp_w = (
+                (rp_b.token_weights.to(dev) if rp_b.token_weights.device != dev else rp_b.token_weights)[:, 1:]
+                if rp_b.token_weights is not None
+                else None
+            )
+            rp_ce = chunked_linear_cross_entropy(
+                backbone_fn(rp_ids[:, :-1]),
+                lm_head_w,
+                rp_lbl[:, 1:],
+                ignore_index=-100,
+                chunk_size=self.chunk_size,
+                token_weights=rp_w,
+            )
+            loss = loss + self.replay_weight * rp_ce
+            replay_ce_val = float(rp_ce.detach().item())
         return loss, {
             **rl_met,
+            "replay_ce": replay_ce_val,
             "mean_reward": float(traj.rewards.mean().item()),
             "active_group_frac": float(active_groups.float().mean().item()),
             "sync_ms": float(state.extra.get("last_sync_ms", 0.0)),
@@ -312,15 +344,20 @@ class OnlineGrpoRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        if self.slice_evaluator is not None:
+            return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        dev = lm_head_w.device
         tot_nll = 0.0
         n_b = 0
         for b in batches:
-            h = backbone_fn(b.input_ids[:, :-1])
+            in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
+            lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
+            h = backbone_fn(in_ids[:, :-1])
             nll = chunked_linear_cross_entropy(
-                h, lm_head_w, b.labels[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
+                h, lm_head_w, lbls[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
             )
             tot_nll += float(nll.item())
             n_b += 1

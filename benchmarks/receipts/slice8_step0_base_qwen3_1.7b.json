@@ -1,0 +1,44 @@
+{
+  "arm": "0_base_qwen3_1.7b",
+  "engine": "Base Qwen/Qwen3-1.7B (Untrained Reference)",
+  "trainable_params": 0,
+  "steps": 0,
+  "train_seconds": 0.0,
+  "peak_vram_gib": 0.0,
+  "dev_heldout": {
+    "mc_overall": 0.0,
+    "mc_synthesis": 0.0,
+    "mc_translation": 0.0,
+    "mc_truncation_rate": 1.0,
+    "knowledge_overall": 0.625,
+    "knowledge_truncation_rate": 0.25,
+    "knowledge_slices": {
+      "cs_systems": 0.4167,
+      "logic_quant": 0.75,
+      "math_comb": 0.75,
+      "strict_format": 0.5833
+    }
+  },
+  "test_heldout": {
+    "mc_translation_accuracy": 0.0,
+    "mc_translation_gcc_c_equiv": 0.0,
+    "mc_translation_probe_io_exact": 0.0,
+    "mc_synthesis_silicon_pass_at_1": 0.0,
+    "mc_synthesis_test_vector_rate": 0.0,
+    "mc_truncation_rate": 1.0,
+    "tictactoe_pass_at_1": 0.0,
+    "tictactoe_pass_at_5": 0.0,
+    "tictactoe_mean_check_score": 0.0,
+    "tictactoe_ai_greedy_non_loss_200games": 0.0,
+    "tictactoe_ai_best5_non_loss_200games": 0.0,
+    "knowledge_retention_overall": 0.6667,
+    "knowledge_truncation_rate": 0.2083,
+    "knowledge_retention_slices": {
+      "cs_systems": 0.5833,
+      "logic_quant": 0.75,
+      "math_comb": 0.75,
+      "strict_format": 0.5833
+    }
+  },
+  "eval_elapsed_s": 297.71
+}

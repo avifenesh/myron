@@ -27,6 +27,7 @@ class ValDeltaGate:
         self.step0: SliceScores | None = None
         self.best_primary: float | None = None
         self.best_raw_primary: float | None = None
+        self.best_step: int = 0
 
     def _signed_improvement(self, cur: float, ref: float) -> float:
         return (cur - ref) if self.higher_is_better else (ref - cur)
@@ -68,6 +69,7 @@ class ValDeltaGate:
         )
         if pareto_better:
             self.best_primary = current.primary
+            self.best_step = current.step
 
         return GateDecision(
             step=current.step,

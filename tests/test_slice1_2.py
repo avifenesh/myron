@@ -390,3 +390,109 @@ def test_cuda_runner_bit_exact_mid_run_kill_and_resume_and_manifest(tmp_path: Pa
     manifest = build_sha256_manifest(dir_res / "best", asset_id="toy-sft-best", kind="checkpoints")
     assert manifest["file_count"] == 1
     assert (dir_res / "best" / "MANIFEST.json").exists()
+
+
+def test_payload_token_weights_exact_gradient_parity() -> None:
+    torch.manual_seed(99)
+    bsz, seq, d_m, vocab = 2, 17, 16, 128
+    h1 = torch.randn(bsz, seq, d_m, requires_grad=True)
+    w1 = torch.randn(vocab, d_m, requires_grad=True)
+    h2 = h1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+
+    targets = torch.randint(0, vocab, (bsz, seq))
+    targets[0, :4] = -100
+    tok_w = torch.ones((bsz, seq), dtype=torch.float32)
+    tok_w[:, -5:] = 3.5
+
+    loss_chunked = chunked_linear_cross_entropy(h1, w1, targets, chunk_size=7, token_weights=tok_w)
+    loss_chunked.backward()
+
+    raw_ce = F.cross_entropy(F.linear(h2, w2).view(-1, vocab), targets.view(-1), ignore_index=-100, reduction="none")
+    eff_w = tok_w.view(-1) * (targets.view(-1) != -100).float()
+    loss_ref = (raw_ce * eff_w).sum() / eff_w.sum()
+    loss_ref.backward()
+
+    assert torch.allclose(loss_chunked, loss_ref, atol=1e-6)
+    assert torch.allclose(h1.grad, h2.grad, atol=1e-5)  # type: ignore[arg-type]
+    assert torch.allclose(w1.grad, w2.grad, atol=1e-5)  # type: ignore[arg-type]
+
+
+def test_lora_wise_ft_exact_linear_weight_interpolation() -> None:
+    from myron.adapters import extract_trainable_state_dict
+    from myron.weight_ops import lora_wise_ft
+
+    torch.manual_seed(123)
+    base_lin = nn.Linear(16, 16, bias=False)
+    w0 = base_lin.weight.detach().clone()
+    lora_mod = LoRALinear(base_lin, rank=4, alpha=8.0)
+    with torch.no_grad():
+        lora_mod.lora_b.normal_(0, 0.3)
+    w_ft = w0 + lora_mod.delta_weight(dtype=torch.float32)
+
+    sd = extract_trainable_state_dict(lora_mod)
+    alpha = 0.75
+    scaled_sd = lora_wise_ft(sd, {"attn": alpha}, lambda _: "attn")
+    lora_mod.load_state_dict(scaled_sd, strict=False)
+    w_interp = w0 + lora_mod.delta_weight(dtype=torch.float32)
+    w_expected = (1.0 - alpha) * w0 + alpha * w_ft
+    assert torch.allclose(w_interp, w_expected, atol=1e-6)
+
+
+def test_shortlist_kl_selective_token_alpha_and_weights_grad_parity() -> None:
+    torch.manual_seed(2026)
+    bsz, seq, d_m, vocab, k_top = 2, 11, 16, 96, 12
+    targets = torch.randint(0, vocab, (bsz, seq))
+    targets[0, :3] = -100
+
+    teacher_logits = torch.randn(bsz, seq, vocab) * 1.4
+    teacher_lp = F.log_softmax(teacher_logits, dim=-1)
+    topk_lp, topk_ids = torch.topk(teacher_lp, k=k_top, dim=-1)
+    tail_prob = (1.0 - topk_lp.exp().sum(dim=-1)).clamp(0.0, 1.0)
+
+    tok_w = torch.ones((bsz, seq), dtype=torch.float32)
+    tok_w[:, -4:] = 2.8
+    tok_alpha = torch.full((bsz, seq), 0.05, dtype=torch.float32)
+    tok_alpha[1, :] = 0.45
+    tok_alpha[0, -4:] = 0.22
+
+    for temp in (1.0, 1.4):
+        h1 = torch.randn(bsz, seq, d_m, requires_grad=True)
+        w1 = torch.randn(vocab, d_m, requires_grad=True)
+        h2 = h1.detach().clone().requires_grad_(True)
+        w2 = w1.detach().clone().requires_grad_(True)
+
+        out = fused_shortlist_topk_kl(
+            h1,
+            w1,
+            targets,
+            topk_ids,
+            topk_lp,
+            tail_prob,
+            alpha_kl=0.5,
+            temperature=temp,
+            chunk_size=5,
+            token_weights=tok_w,
+            token_alpha_kl=tok_alpha,
+        )
+        out.total_loss.backward()
+
+        z_ref = F.linear(h2, w2)
+        ce_vec = F.cross_entropy(z_ref.view(-1, vocab), targets.view(-1), ignore_index=-100, reduction="none")
+        logq_t = F.log_softmax(z_ref / temp, dim=-1)
+        logq_k = logq_t.gather(-1, topk_ids)
+        q_k = logq_k.exp()
+        p_k = topk_lp.exp()
+        q_tail = (1.0 - q_k.sum(dim=-1)).clamp(min=1e-7, max=1.0)
+        kl_vec = (
+            (p_k * (topk_lp - logq_k)).sum(dim=-1)
+            + tail_prob * (torch.log(tail_prob.clamp(min=1e-12)) - torch.log(q_tail))
+        ).view(-1) * (temp * temp)
+        eff_w = tok_w.view(-1) * (targets.view(-1) != -100).float()
+        a_flat = tok_alpha.view(-1)
+        loss_ref = (((1.0 - a_flat) * ce_vec + a_flat * kl_vec) * eff_w).sum() / eff_w.sum()
+        loss_ref.backward()
+
+        assert torch.allclose(out.total_loss, loss_ref, atol=1e-5)
+        assert torch.allclose(h1.grad, h2.grad, atol=1e-5)  # type: ignore[arg-type]
+        assert torch.allclose(w1.grad, w2.grad, atol=1e-5)  # type: ignore[arg-type]

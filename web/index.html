@@ -24,6 +24,7 @@
       <a href="#gaps">Why Frameworks Break</a>
       <a href="#gating">Pareto Gating &amp; WiSE-FT</a>
       <a href="#distillation">Distillation &amp; Saturation</a>
+      <a href="#dogfood">Qwen3-1.7B vs TRL</a>
       <a href="#blueprint">Blueprint &amp; Delivery</a>
       <a href="#journal">Lab Journal</a>
     </nav>
@@ -380,12 +381,104 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 7-SLICE CONTINUOUS DELIVERY    -->
+    <!-- SECTION 4B: REAL QWEN3-1.7B X86-64 DOGFOOD CAMPAIGN (MYRON VS TRL)  -->
+    <!-- =================================================================== -->
+    <section id="dogfood" class="section-block">
+      <h2>Real Qwen3-1.7B Machine-Code Specialization Against TRL 1.20</h2>
+      <p>
+        Kernel microbenchmarks prove memory ceilings, not end-to-end training hygiene. We therefore ran a matched 8-arm post-training campaign on real <code>Qwen/Qwen3-1.7B</code> (<code>V = 151,936</code>, <code>17,432,576</code> matched LoRA parameters across all 7 linear projections) specializing in raw 64-bit <code>x86-64</code> Linux System V ABI hexadecimal <code>.text</code> machine code executed directly in <code>PROT_EXEC</code> silicon memory, evaluated alongside four non-saturated general-knowledge slices protected by <code>NEVER-TRAIN.txt</code> and <code>LeakageGuard</code> (<code>0</code> 12-word text shingle and <code>0</code> 24-byte <code>.text</code> binary collisions).
+      </p>
+
+      <div class="two-plate">
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">8-Arm Head-to-Head · Qwen3-1.7B vs HuggingFace TRL 1.20.0</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · RTX PRO 6000 Blackwell</span>
+              <button type="button" class="svg-export-btn" data-export-svg="dogfood-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="plate-controls">
+            <div class="seg-group" role="group" aria-label="Head-to-head view mode">
+              <button type="button" class="seg-btn" data-dfview-btn="pareto_dev" aria-pressed="true">Dev Pareto</button>
+              <button type="button" class="seg-btn" data-dfview-btn="pareto_test" aria-pressed="false">Test Pareto</button>
+              <button type="button" class="seg-btn" data-dfview-btn="resources" aria-pressed="false">VRAM &amp; Speed</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="dogfood-svg" viewBox="0 0 620 296" role="img" aria-label="Eight-arm comparison between Base Qwen3-1.7B, four HuggingFace TRL 1.20.0 arms, and three Myron arms across raw x86-64 machine-code specialization, four-slice knowledge retention, VRAM, and wall-clock training time."></svg>
+          </div>
+
+          <div class="path-readout" aria-live="polite">
+            <div class="readout-cell">
+              <span>Selected Arm</span>
+              <strong id="df-ro-arm"></strong>
+            </div>
+            <div class="readout-cell">
+              <span>VRAM &amp; Time</span>
+              <strong id="df-ro-res"></strong>
+            </div>
+            <div class="readout-cell">
+              <span>x86-64 Silicon Eval</span>
+              <strong id="df-ro-mc"></strong>
+            </div>
+            <div class="readout-cell">
+              <span>4-Slice Retention</span>
+              <strong id="df-ro-know"></strong>
+            </div>
+          </div>
+
+          <figcaption id="dogfood-caption"></figcaption>
+        </figure>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Qwen Pro Harvester Pace vs Roofline Ceiling &amp; Hot Control</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · qwen4-max + qwen3.8-flash</span>
+              <button type="button" class="svg-export-btn" data-export-svg="harvester-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="harvester-svg" viewBox="0 0 548 296" role="img" aria-label="Uncached 24-item subscription harvest trajectory comparing uncontrolled 3.7% ceiling pace against controlled 62.4% ceiling pace (72.7% peak, 4.41x speedup, 3.53x lower token waste) with live control.json mutation at 13.1 seconds."></svg>
+          </div>
+
+          <div class="path-readout">
+            <div class="readout-cell">
+              <span>Pace vs Ceiling</span>
+              <strong>62.4% (72.7% peak · 4.41×)</strong>
+            </div>
+            <div class="readout-cell">
+              <span>Token Waste Cut</span>
+              <strong>3.53× (141.8 CoT words)</strong>
+            </div>
+            <div class="readout-cell">
+              <span>Full Pool Silicon</span>
+              <strong>249/252 MC · 36/36 Replay</strong>
+            </div>
+            <div class="readout-cell">
+              <span>Hot Control Latency</span>
+              <strong>t=13.1s mutate · &lt;0.5s stop</strong>
+            </div>
+          </div>
+
+          <figcaption>
+            Coupling <code>http_max_tokens = max_tokens + thinking_budget_tokens</code> for <code>api.qwen.ai</code> eliminated post-<code>&lt;/think&gt;</code> truncation (<code>24/24</code> Turn-1 silicon passes on <code>qwen4-max</code> in <code>38.36s</code>), while <code>live_status.json</code> reports the binding 3-constraint Roofline bottleneck (<code>stream_concurrency</code> vs sliding-window <code>rpm</code>/<code>tpm</code>) and applies <code>control.json</code> mutations mid-flight.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 8-SLICE CONTINUOUS DELIVERY    -->
     <!-- =================================================================== -->
     <section id="blueprint" class="section-block">
       <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
       <p>
-        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in seven consecutive vertical slices. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in eight consecutive vertical slices—culminating in a real 8-arm dogfood campaign against <code>TRL 1.20.0</code>. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
       </p>
 
       <div class="explorer-shell">
@@ -416,12 +509,12 @@
       <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
       <figure class="plate" style="margin-top:14px;">
         <div class="plate-top">
-          <span class="plate-meta">7 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <span class="plate-meta">8 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
           <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
         </div>
 
         <div class="svg-scroll">
-          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 880 94" role="img" aria-label="Seven sequential delivery slices from core contracts and dual runners through autonomous fleet stage-chaining."></svg>
+          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1004 94" role="img" aria-label="Eight sequential delivery slices from core contracts and dual runners through the real Qwen3-1.7B vs TRL 1.20.0 machine-code campaign."></svg>
         </div>
 
         <div class="slice-detail" aria-live="polite">
@@ -500,11 +593,37 @@
               <td><code>0.069 ms</code> <code>LeakageGuard</code> abort · unattended 3-stage <code>SFT → Top-64 KD → GSPO RL → SWA/WiSE-FT → ParityGate → SHA-256 MANIFEST.json</code></td>
               <td><code>491891322fba...</code></td>
             </tr>
+            <tr>
+              <td><code>slice8_harvester_control.json</code></td>
+              <td class="col-ours">x86-64 Linux Control Plane (<code>api.qwen.ai</code>)</td>
+              <td><code>$0/hr CPU</code></td>
+              <td><code>24/24</code> Turn-1 <code>qwen4-max</code> silicon passes in <strong><code>38.36 s</code> (<code>4.41×</code> faster · <code>62.4%</code> ceiling · <code>3.53×</code> less waste)</strong> · <code>249/252</code> full pool + live <code>control.json</code></td>
+              <td><code>3745fc3a7841...</code></td>
+            </tr>
+            <tr>
+              <td><code>slice8_qwen_vs_trl_cuda.json</code></td>
+              <td class="col-ours">RTX PRO 6000 Blackwell (SM120)</td>
+              <td><code>94.97 GiB</code></td>
+              <td>8-arm <code>Qwen3-1.7B</code> vs <code>TRL 1.20</code>: <strong><code>4.745 GiB</code> (<code>2.80×</code> &lt; TRL KD) · <code>13.0×</code> faster KD · <code>68.8%</code> dev / <code>56.3%</code> test retention · <code>12.5%</code> dev MC (<code>8.3%</code> raw-hex syn)</strong></td>
+              <td><code>23bf3426530e...</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-15 · Entry 008 · Slice 8 Shipped on RTX PRO 6000 Blackwell: Real Qwen3-1.7B x86-64 Machine-Code Dogfood Campaign (myron vs TRL 1.20.0) &amp; Harvester Control Plane</span>
+            <span>Receipt SHA-256: 23bf3426530ec992...</span>
+          </div>
+          <p>
+            <strong>Harvester Pace-vs-Ceiling &amp; Six Engine Upgrades Caught by Stop-and-Perfect Dogfooding:</strong> Coupling <code>http_max_tokens = max_tokens + thinking_budget_tokens</code> in <code>myron/harvester.py</code> eliminated <code>api.qwen.ai</code> post-<code>&lt;/think&gt;</code> truncation, achieving <code>24/24</code> (<code>100%</code>) Turn-1 native <code>x86_64</code> silicon passes on <code>qwen4-max</code> in <strong><code>38.36 s</code> (<code>4.41×</code> faster, <code>62.4%</code> of 3-constraint Roofline ceiling, <code>3.53×</code> less token waste, live <code>control.json</code> mutation at <code>t=13.1s</code>)</strong> and <code>249/252</code> (<code>98.81%</code>) across the full pool. During GPU dogfooding, casting only <code>[r, D_in]</code> LoRA matrices to <code>x.dtype</code> in <code>LoRALinear.forward</code> cut Peak VRAM <strong><code>27.05 → 4.745 GiB</code></strong> (beating TRL's <code>5.062 GiB</code> at <strong><code>2.04×</code> throughput, <code>10,975</code> vs <code>5,389 tok/s</code></strong>), while On-Policy Base-Student Self-Replay + exact linear <code>lora_wise_ft</code> lifted unseen knowledge retention to <strong><code>50.0%–56.25%</code></strong> vs TRL's <code>31.25%</code> (with replay) and <code>14.58%</code> (no replay).
+          </p>
+          <p>
+            <strong>Selective Per-Token <code>token_alpha_kl</code> &amp; Chained Self-Distill + GSPO Pareto Recovery:</strong> Unpacking the 83 bit-packed <code>Qwen3-4B</code> Top-128 shards (<code>162.86 MiB = 583.14×</code> compression) showed <code>Qwen3-4B</code> agrees <code>96.5%</code> on post-<code>&lt;/think&gt;</code> <code>&lt;hex&gt;</code> opcodes while assigning <code>P(&lt;/think&gt;) &lt; 0.05</code> on <code>21.6%</code> of compacted <code>qwen4-max</code> traces. Adding zero-allocation per-token <code>token_alpha_kl</code> to <code>shortlist_kl.py</code> dropped truncation <code>100% → 14.58%</code> and reached <strong><code>68.75%</code> dev / <code>52.08%</code> test retention (<code>66.7%</code> <code>strict_format</code> vs <code>0%</code> in hard-CE SFT)</strong> in <strong><code>4.745 GiB</code> and <code>99.1 s</code> (<code>2.80×</code> less VRAM and <code>13.04×</code> faster than <code>TRL DistillationTrainer</code>'s <code>13.28 GiB</code> / <code>1,292.7 s</code> / <code>0%</code> MC)</strong>. Chaining into On-Policy Mid-<code>&lt;think&gt;</code> Surgical Nudge + <code>SMPO</code> + <code>GSPO</code> (<code>0 GiB</code> <code>disable_adapters()</code> Ref-KL) + <code>lora_wise_ft(0.94/0.88)</code> reached <strong><code>12.50%</code> dev MC</strong>—unlocking the campaign's only exact 20-vector raw-hex synthesis <code>pass@1</code> (<code>8.33%</code>) and <code>3.4×</code> higher unseen synthesis vector score than <code>TRL GRPOTrainer</code>.
+          </p>
+        </article>
         <article class="journal-entry">
           <div class="journal-meta">
             <span>2026-12-14 · Entry 007 · Slice 7 Shipped on 24 GB RTX 4090: Autonomous 3-Stage Chainer, Live ValDeltaGate Hold + WiSE-FT Recovery &amp; ml-library Seal</span>

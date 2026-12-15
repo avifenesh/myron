@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+import contextlib
+from typing import Iterator, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -26,8 +27,8 @@ class CpuEmaTracker:
     @torch.no_grad()
     def update(self, module: nn.Module) -> None:
         self.num_updates += 1
-        # Warmup-adjusted decay so early steps don't stay pinned to random/init weights
-        eff_decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        # Fast warmup-adjusted decay so zero-initialized LoRA B matrices don't lag early training steps
+        eff_decay = min(self.decay, (1.0 + self.num_updates) / (3.0 + self.num_updates))
         one_minus = 1.0 - eff_decay
         for name, param in module.named_parameters():
             if name in self.shadow:
@@ -55,6 +56,25 @@ class CpuEmaTracker:
             else:
                 out[k] = v.detach().cpu().clone()
         return out
+
+    @contextlib.contextmanager
+    def swapped_into(self, module: nn.Module) -> Iterator[None]:
+        """Temporarily swap EMA shadow weights into trainable parameters on-device and restore bit-exact."""
+        if self.num_updates <= 0 or not self.shadow:
+            yield
+            return
+        saved: list[tuple[nn.Parameter, Tensor]] = []
+        with torch.no_grad():
+            for name, param in module.named_parameters():
+                if name in self.shadow:
+                    saved.append((param, param.data.detach().clone()))
+                    param.data.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for param, orig in saved:
+                    param.data.copy_(orig)
 
 
 @torch.no_grad()

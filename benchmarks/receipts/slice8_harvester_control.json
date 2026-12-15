@@ -1,0 +1,202 @@
+{
+  "benchmark": "uncached_24_item_harvester_pace_and_control",
+  "auth_source": "qwen-subscription(api.qwen.ai:qwen4-max+qwen3.8-flash)",
+  "before_uncontrolled_baseline": {
+    "verified_traces_per_second": 0.142,
+    "pace_fraction_of_ceiling": 0.037,
+    "completion_tokens_per_admitted_trace": 4554.1,
+    "token_yield_ratio": 0.084,
+    "max_single_item_latency_s": 544.65,
+    "live_control_plane": false
+  },
+  "after_controlled_v3": {
+    "total_items": 24,
+    "verified_admitted": 24,
+    "rejected_unsolved": 0,
+    "admission_rate": 1.0,
+    "pass_by_turn": {
+      "turn_1": 24
+    },
+    "provenance_breakdown": {
+      "teacher_verified_turn_1": 24
+    },
+    "models_used_breakdown": {
+      "qwen4-max": 24
+    },
+    "cot_compacted_count": 14,
+    "mean_cot_words": 141.8,
+    "total_api_calls": 38,
+    "total_prompt_tokens": 39025,
+    "total_completion_tokens": 30950,
+    "p50_call_latency_ms": 6127.7,
+    "p95_call_latency_ms": 15978.83,
+    "wall_clock_seconds": 38.36,
+    "verified_traces_per_second": 0.626,
+    "deferred_by_deadline_or_budget": 0,
+    "stopped_reason": "completed",
+    "kept_output_tokens_est": 6904,
+    "token_yield_ratio": 0.2231,
+    "hedged_calls_launched": 0,
+    "hedged_wins": 0,
+    "thinking_budget_cutoffs": 0,
+    "effective_thinking_budget_final": 1400,
+    "estimated_ceiling_traces_per_second": 1.002,
+    "pace_fraction_of_ceiling": 0.6244,
+    "worker_utilization": 0.5793,
+    "per_model_telemetry": {
+      "qwen4-max": {
+        "calls": 24,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 24,
+        "verify_passes": 24,
+        "verify_pass_rate": 1.0,
+        "ewma_tok_per_s": 107.68,
+        "ewma_latency_ms": 11881.3,
+        "exhausted": false,
+        "disabled": false
+      },
+      "qwen3.8-max": {
+        "calls": 0,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 0,
+        "verify_passes": 0,
+        "verify_pass_rate": 1.0,
+        "ewma_tok_per_s": 95.0,
+        "ewma_latency_ms": 4000.0,
+        "exhausted": false,
+        "disabled": false
+      },
+      "qwen3.8-flash": {
+        "calls": 14,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 0,
+        "verify_passes": 0,
+        "verify_pass_rate": 1.0,
+        "ewma_tok_per_s": 104.17,
+        "ewma_latency_ms": 5738.7,
+        "exhausted": false,
+        "disabled": true
+      }
+    },
+    "control_events_applied": [
+      "t=13.1s:max_concurrency=14,thinking_budget_tokens=1400,hedge_after_s=40.0",
+      "t=13.1s:disabled_models=['qwen3.8-flash']"
+    ]
+  },
+  "speedup_vs_uncontrolled_x": 4.41,
+  "token_waste_reduction_x": 3.53,
+  "live_flight_recorder_samples": [
+    {
+      "elapsed_s": 0.0,
+      "completed": 0,
+      "in_flight": 0,
+      "pace_traces_s": 0.0,
+      "fraction_of_ceiling": 0.0,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 1.0
+    },
+    {
+      "elapsed_s": 0.45,
+      "completed": 0,
+      "in_flight": 12,
+      "pace_traces_s": 0.0,
+      "fraction_of_ceiling": 0.0,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 1.0
+    },
+    {
+      "elapsed_s": 0.9,
+      "completed": 0,
+      "in_flight": 12,
+      "pace_traces_s": 0.0,
+      "fraction_of_ceiling": 0.0,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 1.0
+    },
+    {
+      "elapsed_s": 1.35,
+      "completed": 0,
+      "in_flight": 12,
+      "pace_traces_s": 0.0,
+      "fraction_of_ceiling": 0.0,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 1.0
+    },
+    {
+      "elapsed_s": 1.8,
+      "completed": 0,
+      "in_flight": 12,
+      "pace_traces_s": 0.0,
+      "fraction_of_ceiling": 0.0,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 1.0
+    },
+    {
+      "elapsed_s": 2.25,
+      "completed": 0,
+      "in_flight": 12,
+      "pace_traces_s": 0.0,
+      "fraction_of_ceiling": 0.0,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 1.0
+    },
+    {
+      "elapsed_s": 12.7,
+      "completed": 6,
+      "in_flight": 11,
+      "pace_traces_s": 0.472,
+      "fraction_of_ceiling": 0.1726,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 0.4806
+    },
+    {
+      "elapsed_s": 13.07,
+      "completed": 6,
+      "in_flight": 12,
+      "pace_traces_s": 0.459,
+      "fraction_of_ceiling": 0.1677,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 0.4806
+    },
+    {
+      "elapsed_s": 18.54,
+      "completed": 12,
+      "in_flight": 12,
+      "pace_traces_s": 0.647,
+      "fraction_of_ceiling": 0.3746,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 0.3373
+    },
+    {
+      "elapsed_s": 22.57,
+      "completed": 18,
+      "in_flight": 6,
+      "pace_traces_s": 0.798,
+      "fraction_of_ceiling": 0.7265,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 0.2248
+    },
+    {
+      "elapsed_s": 38.36,
+      "completed": 24,
+      "in_flight": 0,
+      "pace_traces_s": 0.626,
+      "fraction_of_ceiling": 0.6245,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 0.2231
+    },
+    {
+      "elapsed_s": 38.36,
+      "completed": 24,
+      "in_flight": 0,
+      "pace_traces_s": 0.626,
+      "fraction_of_ceiling": 0.6244,
+      "ceiling_bottleneck": "stream_concurrency",
+      "token_yield_ratio": 0.2231
+    }
+  ],
+  "wall_clock_s": 38.36
+}

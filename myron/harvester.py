@@ -1,0 +1,1945 @@
+"""First-class verified distillation harvester with adaptive speed/yield routing, straggler hedging, thinking-budget enforcement, live flight-recorder telemetry, and hot-reloadable runtime control."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import inspect
+import json
+import os
+import random
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence
+
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
+_ANSWER_TAG_MARKERS = ("<hex>", "<code>", "\\boxed{")
+
+
+@dataclass(frozen=True)
+class ChatCompletionResult:
+    content: str
+    reasoning_content: str = ""
+    model_used: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: float = 0.0
+    top_logprobs: list[dict[str, float]] | None = None
+    cutoff_reason: str = ""
+
+    def combined_think_response(self) -> str:
+        rc = self.reasoning_content.strip()
+        ans = self.content.strip()
+        if rc and "<think>" not in ans.lower():
+            return f"<think>\n{rc}\n</think>\n\n{ans}"
+        return ans
+
+
+class ChatCompletionClient(Protocol):
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        top_logprobs: int | None = None,
+    ) -> ChatCompletionResult: ...
+
+
+class TokenBucketGovernor:
+    """Thread-safe requests-per-minute (RPM) and tokens-per-minute (TPM) rate limiter with hot-update support."""
+
+    def __init__(self, rpm_limit: int = 0, tpm_limit: int = 0) -> None:
+        self.rpm_limit = rpm_limit
+        self.tpm_limit = tpm_limit
+        self._lock = threading.Lock()
+        self._req_timestamps: list[float] = []
+        self._tok_ledger: list[tuple[float, int]] = []
+
+    def update_limits(self, rpm_limit: int | None = None, tpm_limit: int | None = None) -> None:
+        with self._lock:
+            if rpm_limit is not None:
+                self.rpm_limit = int(rpm_limit)
+            if tpm_limit is not None:
+                self.tpm_limit = int(tpm_limit)
+
+    def current_utilization(self) -> dict[str, float]:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            reqs = sum(1 for t in self._req_timestamps if t > cutoff)
+            toks = sum(n for t, n in self._tok_ledger if t > cutoff)
+            rpm_u = (reqs / float(self.rpm_limit)) if self.rpm_limit > 0 else 0.0
+            tpm_u = (toks / float(self.tpm_limit)) if self.tpm_limit > 0 else 0.0
+        return {
+            "rpm_used_last_60s": float(reqs),
+            "tpm_used_last_60s": float(toks),
+            "rpm_utilization": round(rpm_u, 4),
+            "tpm_utilization": round(tpm_u, 4),
+        }
+
+    def acquire(
+        self,
+        estimated_tokens: int = 500,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        if self.rpm_limit <= 0 and self.tpm_limit <= 0:
+            return
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("cancelled_while_acquiring_rate_limit")
+            wait_s = 0.0
+            now = time.monotonic()
+            cutoff = now - 60.0
+            with self._lock:
+                self._req_timestamps = [t for t in self._req_timestamps if t > cutoff]
+                self._tok_ledger = [(t, n) for t, n in self._tok_ledger if t > cutoff]
+
+                if self.rpm_limit > 0 and len(self._req_timestamps) >= self.rpm_limit:
+                    wait_s = max(wait_s, self._req_timestamps[0] - cutoff + 0.02)
+                cur_toks = sum(n for _, n in self._tok_ledger)
+                if self.tpm_limit > 0 and self._tok_ledger and (cur_toks + estimated_tokens) > self.tpm_limit:
+                    wait_s = max(wait_s, self._tok_ledger[0][0] - cutoff + 0.05)
+
+                if wait_s <= 0.0:
+                    self._req_timestamps.append(now)
+                    if self.tpm_limit > 0:
+                        self._tok_ledger.append((now, estimated_tokens))
+                    return
+            time.sleep(min(wait_s, 0.25))
+
+    def record_actual_delta(self, delta_tokens: int) -> None:
+        if self.tpm_limit <= 0 or delta_tokens == 0:
+            return
+        with self._lock:
+            self._tok_ledger.append((time.monotonic(), delta_tokens))
+
+
+class QwenSubscriptionTokenProvider:
+    """Thread-safe OAuth2 bearer token provider for `~/.qwen/subscription_credentials.json` (`https://api.qwen.ai/compatible-mode/v1`)."""
+
+    DEFAULT_BASE_URL = "https://api.qwen.ai/compatible-mode/v1"
+    DEFAULT_USER_AGENT = "QwenCode/0.28.4 (linux; x64)"
+
+    def __init__(
+        self,
+        credentials_path: Path | None = None,
+        qwen_code_chunk_js: Path | None = None,
+    ) -> None:
+        self.credentials_path = credentials_path or (Path.home() / ".qwen" / "subscription_credentials.json")
+        self.qwen_code_chunk_js = qwen_code_chunk_js
+        self._lock = threading.Lock()
+        self._cached_token: str = ""
+        self._cached_expires_at_ms: int = 0
+
+    def __call__(self, force_refresh: bool = False) -> str:
+        return self.get_token(force_refresh=force_refresh)
+
+    def get_token(self, force_refresh: bool = False) -> str:
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            if not force_refresh and self._cached_token and self._cached_expires_at_ms > now_ms + 45_000:
+                return self._cached_token
+
+            if not self.credentials_path.exists():
+                raise RuntimeError(
+                    f"Qwen subscription credentials not found at {self.credentials_path}; sign in via `qwen` CLI first."
+                )
+
+            data = json.loads(self.credentials_path.read_text(encoding="utf-8"))
+            toks = data.get("tokens") or {}
+            exp_ms = int(toks.get("expiresAt", 0))
+            cur_access = str(toks.get("access_token", ""))
+            if not force_refresh and cur_access and exp_ms > now_ms + 45_000:
+                self._cached_token = cur_access
+                self._cached_expires_at_ms = exp_ms
+                return cur_access
+
+            # Refresh via official qwen-code Node session manager when present (preserves proper-lockfile & revision),
+            # else direct OAuth2 refresh_token exchange against auth.qwen.ai/api/oauth/token.
+            node_bin = Path.home() / ".local" / "lib" / "qwen-code" / "node" / "bin" / "node"
+            chunks_dir = Path.home() / ".local" / "lib" / "qwen-code" / "lib" / "chunks"
+            chunk_js = self.qwen_code_chunk_js
+            if chunk_js is None and chunks_dir.exists():
+                matches = sorted(chunks_dir.glob("chunk-*.js"))
+                for cand in matches:
+                    try:
+                        txt = cand.read_text(encoding="utf-8", errors="ignore")
+                        if "var QwenSubscriptionSession=class" in txt or "class QwenSubscriptionSession" in txt:
+                            chunk_js = cand
+                            break
+                    except Exception:
+                        continue
+
+            if node_bin.exists() and chunk_js is not None and chunk_js.exists():
+                import subprocess
+
+                rej_arg = json.dumps(cur_access if force_refresh else "")
+                script = (
+                    f'import {{ QwenSubscriptionSession }} from {json.dumps(str(chunk_js))}; '
+                    f'const s = new QwenSubscriptionSession(); '
+                    f'const tok = await s.getAccessToken(undefined, {rej_arg} || undefined); '
+                    f'process.stdout.write(tok);'
+                )
+                refreshed_tok = subprocess.check_output(
+                    [str(node_bin), "--input-type=module", "-e", script],
+                    timeout=30,
+                ).decode("utf-8").strip()
+                reloaded = json.loads(self.credentials_path.read_text(encoding="utf-8"))
+                self._cached_token = refreshed_tok
+                self._cached_expires_at_ms = int((reloaded.get("tokens") or {}).get("expiresAt", now_ms + 600_000))
+                return self._cached_token
+
+            auth_base = str(data.get("baseUrl", "https://auth.qwen.ai")).rstrip("/")
+            client_id = str(data.get("clientId", "qwen-code-cli"))
+            refresh_tok = str(toks.get("refresh_token", ""))
+            if not refresh_tok:
+                raise RuntimeError("Missing refresh_token in Qwen subscription_credentials.json")
+
+            form = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "refresh_token": refresh_tok,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{auth_base}/api/oauth/token",
+                data=form,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "User-Agent": self.DEFAULT_USER_AGENT,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                new_toks = json.loads(resp.read().decode("utf-8"))
+            new_exp = int(time.time() * 1000) + int(new_toks["expires_in"]) * 1000
+            new_toks["expiresAt"] = new_exp
+            data["tokens"] = new_toks
+            tmp_p = self.credentials_path.parent / f".{self.credentials_path.name}.tmp.{os.getpid()}"
+            tmp_p.write_text(json.dumps(data), encoding="utf-8")
+            os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, self.credentials_path)
+            self._cached_token = str(new_toks["access_token"])
+            self._cached_expires_at_ms = new_exp
+            return self._cached_token
+
+
+@dataclass
+class _ModelBanditState:
+    calls: int = 0
+    in_flight: int = 0
+    timeouts_or_cutoffs: int = 0
+    verify_attempts: int = 0
+    verify_passes: int = 0
+    ewma_tok_per_s: float = 95.0
+    ewma_latency_ms: float = 4000.0
+    supports_thinking_budget_param: bool = True
+    requires_thinking: bool = False
+
+
+class OpenAICompatibleHarvestClient:
+    """OpenAI / DashScope / vLLM / SGLang / oMLX client with EWMA speed+yield routing, SSE thinking-budget cutoff, and hot model quarantine."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | Callable[[bool], str],
+        model: str | Sequence[str],
+        timeout_s: float = 35.0,
+        max_http_retries: int = 2,
+        governor: TokenBucketGovernor | None = None,
+        use_streaming: bool = True,
+        stripe_models: bool = True,
+        adaptive_routing: bool = True,
+        user_agent: str = "myron-harvester/0.2",
+    ) -> None:
+        self.endpoint = base_url.rstrip("/") + "/chat/completions"
+        self.api_key = api_key
+        self.user_agent = user_agent
+        if isinstance(model, str):
+            self.model_cascade: tuple[str, ...] = (model,)
+        else:
+            self.model_cascade = tuple(model)
+        if not self.model_cascade:
+            raise ValueError("model_cascade must contain at least one model ID")
+        self.timeout_s = timeout_s
+        self.max_http_retries = max_http_retries
+        self.governor = governor or TokenBucketGovernor()
+        self.use_streaming = use_streaming
+        self.stripe_models = stripe_models
+        self.adaptive_routing = adaptive_routing
+        self._exhausted_models: set[str] = set()
+        self._disabled_models: set[str] = set()
+        self._stats: dict[str, _ModelBanditState] = {m: _ModelBanditState() for m in self.model_cascade}
+        self._thinking_budget_cutoffs = 0
+        self._rr_counter = 0
+        self._lock = threading.Lock()
+
+    def set_disabled_models(self, disabled: Sequence[str]) -> None:
+        with self._lock:
+            self._disabled_models = set(disabled)
+
+    @property
+    def thinking_budget_cutoffs(self) -> int:
+        with self._lock:
+            return self._thinking_budget_cutoffs
+
+    def record_verify_outcome(self, model_id: str, passed: bool) -> None:
+        if not model_id:
+            return
+        with self._lock:
+            st = self._stats.get(model_id)
+            if st is not None:
+                st.verify_attempts += 1
+                if passed:
+                    st.verify_passes += 1
+
+    def snapshot_model_telemetry(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for m in self.model_cascade:
+                st = self._stats[m]
+                pass_rate = (
+                    st.verify_passes / float(st.verify_attempts)
+                    if st.verify_attempts > 0
+                    else 1.0
+                )
+                out[m] = {
+                    "calls": st.calls,
+                    "in_flight": st.in_flight,
+                    "timeouts_or_cutoffs": st.timeouts_or_cutoffs,
+                    "verify_attempts": st.verify_attempts,
+                    "verify_passes": st.verify_passes,
+                    "verify_pass_rate": round(pass_rate, 4),
+                    "ewma_tok_per_s": round(st.ewma_tok_per_s, 2),
+                    "ewma_latency_ms": round(st.ewma_latency_ms, 1),
+                    "exhausted": m in self._exhausted_models,
+                    "disabled": m in self._disabled_models,
+                }
+            return out
+
+    def best_capable_tok_per_s(self) -> float:
+        with self._lock:
+            capable = [
+                self._stats[m].ewma_tok_per_s
+                for m in self.model_cascade
+                if m not in self._exhausted_models
+                and m not in self._disabled_models
+                and (self._stats[m].verify_attempts == 0 or self._stats[m].verify_passes > 0)
+            ]
+            if capable:
+                return max(capable)
+            return self.max_observed_tok_per_s()
+
+    def max_observed_tok_per_s(self) -> float:
+        with self._lock:
+            avail = [
+                self._stats[m].ewma_tok_per_s
+                for m in self.model_cascade
+                if m not in self._exhausted_models and m not in self._disabled_models
+            ]
+            return max(avail) if avail else 95.0
+
+    def _select_ordered_models(
+        self,
+        *,
+        enable_thinking: bool,
+        preferred_models: Sequence[str] | None = None,
+        exclude_models: Sequence[str] | None = None,
+        ignore_disabled_for_preferred: bool = False,
+    ) -> list[str]:
+        excl = set(exclude_models or ())
+        pref_allow = set(preferred_models or ()) if ignore_disabled_for_preferred else set()
+        with self._lock:
+            avail = [
+                m
+                for m in self.model_cascade
+                if m not in self._exhausted_models
+                and (m not in self._disabled_models or m in pref_allow)
+                and m not in excl
+                and not (not enable_thinking and self._stats[m].requires_thinking)
+            ]
+            if not avail:
+                avail = [
+                    m
+                    for m in self.model_cascade
+                    if m not in self._exhausted_models and m not in self._disabled_models
+                ]
+            if not avail:
+                avail = list(self.model_cascade)
+
+            def _score(m_id: str) -> float:
+                st = self._stats[m_id]
+                pass_r = (st.verify_passes + 1.0) / float(st.verify_attempts + 2.0)
+                timeout_pen = 1.0 / (1.0 + 0.45 * st.timeouts_or_cutoffs)
+                load_pen = 1.0 / (1.0 + 0.12 * st.in_flight)
+                # Zero-floor pass-rate weighting: a fast 0%-accurate model yields 0 verified traces/s!
+                return st.ewma_tok_per_s * (pass_r ** 1.5) * timeout_pen * load_pen
+
+            if preferred_models:
+                pref_set = [m for m in preferred_models if m in avail]
+                rest_set = [m for m in avail if m not in pref_set]
+            else:
+                pref_set = list(avail)
+                rest_set = []
+
+            if self.adaptive_routing and len(pref_set) > 1:
+                # Warm-start exploration: stripe until models have at least 1 measurement, then rank by EWMA speed*yield
+                unprobed = [m for m in pref_set if self._stats[m].calls == 0]
+                if unprobed and self.stripe_models:
+                    off = self._rr_counter % len(pref_set)
+                    self._rr_counter += 1
+                    pref_set = pref_set[off:] + pref_set[:off]
+                else:
+                    pref_set.sort(key=_score, reverse=True)
+                rest_set.sort(key=_score, reverse=True)
+            elif self.stripe_models and len(pref_set) > 1:
+                off = self._rr_counter % len(pref_set)
+                self._rr_counter += 1
+                pref_set = pref_set[off:] + pref_set[:off]
+
+            return pref_set + rest_set
+
+    def _mark_exhausted(self, model_id: str) -> None:
+        with self._lock:
+            self._exhausted_models.add(model_id)
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        top_logprobs: int | None = None,
+        thinking_budget_tokens: int | None = None,
+        max_stream_seconds: float | None = None,
+        min_tok_per_s: float = 0.0,
+        cancel_event: threading.Event | None = None,
+        preferred_models: Sequence[str] | None = None,
+        exclude_models: Sequence[str] | None = None,
+        ignore_disabled_for_preferred: bool = False,
+        progress_hook: Callable[[str, int], None] | None = None,
+    ) -> ChatCompletionResult:
+        budget_est = thinking_budget_tokens if (enable_thinking and thinking_budget_tokens) else max_tokens
+        est_tok = sum(len(m.get("content", "")) // 4 for m in messages) + min(max(128, budget_est), 900)
+        last_err_detail = "unknown"
+
+        ordered_models = self._select_ordered_models(
+            enable_thinking=enable_thinking,
+            preferred_models=preferred_models,
+            exclude_models=exclude_models,
+            ignore_disabled_for_preferred=ignore_disabled_for_preferred,
+        )
+
+        for model_id in ordered_models:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("harvest_call_cancelled")
+
+            include_thinking_param = True
+            with self._lock:
+                include_budget_param = (
+                    enable_thinking
+                    and thinking_budget_tokens is not None
+                    and thinking_budget_tokens > 0
+                    and self._stats[model_id].supports_thinking_budget_param
+                )
+
+            refreshed_401_once = False
+            for attempt in range(self.max_http_retries):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("harvest_call_cancelled")
+
+                bearer_tok = self.api_key(False) if callable(self.api_key) else self.api_key
+
+                http_max_tokens = (
+                    max_tokens + int(thinking_budget_tokens)
+                    if (enable_thinking and thinking_budget_tokens is not None and thinking_budget_tokens > 0)
+                    else max_tokens
+                )
+                self.governor.acquire(
+                    max(est_tok, min(http_max_tokens, max_tokens + 600)),
+                    cancel_event=cancel_event,
+                )
+                payload: dict[str, Any] = {
+                    "model": model_id,
+                    "messages": [dict(m) for m in messages],
+                    "temperature": temperature,
+                    "max_tokens": http_max_tokens,
+                }
+                if include_thinking_param:
+                    payload["enable_thinking"] = enable_thinking
+                if include_budget_param and thinking_budget_tokens is not None:
+                    payload["thinking_budget"] = int(thinking_budget_tokens)
+
+                use_sse = self.use_streaming and (top_logprobs is None or top_logprobs <= 0)
+                if use_sse:
+                    payload["stream"] = True
+                    payload["stream_options"] = {"include_usage": True}
+                elif top_logprobs is not None and top_logprobs > 0 and not enable_thinking:
+                    payload["logprobs"] = True
+                    payload["top_logprobs"] = top_logprobs
+
+                body = json.dumps(payload).encode("utf-8")
+                sock_timeout = (
+                    min(self.timeout_s, max_stream_seconds + 2.0)
+                    if (max_stream_seconds is not None and max_stream_seconds > 0)
+                    else self.timeout_s
+                )
+                t0 = time.perf_counter()
+                with self._lock:
+                    self._stats[model_id].in_flight += 1
+                if progress_hook is not None:
+                    progress_hook(model_id, 0)
+                try:
+                    req = urllib.request.Request(
+                        self.endpoint,
+                        data=body,
+                        headers={
+                            "Authorization": f"Bearer {bearer_tok}",
+                            "Content-Type": "application/json",
+                            "User-Agent": self.user_agent,
+                        },
+                    )
+                    if use_sse:
+                        content_parts: list[str] = []
+                        reason_parts: list[str] = []
+                        reason_chars = 0
+                        content_chars = 0
+                        chunk_idx = 0
+                        p_tok = 0
+                        c_tok = 0
+                        with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+                            for raw_ln in resp:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise InterruptedError("harvest_stream_cancelled")
+
+                                elapsed_s = time.perf_counter() - t0
+                                if max_stream_seconds is not None and max_stream_seconds > 0 and elapsed_s > max_stream_seconds:
+                                    raise TimeoutError(f"max_stream_seconds_exceeded({elapsed_s:.1f}s>{max_stream_seconds:.1f}s)")
+
+                                ln = raw_ln.decode("utf-8", errors="replace").strip()
+                                if not ln.startswith("data:"):
+                                    continue
+                                data_s = ln[5:].strip()
+                                if not data_s or data_s == "[DONE]":
+                                    continue
+                                ev = json.loads(data_s)
+                                u_ev = ev.get("usage")
+                                if isinstance(u_ev, dict):
+                                    p_tok = int(u_ev.get("prompt_tokens", p_tok))
+                                    c_tok = int(u_ev.get("completion_tokens", c_tok))
+                                choices = ev.get("choices") or []
+                                if choices:
+                                    delta = choices[0].get("delta") or {}
+                                    rc_d = delta.get("reasoning_content")
+                                    if rc_d:
+                                        rc_s = str(rc_d)
+                                        reason_parts.append(rc_s)
+                                        reason_chars += len(rc_s)
+                                    c_d = delta.get("content")
+                                    if c_d:
+                                        c_s = str(c_d)
+                                        content_parts.append(c_s)
+                                        content_chars += len(c_s)
+
+                                chunk_idx += 1
+                                est_stream_toks = max(1, (reason_chars + content_chars) // 4)
+                                if progress_hook is not None and (chunk_idx % 12 == 0):
+                                    progress_hook(model_id, est_stream_toks)
+
+                                # Hard client-side SSE thinking-budget cutoff when server ignores thinking_budget!
+                                if (
+                                    enable_thinking
+                                    and thinking_budget_tokens is not None
+                                    and thinking_budget_tokens > 0
+                                    and content_chars == 0
+                                    and (reason_chars // 4) > int(thinking_budget_tokens * 1.35)
+                                ):
+                                    with self._lock:
+                                        self._thinking_budget_cutoffs += 1
+                                    raise TimeoutError(
+                                        f"sse_thinking_budget_cutoff({reason_chars // 4}>{thinking_budget_tokens})"
+                                    )
+
+                                # Hard stalled-stream tok/s cutoff after 10s TTFT grace window
+                                if (
+                                    min_tok_per_s > 0.0
+                                    and elapsed_s > 10.0
+                                    and (est_stream_toks / elapsed_s) < min_tok_per_s
+                                ):
+                                    raise TimeoutError(
+                                        f"sse_stalled_below_min_tok_s({est_stream_toks / elapsed_s:.1f}<{min_tok_per_s})"
+                                    )
+
+                        dt_s = max(1e-4, time.perf_counter() - t0)
+                        dt_ms = dt_s * 1000.0
+                        full_c = "".join(content_parts)
+                        full_r = "".join(reason_parts)
+                        if c_tok == 0:
+                            c_tok = max(1, (len(full_c) + len(full_r)) // 4)
+                        self.governor.record_actual_delta((p_tok + c_tok) - est_tok)
+                        obs_tps = c_tok / dt_s
+                        with self._lock:
+                            st = self._stats[model_id]
+                            st.calls += 1
+                            st.ewma_tok_per_s = (
+                                obs_tps if st.calls == 1 else (0.70 * st.ewma_tok_per_s + 0.30 * obs_tps)
+                            )
+                            st.ewma_latency_ms = (
+                                dt_ms if st.calls == 1 else (0.70 * st.ewma_latency_ms + 0.30 * dt_ms)
+                            )
+                        return ChatCompletionResult(
+                            content=full_c,
+                            reasoning_content=full_r,
+                            model_used=model_id,
+                            prompt_tokens=p_tok,
+                            completion_tokens=c_tok,
+                            latency_ms=round(dt_ms, 2),
+                            top_logprobs=None,
+                        )
+
+                    with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
+                    dt_s = max(1e-4, time.perf_counter() - t0)
+                    dt_ms = dt_s * 1000.0
+                    choice = raw["choices"][0]
+                    msg = choice.get("message", {})
+                    usage = raw.get("usage", {})
+                    p_tok = int(usage.get("prompt_tokens", 0))
+                    c_tok = int(usage.get("completion_tokens", 0))
+                    self.governor.record_actual_delta((p_tok + c_tok) - est_tok)
+
+                    extracted_lp: list[dict[str, float]] | None = None
+                    lp_obj = choice.get("logprobs")
+                    if isinstance(lp_obj, dict) and isinstance(lp_obj.get("content"), list):
+                        extracted_lp = []
+                        for pos in lp_obj["content"]:
+                            top_list = pos.get("top_logprobs") or []
+                            extracted_lp.append({str(e["token"]): float(e["logprob"]) for e in top_list})
+
+                    obs_tps = max(1, c_tok) / dt_s
+                    with self._lock:
+                        st = self._stats[model_id]
+                        st.calls += 1
+                        st.ewma_tok_per_s = (
+                            obs_tps if st.calls == 1 else (0.70 * st.ewma_tok_per_s + 0.30 * obs_tps)
+                        )
+                        st.ewma_latency_ms = (
+                            dt_ms if st.calls == 1 else (0.70 * st.ewma_latency_ms + 0.30 * dt_ms)
+                        )
+
+                    return ChatCompletionResult(
+                        content=str(msg.get("content") or ""),
+                        reasoning_content=str(msg.get("reasoning_content") or ""),
+                        model_used=model_id,
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
+                        latency_ms=round(dt_ms, 2),
+                        top_logprobs=extracted_lp,
+                    )
+                except InterruptedError:
+                    raise
+                except urllib.error.HTTPError as e:
+                    err_body = ""
+                    try:
+                        err_body = e.read().decode("utf-8", errors="replace")[:260]
+                    except Exception:
+                        err_body = ""
+                    last_err_detail = f"HTTP {e.code} on {model_id}: {err_body}"
+
+                    if e.code == 401 and callable(self.api_key) and not refreshed_401_once:
+                        refreshed_401_once = True
+                        self.api_key(True)
+                        continue
+
+                    if e.code in (403, 404) or (e.code != 429 and "quota" in err_body.lower()):
+                        self._mark_exhausted(model_id)
+                        break
+
+                    if e.code == 400 and "thinking_budget" in err_body.lower() and include_budget_param:
+                        with self._lock:
+                            self._stats[model_id].supports_thinking_budget_param = False
+                        include_budget_param = False
+                        continue
+
+                    if e.code == 400 and "enable_thinking" in err_body.lower():
+                        if not enable_thinking:
+                            with self._lock:
+                                self._stats[model_id].requires_thinking = True
+                            break
+                        if include_thinking_param:
+                            include_thinking_param = False
+                            continue
+                        break
+
+                    if e.code == 429:
+                        retry_hdr = e.headers.get("Retry-After") if e.headers is not None else None
+                        wait_429 = (
+                            min(20.0, max(0.5, float(retry_hdr)))
+                            if (retry_hdr and retry_hdr.strip().replace(".", "", 1).isdigit())
+                            else min(12.0, (1.6 ** attempt) + random.uniform(0.35, 1.10))
+                        )
+                        time.sleep(wait_429)
+                        continue
+
+                    if e.code in (500, 502, 503, 504):
+                        time.sleep((1.4 ** attempt) + random.uniform(0.05, 0.35))
+                        continue
+                    break
+                except Exception as e:
+                    last_err_detail = f"{type(e).__name__} on {model_id}: {str(e)[:140]}"
+                    with self._lock:
+                        self._stats[model_id].timeouts_or_cutoffs += 1
+                    # Fail over immediately to next model in cascade on stream cutoff or socket timeout!
+                    if isinstance(e, TimeoutError):
+                        break
+                    time.sleep((1.3 ** attempt) + random.uniform(0.05, 0.25))
+                finally:
+                    with self._lock:
+                        self._stats[model_id].in_flight = max(0, self._stats[model_id].in_flight - 1)
+
+        raise RuntimeError(f"Harvest cascade exhausted ({ordered_models}); last error: {last_err_detail}")
+
+
+@dataclass(frozen=True)
+class HarvestPolicyConfig:
+    max_concurrency: int = 16
+    temperature_ladder: tuple[float, ...] = (0.0, 0.25, 0.50)
+    enable_teacher_thinking: bool = True
+    max_solve_tokens: int = 1500
+    cot_max_words: int = 220  # <= 0 disables verified CoT compaction
+    max_compact_tokens: int = 750
+    fallback_policy: str = "strict_teacher_only"  # "strict_teacher_only" | "oracle_guided_teacher"
+    top_logprobs: int | None = None
+    retry_unsolved_cache: bool = False
+    recompact_overbudget_cache: bool = True
+    # Ceiling & runtime control-plane parameters:
+    turn_thinking_schedule: tuple[bool, ...] | None = None  # e.g. (False, True) = fast inline speculation -> deep thinking escalation
+    thinking_budget_tokens: int = 900  # <= 0 disables Turn-1 thinking token cap
+    escalation_thinking_budget_tokens: int = 1600  # Turn-2+ thinking token cap
+    max_stream_seconds: float = 42.0  # Per-call wall-clock timeout before failing over
+    min_tok_per_s: float = 12.0  # Abort stalled streams below floor after 10s grace
+    fast_tier_models: tuple[str, ...] = ()  # Prioritized on Turn 1
+    heavy_tier_models: tuple[str, ...] = ()  # Escalated to on Turn >= 2
+    compaction_models: tuple[str, ...] = ()  # Dedicated fast non-thinking tier for CoT summarization (bypasses solver quarantine)
+    parallel_turn1_samples: int = 1  # > 1 runs Best-of-K verifier-coupled parallel streams on Turn 1 & cancels siblings on 1st pass
+    hedge_after_s: float = 0.0  # > 0 races a hedged stream on fastest model when straggler exceeds threshold
+    deadline_seconds: float = 0.0  # > 0 triggers graceful drain & clean receipt before wall-clock cutoff
+    max_total_tokens: int = 0  # > 0 triggers graceful drain when cumulative token budget is reached
+    min_token_yield_floor: float = 0.30  # Auto-tightens thinking_budget when kept/generated yield drops below floor
+    live_status_path: Path | None = None  # Atomic real-time flight-recorder JSON
+    control_path: Path | None = None  # Hot-reloadable runtime operator control JSON
+
+
+@dataclass(frozen=True)
+class HarvestRuntimeControl:
+    """Schema for hot-reloadable `control.json` operator mutations during a live harvest run."""
+
+    action: str = "run"  # "run" | "pause" | "drain" | "stop" | "cancel_stragglers"
+    max_concurrency: int | None = None
+    thinking_budget_tokens: int | None = None
+    hedge_after_s: float | None = None
+    max_stream_seconds: float | None = None
+    disabled_models: tuple[str, ...] | None = None
+    rpm_limit: int | None = None
+    tpm_limit: int | None = None
+    straggler_cutoff_s: float = 15.0
+
+
+@dataclass(frozen=True)
+class HarvestItemSpec:
+    task_id: str
+    task_type: str
+    system_prompt: str
+    user_prompt: str
+    meta: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class HarvestedTrace:
+    task_id: str
+    task_type: str
+    prompt: str
+    response: str
+    verified: bool
+    solved_at_turn: int | None  # 1..K, or None if unsolved / oracle-guided
+    provenance: str
+    teacher_model: str = ""
+    cot_compacted: bool = False
+    cot_word_count: int = 0
+    api_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_latency_ms: float = 0.0
+    failed_attempts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HarvestTelemetryReceipt:
+    total_items: int
+    verified_admitted: int
+    rejected_unsolved: int
+    admission_rate: float
+    pass_by_turn: Mapping[str, int]
+    provenance_breakdown: Mapping[str, int]
+    models_used_breakdown: Mapping[str, int]
+    cot_compacted_count: int
+    mean_cot_words: float
+    total_api_calls: int
+    total_prompt_tokens: int
+    total_completion_tokens: int
+    p50_call_latency_ms: float
+    p95_call_latency_ms: float
+    wall_clock_seconds: float
+    verified_traces_per_second: float
+    # Pace-vs-ceiling & control-plane audit fields:
+    deferred_by_deadline_or_budget: int = 0
+    stopped_reason: str = "completed"
+    kept_output_tokens_est: int = 0
+    token_yield_ratio: float = 1.0
+    hedged_calls_launched: int = 0
+    hedged_wins: int = 0
+    thinking_budget_cutoffs: int = 0
+    effective_thinking_budget_final: int = 0
+    estimated_ceiling_traces_per_second: float = 0.0
+    pace_fraction_of_ceiling: float = 0.0
+    worker_utilization: float = 0.0
+    per_model_telemetry: Mapping[str, Any] = field(default_factory=dict)
+    control_events_applied: tuple[str, ...] = ()
+
+
+def _cot_word_count(text: str) -> int:
+    m = _THINK_BLOCK_RE.search(text)
+    if not m:
+        return 0
+    return len(m.group(1).split())
+
+
+def _wrap_tagless_derivation_in_think(cand: str, fallback_tail: str = "") -> str:
+    """Recover `<think>...</think>` when a model's `enable_thinking=False` template suppresses `<think>` tags."""
+    s = cand.strip()
+    if "<think>" in s.lower() and "</think>" in s.lower():
+        return s
+    clean = re.sub(r"</?think>", "", s, flags=re.IGNORECASE).strip()
+
+    split_pos = -1
+    if fallback_tail and fallback_tail in clean:
+        split_pos = clean.find(fallback_tail)
+    else:
+        low = clean.lower()
+        positions = [low.find(mk.lower()) for mk in _ANSWER_TAG_MARKERS if low.find(mk.lower()) != -1]
+        json_m = re.search(r"\n(\{[^{}]*\})\s*$", clean, flags=re.DOTALL)
+        if json_m is not None:
+            positions.append(json_m.start(1))
+        if positions:
+            split_pos = min(positions)
+
+    if split_pos > 0:
+        deriv = clean[:split_pos].strip()
+        tail = clean[split_pos:].strip()
+        if deriv:
+            return f"<think>\n{deriv}\n</think>\n\n{tail}"
+    elif fallback_tail and clean:
+        return f"<think>\n{clean}\n</think>\n\n{fallback_tail}"
+    return s
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = min(len(sorted_vals) - 1, max(0, int(round(q * (len(sorted_vals) - 1)))))
+    return round(float(sorted_vals[idx]), 2)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_p, path)
+
+
+@dataclass
+class _InFlightSlot:
+    task_id: str
+    turn: int
+    started_at: float
+    cancel_event: threading.Event
+    model: str = "dispatching"
+    streamed_tokens: int = 0
+    hedged: bool = False
+
+
+class VerifiedDistillHarvester:
+    """Controllable multi-turn distillation harvester with tiered routing, hedging, thinking budgets, and live control plane."""
+
+    def __init__(
+        self,
+        client: ChatCompletionClient,
+        verifier_fn: Callable[[HarvestItemSpec, str], tuple[bool, Mapping[str, Any]]],
+        diagnostic_fn: Callable[[HarvestItemSpec, str, Mapping[str, Any]], str],
+        policy: HarvestPolicyConfig = HarvestPolicyConfig(),
+        oracle_hint_fn: Callable[[HarvestItemSpec], str | None] | None = None,
+        progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> None:
+        if policy.fallback_policy not in ("strict_teacher_only", "oracle_guided_teacher"):
+            raise ValueError(f"Unsupported fallback_policy: {policy.fallback_policy}")
+        self.client = client
+        self.verifier_fn = verifier_fn
+        self.diagnostic_fn = diagnostic_fn
+        self.policy = policy
+        self.oracle_hint_fn = oracle_hint_fn
+        self.progress_callback = progress_callback
+        self._client_accepts_extended = (
+            "cancel_event" in inspect.signature(self.client.complete).parameters
+        )
+
+        # Dynamic runtime state mutated safely by control.json or yield governor
+        self._rt_lock = threading.Lock()
+        self._active_concurrency_cap = max(1, policy.max_concurrency)
+        self._effective_thinking_budget = policy.thinking_budget_tokens
+        self._effective_hedge_after_s = policy.hedge_after_s
+        self._effective_max_stream_s = policy.max_stream_seconds
+        self._paused = False
+        self._drain_event = threading.Event()
+        self._stop_now_event = threading.Event()
+        self._stopped_reason = "completed"
+        self._control_events: list[str] = []
+        self._last_control_mtime: float = -1.0
+        self._last_control_raw: str = ""
+
+        self._in_flight: dict[str, _InFlightSlot] = {}
+        self._hedged_launched = 0
+        self._hedged_wins = 0
+        self._busy_worker_integral_s = 0.0
+        self._last_integral_ts = 0.0
+        self._cum_tokens = 0
+        self._cum_kept_tokens = 0
+        self._cum_comp_tokens_new = 0
+        self._new_admitted_cnt = 0
+
+    def _update_busy_integral_locked(self, now: float) -> None:
+        if self._last_integral_ts > 0.0:
+            dt = max(0.0, now - self._last_integral_ts)
+            self._busy_worker_integral_s += dt * len(self._in_flight)
+        self._last_integral_ts = now
+
+    def _acquire_concurrency_slot(self, task_id: str) -> bool:
+        """Gate task start on dynamic max_concurrency, pause state, deadline, and token budget."""
+        while True:
+            if self._stop_now_event.is_set() or self._drain_event.is_set():
+                return False
+            with self._rt_lock:
+                if not self._paused and len(self._in_flight) < self._active_concurrency_cap:
+                    now = time.perf_counter()
+                    self._update_busy_integral_locked(now)
+                    self._in_flight[task_id] = _InFlightSlot(
+                        task_id=task_id,
+                        turn=1,
+                        started_at=now,
+                        cancel_event=threading.Event(),
+                    )
+                    return True
+            time.sleep(0.03)
+
+    def _release_concurrency_slot(self, task_id: str) -> None:
+        with self._rt_lock:
+            self._update_busy_integral_locked(time.perf_counter())
+            self._in_flight.pop(task_id, None)
+
+    def _poll_control_and_budgets(self, t0: float) -> None:
+        elapsed = time.perf_counter() - t0
+        if (
+            self.policy.deadline_seconds > 0.0
+            and elapsed >= self.policy.deadline_seconds
+            and not self._drain_event.is_set()
+        ):
+            with self._rt_lock:
+                self._stopped_reason = "deadline"
+                self._control_events.append(f"deadline_reached({elapsed:.1f}s)")
+                self._drain_event.set()
+                self._stop_now_event.set()
+                for sl in self._in_flight.values():
+                    sl.cancel_event.set()
+
+        with self._rt_lock:
+            cur_toks = self._cum_tokens
+        if (
+            self.policy.max_total_tokens > 0
+            and cur_toks >= self.policy.max_total_tokens
+            and not self._drain_event.is_set()
+        ):
+            with self._rt_lock:
+                self._stopped_reason = "token_budget"
+                self._control_events.append(f"token_budget_reached({cur_toks}>={self.policy.max_total_tokens})")
+                self._drain_event.set()
+
+        c_path = self.policy.control_path
+        if c_path is None or not c_path.exists():
+            return
+        try:
+            st = c_path.stat()
+            if st.st_mtime == self._last_control_mtime:
+                return
+            raw = c_path.read_text(encoding="utf-8").strip()
+            self._last_control_mtime = st.st_mtime
+            if not raw or raw == self._last_control_raw:
+                return
+            self._last_control_raw = raw
+            ctrl = json.loads(raw)
+        except Exception:
+            return
+
+        now = time.perf_counter()
+        applied_parts: list[str] = []
+        with self._rt_lock:
+            if "max_concurrency" in ctrl and ctrl["max_concurrency"] is not None:
+                self._active_concurrency_cap = max(1, int(ctrl["max_concurrency"]))
+                applied_parts.append(f"max_concurrency={self._active_concurrency_cap}")
+            if "thinking_budget_tokens" in ctrl and ctrl["thinking_budget_tokens"] is not None:
+                self._effective_thinking_budget = int(ctrl["thinking_budget_tokens"])
+                applied_parts.append(f"thinking_budget_tokens={self._effective_thinking_budget}")
+            if "hedge_after_s" in ctrl and ctrl["hedge_after_s"] is not None:
+                self._effective_hedge_after_s = float(ctrl["hedge_after_s"])
+                applied_parts.append(f"hedge_after_s={self._effective_hedge_after_s}")
+            if "max_stream_seconds" in ctrl and ctrl["max_stream_seconds"] is not None:
+                self._effective_max_stream_s = float(ctrl["max_stream_seconds"])
+                applied_parts.append(f"max_stream_seconds={self._effective_max_stream_s}")
+
+            act = str(ctrl.get("action", "run")).lower().strip()
+            if act == "pause":
+                self._paused = True
+                applied_parts.append("action=pause")
+            elif act == "run":
+                if self._paused:
+                    applied_parts.append("action=run")
+                self._paused = False
+            elif act == "cancel_stragglers":
+                cutoff_s = float(ctrl.get("straggler_cutoff_s", 15.0))
+                cancelled = 0
+                for sl in self._in_flight.values():
+                    if (now - sl.started_at) >= cutoff_s:
+                        sl.cancel_event.set()
+                        cancelled += 1
+                applied_parts.append(f"action=cancel_stragglers(n={cancelled})")
+            elif act == "drain":
+                self._stopped_reason = "control_drain"
+                self._drain_event.set()
+                self._paused = False
+                applied_parts.append("action=drain")
+            elif act == "stop":
+                self._stopped_reason = "control_stop"
+                self._drain_event.set()
+                self._stop_now_event.set()
+                self._paused = False
+                for sl in self._in_flight.values():
+                    sl.cancel_event.set()
+                applied_parts.append("action=stop")
+
+            if applied_parts:
+                self._control_events.append(f"t={now - t0:.1f}s:" + ",".join(applied_parts))
+
+        if "disabled_models" in ctrl and isinstance(ctrl["disabled_models"], list):
+            if hasattr(self.client, "set_disabled_models"):
+                self.client.set_disabled_models([str(x) for x in ctrl["disabled_models"]])  # type: ignore[attr-defined]
+            with self._rt_lock:
+                self._control_events.append(f"t={now - t0:.1f}s:disabled_models={ctrl['disabled_models']}")
+
+        if ("rpm_limit" in ctrl or "tpm_limit" in ctrl) and hasattr(self.client, "governor"):
+            gov = getattr(self.client, "governor")
+            if isinstance(gov, TokenBucketGovernor):
+                gov.update_limits(
+                    rpm_limit=ctrl.get("rpm_limit"),
+                    tpm_limit=ctrl.get("tpm_limit"),
+                )
+
+    def _call_client_once(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        thinking_budget: int | None,
+        preferred_models: Sequence[str] | None,
+        exclude_models: Sequence[str] | None,
+        cancel_event: threading.Event | None,
+        slot_task_id: str | None = None,
+        ignore_disabled_for_preferred: bool = False,
+    ) -> ChatCompletionResult:
+        if not self._client_accepts_extended:
+            return self.client.complete(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+                top_logprobs=self.policy.top_logprobs if not enable_thinking else None,
+            )
+
+        with self._rt_lock:
+            max_s = self._effective_max_stream_s
+
+        def _hook(m_used: str, stream_toks: int) -> None:
+            if slot_task_id is None:
+                return
+            with self._rt_lock:
+                sl = self._in_flight.get(slot_task_id)
+                if sl is not None:
+                    sl.model = m_used
+                    sl.streamed_tokens = stream_toks
+
+        return self.client.complete(  # type: ignore[call-arg]
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            enable_thinking=enable_thinking,
+            top_logprobs=self.policy.top_logprobs if not enable_thinking else None,
+            thinking_budget_tokens=thinking_budget if enable_thinking else None,
+            max_stream_seconds=max_s if max_s > 0 else None,
+            min_tok_per_s=self.policy.min_tok_per_s,
+            cancel_event=cancel_event,
+            preferred_models=preferred_models,
+            exclude_models=exclude_models,
+            ignore_disabled_for_preferred=ignore_disabled_for_preferred,
+            progress_hook=_hook,
+        )
+
+    def _complete_with_optional_hedge(
+        self,
+        item_id: str,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        thinking_budget: int | None,
+        preferred_models: Sequence[str] | None,
+        slot_cancel: threading.Event,
+        accept_fn: Callable[[ChatCompletionResult], bool] | None = None,
+        parallel_samples: int = 1,
+    ) -> ChatCompletionResult:
+        with self._rt_lock:
+            hedge_s = self._effective_hedge_after_s
+
+        if self._client_accepts_extended and parallel_samples > 1:
+            # Best-of-K parallel speculation: launch K streams simultaneously; first VERIFIED pass cancels siblings!
+            k = min(4, int(parallel_samples))
+            cancels = [threading.Event() for _ in range(k)]
+            pool_k = concurrent.futures.ThreadPoolExecutor(max_workers=k)
+            try:
+                futs: dict[concurrent.futures.Future[ChatCompletionResult], int] = {}
+                for idx in range(k):
+                    t_k = temperature if idx == 0 else min(0.55, max(0.20, temperature + 0.22 * idx))
+                    # Diversify across preferred_models if >= 2 models exist
+                    p_mods = (
+                        (preferred_models[idx % len(preferred_models)],) + tuple(preferred_models)
+                        if (preferred_models and len(preferred_models) > 1)
+                        else preferred_models
+                    )
+                    f = pool_k.submit(
+                        self._call_client_once,
+                        messages,
+                        temperature=t_k,
+                        max_tokens=max_tokens,
+                        enable_thinking=enable_thinking,
+                        thinking_budget=thinking_budget,
+                        preferred_models=p_mods,
+                        exclude_models=None,
+                        cancel_event=cancels[idx],
+                        slot_task_id=item_id if idx == 0 else None,
+                    )
+                    futs[f] = idx
+                with self._rt_lock:
+                    self._hedged_launched += k - 1
+
+                active_k = set(futs.keys())
+                fallback_k: ChatCompletionResult | None = None
+                last_exc_k: BaseException | None = None
+                while active_k:
+                    if slot_cancel.is_set() or self._stop_now_event.is_set():
+                        for ev in cancels:
+                            ev.set()
+                    done_k, active_k = concurrent.futures.wait(
+                        active_k, timeout=0.20, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for f in done_k:
+                        try:
+                            res_k = f.result()
+                            ok_k = True if accept_fn is None else bool(accept_fn(res_k))
+                            if ok_k or (not active_k and fallback_k is None):
+                                if ok_k:
+                                    for other_i, ev in enumerate(cancels):
+                                        if other_i != futs[f]:
+                                            ev.set()
+                                    if futs[f] > 0:
+                                        with self._rt_lock:
+                                            self._hedged_wins += 1
+                                return res_k
+                            fallback_k = res_k
+                        except BaseException as exc:
+                            last_exc_k = exc
+                if fallback_k is not None:
+                    return fallback_k
+                assert last_exc_k is not None
+                raise last_exc_k
+            finally:
+                for ev in cancels:
+                    ev.set()
+                pool_k.shutdown(wait=False)
+
+        if not self._client_accepts_extended or hedge_s <= 0.0:
+            return self._call_client_once(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+                thinking_budget=thinking_budget,
+                preferred_models=preferred_models,
+                exclude_models=None,
+                cancel_event=slot_cancel,
+                slot_task_id=item_id,
+            )
+
+        pri_cancel = threading.Event()
+        hdg_cancel = threading.Event()
+
+        def _link_parent_cancel() -> bool:
+            if slot_cancel.is_set() or self._stop_now_event.is_set():
+                pri_cancel.set()
+                hdg_cancel.set()
+                return True
+            return False
+
+        race_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        try:
+            f_pri = race_pool.submit(
+                self._call_client_once,
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+                thinking_budget=thinking_budget,
+                preferred_models=preferred_models,
+                exclude_models=None,
+                cancel_event=pri_cancel,
+                slot_task_id=item_id,
+            )
+            deadline_h = time.perf_counter() + hedge_s
+            while time.perf_counter() < deadline_h:
+                if _link_parent_cancel():
+                    break
+                done, _ = concurrent.futures.wait([f_pri], timeout=min(0.15, max(0.01, deadline_h - time.perf_counter())))
+                if done:
+                    return f_pri.result()
+
+            if f_pri.done():
+                return f_pri.result()
+            if _link_parent_cancel() or self._drain_event.is_set():
+                return f_pri.result()
+
+            # Primary straggled past hedge_after_s -> fire 1 hedged request excluding the slow model!
+            slow_model = ""
+            with self._rt_lock:
+                sl = self._in_flight.get(item_id)
+                if sl is not None:
+                    sl.hedged = True
+                    if sl.model != "dispatching":
+                        slow_model = sl.model
+                self._hedged_launched += 1
+
+            excl = (slow_model,) if slow_model else None
+            hedge_pref = self.policy.fast_tier_models or preferred_models
+            f_hdg = race_pool.submit(
+                self._call_client_once,
+                messages,
+                temperature=min(0.4, temperature + 0.1),
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+                thinking_budget=thinking_budget,
+                preferred_models=hedge_pref,
+                exclude_models=excl,
+                cancel_event=hdg_cancel,
+                slot_task_id=None,
+            )
+
+            active = {f_pri, f_hdg}
+            last_exc: BaseException | None = None
+            fallback_unverified: ChatCompletionResult | None = None
+            while active:
+                _link_parent_cancel()
+                done, active = concurrent.futures.wait(
+                    active, timeout=0.20, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for f in done:
+                    try:
+                        cand_res = f.result()
+                        # Verifier-coupled hedging: only cancel the other in-flight stream if this result VERIFIES!
+                        is_verified_win = True if accept_fn is None else bool(accept_fn(cand_res))
+                        if is_verified_win or (not active and fallback_unverified is None):
+                            if f is f_hdg and is_verified_win:
+                                pri_cancel.set()
+                                with self._rt_lock:
+                                    self._hedged_wins += 1
+                            elif f is f_pri and is_verified_win:
+                                hdg_cancel.set()
+                            return cand_res
+                        fallback_unverified = cand_res
+                    except BaseException as exc:
+                        last_exc = exc
+            if fallback_unverified is not None:
+                return fallback_unverified
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            pri_cancel.set()
+            hdg_cancel.set()
+            race_pool.shutdown(wait=False)
+
+    def _maybe_compact_verified_cot(
+        self,
+        item: HarvestItemSpec,
+        verified_resp: str,
+        call_latencies: list[float],
+        slot_cancel: threading.Event | None = None,
+    ) -> tuple[str, bool, int, int, int, float]:
+        """Compress sprawling frontier <think> scratchpads into linear student-sized derivations & re-verify."""
+        words = _cot_word_count(verified_resp)
+        if self.policy.cot_max_words <= 0 or words <= self.policy.cot_max_words:
+            return verified_resp, False, 0, 0, 0, 0.0
+
+        m_think = _THINK_BLOCK_RE.search(verified_resp)
+        assert m_think is not None
+        final_tail = verified_resp[m_think.end() :].strip()
+        raw_think_body = m_think.group(1).strip()
+        if len(raw_think_body) > 4200:
+            excerpt = raw_think_body[:1600] + "\n...[intermediate scratchpad omitted]...\n" + raw_think_body[-2400:]
+            compact_src = f"<think>\n{excerpt}\n</think>\n\n{final_tail}"
+        else:
+            compact_src = verified_resp
+
+        compact_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are compacting a verified reasoning trace for a compact student model. "
+                    f"Write a direct, linear, dead-end-free step-by-step derivation inside <think>...</think> "
+                    f"of at most {self.policy.cot_max_words} words, then reproduce "
+                    "the exact verified final answer tags verbatim."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Problem:\n{item.user_prompt}\n\n"
+                    f"Verified solution to compact (keep final answer `{final_tail}` exact):\n{compact_src}"
+                ),
+            },
+        ]
+        comp_pref = self.policy.compaction_models or self.policy.fast_tier_models or None
+        res = self._call_client_once(
+            compact_msgs,
+            temperature=0.0,
+            max_tokens=self.policy.max_compact_tokens,
+            enable_thinking=False,
+            thinking_budget=None,
+            preferred_models=comp_pref,
+            exclude_models=None,
+            cancel_event=slot_cancel,
+            slot_task_id=item.task_id,
+            ignore_disabled_for_preferred=bool(self.policy.compaction_models),
+        )
+        call_latencies.append(res.latency_ms)
+        cand = _wrap_tagless_derivation_in_think(res.combined_think_response(), fallback_tail=final_tail)
+        ok, _ = self.verifier_fn(item, cand)
+        if ok and "<think>" in cand.lower() and "</think>" in cand.lower() and _cot_word_count(cand) >= 4:
+            return cand, True, 1, res.prompt_tokens, res.completion_tokens, res.latency_ms
+
+        m_c = _THINK_BLOCK_RE.search(cand)
+        if m_c is not None and len(m_c.group(1).split()) >= 4:
+            spliced = f"<think>\n{m_c.group(1).strip()}\n</think>\n\n{final_tail}"
+            ok_sp, _ = self.verifier_fn(item, spliced)
+            if ok_sp:
+                return spliced, True, 1, res.prompt_tokens, res.completion_tokens, res.latency_ms
+
+        return verified_resp, False, 1, res.prompt_tokens, res.completion_tokens, res.latency_ms
+
+    def _record_token_accounting_and_yield_governor(self, p_toks: int, c_toks: int, kept_resp: str, verified: bool) -> None:
+        kept_est = max(1, len(kept_resp) // 4) if verified else 0
+        with self._rt_lock:
+            self._cum_tokens += p_toks + c_toks
+            self._cum_comp_tokens_new += c_toks
+            if verified:
+                self._cum_kept_tokens += kept_est
+                self._new_admitted_cnt += 1
+            if (
+                self.policy.min_token_yield_floor > 0.0
+                and self._new_admitted_cnt >= 6
+                and self._effective_thinking_budget > 384
+                and self._cum_comp_tokens_new > 0
+            ):
+                cur_yield = self._cum_kept_tokens / float(self._cum_comp_tokens_new)
+                if cur_yield < self.policy.min_token_yield_floor:
+                    new_b = max(384, int(self._effective_thinking_budget * 0.80))
+                    if new_b < self._effective_thinking_budget:
+                        self._effective_thinking_budget = new_b
+                        self._control_events.append(
+                            f"yield_governor_tightened_budget(yield={cur_yield:.2f}<{self.policy.min_token_yield_floor:.2f}->budget={new_b})"
+                        )
+
+    def _process_one_managed(self, item: HarvestItemSpec) -> tuple[HarvestedTrace | None, list[float]]:
+        if not self._acquire_concurrency_slot(item.task_id):
+            return None, []
+        try:
+            with self._rt_lock:
+                slot = self._in_flight[item.task_id]
+                slot_cancel = slot.cancel_event
+            tr, lats = self._process_one(item, slot_cancel=slot_cancel)
+            self._record_token_accounting_and_yield_governor(
+                tr.prompt_tokens, tr.completion_tokens, tr.response, tr.verified
+            )
+            return tr, lats
+        except InterruptedError:
+            return None, []
+        finally:
+            self._release_concurrency_slot(item.task_id)
+
+    def _process_one(
+        self,
+        item: HarvestItemSpec,
+        slot_cancel: threading.Event | None = None,
+    ) -> tuple[HarvestedTrace, list[float]]:
+        cancel_ev = slot_cancel or threading.Event()
+        msgs: list[dict[str, str]] = [
+            {"role": "system", "content": item.system_prompt},
+            {"role": "user", "content": item.user_prompt},
+        ]
+        api_calls = 0
+        p_toks = 0
+        c_toks = 0
+        tot_ms = 0.0
+        call_lats: list[float] = []
+        failed_attempts: list[str] = []
+
+        for turn_idx, temp in enumerate(self.policy.temperature_ladder, start=1):
+            if cancel_ev.is_set() or self._stop_now_event.is_set():
+                raise InterruptedError("cancelled_before_turn")
+            with self._rt_lock:
+                sl = self._in_flight.get(item.task_id)
+                if sl is not None:
+                    sl.turn = turn_idx
+                t1_budget = self._effective_thinking_budget
+
+            if self.policy.turn_thinking_schedule is not None and len(self.policy.turn_thinking_schedule) > 0:
+                sched_idx = min(turn_idx - 1, len(self.policy.turn_thinking_schedule) - 1)
+                turn_enable_thinking = bool(self.policy.turn_thinking_schedule[sched_idx])
+            else:
+                turn_enable_thinking = self.policy.enable_teacher_thinking
+
+            turn_budget = (
+                t1_budget
+                if turn_idx == 1
+                else max(t1_budget, self.policy.escalation_thinking_budget_tokens)
+            )
+            pref_models = (
+                self.policy.fast_tier_models
+                if turn_idx == 1 and self.policy.fast_tier_models
+                else (self.policy.heavy_tier_models if turn_idx > 1 and self.policy.heavy_tier_models else None)
+            )
+
+            def _verify_candidate(cand_r: ChatCompletionResult) -> bool:
+                comb_c = _wrap_tagless_derivation_in_think(cand_r.combined_think_response())
+                ok_c, _ = self.verifier_fn(item, comb_c)
+                return bool(ok_c)
+
+            try:
+                res = self._complete_with_optional_hedge(
+                    item.task_id,
+                    msgs,
+                    temperature=temp,
+                    max_tokens=self.policy.max_solve_tokens,
+                    enable_thinking=turn_enable_thinking,
+                    thinking_budget=turn_budget if (turn_enable_thinking and turn_budget > 0) else None,
+                    preferred_models=pref_models,
+                    slot_cancel=cancel_ev,
+                    accept_fn=_verify_candidate,
+                    parallel_samples=self.policy.parallel_turn1_samples if turn_idx == 1 else 1,
+                )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                failed_attempts.append(f"turn_{turn_idx}_error:{exc}")
+                continue
+
+            api_calls += 1
+            p_toks += res.prompt_tokens
+            c_toks += res.completion_tokens
+            tot_ms += res.latency_ms
+            call_lats.append(res.latency_ms)
+
+            combined = _wrap_tagless_derivation_in_think(res.combined_think_response())
+            ok, v_meta = self.verifier_fn(item, combined)
+            if hasattr(self.client, "record_verify_outcome"):
+                self.client.record_verify_outcome(res.model_used, ok)  # type: ignore[attr-defined]
+
+            if ok:
+                final_txt, did_compact, ex_calls, ex_p, ex_c, ex_ms = self._maybe_compact_verified_cot(
+                    item, combined, call_lats, slot_cancel=cancel_ev
+                )
+                return (
+                    HarvestedTrace(
+                        task_id=item.task_id,
+                        task_type=item.task_type,
+                        prompt=item.user_prompt,
+                        response=final_txt,
+                        verified=True,
+                        solved_at_turn=turn_idx,
+                        provenance=f"teacher_verified_turn_{turn_idx}",
+                        teacher_model=res.model_used,
+                        cot_compacted=did_compact,
+                        cot_word_count=_cot_word_count(final_txt),
+                        api_calls=api_calls + ex_calls,
+                        prompt_tokens=p_toks + ex_p,
+                        completion_tokens=c_toks + ex_c,
+                        total_latency_ms=round(tot_ms + ex_ms, 2),
+                        failed_attempts=tuple(failed_attempts),
+                    ),
+                    call_lats,
+                )
+
+            failed_attempts.append(combined)
+            if turn_idx < len(self.policy.temperature_ladder):
+                diag = self.diagnostic_fn(item, combined, v_meta)
+                short_prev = combined.split("</think>")[-1].strip() if "</think>" in combined else combined[-500:]
+                msgs.append({"role": "assistant", "content": short_prev})
+                msgs.append({"role": "user", "content": diag})
+
+        if self.policy.fallback_policy == "oracle_guided_teacher" and self.oracle_hint_fn is not None:
+            if cancel_ev.is_set() or self._stop_now_event.is_set():
+                raise InterruptedError("cancelled_before_oracle_fallback")
+            hint = self.oracle_hint_fn(item)
+            if hint:
+                guided_msgs = [
+                    {"role": "system", "content": item.system_prompt},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{item.user_prompt}\n\n"
+                            f"[Reference Disassembly / Verification Hint — write the full step-by-step "
+                            f"<think>...</think> derivation from first principles without mentioning any hint, "
+                            f"under {max(120, self.policy.cot_max_words)} words, and reproduce the exact verified final tags]:\n{hint}"
+                        ),
+                    },
+                ]
+                res_g = self._call_client_once(
+                    guided_msgs,
+                    temperature=0.0,
+                    max_tokens=max(950, self.policy.max_compact_tokens),
+                    enable_thinking=False,
+                    thinking_budget=None,
+                    preferred_models=self.policy.fast_tier_models or None,
+                    exclude_models=None,
+                    cancel_event=cancel_ev,
+                    slot_task_id=item.task_id,
+                )
+                api_calls += 1
+                p_toks += res_g.prompt_tokens
+                c_toks += res_g.completion_tokens
+                tot_ms += res_g.latency_ms
+                call_lats.append(res_g.latency_ms)
+                comb_g = _wrap_tagless_derivation_in_think(res_g.combined_think_response())
+                ok_g, _ = self.verifier_fn(item, comb_g)
+                if ok_g and _cot_word_count(comb_g) >= 25:
+                    return (
+                        HarvestedTrace(
+                            task_id=item.task_id,
+                            task_type=item.task_type,
+                            prompt=item.user_prompt,
+                            response=comb_g,
+                            verified=True,
+                            solved_at_turn=None,
+                            provenance="oracle_guided_teacher_derivation",
+                            teacher_model=res_g.model_used,
+                            cot_compacted=False,
+                            cot_word_count=_cot_word_count(comb_g),
+                            api_calls=api_calls,
+                            prompt_tokens=p_toks,
+                            completion_tokens=c_toks,
+                            total_latency_ms=round(tot_ms, 2),
+                            failed_attempts=tuple(failed_attempts),
+                        ),
+                        call_lats,
+                    )
+
+        return (
+            HarvestedTrace(
+                task_id=item.task_id,
+                task_type=item.task_type,
+                prompt=item.user_prompt,
+                response="",
+                verified=False,
+                solved_at_turn=None,
+                provenance="rejected_unsolved",
+                cot_compacted=False,
+                cot_word_count=0,
+                api_calls=api_calls,
+                prompt_tokens=p_toks,
+                completion_tokens=c_toks,
+                total_latency_ms=round(tot_ms, 2),
+                failed_attempts=tuple(failed_attempts),
+            ),
+            call_lats,
+        )
+
+    def _recompact_cached_managed(
+        self,
+        item: HarvestItemSpec,
+        tr: HarvestedTrace,
+    ) -> tuple[HarvestedTrace | None, list[float]]:
+        if not self._acquire_concurrency_slot(item.task_id):
+            return None, []
+        try:
+            with self._rt_lock:
+                slot_cancel = self._in_flight[item.task_id].cancel_event
+            call_lats: list[float] = []
+            comp_txt, did_c, ex_calls, ex_p, ex_c, ex_ms = self._maybe_compact_verified_cot(
+                item, tr.response, call_lats, slot_cancel=slot_cancel
+            )
+            if not did_c:
+                return tr, call_lats
+            updated = HarvestedTrace(
+                task_id=tr.task_id,
+                task_type=tr.task_type,
+                prompt=tr.prompt,
+                response=comp_txt,
+                verified=True,
+                solved_at_turn=tr.solved_at_turn,
+                provenance=tr.provenance,
+                teacher_model=tr.teacher_model,
+                cot_compacted=True,
+                cot_word_count=_cot_word_count(comp_txt),
+                api_calls=tr.api_calls + ex_calls,
+                prompt_tokens=tr.prompt_tokens + ex_p,
+                completion_tokens=tr.completion_tokens + ex_c,
+                total_latency_ms=round(tr.total_latency_ms + ex_ms, 2),
+                failed_attempts=tr.failed_attempts,
+            )
+            self._record_token_accounting_and_yield_governor(ex_p, ex_c, comp_txt, True)
+            return updated, call_lats
+        except InterruptedError:
+            return None, []
+        finally:
+            self._release_concurrency_slot(item.task_id)
+
+    def _build_live_status_snapshot(
+        self,
+        t0: float,
+        total_items: int,
+        cached_by_id: Mapping[str, HarvestedTrace],
+        state_label: str,
+    ) -> dict[str, Any]:
+        now = time.perf_counter()
+        elapsed = max(1e-4, now - t0)
+        admitted = [t for t in cached_by_id.values() if t.verified]
+        rejected = sum(1 for t in cached_by_id.values() if not t.verified)
+        kept_toks = sum(max(1, len(t.response) // 4) for t in admitted)
+        tot_comp = sum(t.completion_tokens for t in cached_by_id.values())
+        tot_prompt = sum(t.prompt_tokens for t in cached_by_id.values())
+
+        with self._rt_lock:
+            self._update_busy_integral_locked(now)
+            cap = self._active_concurrency_cap
+            cur_budget = self._effective_thinking_budget
+            paused = self._paused
+            hedged_l = self._hedged_launched
+            hedged_w = self._hedged_wins
+            util = min(1.0, self._busy_worker_integral_s / max(1e-4, elapsed * cap))
+            inflight_list = [
+                {
+                    "task_id": sl.task_id,
+                    "turn": sl.turn,
+                    "model": sl.model,
+                    "elapsed_s": round(now - sl.started_at, 2),
+                    "streamed_tokens": sl.streamed_tokens,
+                    "hedged": sl.hedged,
+                }
+                for sl in sorted(self._in_flight.values(), key=lambda x: x.started_at)
+            ]
+            ctrl_ev = list(self._control_events)
+
+        capable_tps = (
+            self.client.best_capable_tok_per_s()  # type: ignore[attr-defined]
+            if hasattr(self.client, "best_capable_tok_per_s")
+            else 95.0
+        )
+        # 3-constraint Roofline physical ceiling (stream concurrency vs 60s sliding-window RPM/TPM governors):
+        eff_workers = max(1, min(cap, max(1, total_items)))
+        waves = max(1, (max(1, total_items) + eff_workers - 1) // eff_workers)
+        mean_gen_per_item = (tot_comp / float(len(admitted))) if (admitted and tot_comp > 0) else 600.0
+        min_solve_s = max(0.05, mean_gen_per_item / max(1.0, capable_tps))
+        stream_min_wall_s = waves * min_solve_s
+        min_wall_s = stream_min_wall_s
+        bottleneck = "stream_concurrency"
+
+        tot_calls_done = sum(t.api_calls for t in cached_by_id.values())
+        mean_calls_per_item = (tot_calls_done / float(len(admitted))) if (admitted and tot_calls_done > 0) else 1.25
+        mean_tot_tok_per_item = (
+            ((tot_prompt + tot_comp) / float(len(admitted)))
+            if (admitted and (tot_prompt + tot_comp) > 0)
+            else 900.0
+        )
+
+        gov_obj = getattr(self.client, "governor", None) if hasattr(self.client, "governor") else None
+        if isinstance(gov_obj, TokenBucketGovernor):
+            if gov_obj.rpm_limit > 0:
+                est_tot_calls = max(1, total_items) * mean_calls_per_item
+                rpm_min_wall_s = (max(0.0, est_tot_calls - gov_obj.rpm_limit) / float(gov_obj.rpm_limit)) * 60.0 + min_solve_s
+                if rpm_min_wall_s > min_wall_s:
+                    min_wall_s = rpm_min_wall_s
+                    bottleneck = "rpm_governor"
+            if gov_obj.tpm_limit > 0:
+                est_tot_toks = max(1, total_items) * mean_tot_tok_per_item
+                tpm_min_wall_s = (max(0.0, est_tot_toks - gov_obj.tpm_limit) / float(gov_obj.tpm_limit)) * 60.0 + min_solve_s
+                if tpm_min_wall_s > min_wall_s:
+                    min_wall_s = tpm_min_wall_s
+                    bottleneck = "tpm_governor"
+
+        est_ceiling = max(1, total_items) / max(1e-4, min_wall_s)
+        cur_pace = len(admitted) / elapsed
+        yield_ratio = (kept_toks / float(tot_comp)) if tot_comp > 0 else 1.0
+
+        gov_util = gov_obj.current_utilization() if isinstance(gov_obj, TokenBucketGovernor) else {}
+        model_tel = (
+            self.client.snapshot_model_telemetry()  # type: ignore[attr-defined]
+            if hasattr(self.client, "snapshot_model_telemetry")
+            else {}
+        )
+
+        return {
+            "state": "paused" if paused and state_label == "running" else state_label,
+            "elapsed_s": round(elapsed, 2),
+            "total_items": total_items,
+            "completed_in_cache": len(cached_by_id),
+            "verified_admitted": len(admitted),
+            "rejected_unsolved": rejected,
+            "in_flight_count": len(inflight_list),
+            "active_concurrency_limit": cap,
+            "effective_thinking_budget_tokens": cur_budget,
+            "pace_vs_ceiling": {
+                "verified_traces_per_s": round(cur_pace, 3),
+                "estimated_ceiling_traces_per_s": round(est_ceiling, 3),
+                "pace_fraction_of_ceiling": round(min(1.0, cur_pace / max(1e-4, est_ceiling)), 4),
+                "ceiling_bottleneck": bottleneck,
+                "worker_utilization": round(util, 4),
+                "kept_output_tokens_est": kept_toks,
+                "total_completion_tokens": tot_comp,
+                "total_prompt_tokens": tot_prompt,
+                "token_yield_ratio": round(min(1.0, yield_ratio), 4),
+                "hedged_calls_launched": hedged_l,
+                "hedged_wins": hedged_w,
+            },
+            "rate_governor": gov_util,
+            "in_flight_tasks": inflight_list,
+            "per_model_telemetry": model_tel,
+            "control_events_applied": ctrl_ev,
+        }
+
+    def harvest(
+        self,
+        items: Sequence[HarvestItemSpec],
+        cache_jsonl: Path | None = None,
+    ) -> tuple[list[HarvestedTrace], HarvestTelemetryReceipt]:
+        """Run concurrent verified harvest with live telemetry, hot-control plane, hedging, & atomic JSONL resume."""
+        t0 = time.perf_counter()
+        with self._rt_lock:
+            self._last_integral_ts = t0
+            self._busy_worker_integral_s = 0.0
+            self._drain_event.clear()
+            self._stop_now_event.clear()
+            self._stopped_reason = "completed"
+            c_init = self.policy.control_path
+            if c_init is not None and c_init.exists():
+                try:
+                    raw_init = c_init.read_text(encoding="utf-8").strip()
+                    if raw_init and str(json.loads(raw_init).get("action", "")).lower().strip() in ("stop", "drain"):
+                        self._last_control_mtime = c_init.stat().st_mtime
+                        self._last_control_raw = raw_init
+                except Exception:
+                    pass
+
+        spec_by_id = {it.task_id: it for it in items}
+        cached_by_id: dict[str, HarvestedTrace] = {}
+        overbudget_to_recompact: list[HarvestItemSpec] = []
+        if cache_jsonl is not None and cache_jsonl.exists():
+            for line in cache_jsonl.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                d["failed_attempts"] = tuple(d.get("failed_attempts", ()))
+                tr_c = HarvestedTrace(**d)
+                if tr_c.task_id in spec_by_id and tr_c.prompt != spec_by_id[tr_c.task_id].user_prompt:
+                    continue
+                if self.policy.retry_unsolved_cache and not tr_c.verified:
+                    continue
+                cached_by_id[tr_c.task_id] = tr_c
+
+        if self.policy.recompact_overbudget_cache and self.policy.cot_max_words > 0:
+            max_allowed = int(self.policy.cot_max_words * 1.45)
+            for it in items:
+                tr_exist = cached_by_id.get(it.task_id)
+                if tr_exist is not None and tr_exist.verified and tr_exist.cot_word_count > max_allowed:
+                    overbudget_to_recompact.append(it)
+
+        pending = [it for it in items if it.task_id not in cached_by_id]
+        all_call_lats: list[float] = []
+        write_lock = threading.Lock()
+        heartbeat_stop = threading.Event()
+
+        def _emit_live_status(state_lbl: str) -> None:
+            if self.policy.live_status_path is None and self.progress_callback is None:
+                return
+            with write_lock:
+                snap = self._build_live_status_snapshot(t0, len(items), cached_by_id, state_lbl)
+            if self.policy.live_status_path is not None:
+                _atomic_write_json(self.policy.live_status_path, snap)
+            if self.progress_callback is not None:
+                self.progress_callback(snap)
+
+        def _heartbeat_loop() -> None:
+            while not heartbeat_stop.wait(timeout=0.45):
+                self._poll_control_and_budgets(t0)
+                lbl = "draining" if self._drain_event.is_set() else "running"
+                _emit_live_status(lbl)
+
+        if cache_jsonl is not None:
+            cache_jsonl.parent.mkdir(parents=True, exist_ok=True)
+
+        hb_thread: threading.Thread | None = None
+        if pending or overbudget_to_recompact:
+            self._poll_control_and_budgets(t0)
+            _emit_live_status("running")
+            hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+            hb_thread.start()
+            # Pool sized generously so hot-increasing max_concurrency via control.json scales immediately!
+            pool_workers = max(4, self.policy.max_concurrency * 2)
+            cache_f = cache_jsonl.open("a", encoding="utf-8") if cache_jsonl is not None else None
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=pool_workers) as pool:
+                    fut_list: list[concurrent.futures.Future[tuple[HarvestedTrace | None, list[float]]]] = [
+                        pool.submit(self._process_one_managed, it) for it in pending
+                    ]
+                    fut_list.extend(
+                        pool.submit(self._recompact_cached_managed, it, cached_by_id[it.task_id])
+                        for it in overbudget_to_recompact
+                    )
+                    for fut in concurrent.futures.as_completed(fut_list):
+                        self._poll_control_and_budgets(t0)
+                        tr_opt, lats = fut.result()
+                        if tr_opt is None:
+                            continue
+                        with write_lock:
+                            cached_by_id[tr_opt.task_id] = tr_opt
+                            all_call_lats.extend(lats)
+                            if cache_f is not None:
+                                cache_f.write(json.dumps(asdict(tr_opt), ensure_ascii=False) + "\n")
+                                cache_f.flush()
+                                os.fsync(cache_f.fileno())
+                        _emit_live_status("draining" if self._drain_event.is_set() else "running")
+            finally:
+                heartbeat_stop.set()
+                if hb_thread is not None:
+                    hb_thread.join(timeout=1.5)
+                if cache_f is not None:
+                    cache_f.close()
+
+        deferred_cnt = 0
+        ordered: list[HarvestedTrace] = []
+        for it in items:
+            if it.task_id in cached_by_id:
+                ordered.append(cached_by_id[it.task_id])
+            else:
+                deferred_cnt += 1
+                ordered.append(
+                    HarvestedTrace(
+                        task_id=it.task_id,
+                        task_type=it.task_type,
+                        prompt=it.user_prompt,
+                        response="",
+                        verified=False,
+                        solved_at_turn=None,
+                        provenance="deferred_by_control_or_deadline",
+                    )
+                )
+
+        admitted = [t for t in ordered if t.verified]
+        rejected = sum(1 for t in ordered if not t.verified and t.provenance == "rejected_unsolved")
+
+        pass_by_turn: dict[str, int] = {}
+        prov_counts: dict[str, int] = {}
+        model_counts: dict[str, int] = {}
+        for t in ordered:
+            prov_counts[t.provenance] = prov_counts.get(t.provenance, 0) + 1
+            if t.verified and t.teacher_model:
+                model_counts[t.teacher_model] = model_counts.get(t.teacher_model, 0) + 1
+            if t.solved_at_turn is not None:
+                k = f"turn_{t.solved_at_turn}"
+                pass_by_turn[k] = pass_by_turn.get(k, 0) + 1
+
+        all_call_lats.sort()
+        elapsed_s = max(1e-4, time.perf_counter() - t0)
+        mean_words = (
+            sum(t.cot_word_count for t in admitted) / float(len(admitted)) if admitted else 0.0
+        )
+
+        final_snap = self._build_live_status_snapshot(t0, len(items), cached_by_id, self._stopped_reason)
+        if self.policy.live_status_path is not None:
+            _atomic_write_json(self.policy.live_status_path, final_snap)
+        if self.progress_callback is not None:
+            self.progress_callback(final_snap)
+
+        p_vs_c = final_snap["pace_vs_ceiling"]
+        cutoffs = (
+            self.client.thinking_budget_cutoffs  # type: ignore[attr-defined]
+            if hasattr(self.client, "thinking_budget_cutoffs")
+            else 0
+        )
+
+        receipt = HarvestTelemetryReceipt(
+            total_items=len(ordered),
+            verified_admitted=len(admitted),
+            rejected_unsolved=rejected,
+            admission_rate=round(len(admitted) / float(max(1, len(ordered))), 4),
+            pass_by_turn=dict(sorted(pass_by_turn.items())),
+            provenance_breakdown=dict(sorted(prov_counts.items())),
+            models_used_breakdown=dict(sorted(model_counts.items())),
+            cot_compacted_count=sum(1 for t in admitted if t.cot_compacted),
+            mean_cot_words=round(mean_words, 1),
+            total_api_calls=sum(t.api_calls for t in ordered),
+            total_prompt_tokens=sum(t.prompt_tokens for t in ordered),
+            total_completion_tokens=sum(t.completion_tokens for t in ordered),
+            p50_call_latency_ms=_percentile(all_call_lats, 0.50),
+            p95_call_latency_ms=_percentile(all_call_lats, 0.95),
+            wall_clock_seconds=round(elapsed_s, 2),
+            verified_traces_per_second=round(len(admitted) / elapsed_s, 3),
+            deferred_by_deadline_or_budget=deferred_cnt,
+            stopped_reason=self._stopped_reason,
+            kept_output_tokens_est=int(p_vs_c["kept_output_tokens_est"]),
+            token_yield_ratio=float(p_vs_c["token_yield_ratio"]),
+            hedged_calls_launched=int(p_vs_c["hedged_calls_launched"]),
+            hedged_wins=int(p_vs_c["hedged_wins"]),
+            thinking_budget_cutoffs=int(cutoffs),
+            effective_thinking_budget_final=int(final_snap["effective_thinking_budget_tokens"]),
+            estimated_ceiling_traces_per_second=float(p_vs_c["estimated_ceiling_traces_per_s"]),
+            pace_fraction_of_ceiling=float(p_vs_c["pace_fraction_of_ceiling"]),
+            worker_utilization=float(p_vs_c["worker_utilization"]),
+            per_model_telemetry=final_snap["per_model_telemetry"],
+            control_events_applied=tuple(final_snap["control_events_applied"]),
+        )
+        return ordered, receipt

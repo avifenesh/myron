@@ -64,8 +64,11 @@ class LoRALinear(nn.Module):
             return base_out
 
         if not self.use_dora:
-            x_d = self.drop(x).to(self.lora_a.dtype)
-            delta = F.linear(F.linear(x_d, self.lora_a), self.lora_b) * self.scaling
+            # Cast tiny [rank, D] fp32 master adapter weights to x.dtype rather than casting giant [B, T, D] activations!
+            x_d = self.drop(x)
+            a_cast = self.lora_a.to(dtype=x_d.dtype)
+            b_cast = self.lora_b.to(dtype=x_d.dtype)
+            delta = F.linear(F.linear(x_d, a_cast), b_cast) * self.scaling
             return base_out + delta.to(base_out.dtype)
 
         # DoRA: decompose merged direction (W_0 + s * B A) and apply trainable row magnitude m
@@ -126,3 +129,33 @@ def disable_adapters(model: nn.Module) -> Iterator[None]:
     finally:
         for mod, prev in toggled:
             setattr(mod, "adapter_enabled", prev)
+
+
+@contextlib.contextmanager
+def merged_lora(model: nn.Module) -> Iterator[None]:
+    """Temporarily fold active LoRALinear / DoRA weights into base nn.Linear for fast KV-cached generation."""
+    saved: list[tuple[LoRALinear, Tensor, bool]] = []
+    with torch.no_grad():
+        for mod in model.modules():
+            if isinstance(mod, LoRALinear) and mod.adapter_enabled:
+                orig_w = mod.base.weight.data.detach().clone()
+                saved.append((mod, orig_w, mod.adapter_enabled))
+                w_eff = mod.base.weight.detach().float() + mod.delta_weight(dtype=torch.float32)
+                if mod.use_dora and mod.dora_m is not None:
+                    norm = w_eff.norm(p=2, dim=1, keepdim=True).clamp(min=1e-8)
+                    w_eff = mod.dora_m.detach().float().unsqueeze(1) * (w_eff / norm)
+                mod.base.weight.data.copy_(w_eff.to(dtype=mod.base.weight.dtype))
+                mod.adapter_enabled = False
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            for mod, orig_w, prev_en in saved:
+                mod.base.weight.data.copy_(orig_w)
+                mod.adapter_enabled = prev_en
+
+
+def extract_trainable_state_dict(model: nn.Module) -> dict[str, Tensor]:
+    """Return CPU state_dict containing only trainable parameters (e.g., LoRA/DoRA/Sidecar weights)."""
+    trainable_keys = {name for name, p in model.named_parameters() if p.requires_grad}
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k in trainable_keys}

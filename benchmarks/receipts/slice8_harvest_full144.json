@@ -1,0 +1,167 @@
+{
+  "auth_source": "qwen-subscription(api.qwen.ai:qwen4-max+qwen3.8-flash)",
+  "teacher_model": "qwen4-max + qwen3.8-max",
+  "teacher_cascade": [
+    "qwen4-max",
+    "qwen3.8-max",
+    "qwen3.8-flash"
+  ],
+  "harvester_engine": "myron.harvester.VerifiedDistillHarvester",
+  "fallback_policy": "oracle_guided_teacher",
+  "mc_telemetry": {
+    "total_items": 252,
+    "verified_admitted": 249,
+    "rejected_unsolved": 3,
+    "admission_rate": 0.9881,
+    "pass_by_turn": {
+      "turn_1": 237,
+      "turn_2": 12
+    },
+    "provenance_breakdown": {
+      "rejected_unsolved": 3,
+      "teacher_verified_turn_1": 237,
+      "teacher_verified_turn_2": 12
+    },
+    "models_used_breakdown": {
+      "qwen3.8-max": 1,
+      "qwen4-max": 248
+    },
+    "cot_compacted_count": 171,
+    "mean_cot_words": 157.1,
+    "total_api_calls": 441,
+    "total_prompt_tokens": 437932,
+    "total_completion_tokens": 369505,
+    "p50_call_latency_ms": 7626.41,
+    "p95_call_latency_ms": 20597.68,
+    "wall_clock_seconds": 235.54,
+    "verified_traces_per_second": 1.057,
+    "deferred_by_deadline_or_budget": 0,
+    "stopped_reason": "completed",
+    "kept_output_tokens_est": 76290,
+    "token_yield_ratio": 0.2065,
+    "hedged_calls_launched": 0,
+    "hedged_wins": 0,
+    "thinking_budget_cutoffs": 0,
+    "effective_thinking_budget_final": 1600,
+    "estimated_ceiling_traces_per_second": 0.748,
+    "pace_fraction_of_ceiling": 1.0,
+    "worker_utilization": 0.898,
+    "per_model_telemetry": {
+      "qwen4-max": {
+        "calls": 159,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 156,
+        "verify_passes": 141,
+        "verify_pass_rate": 0.9038,
+        "ewma_tok_per_s": 83.5,
+        "ewma_latency_ms": 18166.7,
+        "exhausted": false,
+        "disabled": false
+      },
+      "qwen3.8-max": {
+        "calls": 2,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 2,
+        "verify_passes": 1,
+        "verify_pass_rate": 0.5,
+        "ewma_tok_per_s": 53.48,
+        "ewma_latency_ms": 26599.3,
+        "exhausted": false,
+        "disabled": false
+      },
+      "qwen3.8-flash": {
+        "calls": 104,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 0,
+        "verify_passes": 0,
+        "verify_pass_rate": 1.0,
+        "ewma_tok_per_s": 92.56,
+        "ewma_latency_ms": 6341.9,
+        "exhausted": false,
+        "disabled": false
+      }
+    },
+    "control_events_applied": []
+  },
+  "replay_telemetry": {
+    "total_items": 36,
+    "verified_admitted": 36,
+    "rejected_unsolved": 0,
+    "admission_rate": 1.0,
+    "pass_by_turn": {
+      "turn_1": 33,
+      "turn_2": 3
+    },
+    "provenance_breakdown": {
+      "teacher_verified_turn_1": 33,
+      "teacher_verified_turn_2": 3
+    },
+    "models_used_breakdown": {
+      "qwen3.8-max": 6,
+      "qwen4-max": 30
+    },
+    "cot_compacted_count": 1,
+    "mean_cot_words": 56.7,
+    "total_api_calls": 40,
+    "total_prompt_tokens": 6419,
+    "total_completion_tokens": 7674,
+    "p50_call_latency_ms": 3429.37,
+    "p95_call_latency_ms": 5614.43,
+    "wall_clock_seconds": 9.77,
+    "verified_traces_per_second": 3.685,
+    "deferred_by_deadline_or_budget": 0,
+    "stopped_reason": "completed",
+    "kept_output_tokens_est": 4100,
+    "token_yield_ratio": 0.5343,
+    "hedged_calls_launched": 0,
+    "hedged_wins": 0,
+    "thinking_budget_cutoffs": 0,
+    "effective_thinking_budget_final": 900,
+    "estimated_ceiling_traces_per_second": 5.21,
+    "pace_fraction_of_ceiling": 0.7073,
+    "worker_utilization": 0.4004,
+    "per_model_telemetry": {
+      "qwen4-max": {
+        "calls": 171,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 168,
+        "verify_passes": 150,
+        "verify_pass_rate": 0.8929,
+        "ewma_tok_per_s": 53.18,
+        "ewma_latency_ms": 4253.2,
+        "exhausted": false,
+        "disabled": false
+      },
+      "qwen3.8-max": {
+        "calls": 2,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 2,
+        "verify_passes": 1,
+        "verify_pass_rate": 0.5,
+        "ewma_tok_per_s": 53.48,
+        "ewma_latency_ms": 26599.3,
+        "exhausted": false,
+        "disabled": false
+      },
+      "qwen3.8-flash": {
+        "calls": 104,
+        "in_flight": 0,
+        "timeouts_or_cutoffs": 0,
+        "verify_attempts": 0,
+        "verify_passes": 0,
+        "verify_pass_rate": 1.0,
+        "ewma_tok_per_s": 92.56,
+        "ewma_latency_ms": 6341.9,
+        "exhausted": false,
+        "disabled": false
+      }
+    },
+    "control_events_applied": []
+  },
+  "combined_train_rows": 332
+}

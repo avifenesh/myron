@@ -2,27 +2,36 @@
 
 from myron.contracts.leak_guard import AuditReceipt, LeakageGuard
 from myron.contracts.library_bridge import build_sha256_manifest, verify_sha256_manifest
-from myron.contracts.parity import ParityProbe, verify_serving_parity
-from myron.contracts.shard_format import (
-    TopKShard,
-    load_topk_shard,
-    pack_topk_logits,
-    save_topk_shard,
-    unpack_topk_logits,
-)
 from myron.contracts.val_delta import ValDeltaGate
 
 __all__ = [
     "AuditReceipt",
     "LeakageGuard",
-    "ParityProbe",
-    "TopKShard",
     "ValDeltaGate",
     "build_sha256_manifest",
-    "load_topk_shard",
-    "pack_topk_logits",
-    "save_topk_shard",
-    "unpack_topk_logits",
-    "verify_serving_parity",
     "verify_sha256_manifest",
 ]
+
+try:
+    from myron.contracts.parity import ParityProbe, verify_serving_parity
+    from myron.contracts.shard_format import (
+        TopKShard,
+        load_topk_shard,
+        pack_topk_logits,
+        save_topk_shard,
+        unpack_topk_logits,
+    )
+
+    __all__.extend(
+        [
+            "ParityProbe",
+            "TopKShard",
+            "load_topk_shard",
+            "pack_topk_logits",
+            "save_topk_shard",
+            "unpack_topk_logits",
+            "verify_serving_parity",
+        ]
+    )
+except ModuleNotFoundError:
+    pass

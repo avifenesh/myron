@@ -139,6 +139,8 @@ def test_adapter_delta_sync_and_online_rl_verifiable_reward_climb(tmp_path: Path
         mode="gspo",
         kl_beta=0.01,
         chunk_size=32,
+        replay_batches=val_slice,
+        replay_weight=0.05,
     )
 
     cfg = RunConfig(

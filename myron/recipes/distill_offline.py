@@ -27,6 +27,8 @@ class OfflineTopKBatch:
     topk_logprobs: Tensor  # float32[B, L-1, K]
     tail_prob: Tensor  # float32[B, L-1]
     aligned_spans: tuple[AlignedSpan, ...] | None = None  # Provided when cross-tokenizer ULD is active
+    token_weights: Tensor | None = None  # optional float32[B, L] per-position payload weights
+    token_alpha_kl: Tensor | None = None  # optional float32[B, L] selective per-position KL blend weight in [0, 1]
 
 
 def shard_to_offline_batch(
@@ -67,6 +69,7 @@ class OfflineTopKDistillRecipe:
         chunk_size: int = 1024,
         t2s_vocab_map: Tensor | None = None,
         parity_checker: Callable[[nn.Module], ParityReport] | None = None,
+        slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
     ) -> None:
         self.model_builder = model_builder
         self.train_batches = train_batches
@@ -76,6 +79,7 @@ class OfflineTopKDistillRecipe:
         self.chunk_size = chunk_size
         self.t2s_vocab_map = t2s_vocab_map
         self.parity_checker = parity_checker
+        self.slice_evaluator = slice_evaluator
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
@@ -108,8 +112,15 @@ class OfflineTopKDistillRecipe:
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
 
-        hidden = backbone_fn(batch.input_ids[:, :-1])
-        shift_labels = batch.labels[:, 1:]
+        dev = lm_head_w.device
+        in_ids = batch.input_ids.to(dev) if batch.input_ids.device != dev else batch.input_ids
+        lbls = batch.labels.to(dev) if batch.labels.device != dev else batch.labels
+        tk_ids = batch.topk_ids.to(dev) if batch.topk_ids.device != dev else batch.topk_ids
+        tk_lp = batch.topk_logprobs.to(dev) if batch.topk_logprobs.device != dev else batch.topk_logprobs
+        t_prob = batch.tail_prob.to(dev) if batch.tail_prob.device != dev else batch.tail_prob
+
+        hidden = backbone_fn(in_ids[:, :-1])
+        shift_labels = lbls[:, 1:]
 
         if self.t2s_vocab_map is not None and batch.aligned_spans is not None:
             uld_out = hybrid_cross_tokenizer_uld_loss(
@@ -117,9 +128,9 @@ class OfflineTopKDistillRecipe:
                 student_lm_head=lm_head_w,
                 student_targets=shift_labels,
                 aligned_spans=batch.aligned_spans,
-                teacher_topk_ids=batch.topk_ids.reshape(-1, batch.topk_ids.shape[-1]),
-                teacher_topk_logprobs=batch.topk_logprobs.reshape(-1, batch.topk_logprobs.shape[-1]),
-                teacher_tail_prob=batch.tail_prob.reshape(-1),
+                teacher_topk_ids=tk_ids.reshape(-1, tk_ids.shape[-1]),
+                teacher_topk_logprobs=tk_lp.reshape(-1, tk_lp.shape[-1]),
+                teacher_tail_prob=t_prob.reshape(-1),
                 t2s_vocab_map=self.t2s_vocab_map.to(hidden.device),
                 alpha_uld=self.alpha_kl,
                 temperature=self.temperature,
@@ -131,16 +142,28 @@ class OfflineTopKDistillRecipe:
                 "ot_l1": float(uld_out.ot_l1_loss.item()),
             }
 
+        shift_weights = (
+            (batch.token_weights.to(dev) if batch.token_weights.device != dev else batch.token_weights)[:, 1:]
+            if batch.token_weights is not None
+            else None
+        )
+        shift_alpha = (
+            (batch.token_alpha_kl.to(dev) if batch.token_alpha_kl.device != dev else batch.token_alpha_kl)[:, 1:]
+            if batch.token_alpha_kl is not None
+            else None
+        )
         out = fused_shortlist_topk_kl(
             hidden=hidden,
             weight=lm_head_w,
             targets=shift_labels,
-            topk_ids=batch.topk_ids,
-            topk_logprobs=batch.topk_logprobs,
-            tail_prob=batch.tail_prob,
+            topk_ids=tk_ids,
+            topk_logprobs=tk_lp,
+            tail_prob=t_prob,
             alpha_kl=self.alpha_kl,
             temperature=self.temperature,
             chunk_size=self.chunk_size,
+            token_weights=shift_weights,
+            token_alpha_kl=shift_alpha,
         )
         return out.total_loss, {
             "ce_loss": float(out.ce_loss.item()),
@@ -151,15 +174,20 @@ class OfflineTopKDistillRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        if self.slice_evaluator is not None:
+            return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        dev = lm_head_w.device
         tot_nll = 0.0
         n_b = 0
         for b in batches:
-            h = backbone_fn(b.input_ids[:, :-1])
+            in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
+            lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
+            h = backbone_fn(in_ids[:, :-1])
             nll = chunked_linear_cross_entropy(
-                h, lm_head_w, b.labels[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
+                h, lm_head_w, lbls[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
             )
             tot_nll += float(nll.item())
             n_b += 1

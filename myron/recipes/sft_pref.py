@@ -20,6 +20,7 @@ from myron.protocol import ParityReport, RunConfig, SliceMetric
 class SftBatch:
     input_ids: Tensor  # int64[B, L]
     labels: Tensor  # int64[B, L] with -100 on non-assistant prompt/system tokens
+    token_weights: Tensor | None = None  # optional float32[B, L] per-position payload weights
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,7 @@ class SftPreferenceRecipe:
         chunk_size: int = 2048,
         parity_checker: Callable[[nn.Module], ParityReport] | None = None,
         use_ref_dpo: bool = False,
+        slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
     ) -> None:
         self.model_builder = model_builder
         self.train_batches = train_batches
@@ -127,6 +129,7 @@ class SftPreferenceRecipe:
         self.chunk_size = chunk_size
         self.parity_checker = parity_checker
         self.use_ref_dpo = use_ref_dpo
+        self.slice_evaluator = slice_evaluator
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
@@ -159,7 +162,15 @@ class SftPreferenceRecipe:
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
 
+        dev = lm_head_w.device
         if isinstance(batch, PreferenceBatch):
+            if batch.chosen_ids.device != dev:
+                batch = PreferenceBatch(
+                    chosen_ids=batch.chosen_ids.to(dev),
+                    chosen_labels=batch.chosen_labels.to(dev),
+                    rejected_ids=batch.rejected_ids.to(dev),
+                    rejected_labels=batch.rejected_labels.to(dev),
+                )
             return compute_smpo_loss(
                 backbone_fn,
                 lm_head_w,
@@ -168,25 +179,42 @@ class SftPreferenceRecipe:
                 chunk_size=self.chunk_size,
             )
 
-        hidden = backbone_fn(batch.input_ids[:, :-1])
-        labels = batch.labels[:, 1:]
+        in_ids = batch.input_ids.to(dev) if batch.input_ids.device != dev else batch.input_ids
+        lbls = batch.labels.to(dev) if batch.labels.device != dev else batch.labels
+        hidden = backbone_fn(in_ids[:, :-1])
+        labels = lbls[:, 1:]
+        shift_weights = (
+            (batch.token_weights.to(dev) if batch.token_weights.device != dev else batch.token_weights)[:, 1:]
+            if batch.token_weights is not None
+            else None
+        )
         loss = chunked_linear_cross_entropy(
-            hidden, lm_head_w, labels, ignore_index=-100, chunk_size=self.chunk_size
+            hidden,
+            lm_head_w,
+            labels,
+            ignore_index=-100,
+            chunk_size=self.chunk_size,
+            token_weights=shift_weights,
         )
         return loss, {"ce_loss": float(loss.detach().item())}
 
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        if self.slice_evaluator is not None:
+            return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        dev = lm_head_w.device
 
         total_nll = 0.0
         n_batches = 0
         for b in batches:
-            hidden = backbone_fn(b.input_ids[:, :-1])
-            labels = b.labels[:, 1:]
+            in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
+            lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
+            hidden = backbone_fn(in_ids[:, :-1])
+            labels = lbls[:, 1:]
             nll = chunked_linear_cross_entropy(
                 hidden, lm_head_w, labels, ignore_index=-100, chunk_size=self.chunk_size
             )

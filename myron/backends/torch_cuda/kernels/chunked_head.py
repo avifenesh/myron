@@ -14,6 +14,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
         weight: Tensor,
         bias: Tensor | None,
         targets: Tensor,
+        token_weights: Tensor | None,
         ignore_index: int,
         chunk_size: int,
     ) -> Tensor:
@@ -25,8 +26,13 @@ class _ChunkedLinearCE(torch.autograd.Function):
         n_rows = h_2d.shape[0]
 
         valid_mask = t_1d != ignore_index
-        n_valid = int(valid_mask.sum().item())
-        if n_valid == 0:
+        w_1d = (
+            token_weights.reshape(-1).to(device=h_2d.device, dtype=torch.float32) * valid_mask.float()
+            if token_weights is not None
+            else valid_mask.float()
+        )
+        w_sum = float(w_1d.sum().item())
+        if w_sum <= 0.0:
             zero_grad_h = torch.zeros_like(h_2d) if ctx.needs_input_grad[0] else None
             zero_grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
             zero_grad_b = (
@@ -60,15 +66,15 @@ class _ChunkedLinearCE(torch.autograd.Function):
         neg_ones = torch.full((tile_rows, 1), -1.0, device=h_2d.device, dtype=torch.float32)
         w_t = weight.t()
 
-        inv_valid = 1.0 / float(n_valid)
+        inv_valid = 1.0 / w_sum
         loss_acc = torch.zeros((), device=h_2d.device, dtype=torch.float32)
 
         for s in range(0, n_rows, chunk_size):
             e = min(n_rows, s + chunk_size)
             c_len = e - s
             t_c = t_1d[s:e]
-            v_c = valid_mask[s:e]
-            if not bool(v_c.any().item()):
+            w_c = w_1d[s:e]
+            if not bool((w_c > 0.0).any().item()):
                 continue
 
             h_c = h_2d[s:e]
@@ -82,12 +88,12 @@ class _ChunkedLinearCE(torch.autograd.Function):
             lse = torch.logsumexp(z, dim=-1)
             safe_t = t_c.clamp(min=0)
             gold_z = z.gather(1, safe_t.unsqueeze(1)).squeeze(1)
-            loss_acc = loss_acc + ((lse - gold_z) * v_c.float()).sum()
+            loss_acc = loss_acc + ((lse - gold_z) * w_c).sum()
 
             if need_grad:
                 z.sub_(lse.unsqueeze(1)).exp_()
                 z.scatter_add_(1, safe_t.unsqueeze(1), neg_ones[:c_len])
-                z.mul_((v_c.float() * inv_valid).unsqueeze(1))
+                z.mul_((w_c * inv_valid).unsqueeze(1))
 
                 if grad_b is not None:
                     grad_b.add_(z.sum(dim=0))
@@ -120,7 +126,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
         )
         out_w = (grad_w.float() * go).to(grad_w.dtype) if grad_w is not None else None
         out_b = (grad_b.float() * go).to(grad_b.dtype) if grad_b is not None else None
-        return out_h, out_w, out_b, None, None, None
+        return out_h, out_w, out_b, None, None, None, None
 
 
 def chunked_linear_cross_entropy(
@@ -130,9 +136,10 @@ def chunked_linear_cross_entropy(
     bias: Tensor | None = None,
     ignore_index: int = -100,
     chunk_size: int = 1024,
+    token_weights: Tensor | None = None,
 ) -> Tensor:
-    """Compute cross-entropy over [..., D] @ [V, D]^T in preallocated tiles (1 fwd + 1 bwd GEMM)."""
-    return _ChunkedLinearCE.apply(hidden, weight, bias, targets, ignore_index, chunk_size)
+    """Compute (optionally payload-weighted) cross-entropy over [..., D] @ [V, D]^T in preallocated tiles."""
+    return _ChunkedLinearCE.apply(hidden, weight, bias, targets, token_weights, ignore_index, chunk_size)
 
 
 class _ChunkedTokenLogprobs(torch.autograd.Function):

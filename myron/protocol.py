@@ -25,6 +25,7 @@ class RunConfig:
     ckpt_every: int = 200
     deadline_minutes: float = 0.0  # <= 0 means no wall-clock cutoff
     ema_decay: float = 0.0  # > 0 enables async CPU EMA tracking
+    save_trainable_only: bool = False  # Save only trainable params + buffers (50x leaner PEFT checkpoints)
     seed: int = 42
     primary_metric: str = "primary"
     higher_is_better: bool = True
@@ -85,6 +86,9 @@ class StageReceipt:
     best_primary: float | None
     best_raw_primary: float | None
     final_loss: float
+    eval_elapsed_seconds: float = 0.0
+    train_peak_vram_bytes: int = 0
+    best_step: int = 0
 
 
 class TaskRecipe(Protocol[StateT, BatchT]):

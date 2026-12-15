@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import math
@@ -20,6 +21,20 @@ import torch.nn as nn
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import CpuEmaTracker
+
+
+def _export_cpu_state_dict(model: nn.Module, trainable_only: bool) -> tuple[dict[str, torch.Tensor], bool]:
+    """Export full state_dict or only trainable parameters + buffers when trainable_only=True."""
+    if not trainable_only:
+        return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, False
+    trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
+    all_param_names = {n for n, _ in model.named_parameters()}
+    is_partial = len(trainable_names) < len(all_param_names)
+    if not is_partial:
+        return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, False
+    buffer_names = {n for n, _ in model.named_buffers()}
+    keep = trainable_names | buffer_names
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k in keep}, True
 
 
 def cosine_lr(step: int, cfg: RunConfig) -> float:
@@ -66,10 +81,12 @@ class CudaEngineRunner:
             shutil.rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
+        mut_sd, is_partial = _export_cpu_state_dict(model, self.cfg.save_trainable_only)
         payload: dict[str, Any] = {
             "step": step,
             "batches_consumed": batches_consumed,
-            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "model": mut_sd,
+            "is_partial": is_partial,
             "optimizer": optimizer.state_dict(),
             "py_rng": random.getstate(),
             "np_rng": np.random.get_state(),
@@ -98,7 +115,7 @@ class CudaEngineRunner:
         if not pt_file.exists():
             return 0, 0
         payload = torch.load(pt_file, map_location="cpu", weights_only=False)
-        model.load_state_dict(payload["model"], strict=True)
+        model.load_state_dict(payload["model"], strict=not bool(payload.get("is_partial", False)))
         optimizer.load_state_dict(payload["optimizer"])
         random.setstate(payload["py_rng"])
         np.random.set_state(payload["np_rng"])
@@ -121,25 +138,47 @@ class CudaEngineRunner:
         state: TorchTrainState,
         eval_streams: Mapping[str, Iterable[Any]],
         log_f,
+        ema: CpuEmaTracker | None = None,
     ) -> None:
         if not eval_streams:
             return
         was_training = state.model.training
         state.model.eval()
         slice_results: dict[str, SliceMetric] = {}
-        with torch.no_grad():
-            for s_name, s_batches in eval_streams.items():
-                slice_results[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
+        ema_ctx = (
+            ema.swapped_into(state.model)
+            if (ema is not None and step > 0 and ema.num_updates > 0)
+            else contextlib.nullcontext()
+        )
+        with ema_ctx:
+            with torch.no_grad():
+                for s_name, s_batches in eval_streams.items():
+                    slice_results[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
+
+            if self.cfg.primary_metric in slice_results:
+                weighted_primary = slice_results[self.cfg.primary_metric].score
+            else:
+                total_weight = sum(max(1, m.count) for m in slice_results.values())
+                weighted_primary = sum(m.score * max(1, m.count) for m in slice_results.values()) / max(
+                    1, total_weight
+                )
+            scores = SliceScores(step=step, primary=weighted_primary, slices=slice_results)
+            decision = self.gate.evaluate(scores)
+
+            if decision.promote_best:
+                best_dir = self.cfg.run_dir / "best"
+                best_dir.mkdir(parents=True, exist_ok=True)
+                best_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
+                torch.save(best_sd, best_dir / "weights.pt")
+
+        if decision.save_best_raw:
+            raw_dir = self.cfg.run_dir / "best_raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            raw_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
+            torch.save(raw_sd, raw_dir / "weights.pt")
 
         if was_training:
             state.model.train()
-
-        total_weight = sum(max(1, m.count) for m in slice_results.values())
-        weighted_primary = sum(m.score * max(1, m.count) for m in slice_results.values()) / max(
-            1, total_weight
-        )
-        scores = SliceScores(step=step, primary=weighted_primary, slices=slice_results)
-        decision = self.gate.evaluate(scores)
 
         rec = {
             "event": "eval",
@@ -149,25 +188,11 @@ class CudaEngineRunner:
             "slice_deltas": dict(decision.slice_deltas),
             "promote_best": decision.promote_best,
             "save_best_raw": decision.save_best_raw,
+            "evaluated_with_ema": bool(ema is not None and step > 0 and ema.num_updates > 0),
             "log": decision.format_log_line(),
         }
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
-
-        if decision.promote_best:
-            best_dir = self.cfg.run_dir / "best"
-            best_dir.mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {k: v.detach().cpu() for k, v in state.model.state_dict().items()},
-                best_dir / "weights.pt",
-            )
-        if decision.save_best_raw:
-            raw_dir = self.cfg.run_dir / "best_raw"
-            raw_dir.mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {k: v.detach().cpu() for k, v in state.model.state_dict().items()},
-                raw_dir / "weights.pt",
-            )
 
     def run(self, recipe: TaskRecipe[TorchTrainState, Any]) -> StageReceipt:
         t0 = time.perf_counter()
@@ -214,15 +239,30 @@ class CudaEngineRunner:
         log_path = self.cfg.run_dir / "log.jsonl"
         stopped_by_deadline = False
         last_loss = 0.0
+        eval_seconds_total = 0.0
+        train_peak_bytes = 0
         target_step = (
             min(self.cfg.total_steps, self.cfg.stop_at_step)
             if self.cfg.stop_at_step is not None
             else self.cfg.total_steps
         )
 
+        def _run_isolated_eval(cur_step: int) -> None:
+            nonlocal eval_seconds_total, train_peak_bytes
+            if torch.cuda.is_available() and cur_step > 0:
+                torch.cuda.synchronize()
+                train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
+            t_ev0 = time.perf_counter()
+            self._run_validation(cur_step, recipe, state, eval_streams, log_f, ema=ema)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+            eval_seconds_total += time.perf_counter() - t_ev0
+
         with log_path.open("a", encoding="utf-8") as log_f:
             if step == 0 and eval_streams:
-                self._run_validation(0, recipe, state, eval_streams, log_f)
+                _run_isolated_eval(0)
 
             state.model.train()
             while step < target_step:
@@ -261,6 +301,8 @@ class CudaEngineRunner:
                     torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
 
                 optimizer.step()
+                if torch.cuda.is_available():
+                    train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
                 if ema is not None:
                     ema.update(state.model)
 
@@ -276,7 +318,7 @@ class CudaEngineRunner:
                 if self.cfg.eval_every > 0 and (
                     step % self.cfg.eval_every == 0 or step == self.cfg.total_steps
                 ):
-                    self._run_validation(step, recipe, state, eval_streams, log_f)
+                    _run_isolated_eval(step)
 
                 if self.cfg.ckpt_every > 0 and (
                     step % self.cfg.ckpt_every == 0 or step == target_step
@@ -292,4 +334,7 @@ class CudaEngineRunner:
             best_primary=self.gate.best_primary,
             best_raw_primary=self.gate.best_raw_primary,
             final_loss=last_loss,
+            eval_elapsed_seconds=eval_seconds_total,
+            train_peak_vram_bytes=train_peak_bytes,
+            best_step=self.gate.best_step,
         )
