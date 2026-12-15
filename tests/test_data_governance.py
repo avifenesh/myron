@@ -280,9 +280,11 @@ def test_rclone_one_way_check_failure_never_purges_local_files(tmp_path: Path) -
         cp.stderr = "1 differences found" if rc else ""
         return cp
 
-    with mock.patch("myron.contracts.data_governance.subprocess.run", side_effect=_fake_run):
-        with pytest.raises(RuntimeError, match="rclone check --one-way failed"):
-            seal_asset(ds_dir, remote_root="drive:ml-library", purge_local_payload=True)
+    with (
+        mock.patch("myron.contracts.data_governance.subprocess.run", side_effect=_fake_run),
+        pytest.raises(RuntimeError, match="rclone check --one-way failed"),
+    ):
+        seal_asset(ds_dir, remote_root="drive:ml-library", purge_local_payload=True)
 
     assert any("copy" in c for c in calls)
     assert any("--one-way" in c for c in calls)
@@ -436,3 +438,124 @@ def test_duplicate_version_and_extra_archive_file_preserve_both_copies(tmp_path:
     assert (ds / "train.jsonl").is_file()
 
 
+@pytest.mark.parametrize("field", ["role", "split"])
+@pytest.mark.parametrize(
+    "name", ["val", "valid", "validation", "validate", "eval", "test", "dev", "calibrate", "reserved"]
+)
+def test_training_rejects_evaluation_roles_even_with_a_fit_tag(
+    tmp_path: Path, field: str, name: str
+) -> None:
+    path = tmp_path / "speech.jsonl"
+    labels = {"split": "fit", "role": "train", field: f" {name.upper()} "}
+    _write_jsonl(path, [{"text": "טקסט לדוגמה", "split": "fit"}, {"text": "excluded", **labels}])
+    with pytest.raises(PermissionError, match="speech.jsonl:2") as failure:
+        assert_trainable_input(path)
+    assert "excluded" not in str(failure.value)
+    assert inspect_asset_content(path).row_level_blocked_rows == 1
+
+
+@pytest.mark.parametrize("suffix", [".rows", ".ROWS", ".ndjson", ".jsonl"])
+def test_speech_row_files_use_the_same_protections(tmp_path: Path, suffix: str) -> None:
+    root = tmp_path / "speech"
+    path = root / "data" / ("part" + suffix)
+    good = {"text": "משפט קצר", "role": "fit", "held_out": False, "split": "train"}
+    _write_jsonl(path, [good, {"text": "ignored", "never_train": True}])
+    with pytest.raises(PermissionError, match="held_out/never_train"):
+        assert_trainable_input(path, verify_hashes=False)
+    with pytest.raises(PermissionError, match="held_out/never_train"):
+        assert_trainable_input(root)
+    report = inspect_asset_content(root)
+    assert (report.total_rows, report.row_level_blocked_rows) == (2, 1)
+    with pytest.raises(ValueError, match="held_out/never_train"):
+        mark_asset(root, asset_id="mixed", kind="datasets")
+    assert not (root / "MANIFEST.json").exists()
+    mark_asset(root, asset_id="dev", kind="evals")
+    assert verify_asset(root).passed
+    with pytest.raises(PermissionError):
+        assert_trainable_input(path)
+
+
+def test_fit_speech_and_chat_roles_are_usable(tmp_path: Path) -> None:
+    path = tmp_path / "data" / "train.rows"
+    chat = {"role": "user", "messages": [{"role": "assistant", "content": "example"}]}
+    _write_jsonl(path, [chat, {"role": "fit", "split": "train", "text": "שלום", "language": "he"}])
+    inspect = inspect_asset_content(tmp_path)
+    assert (inspect.total_rows, inspect.row_level_blocked_rows) == (2, 0)
+    mark_asset(tmp_path, asset_id="speech", kind="datasets")
+    assert verify_asset(tmp_path).passed
+    assert_trainable_input(path)
+    assert_trainable_input(tmp_path)
+
+
+def test_signed_trainable_metadata_cannot_hide_a_reserved_record(tmp_path: Path) -> None:
+    from myron.contracts.library_bridge import build_sha256_manifest
+
+    path = tmp_path / "data" / "part.rows"
+    _write_jsonl(path, [{"text": "example", "role": "reserved"}])
+    build_sha256_manifest(
+        tmp_path,
+        asset_id="prior",
+        kind="datasets",
+        metadata={"lifecycle": "trainable_dataset", "thinking": {"has_thinking": False}},
+    )
+    report = verify_asset(tmp_path)
+    assert not report.passed and any("held_out/never_train" in e for e in report.errors)
+    with pytest.raises(PermissionError, match="held_out/never_train"):
+        assert_trainable_input(tmp_path)
+
+
+@pytest.mark.parametrize("bad", ["[]", "false", "{"])
+def test_training_requires_valid_objects_in_row_files(tmp_path: Path, bad: str) -> None:
+    path = tmp_path / "part.rows"
+    path.write_text('\n{"role": "fit"}\n' + bad + '\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="part.rows:3"):
+        assert_trainable_input(path)
+    with pytest.raises(ValueError, match="part.rows:3"):
+        inspect_asset_content(tmp_path)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_training_guard_preserves_nested_protection(tmp_path: Path, cached: bool) -> None:
+    from myron.contracts.library_bridge import build_sha256_manifest
+
+    protected = tmp_path / "protected"
+    path = protected / "data" / "train.rows"
+    _write_jsonl(path, [{"role": "fit", "text": "sample"}])
+    (protected / NEVER_TRAIN_MARKER).write_text("Reserved for review", encoding="utf-8")
+    assert inspect_asset_content(tmp_path).total_rows == 1
+    with pytest.raises(PermissionError):
+        assert_trainable_input(tmp_path)
+    meta = {"thinking": {"has_thinking": False}} if cached else {}
+    build_sha256_manifest(tmp_path, asset_id="legacy", kind="datasets", metadata=meta)
+    assert not verify_asset(tmp_path).passed
+    with pytest.raises((ValueError, PermissionError), match="protected"):
+        mark_asset(tmp_path, asset_id="mislabelled", kind="datasets")
+    mark_asset(tmp_path, asset_id="audit", kind="evals")
+    assert verify_asset(tmp_path).passed
+
+
+def test_directory_training_checks_do_not_read_the_manifest_per_shard(tmp_path: Path) -> None:
+    from myron.contracts import data_governance
+
+    for i in range(32):
+        _write_jsonl(tmp_path / "data" / f"{i}.rows", [{"role": "fit"}])
+    mark_asset(tmp_path, asset_id="many", kind="datasets")
+    with mock.patch.object(data_governance, "training_blocked", wraps=data_governance.training_blocked) as check:
+        assert_trainable_input(tmp_path)
+        assert check.call_count <= 2
+
+
+@pytest.mark.parametrize("field", ["held_out", "never_train"])
+def test_numeric_speech_exclusions_block_training(tmp_path: Path, field: str) -> None:
+    path = tmp_path / "speech.rows"
+    _write_jsonl(path, [{field: 0}, {field: 1}])
+    assert inspect_asset_content(path).row_level_blocked_rows == 1
+    with pytest.raises(PermissionError, match="speech.rows:2"):
+        assert_trainable_input(path)
+
+
+def test_row_guard_hides_invalid_record_content(tmp_path: Path) -> None:
+    path = tmp_path / "speech.ndjson"
+    path.write_bytes(b'{"text": "do not include this in errors"}\n{"id": "\xff"}\n')
+    with pytest.raises(ValueError, match=r"speech.ndjson:2: invalid JSON record$"):
+        assert_trainable_input(path)

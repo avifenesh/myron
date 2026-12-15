@@ -6,7 +6,6 @@ ceiling relief, and post-use cleanup of ephemeral distillation shards.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import io
 import json
 import os
@@ -17,7 +16,7 @@ import tarfile
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +48,10 @@ CANONICAL_KIND_MAP: dict[str, str] = {
 }
 
 HELD_OUT_SPLITS: frozenset[str] = frozenset(
-    {"test", "eval", "evals", "held_out", "heldout", "benchmark", "never_train"}
+    {
+        "test", "eval", "evals", "held_out", "heldout", "benchmark", "never_train",
+        "val", "valid", "validate", "validation", "dev", "calibrate", "reserved",
+    }
 )
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -61,8 +63,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PRIVATE )?KEY-----")),
 )
 
-_TEXT_SCAN_SUFFIXES: frozenset[str] = frozenset(
-    {".json", ".jsonl", ".md", ".txt", ".yaml", ".yml", ".toml", ".env", ".csv"}
+_ROW_SUFFIXES = frozenset({".jsonl", ".rows", ".ndjson"})
+_TEXT_SCAN_SUFFIXES: frozenset[str] = _ROW_SUFFIXES | frozenset(
+    {".json", ".md", ".txt", ".yaml", ".yml", ".toml", ".env", ".csv"}
 )
 
 _INLINE_THINK_RE = re.compile(r"<think>.*?</think>|<\|thought\|>.*?<\|thought\|>", re.DOTALL)
@@ -227,13 +230,67 @@ def _classify_row_thinking(row: Mapping[str, Any]) -> tuple[str, list[str]]:
 
 
 def _row_is_held_out(row: Mapping[str, Any]) -> bool:
-    if row.get("never_train") is True or row.get("held_out") is True:
+    if row.get("never_train") or row.get("held_out"):
         return True
-    split = str(row.get("split") or "").strip().lower()
-    if split in HELD_OUT_SPLITS:
-        return True
+    # A training label in one field must never cancel a protected label in the other.
+    for field in ("split", "role"):
+        if str(row.get(field) or "").strip().lower() in HELD_OUT_SPLITS:
+            return True
     tag = str(row.get("drive_tag") or "").strip().upper()
     return tag in {"NEVER-TRAIN", "NEVER TRAIN", "HELD-OUT / NEVER TRAIN"}
+
+
+def _row_files(root: Path, *, trainable: bool = False) -> Iterator[Path]:
+    """Discover line-delimited records in a file or a nested library payload."""
+    if root.is_file():
+        if root.suffix.lower() in _ROW_SUFFIXES or root.resolve().suffix.lower() in _ROW_SUFFIXES:
+            yield root
+        return
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    protections = (NEVER_TRAIN_MARKER, SEALED_MARKER, "MANIFEST.json")
+    for base, dirs, names in os.walk(root, onerror=fail):
+        # The caller checked the root already. Recheck protection boundaries, not every shard.
+        directory = Path(base)
+        if (
+            trainable
+            and directory != root
+            and any(p in names or p in dirs for p in protections)
+            and training_blocked(directory)
+        ):
+            raise PermissionError(f"Training blocked on '{directory}': protected data directory.")
+        for name in sorted(names):
+            path = directory / name
+            if path.suffix.lower() in _ROW_SUFFIXES:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"Expected a regular row file: {path}")
+                yield path
+
+
+def _json_rows(path: Path) -> Iterator[tuple[int, Mapping[str, Any]]]:
+    with path.open("rb") as stream:
+        for line_no, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ValueError(f"{path}:{line_no}: invalid JSON record") from None
+            if isinstance(row, Mapping):
+                yield line_no, row
+                continue
+            raise ValueError(f"{path}:{line_no}: expected JSON object")
+
+
+def _check_training_rows(root: Path) -> None:
+    for path in _row_files(root, trainable=True):
+        for line_no, row in _json_rows(path):
+            if _row_is_held_out(row):
+                raise PermissionError(
+                    f"Training blocked on '{path}:{line_no}': row carries held_out/never_train exclusion flag."
+                )
 
 
 def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> AssetInspection:
@@ -252,46 +309,39 @@ def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> As
     prov_sources: set[str] = set()
 
     for raw_p in jsonl_paths:
-        p = Path(raw_p)
-        with p.open("r", encoding="utf-8") as stream:
-            for line_no, line in enumerate(stream, start=1):
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                if not isinstance(row, Mapping):
-                    raise ValueError(f"{p}:{line_no}: expected JSON object")
-                total_rows += 1
-                if bool(row.get("is_replay")):
-                    replay_rows += 1
-                if _row_is_held_out(row):
-                    blocked_rows += 1
-                t_model = str(row.get("teacher_model") or "").strip()
-                if t_model:
-                    teachers.add(t_model)
-                if bool(row.get("is_synthetic") or row.get("synthetic") or t_model):
-                    synthetic_rows += 1
-                for key, bucket in (
-                    ("slice", slices),
-                    ("task_type", tasks),
-                    ("language", langs),
-                    ("lang", langs),
-                    ("licence", licences),
-                    ("license", licences),
-                ):
-                    v = str(row.get(key) or "").strip()
-                    if v:
-                        bucket.add(v)
-                prov = row.get("provenance")
-                if isinstance(prov, str) and prov.strip():
-                    prov_sources.add(prov.strip())
-                elif isinstance(prov, Mapping):
-                    src = str(prov.get("source") or prov.get("mode") or "").strip()
-                    if src:
-                        prov_sources.add(src)
+        for _, row in _json_rows(Path(raw_p)):
+            total_rows += 1
+            if bool(row.get("is_replay")):
+                replay_rows += 1
+            if _row_is_held_out(row):
+                blocked_rows += 1
+            t_model = str(row.get("teacher_model") or "").strip()
+            if t_model:
+                teachers.add(t_model)
+            if bool(row.get("is_synthetic") or row.get("synthetic") or t_model):
+                synthetic_rows += 1
+            for key, bucket in (
+                ("slice", slices),
+                ("task_type", tasks),
+                ("language", langs),
+                ("lang", langs),
+                ("licence", licences),
+                ("license", licences),
+            ):
+                v = str(row.get(key) or "").strip()
+                if v:
+                    bucket.add(v)
+            prov = row.get("provenance")
+            if isinstance(prov, str) and prov.strip():
+                prov_sources.add(prov.strip())
+            elif isinstance(prov, Mapping):
+                src = str(prov.get("source") or prov.get("mode") or "").strip()
+                if src:
+                    prov_sources.add(src)
 
-                fmt, b_toks = _classify_row_thinking(row)
-                fmt_counts[fmt] += 1
-                boundaries.update(b_toks)
+            fmt, b_toks = _classify_row_thinking(row)
+            fmt_counts[fmt] += 1
+            boundaries.update(b_toks)
 
     thinking_rows = total_rows - fmt_counts.get("none", 0)
     target_rows = max(0, total_rows - replay_rows)
@@ -329,16 +379,11 @@ def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> As
 
 
 def inspect_asset_content(asset_dir: str | Path) -> AssetInspection:
-    root = Path(asset_dir)
-    jsonls: list[Path] = []
-    if root.is_file() and root.suffix.lower() == ".jsonl":
-        jsonls = [root]
-    elif root.is_dir():
-        for base, _, names in os.walk(root):
-            for name in sorted(names):
-                p = Path(base) / name
-                if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".jsonl":
-                    jsonls.append(p)
+    return _inspect_asset_content(Path(asset_dir), trainable=False)
+
+
+def _inspect_asset_content(root: Path, *, trainable: bool) -> AssetInspection:
+    jsonls = list(_row_files(root, trainable=trainable))
     base_insp = inspect_jsonl_thinking_and_metadata(jsonls) if jsonls else AssetInspection(
         total_rows=0,
         target_rows=0,
@@ -687,7 +732,7 @@ def mark_asset(
         if src_insp.total_rows > 0:
             src_thinking = src_insp.thinking
 
-    insp = inspect_asset_content(root)
+    insp = _inspect_asset_content(root, trainable=not never_train)
     if not never_train and insp.row_level_blocked_rows > 0:
         raise ValueError(
             f"Found {insp.row_level_blocked_rows} row(s) with held_out/never_train flags inside trainable asset {root}"
@@ -716,7 +761,7 @@ def mark_asset(
             source_dataset_sha256=src_sha,
             thinking=eff_shard_thinking,
         )
-        insp = inspect_asset_content(root)
+        insp = _inspect_asset_content(root, trainable=not never_train)
 
     if never_train:
         marker_p = root / NEVER_TRAIN_MARKER
@@ -963,10 +1008,19 @@ def verify_asset(
             ok_s, s_errs = verify_topk_shard_dir(root, require_hashes=require_shard_hashes)
             if not ok_s:
                 errors.extend(s_errs)
-        if not thinking_meta and not distill_meta:
-            insp = inspect_asset_content(root)
-            thinking_meta = insp.thinking
-            distill_meta = insp.distillation
+        if not errors:
+            try:
+                if not thinking_meta and not distill_meta:
+                    insp = _inspect_asset_content(root, trainable=not never_tr)
+                    thinking_meta = insp.thinking
+                    distill_meta = insp.distillation
+                    if not never_tr and insp.row_level_blocked_rows:
+                        errors.append("Trainable asset contains held_out/never_train records")
+                elif not never_tr:
+                    # Older manifests may predate support for these filenames or split labels.
+                    _check_training_rows(root)
+            except (OSError, ValueError) as exc:
+                errors.append(f"Row verification failed: {exc}")
         status = "verified" if not errors else "verification_failed"
 
     return AssetVerificationReceipt(
@@ -1029,16 +1083,7 @@ def assert_trainable_input(
             if not ok_s:
                 raise ValueError(f"Top-K shard verification failed for '{p}': {'; '.join(s_errs[:5])}")
 
-    if p.is_file() and p.suffix.lower() == ".jsonl":
-        with p.open("r", encoding="utf-8") as stream:
-            for line_no, line in enumerate(stream, start=1):
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                if isinstance(row, Mapping) and _row_is_held_out(row):
-                    raise PermissionError(
-                        f"Training blocked on '{p}:{line_no}': row carries held_out/never_train exclusion flag."
-                    )
+    _check_training_rows(p)
 
 
 def _is_local_archive_root(remote_root: str) -> bool:
