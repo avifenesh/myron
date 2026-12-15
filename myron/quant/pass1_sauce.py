@@ -1,0 +1,687 @@
+from __future__ import annotations
+
+"""4-GPU Parallel Secret-Sauce EXL3 Pass-1 + Fused Dense + Head Encoder for DeepSeek-V4.1-Flash-1214.
+
+Runs `--part P/N` (e.g., 0/4 .. 3/4 across parallel leased GPUs):
+  1. Streams layers 0..39 sequentially through the already-quantized routed MoE stream.
+  2. Balances experts across parts by descending (2*K_gu + K_d) so all 4 GPUs finish within ~1s of each other.
+  3. Encodes every routed expert with `encode_swiglu_expert_sauce` (zero-sync batched Schur-Kronecker
+     `ldlq_2hess_pair` + scaled_ldl + two-sided refit + quantized H_qq + prior-damped SwiGLU-GPTAQ +
+     Cross-Hessian w2 suh/svh refit + domain-balanced & 2x RTAQ decision-token Hessians).
+  4. In the same pass (when `--dense-out` is set), part `l % nparts` captures attention Hessians during `phase_a`
+     and encodes `dense_L{l:02d}.safetensors` (wq_a+wkv K5, wq_b K4, wo_a.0..7 K5, wo_b K5, plus shared_experts
+     K5/5 with full SwiGLU Secret Sauce, plus engram.wkv K5 at L1/L14), and at L39 part 0 encodes
+     `dense_head.safetensors` (K5) + `mtp_head.safetensors` (K4) and writes `model.safetensors.index.json`.
+"""
+
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+from typing import Dict, List, Optional, Tuple
+
+DECISION_IDS_1214 = {1, 128806, 128807, 128808, 128809, 128814, 128821, 128822, 128825, 128829, 128838}
+KCHAR = {"a": 1.5, "b": 2.5, "c": 3.5}
+
+
+def kval(c) -> int | float:
+    k = KCHAR.get(c, None) if isinstance(c, str) else None
+    v = float(k if k is not None else c)
+    return int(v) if v.is_integer() else v
+
+
+def build_token_weights(
+    seqs: List[List[int]],
+    index_path: str,
+    domain_spec: str,
+    decision_boost: float,
+    dev,
+    quant_scripts_dir: str,
+):
+    import torch
+
+    sys.path.insert(0, quant_scripts_dir)
+    from p4_pass0 import coarse  # noqa: E402
+
+    ix = json.load(open(index_path))[: len(seqs)]
+    if len(ix) != len(seqs) or any(r["length"] != len(x) for r, x in zip(ix, seqs)):
+        raise RuntimeError(f"{index_path} does not match {len(seqs)} calibration sequences")
+
+    doms = [coarse(r["domain"]) for r in ix]
+    n_by_dom: Dict[str, int] = {}
+    for d_name, sq in zip(doms, seqs):
+        n_by_dom[d_name] = n_by_dom.get(d_name, 0) + len(sq)
+
+    if domain_spec:
+        w_dom = {k: float(v) for k, v in (x.split("=") for x in domain_spec.split(",") if "=" in x)}
+    else:
+        # Equal weight across all real domains, mild 0.25x weight on random noise sequences
+        w_dom = {d_name: (0.25 if d_name == "random" else 1.0) for d_name in n_by_dom}
+
+    per_tok_list = []
+    n_dec = 0
+    for d_name, sq in zip(doms, seqs):
+        base_w = w_dom.get(d_name, 0.0) / max(1, n_by_dom[d_name])
+        arr = [base_w] * len(sq)
+        if decision_boost > 1.0:
+            fl = [False] * len(sq)
+            for pos, tid in enumerate(sq):
+                if tid in DECISION_IDS_1214:
+                    for b in range(max(0, pos - 2), min(len(sq), pos + 1)):
+                        fl[b] = True
+            for pos, is_d in enumerate(fl):
+                if is_d:
+                    arr[pos] *= decision_boost
+                    n_dec += 1
+        per_tok_list.append(torch.tensor(arr, dtype=torch.float32))
+
+    per_tok = torch.cat(per_tok_list)
+    per_tok *= float(per_tok.numel()) / per_tok.sum().clamp_min(1e-12)
+    tot_w = sum(w_dom.get(d_name, 0.0) for d_name in n_by_dom)
+    shares = {d_name: round(w_dom.get(d_name, 0.0) / max(tot_w, 1e-12), 4) for d_name in sorted(n_by_dom)}
+    return per_tok.to(dev), shares, n_dec
+
+
+def install_attn_capture(blk):
+    """Capture attention & engram input Hessians during phase_a without touching shared_experts."""
+    import torch
+
+    H: Dict[str, torch.Tensor] = {}
+    n: Dict[str, int] = {}
+
+    def add(key: str, x: torch.Tensor):
+        xf = x.reshape(-1, x.shape[-1]).float()
+        if key not in H:
+            H[key] = torch.zeros((xf.shape[-1], xf.shape[-1]), dtype=torch.float32, device=xf.device)
+            n[key] = 0
+        H[key].addmm_(xf.t(), xf)
+        n[key] += int(xf.shape[0])
+
+    hooks = []
+
+    def pre(key: str):
+        def _hk(_mod, inputs):
+            add(key, inputs[0])
+        return _hk
+
+    hooks.append(blk.attn.wq_a.register_forward_pre_hook(pre("attn.wqa_wkv")))
+    hooks.append(blk.attn.wq_b.register_forward_pre_hook(pre("attn.wq_b")))
+    hooks.append(blk.attn.wo_b.register_forward_pre_hook(pre("attn.wo_b")))
+    if getattr(blk, "engram", None) is not None and hasattr(blk.engram, "wkv"):
+        hooks.append(blk.engram.wkv.register_forward_pre_hook(pre("engram.wkv")))
+
+    orig_einsum = torch.einsum
+
+    def einsum_wrap(eq, *ops):
+        if eq == "bsgd,grd->bsgr":
+            o = ops[0]
+            for g in range(o.shape[2]):
+                add(f"attn.wo_a.slice.{g}", o[:, :, g, :])
+        return orig_einsum(eq, *ops)
+
+    torch.einsum = einsum_wrap
+
+    def remove():
+        for h in hooks:
+            h.remove()
+        torch.einsum = orig_einsum
+
+    return H, n, remove
+
+
+def encode_dense_layer_sauce(
+    blk,
+    l: int,
+    H_attn: Dict[str, "torch.Tensor"],
+    n_attn: Dict[str, int],
+    flat_moe_in: "torch.Tensor",
+    tok_w: Optional["torch.Tensor"],
+    x_prior: "torch.Tensor",
+    H_all_mean: "torch.Tensor",
+    limit: float,
+    dense_out: str,
+    k_dense: int = 5,
+    k_wqb: int = 5,
+    k_woa: int = 6,
+    encode_engram: bool = False,
+    seed_base: int = 91400,
+) -> dict:
+    import torch
+    from safetensors.torch import save_file
+    from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3, quantize_exl3_batch
+    from dsv41q.exl3 import h_data, reconstruct
+    from dsv41q.refmodel import _dequant_block_fp8, drop_page_cache
+    from .sauce_encoder import encode_swiglu_expert_sauce
+
+    prev_dt = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        work = os.path.join(dense_out, "work_dense")
+        os.makedirs(work, exist_ok=True)
+        out_t = {}
+        metrics = {}
+        H0 = {k: (v / max(1, n_attn[k])).clone() for k, v in H_attn.items()}
+
+        def fp32_w(mod) -> torch.Tensor:
+            w = mod.weight
+            if w.dtype == torch.float8_e4m3fn:
+                return _dequant_block_fp8(w, mod.scale).float()
+            return w.float()
+
+        def h_err(w, wq, Hm) -> float:
+            d = wq.float() - w
+            return float(((d @ Hm) * d).sum().div(((w @ Hm) * w).sum().clamp_min(1e-30)).sqrt().item())
+
+        def qa_s(k_bit: int, sd: int) -> dict:
+            return {
+                "K": int(k_bit),
+                "seed": sd,
+                "devices": [0],
+                "device_ratios": None,
+                "apply_out_scales": None,
+                "debug_dir": work,
+                "mul1": True,
+                "scaled_hessian": True,
+            }
+
+        def put(name: str, td: dict, w: torch.Tensor, hk: str, kb: int):
+            kin, nout = w.shape[1], w.shape[0]
+            for piece, v in td.items():
+                out_t[f"layers.{l}.{name}.{piece}"] = v.contiguous().cpu()
+            metrics[name] = {"k": kb, "rel_err": h_err(w, reconstruct(td, kin, nout), H0[hk])}
+
+        seed = seed_base + l * 100
+        # 1. Fused wq_a + wkv at K5
+        wq_a, wkv = fp32_w(blk.attn.wq_a), fp32_w(blk.attn.wkv)
+        Hq = h_data(H_attn["attn.wqa_wkv"].clone(), n_attn["attn.wqa_wkv"], f"L{l}.wqa_wkv")
+        (_, tqa), (_, tkv) = quantize_exl3_batch(
+            [wq_a.t().contiguous(), wkv.t().contiguous()],
+            [Hq, Hq],
+            [qa_s(k_dense, seed + 20), qa_s(k_dense, seed + 21)],
+        )
+        put("attn.wq_a", tqa, wq_a, "attn.wqa_wkv", k_dense)
+        put("attn.wkv", tkv, wkv, "attn.wqa_wkv", k_dense)
+
+        # 2. wq_b at K4
+        wqb = fp32_w(blk.attn.wq_b)
+        _, _, tqb = quantize_exl3(
+            wqb.t().contiguous(),
+            h_data(H_attn["attn.wq_b"].clone(), n_attn["attn.wq_b"], f"L{l}.wq_b"),
+            qa_s(k_wqb, seed),
+            return_weight_q=False,
+        )
+        put("attn.wq_b", tqb, wqb, "attn.wq_b", k_wqb)
+
+        # 3. wo_a 8 slices at k_woa (default K6: +78 MiB/rank cuts wo_a MSE 4x!)
+        wo_a = fp32_w(blk.attn.wo_a)
+        r = wo_a.shape[0] // 8
+        for g in range(8):
+            wg = wo_a[g * r : (g + 1) * r].contiguous()
+            hk = f"attn.wo_a.slice.{g}"
+            _, _, tg = quantize_exl3(
+                wg.t().contiguous(),
+                h_data(H_attn[hk].clone(), n_attn[hk], f"L{l}.{hk}"),
+                qa_s(k_woa, seed + 1 + g),
+                return_weight_q=False,
+            )
+            put(hk, tg, wg, hk, k_woa)
+
+        # 4. wo_b at K5
+        wob = fp32_w(blk.attn.wo_b)
+        _, _, tob = quantize_exl3(
+            wob.t().contiguous(),
+            h_data(H_attn["attn.wo_b"].clone(), n_attn["attn.wo_b"], f"L{l}.wo_b"),
+            qa_s(k_dense, seed + 9),
+            return_weight_q=False,
+        )
+        put("attn.wo_b", tob, wob, "attn.wo_b", k_dense)
+
+        # 5. Optional engram.wkv at K5
+        if encode_engram and "engram.wkv" in H_attn:
+            weng = fp32_w(blk.engram.wkv)
+            _, _, teng = quantize_exl3(
+                weng.t().contiguous(),
+                h_data(H_attn["engram.wkv"].clone(), n_attn["engram.wkv"], f"L{l}.engram.wkv"),
+                qa_s(k_dense, seed + 30),
+                return_weight_q=False,
+            )
+            put("engram.wkv", teng, weng, "engram.wkv", k_dense)
+
+        # 6. Shared expert (w1, w3, w2) at K5/5 using full SwiGLU Secret Sauce on 65,536 strided calibration tokens
+        se = blk.ffn.shared_experts
+        sw1, sw3, sw2 = fp32_w(se.w1), fp32_w(se.w3), fp32_w(se.w2)
+        N_tot = flat_moe_in.size(0)
+        stride = max(1, N_tot // 65536)
+        sub_idx = torch.arange(0, N_tot, stride, device=flat_moe_in.device)[:65536]
+        x_se = flat_moe_in[sub_idx]
+        g_se = torch.ones(x_se.size(0), dtype=torch.float32, device=flat_moe_in.device)
+        tw_se = tok_w[sub_idx] if tok_w is not None else None
+        se_tens = encode_swiglu_expert_sauce(
+            sw1, sw3, sw2, x_se, g_se, tw_se, x_prior, H_all_mean, 1.0,
+            k_gu=k_dense, k_d=k_dense, limit=limit, tau=512.0, seed=seed + 40, work_dir=work
+        )
+        for pj, w_ref in (("w1", sw1), ("w3", sw3), ("w2", sw2)):
+            for piece, v in se_tens[pj].items():
+                out_t[f"layers.{l}.ffn.shared_experts.{pj}.{piece}"] = v.contiguous().cpu()
+        metrics["ffn.shared_experts"] = {"k": k_dense, "sauce": "E6_2hess_gptaq"}
+
+        dpath = os.path.join(dense_out, f"dense_L{l:02d}.safetensors")
+        save_file(out_t, dpath + ".tmp")
+        os.chmod(dpath + ".tmp", 0o644)
+        os.replace(dpath + ".tmp", dpath)
+        drop_page_cache(dpath)
+        with open(os.path.join(dense_out, f"dense_L{l:02d}.json"), "w") as f:
+            json.dump(metrics, f, indent=1)
+        return metrics
+    finally:
+        torch.set_default_dtype(prev_dt)
+
+
+def encode_heads_sauce(s, last_blk, dense_out: str, head_k: int = 5, mtp_head_k: int = 4, seed: int = 9999, log=print):
+    import torch
+    from safetensors.torch import save_file
+    from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
+    from dsv41q.exl3 import h_data, reconstruct
+
+    prev_dt = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        t0 = time.time()
+        work = os.path.join(dense_out, "work_head")
+        os.makedirs(work, exist_ok=True)
+        norm_w = s.ckpt.get("norm.weight", s.device).float()
+        H = None
+        n = 0
+        for st in s.states:
+            x = last_blk.hc_pre(st.h, st.pre_mix).float()
+            x = (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + s.args.norm_eps) * norm_w).to(torch.bfloat16)
+            x = x.reshape(-1, x.shape[-1]).float()
+            H = x.t() @ x if H is None else H.addmm_(x.t(), x)
+            n += int(x.shape[0])
+        w = s.ckpt.get("head.weight", s.device).float()
+        H0 = (H / max(1, n)).clone()
+        torch.save({"H": H.cpu(), "rows": n}, os.path.join(dense_out, "head_H.pt"))
+
+        for tag, prefix, kb, fname in (
+            ("target_head", "head", head_k, "dense_head.safetensors"),
+            ("drafter_head", "mtp.head", mtp_head_k, "mtp_head.safetensors"),
+        ):
+            if kb <= 0:
+                continue
+            t1 = time.time()
+            qa = {
+                "K": int(kb),
+                "seed": seed + kb,
+                "devices": [0],
+                "device_ratios": None,
+                "apply_out_scales": None,
+                "debug_dir": work,
+                "mul1": True,
+                "scaled_hessian": True,
+            }
+            _, _, td = quantize_exl3(w.t().contiguous(), h_data(H.clone(), n, tag), qa, return_weight_q=False)
+            wq = reconstruct(td, w.shape[1], w.shape[0]).float()
+            d = wq - w
+            rel = float(((d @ H0) * d).sum().div(((w @ H0) * w).sum().clamp_min(1e-30)).sqrt().item())
+            p = os.path.join(dense_out, fname)
+            save_file({f"{prefix}.{piece}": v.contiguous().cpu() for piece, v in td.items()}, p + ".tmp")
+            os.chmod(p + ".tmp", 0o644)
+            os.replace(p + ".tmp", p)
+            with open(p.replace(".safetensors", ".json"), "w") as fh:
+                json.dump({"k": kb, "rel_err": rel, "tokens": n, "seconds": round(time.time() - t1, 1)}, fh, indent=1)
+            log(f"[head] {prefix} K{kb} -> {fname}, rel_err={rel:.4f} in {time.time() - t1:.1f}s")
+        log(f"[head] all heads done in {time.time() - t0:.1f}s")
+    finally:
+        torch.set_default_dtype(prev_dt)
+
+
+def wait_parts(out_dir: str, l: int, part: int, nparts: int):
+    for p in range(nparts):
+        if p == part:
+            continue
+        mpath = os.path.join(out_dir, f"layer_{l:02d}.part{p}.json")
+        while not os.path.exists(mpath):
+            time.sleep(1.0)
+        for name in json.load(open(mpath)).get("files", []):
+            while not os.path.exists(os.path.join(out_dir, name)):
+                time.sleep(1.0)
+
+
+def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int = 262144):
+    """Fast argsort-grouped replay_layer reconstructing each active expert once per 262K-token chunk."""
+    import torch
+    from safetensors.torch import load_file
+    from dsv41q.exl3 import expert_forward_dense, reconstruct
+    from dsv41q.refmodel import drop_page_cache
+
+    tens = {}
+    files = sorted(glob.glob(os.path.join(out_dir, f"layer_{l:02d}.part*.safetensors")))
+    for f in files:
+        tens.update(load_file(f, device=str(s.device)))
+        drop_page_cache(f)
+    have = {int(k.split(".")[4]) for k in tens if ".ffn.experts." in k}
+    if len(have) != 384:
+        raise RuntimeError(f"replay layer {l}: found {len(have)}/384 experts across {len(files)} part files")
+
+    by_ep: Dict[Tuple[int, str], dict] = {}
+    for k, v in tens.items():
+        parts = k.split(".")
+        if len(parts) == 7 and parts[1] == str(l) and parts[3] == "experts":
+            by_ep.setdefault((int(parts[4]), parts[5]), {})[parts[6]] = v
+
+    @torch.inference_mode()
+    def moe(x, b):
+        T_c = x.size(0)
+        E_num = b.ffn.n_routed_experts
+        w, idx = b.ffn.gate(x, None)
+        y = b.ffn.shared_experts(x).float()
+
+        flat_e = idx.flatten().long()
+        flat_w = w.flatten().float()
+        tok_rep = torch.arange(T_c, device=x.device).unsqueeze(1).expand(T_c, idx.size(1)).reshape(-1)
+        order = torch.argsort(flat_e)
+        sorted_e = flat_e[order]
+        sorted_tok = tok_rep[order]
+        sorted_w = flat_w[order]
+        ecounts = torch.bincount(sorted_e, minlength=E_num).tolist()
+
+        cur = 0
+        for e, cnt in enumerate(ecounts):
+            if cnt == 0:
+                continue
+            tok_e = sorted_tok[cur : cur + cnt]
+            w_e = sorted_w[cur : cur + cnt]
+            cur += cnt
+            q1 = reconstruct(by_ep[(e, "w1")], 5120, 2304)
+            q3 = reconstruct(by_ep[(e, "w3")], 5120, 2304)
+            q2 = reconstruct(by_ep[(e, "w2")], 2304, 5120)
+            y.index_add_(0, tok_e, expert_forward_dense(x[tok_e], w_e, q1, q3, q2, limit))
+            del q1, q3, q2
+        return y.to(torch.bfloat16)
+
+    s.run_layer(blk, moe=moe, moe_chunk_tokens=moe_chunk)
+    del tens, by_ep
+    torch.cuda.empty_cache()
+
+
+def run_part(args) -> int:
+    import torch
+    from safetensors.torch import save_file
+
+    os.environ.setdefault("DSV41_CUDA_MEM_FRACTION", "0.90")
+    sys.path.insert(0, args.scripts)
+    from dsv41q.exl3 import expert_forward_dense, mxfp4_dequant, reconstruct  # noqa: E402
+    from dsv41q.refmodel import drop_page_cache  # noqa: E402
+    from dsv41q.stream import Streamer  # noqa: E402
+    from p4_dense import write_index  # noqa: E402
+    from p4_pass1 import chunked_err, load_seqs  # noqa: E402
+    from .sauce_encoder import encode_swiglu_expert_sauce
+
+    part, nparts = (int(x) for x in args.part.split("/"))
+    lo, hi = (int(x) for x in args.layers.split("-"))
+    os.makedirs(args.out, exist_ok=True)
+    if args.dense_out:
+        os.makedirs(args.dense_out, exist_ok=True)
+    work_dir = os.path.join(args.out, f"work_p{part}")
+    os.makedirs(work_dir, exist_ok=True)
+
+    plan = json.load(open(args.plan))
+    logf = open(os.path.join(args.out, f"pass1_sauce.part{part}.log"), "a")
+
+    def log(msg: str):
+        print(msg, flush=True)
+        logf.write(msg + "\n")
+        logf.flush()
+
+    torch.set_default_dtype(torch.bfloat16)
+    seqs = load_seqs(args.cal, args.max_seqs)
+    s = Streamer(args.ckpt, seqs)
+    tok_w, shares, n_dec = build_token_weights(seqs, args.index, args.domain_weights, args.decision_boost, s.device, args.scripts)
+    log(
+        f"[pass1_sauce] part {part}/{nparts}: {len(seqs)} seqs, {sum(map(len, seqs)):,} toks "
+        f"({n_dec:,} RTAQ decision-boosted), layers {lo}-{hi}, shares={shares}"
+    )
+
+    limit = float(s.args.swiglu_limit)
+    for l in range(0, hi + 1):
+        t0 = time.time()
+        torch.set_default_dtype(torch.bfloat16)
+        blk = s.load(l)
+
+        # Resume check: if all nparts already wrote layer_XX.part*.json (+ dense_LXX if enabled), replay fast!
+        all_parts_done = all(
+            os.path.exists(os.path.join(args.out, f"layer_{l:02d}.part{p}.json"))
+            and os.path.exists(os.path.join(args.out, f"layer_{l:02d}.part{p}.safetensors"))
+            for p in range(nparts)
+        )
+        dense_done = (not args.dense_out) or os.path.exists(os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors"))
+        if all_parts_done and not dense_done and (l % nparts == part):
+            # Routed experts already done; capture & encode dense_LXX during replay!
+            H_attn_r, n_attn_r, rm_r = install_attn_capture(blk)
+            with torch.inference_mode():
+                flat_r, _ = s.phase_a(blk, keep_pend=False)
+                rm_r()
+                N_r = flat_r.size(0)
+                H_all_r = torch.zeros((5120, 5120), dtype=torch.float32, device=flat_r.device)
+                for c in range(0, N_r, 32768):
+                    xc = flat_r[c : c + 32768].float() * tok_w[c : c + 32768, None].sqrt()
+                    H_all_r.addmm_(xc.t(), xc)
+                gsamp = torch.Generator(device="cpu").manual_seed(1000 + l)
+                samp = torch.multinomial(tok_w.cpu(), 1024, replacement=False, generator=gsamp).to(flat_r.device)
+                encode_dense_layer_sauce(
+                    blk, l, H_attn_r, n_attn_r, flat_r, tok_w, flat_r[samp].float(), H_all_r / float(N_r), limit,
+                    dense_out=args.dense_out, k_dense=args.dense_k, k_wqb=args.wqb_k, k_woa=args.woa_k,
+                    encode_engram=args.encode_engram,
+                )
+                del flat_r, H_all_r, H_attn_r
+            dense_done = True
+            log(f"  layer {l:2d}: encoded missing dense_L{l:02d}.safetensors on top of existing experts")
+        if l < lo or (all_parts_done and (dense_done or (l % nparts != part))):
+            if args.dense_out and not dense_done:
+                while not os.path.exists(os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors")):
+                    time.sleep(1.0)
+            fast_replay_layer(s, blk, l, args.out, limit)
+            log(f"layer {l:2d}: replayed existing quantized tensors in {time.time() - t0:.1f}s")
+            if not (args.dense_out and args.head_k > 0 and part == 0 and l == hi == s.args.n_layers - 1):
+                del blk
+                torch.cuda.empty_cache()
+            continue
+
+        do_dense_here = bool(args.dense_out) and (l % nparts == part) and not os.path.exists(
+            os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors")
+        )
+        H_attn, n_attn, rm_hooks = ({}, {}, None)
+        if do_dense_here:
+            H_attn, n_attn, rm_hooks = install_attn_capture(blk)
+
+        with torch.inference_mode():
+            flat, _ = s.phase_a(blk, keep_pend=False)
+            if rm_hooks is not None:
+                rm_hooks()
+
+            N = flat.size(0)
+            t_a = time.time()
+            W_, I_ = [], []
+            for c in range(0, N, 65536):
+                w, idx = blk.ffn.gate(flat[c : c + 65536], None)
+                W_.append(w.float())
+                I_.append(idx)
+            Wr, Ir = torch.cat(W_), torch.cat(I_)
+            del W_, I_
+
+            H_all = torch.zeros((5120, 5120), dtype=torch.float32, device=flat.device)
+            for c in range(0, N, 32768):
+                xc = flat[c : c + 32768].float() * tok_w[c : c + 32768, None].sqrt()
+                H_all.addmm_(xc.t(), xc)
+            H_all_mean = H_all / float(N)
+            del H_all
+
+            mean_g2 = float(Wr.square().mean().item())
+            gsamp = torch.Generator(device="cpu").manual_seed(1000 + l)
+            samp = torch.multinomial(tok_w.cpu(), 1024, replacement=False, generator=gsamp).to(flat.device)
+            xs = flat[samp].float()
+
+            dense_sec = 0.0
+            if do_dense_here:
+                td0 = time.time()
+                encode_dense_layer_sauce(
+                    blk, l, H_attn, n_attn, flat, tok_w, xs, H_all_mean, limit,
+                    dense_out=args.dense_out, k_dense=args.dense_k, k_wqb=args.wqb_k, k_woa=args.woa_k,
+                    encode_engram=args.encode_engram,
+                )
+                dense_sec = time.time() - td0
+                del H_attn, n_attn
+                log(f"  layer {l:2d}: encoded dense_L{l:02d}.safetensors in {dense_sec:.1f}s")
+
+            ks_str = plan["layers"][str(l)]["k"]
+            kd_str = plan["layers"][str(l)].get("k_down", ks_str)
+            k_gu_list = [kval(c) for c in ks_str]
+            k_d_list = [kval(c) for c in kd_str]
+
+            # Load-balance across parts by descending bit-cost (2*K_gu + K_d)
+            order = sorted(range(384), key=lambda e: (-(2.0 * float(k_gu_list[e]) + float(k_d_list[e])), e))
+            mine = sorted(order[part::nparts])
+
+            tensors = {}
+            metrics = {"layer": l, "part": part, "experts": {}}
+            t_enc = t_fwd = 0.0
+
+            for idx_m, e in enumerate(mine):
+                ex = blk.ffn.experts[e]
+                W1 = mxfp4_dequant(ex.w1.weight, ex.w1.scale)
+                W3 = mxfp4_dequant(ex.w3.weight, ex.w3.scale)
+                W2 = mxfp4_dequant(ex.w2.weight, ex.w2.scale)
+
+                tok, slot = (Ir == e).nonzero(as_tuple=True)
+                n_e = int(tok.numel())
+                x_e = flat[tok]
+                g_e = Wr[tok, slot]
+                tw_e = tok_w[tok]
+
+                K_gu, K_d = int(k_gu_list[e]), int(k_d_list[e])
+                te0 = time.time()
+                tens = encode_swiglu_expert_sauce(
+                    W1, W3, W2, x_e, g_e, tw_e, xs, H_all_mean, mean_g2,
+                    k_gu=K_gu, k_d=K_d, limit=limit, tau=args.tau,
+                    seed=l * 1000 + e * 17 + 1, work_dir=work_dir,
+                )
+                te1 = time.time()
+                t_enc += te1 - te0
+
+                Wq1 = reconstruct(tens["w1"], 5120, 2304)
+                Wq3 = reconstruct(tens["w3"], 5120, 2304)
+                Wq2 = reconstruct(tens["w2"], 2304, 5120)
+                err, energy = chunked_err(flat, Wr, tok, slot, (Wq1, Wq3, Wq2), (W1.half(), W3.half(), W2.half()), limit)
+                t_fwd += time.time() - te1
+
+                for proj in ("w1", "w3", "w2"):
+                    for pk, pv in tens[proj].items():
+                        tensors[f"layers.{l}.ffn.experts.{e}.{proj}.{pk}"] = pv.contiguous().cpu()
+                metrics["experts"][str(e)] = {
+                    "n": n_e, "K": K_gu, "K_down": K_d, "out_err": err, "out_energy": energy,
+                }
+                del x_e, g_e, tw_e, tens, Wq1, Wq3, Wq2, W1, W3, W2
+
+                done = idx_m + 1
+                if done % 24 == 0 or done == len(mine):
+                    e_err = sum(m["out_err"] for m in metrics["experts"].values())
+                    e_en = sum(m["out_energy"] for m in metrics["experts"].values())
+                    log(
+                        f"  layer {l:2d}: {done:2d}/{len(mine)} experts ({time.time() - t0:.0f}s), "
+                        f"rel_rmse={(e_err / max(e_en, 1e-12)) ** 0.5:.4f}"
+                    )
+
+            tname = f"layer_{l:02d}.part{part}.safetensors"
+            tpath = os.path.join(args.out, tname)
+            save_file(tensors, tpath + ".tmp")
+            os.chmod(tpath + ".tmp", 0o644)
+            os.replace(tpath + ".tmp", tpath)
+            drop_page_cache(tpath)
+
+            del flat, Wr, Ir, H_all_mean, xs, tensors
+            torch.cuda.empty_cache()
+
+            tot_err = sum(m["out_err"] for m in metrics["experts"].values())
+            tot_en = sum(m["out_energy"] for m in metrics["experts"].values())
+            metrics.update(
+                tokens=N,
+                files=[tname],
+                routed_out_rel_err=(tot_err / max(tot_en, 1e-12)) ** 0.5,
+                seconds={
+                    "phase_a": round(t_a - t0, 1),
+                    "dense": round(dense_sec, 1),
+                    "encode": round(t_enc, 1),
+                    "fwd": round(t_fwd, 1),
+                    "total_encode": round(time.time() - t0, 1),
+                },
+            )
+            mpath = os.path.join(args.out, f"layer_{l:02d}.part{part}.json")
+            with open(mpath + ".tmp", "w") as f:
+                json.dump(metrics, f)
+            os.chmod(mpath + ".tmp", 0o644)
+            os.replace(mpath + ".tmp", mpath)
+
+        t_w = time.time()
+        if nparts > 1:
+            wait_parts(args.out, l, part, nparts)
+        t_s = time.time()
+        torch.set_default_dtype(torch.bfloat16)
+        fast_replay_layer(s, blk, l, args.out, limit)
+        log(
+            f"layer {l:2d} DONE part {part}/{nparts}: rel_rmse={metrics['routed_out_rel_err']:.4f}, "
+            f"sec={metrics['seconds']}, wait={t_s - t_w:.1f}s, replay={time.time() - t_s:.1f}s"
+        )
+        if not (args.dense_out and args.head_k > 0 and part == 0 and l == hi == s.args.n_layers - 1):
+            del blk
+            torch.cuda.empty_cache()
+
+    if args.dense_out and part == 0 and hi == s.args.n_layers - 1:
+        if args.head_k > 0 and not os.path.exists(os.path.join(args.dense_out, "dense_head.safetensors")):
+            encode_heads_sauce(s, blk, args.dense_out, head_k=args.head_k, mtp_head_k=args.mtp_head_k, log=log)
+        # Wait until all 40 dense_LXX.safetensors files are visible before writing index
+        for dl in range(s.args.n_layers):
+            dp = os.path.join(args.dense_out, f"dense_L{dl:02d}.safetensors")
+            while not os.path.exists(dp):
+                time.sleep(1.0)
+        write_index(args.dense_out)
+        log(f"[dense] wrote {args.dense_out}/model.safetensors.index.json")
+
+    log("ALL DONE")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", default=os.environ.get("DRINKME_DSV41_CKPT", "./models/DeepSeek-V4.1-Flash-1214"))
+    ap.add_argument("--cal", default=os.environ.get("DRINKME_DSV41_CAL", "./cal/cal_v3.safetensors"))
+    ap.add_argument("--index", default=os.environ.get("DRINKME_DSV41_CAL_INDEX", "./cal/cal_v3_index.json"))
+    ap.add_argument("--plan", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--dense-out", default="")
+    ap.add_argument("--scripts", default=os.environ.get("DRINKME_DSV41_SCRIPTS", "./dsv41_quant"))
+    ap.add_argument("--gpu", type=int, required=True)
+    ap.add_argument("--part", required=True, help="e.g. 0/4")
+    ap.add_argument("--layers", default="0-39")
+    ap.add_argument("--tau", type=float, default=512.0)
+    ap.add_argument("--max-seqs", type=int, default=0)
+    ap.add_argument("--domain-weights", default="")
+    ap.add_argument("--decision-boost", type=float, default=2.0)
+    ap.add_argument("--dense-k", type=int, default=5)
+    ap.add_argument("--wqb-k", type=int, default=5)
+    ap.add_argument("--woa-k", type=int, default=6)
+    ap.add_argument("--head-k", type=int, default=6)
+    ap.add_argument("--mtp-head-k", type=int, default=4)
+    ap.add_argument("--encode-engram", action="store_true")
+    args = ap.parse_args(argv)
+
+    from .gpu_lease import lease_gpu
+
+    with lease_gpu(args.gpu) as uuid:
+        os.environ["CUDA_VISIBLE_DEVICES"] = uuid
+        return run_part(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

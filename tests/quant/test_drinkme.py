@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+from drinkme.allocator import (
+    QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE,
+    allocate_routed_experts,
+    allocate_routed_experts_2d,
+    allocate_routed_layers_2d,
+    default_v41_alpha,
+    export_exl3_moe_plan,
+    lower_convex_hull_2d,
+    normalize_empirical_eps_2d,
+    synthetic_calibration_stats,
+)
+from drinkme.cli import main as cli_main
+from drinkme.contracts import CandidateRecipe
+from drinkme.doors import DOORS, MODELS
+from drinkme.killtests import eval_fusion_tax_killtest, eval_headroom_killtest, eval_proxy_rank_killtest, kendall_tau
+from drinkme.ledger import evaluate_recipe, expected_unique_experts
+from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw
+
+
+def test_unique_expert_verify_math():
+    u = expected_unique_experts(384, 6, 8, concentration=1.0)
+    assert 45.0 <= u <= 46.0
+    assert expected_unique_experts(384, 6, 1) == 6.0
+
+
+def test_pixelml_3bpw_pruned_on_2x_spark_1m():
+    door = DOORS["2x-spark-1m"]
+    model = MODELS["dsv41-flash-1214"]
+    pixelml = CandidateRecipe(
+        name="pixelml_3bpw",
+        scheme="exl3",
+        routed_target_bpw=3.00,
+        decode_bpw_cap=0.0,
+        allowed_k_grid=(3.0,),
+        dense_k=8.0,
+        wo_a_k=8.0,
+        head_k=16.0,
+        drafter_dense_k=8.0,
+        drafter_expert_k=4.25,
+        super_expert_energy_share=0.0,
+        super_expert_min_k=3.0,
+        rtaq_top_fraction=0.0,
+        rtaq_min_k=3.0,
+        drafter_Tap_min_k=3.0,
+        k_bucket_penalty=0.0,
+        drop_vision_tower=False,
+    )
+    led = evaluate_recipe(pixelml, door, model)
+    assert not led.feasible
+    assert any("exceeds door ceiling" in r for r in led.prune_reasons)
+
+
+def test_allocator_invariants_super_rtaq_and_drafter_floor():
+    model = MODELS["dsv41-flash-1214"]
+    stats = synthetic_calibration_stats(model, seed=11)
+    rec = CandidateRecipe(
+        name="test_alloc",
+        scheme="exl3",
+        routed_target_bpw=2.76,
+        decode_bpw_cap=2.84,
+        allowed_k_grid=(2.0, 3.0, 4.0, 5.0),
+        dense_k=4.0,
+        wo_a_k=5.0,
+        head_k=5.0,
+        drafter_dense_k=5.0,
+        drafter_expert_k=3.0,
+        super_expert_energy_share=0.15,
+        super_expert_min_k=5.0,
+        rtaq_top_fraction=0.02,
+        rtaq_min_k=4.0,
+        drafter_Tap_min_k=3.0,
+        k_bucket_penalty=1.0,
+    )
+    plan = allocate_routed_experts(rec, model, stats, default_v41_alpha(model.num_layers))
+    assert len(plan) == 40
+    for tap_l in (37, 38, 39):
+        assert min(plan[tap_l]) >= 3.0
+    st1 = stats[1]
+    super_e = max(range(len(st1.out_energy)), key=lambda i: st1.out_energy[i])
+    assert plan[1][super_e] >= 5.0
+    mean_k = sum(sum(v) for v in plan.values()) / float(model.total_routed_experts)
+    assert abs(mean_k - 2.76) < 0.03
+
+
+def test_recursive_solver_converges_on_spark_and_rtx4090():
+    # 1) DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (1M context) -> ~2.75-2.88 bpw cliff
+    s_spark = RecursiveQuantSolver(DOORS["2x-spark-1m"], MODELS["dsv41-flash-1214"])
+    r_spark = s_spark.solve(max_rounds=3)
+    assert len(r_spark.rounds) == 3
+    assert len(r_spark.pareto_frontier) >= 2
+    assert r_spark.recommended is not None
+    rec_s, led_s = r_spark.recommended
+    assert led_s.feasible
+    assert 2.60 <= rec_s.routed_target_bpw <= 2.95
+    assert led_s.total_resident_gib_per_rank <= DOORS["2x-spark-1m"].max_resident_model_gib_per_rank
+
+    # 2) Qwen4-35B-A3B on 1x RTX 4090 (24 GB) -> analytical cliff ~3.9-4.1 bpw (NOT stuck below 3.40!)
+    cliff_4090 = estimate_cliff_routed_bpw(
+        DOORS["rtx4090-24g"], MODELS["qwen4-35b-a3b"], dense_k=8.0, wo_a_k=8.0, head_k=6.0,
+        include_drafter=False, offload_embed_host=True,
+    )
+    assert 3.80 <= cliff_4090 <= 4.15
+
+    s_4090 = RecursiveQuantSolver(
+        DOORS["rtx4090-24g"], MODELS["qwen4-35b-a3b"], eps_2d=QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE
+    )
+    r_4090 = s_4090.solve(max_rounds=3)
+    assert r_4090.recommended is not None
+    rec_q, led_q = r_4090.recommended
+    assert led_q.feasible
+    assert rec_q.routed_target_bpw >= 3.70
+    assert led_q.total_resident_gib_per_rank <= DOORS["rtx4090-24g"].max_resident_model_gib_per_rank
+    # Every layer must obey ExLlamaV3 MultiLinear uniform K_gu(l) and uniform K_down(l)
+    for l in range(MODELS["qwen4-35b-a3b"].num_layers):
+        assert len(set(rec_q.per_layer_k[l])) == 1
+        assert len(set(rec_q.per_layer_k_down[l])) == 1
+
+
+def test_empirical_2d_eps_normalization_and_convex_hull():
+    pairs = sorted(QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE.keys())
+    hull_raw = lower_convex_hull_2d(pairs, QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE)
+    norm_tbl = normalize_empirical_eps_2d(QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE, sauce=True)
+    hull_norm = lower_convex_hull_2d(pairs, norm_tbl)
+    assert hull_raw == hull_norm
+    # Empirical Qwen4 L12 verification: (3.5, 5.0) dominates (4.0, 4.0), and (3.5, 3.5) is above the hull
+    assert (3.5, 5.0) in hull_raw
+    assert (4.0, 4.0) not in hull_raw
+    assert (3.5, 3.5) not in hull_raw
+    assert hull_raw == [(3.0, 3.0), (3.0, 4.0), (3.5, 4.0), (3.5, 5.0), (4.0, 5.0), (5.0, 5.0)]
+
+
+def test_killtest_gates():
+    assert abs(kendall_tau([1, 2, 3, 4], [10, 20, 30, 40]) - 1.0) < 1e-9
+    assert abs(kendall_tau([1, 2, 3, 4], [40, 30, 20, 10]) + 1.0) < 1e-9
+    assert eval_headroom_killtest(11.5, 4.0).passed
+    assert not eval_headroom_killtest(3.0, 4.0).passed
+    assert eval_proxy_rank_killtest([1, 2, 3, 4, 5], [1, 2, 4, 3, 5]).passed
+    assert not eval_fusion_tax_killtest(31.2, 30.8).passed
+
+
+def test_2d_asymmetric_convex_hull_dominates_1d_and_exports_plan():
+    door = DOORS["2x-spark-1m"]
+    model = MODELS["dsv41-flash-1214"]
+    stats = synthetic_calibration_stats(model, seed=1214)
+    alpha = default_v41_alpha(model.num_layers)
+
+    rec_1d = CandidateRecipe(
+        name="up28d_1d_baseline",
+        scheme="exl3",
+        routed_target_bpw=2.78,
+        decode_bpw_cap=2.98,
+        allowed_k_grid=(2.0, 3.0, 4.0, 5.0),
+        dense_k=5.0,
+        wo_a_k=5.0,
+        head_k=5.0,
+        drafter_dense_k=5.0,
+        drafter_expert_k=3.0,
+        super_expert_energy_share=0.15,
+        super_expert_min_k=5.0,
+        rtaq_top_fraction=0.02,
+        rtaq_min_k=4.0,
+        drafter_Tap_min_k=3.0,
+        k_bucket_penalty=1.0,
+        encoder_sauce="stock",
+    )
+    k1_gu, k1_d = allocate_routed_experts_2d(rec_1d, model, stats, alpha)
+    rec_1d = replace(rec_1d, per_layer_k=k1_gu, per_layer_k_down=k1_d)
+    led_1d = evaluate_recipe(rec_1d, door, model, stats, alpha)
+
+    rec_2d = replace(
+        rec_1d,
+        name="drinkme_2d_asym_sauce",
+        allowed_2d_pairs=((2.0, 2.0), (2.0, 3.0), (3.0, 3.0), (3.0, 4.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0)),
+        encoder_sauce="swiglu_2hess_gptaq",
+        rtaq_min_k=3.33,
+        per_layer_k=None,
+        per_layer_k_down=None,
+    )
+    k2_gu, k2_d = allocate_routed_experts_2d(rec_2d, model, stats, alpha)
+    rec_2d = replace(rec_2d, per_layer_k=k2_gu, per_layer_k_down=k2_d)
+    led_2d = evaluate_recipe(rec_2d, door, model, stats, alpha)
+
+    assert led_1d.feasible and led_2d.feasible
+    assert led_2d.est_kl_proxy < led_1d.est_kl_proxy * 0.90
+    plan_json = export_exl3_moe_plan(rec_2d, model, stats, alpha)
+    assert plan_json["format"] == "exl3_moe_plan"
+    assert "k_down" in plan_json["layers"]["0"]
+    assert "drafter" in plan_json
+    assert plan_json["summary"]["bpw"] <= 2.785
+
+
+def test_cli_solve_exports_k_and_k_down(tmp_path):
+    out_p = tmp_path / "plan_qwen4_4090.json"
+    rc = cli_main(["solve", "--door", "rtx4090-24g", "--model", "qwen4-35b-a3b", "--rounds", "2", "-o", str(out_p)])
+    assert rc == 0
+    data = json.loads(out_p.read_text())
+    assert data["door"] == "rtx4090-24g"
+    assert data["model"] == "qwen4-35b-a3b"
+    assert "k_down" in data["layers"]["0"]
+    assert "exl3_moe_plan" in data
+
+
+def test_high_bitrate_cliff_guard_prevents_k3_tail_starvation():
+    model = MODELS["qwen4-35b-a3b"]
+    stats = synthetic_calibration_stats(model, seed=4090)
+    alpha = default_v41_alpha(model.num_layers)
+    rec = CandidateRecipe(
+        name="cliff_guard_check",
+        scheme="exl3",
+        routed_target_bpw=3.9834,
+        decode_bpw_cap=4.15,
+        allowed_k_grid=(3.0, 3.5, 4.0, 5.0),
+        allowed_2d_pairs=((3.0, 3.0), (3.0, 4.0), (3.5, 4.0), (3.5, 5.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0)),
+        encoder_sauce="swiglu_2hess_gptaq",
+        dense_k=8.0,
+        wo_a_k=8.0,
+        head_k=6.0,
+        drafter_dense_k=4.0,
+        drafter_expert_k=4.0,
+        super_expert_energy_share=0.0,
+        super_expert_min_k=4.0,
+        rtaq_top_fraction=0.02,
+        rtaq_min_k=3.66,
+        drafter_Tap_min_k=3.66,
+        k_bucket_penalty=1.0,
+        include_drafter=False,
+    )
+    k_gu, k_d = allocate_routed_layers_2d(rec, model, stats, alpha, QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE)
+    for l in range(model.num_layers):
+        assert k_gu[l][0] >= 3.5, f"Layer {l} dropped below K_gu=3.5 cliff!"
+        assert k_d[l][0] >= 4.0

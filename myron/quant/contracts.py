@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+
+def pair_bpw(k_gu: float, k_d: float) -> float:
+    return (2.0 * float(k_gu) + float(k_d)) / 3.0
+
+
+@dataclass(frozen=True)
+class DoorSpec:
+    """Physical hardware + deployment SLO door the model must shrink to pass through."""
+
+    id: str
+    name: str
+    arch: str
+    tp_ranks: int
+    usable_vram_gib_per_rank: float
+    safety_headroom_gib_per_rank: float
+    host_ram_offload_gib: float
+    nvme_mmap_allowed: bool
+    bw_gbs_per_rank: float
+    measured_stream_eff: float
+    allreduce_us_per_layer: float
+    launch_overhead_us_per_k_bucket: float
+    context_tokens: int
+    max_concurrent_seqs: int
+    kv_pool_gib_per_rank: Optional[float]
+    verify_tokens: int
+    max_kl_nats: float
+    allowed_schemes: Tuple[str, ...]
+    expert_granularity: str = "per_expert"  # "per_expert" (exl3_smoe) or "per_layer_2d" (stock ExLlamaV3 MultiLinear)
+    notes: str = ""
+
+    @property
+    def max_resident_model_gib_per_rank(self) -> float:
+        return self.usable_vram_gib_per_rank - self.safety_headroom_gib_per_rank
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Architecture strata of an LLM / VLM / Sparse-MoE checkpoint."""
+
+    id: str
+    name: str
+    hf_repo: str
+    revision: str
+    num_layers: int
+    hidden_size: int
+    vocab_size: int
+    is_moe: bool
+    num_routed_experts: int
+    top_k_experts: int
+    moe_interm_size: int
+    routed_proj_count: int  # usually 3 (gate, up, down)
+    dense_params_per_layer: int
+    wo_a_params_per_layer: int
+    embed_params: int
+    head_params: int
+    norm_gate_params: int
+    engram_or_ple_bytes_fp8: int
+    vision_bytes_bf16: int
+    drafter_layers: int
+    drafter_dense_params: int
+    drafter_routed_experts: int
+    drafter_top_k: int
+    drafter_expert_params_each: int
+    drafter_reads_layers: Tuple[int, ...]
+    kv_bytes_per_token_fp8: int
+
+    @property
+    def single_expert_params(self) -> int:
+        return self.routed_proj_count * self.hidden_size * self.moe_interm_size
+
+    @property
+    def total_routed_experts(self) -> int:
+        return self.num_layers * self.num_routed_experts
+
+    @property
+    def total_routed_params(self) -> int:
+        return self.total_routed_experts * self.single_expert_params
+
+
+@dataclass
+class ExpertLayerStats:
+    """Pass-0 calibration statistics for one MoE layer."""
+
+    layer: int
+    tokens: int
+    counts: List[int]
+    out_energy: List[float]
+    tshare: List[float]
+    decision_share: List[float]  # RTAQ: routing mass on </think>, parallel tool_call, and close-margin tokens
+
+
+@dataclass
+class CandidateRecipe:
+    """A complete multi-stratum quantization + placement recipe."""
+
+    name: str
+    scheme: str  # e.g. "exl3", "nvfp4_f8f4", "nvfp4_w4a16", "oq4e"
+    routed_target_bpw: float
+    decode_bpw_cap: float
+    allowed_k_grid: Tuple[float, ...]
+    dense_k: float
+    wo_a_k: float
+    head_k: float  # 8.0 = FP8, 4.0/5.0/6.0 = EXL3/Q6
+    drafter_dense_k: float
+    drafter_expert_k: float
+    super_expert_energy_share: float
+    super_expert_min_k: float
+    rtaq_top_fraction: float
+    rtaq_min_k: float
+    drafter_Tap_min_k: float
+    k_bucket_penalty: float
+    offload_engram_nvme: bool = True
+    offload_embed_host: bool = False
+    drop_vision_tower: bool = True
+    include_drafter: bool = True
+    alpha_temper_gamma: Optional[float] = None
+    max_layer_bpw_drop: Optional[float] = None
+    allowed_2d_pairs: Optional[Tuple[Tuple[float, float], ...]] = None
+    encoder_sauce: str = "stock"  # "stock" or "swiglu_2hess_gptaq"
+    per_layer_k: Optional[Dict[int, List[float]]] = None
+    per_layer_k_down: Optional[Dict[int, List[float]]] = None
+
+
+@dataclass
+class ByteAndSpeedLedger:
+    """Exact Tier-0 per-rank memory and speculative-verify roofline readout."""
+
+    recipe_name: str
+    feasible: bool
+    prune_reasons: List[str]
+    routed_gib_per_rank: float
+    dense_gib_per_rank: float
+    head_embed_gib_per_rank: float
+    drafter_gib_per_rank: float
+    kv_gib_per_rank: float
+    runtime_scratch_gib_per_rank: float
+    total_resident_gib_per_rank: float
+    headroom_gib_per_rank: float
+    nvme_mmap_gib: float
+    host_pinned_gib: float
+    effective_routed_bpw: float
+    usage_weighted_bpw: float
+    mean_distinct_k_per_layer: float
+    unique_experts_per_verify_step: float
+    est_decode_m1_ms: float
+    est_verify_step_ms: float
+    est_tok_s_with_spec: float
+    est_kl_proxy: float
+    pareto_optimal: bool = False
+
+
+@dataclass
+class KillTestVerdict:
+    test_id: str
+    name: str
+    passed: bool
+    metric_name: str
+    measured_value: float
+    threshold: float
+    action_on_result: str
+    details: Dict[str, float] = field(default_factory=dict)

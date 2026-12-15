@@ -1,0 +1,558 @@
+from __future__ import annotations
+
+import json
+import os
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from .contracts import CandidateRecipe, ExpertLayerStats, ModelSpec, pair_bpw
+
+KCHAR = {1.5: "a", 2.0: "2", 2.5: "b", 3.0: "3", 3.5: "c", 4.0: "4", 5.0: "5", 6.0: "6"}
+
+DEFAULT_2D_EPS_STOCK: Dict[Tuple[float, float], float] = {
+    (2.0, 2.0): 0.02600,
+    (2.0, 3.0): 0.01672,
+    (2.0, 4.0): 0.01360,
+    (3.0, 2.0): 0.02240,
+    (3.0, 3.0): 0.00420,
+    (3.0, 4.0): 0.00240,
+    (3.5, 3.5): 0.00160,
+    (3.5, 4.0): 0.00122,
+    (3.5, 5.0): 0.000610,
+    (4.0, 3.0): 0.00375,
+    (4.0, 4.0): 0.00058,
+    (4.0, 5.0): 0.00036,
+    (5.0, 5.0): 0.000096,
+    (6.0, 6.0): 0.000024,
+}
+
+DEFAULT_2D_EPS_SAUCE: Dict[Tuple[float, float], float] = {
+    (2.0, 2.0): 0.02371,
+    (2.0, 3.0): 0.01367,
+    (2.0, 4.0): 0.01224,
+    (3.0, 3.0): 0.00370,
+    (3.0, 4.0): 0.00203,
+    (3.5, 3.5): 0.00142,
+    (3.5, 4.0): 0.00106,
+    (3.5, 5.0): 0.000505,
+    (4.0, 4.0): 0.000529,
+    (4.0, 5.0): 0.000319,
+    (5.0, 5.0): 0.000088,
+    (6.0, 6.0): 0.000022,
+}
+
+# Empirically measured held-out SwiGLU relative MSE on Qwen4-35B-A3B Layer 12 (hidden=2048, interm=512, mul1):
+# Confirms (3.5, 5.0) [0.007395] strictly beats (4.0, 4.0) [0.007881] at identical 4.000 bpw (-6.17% MSE),
+# and (3.5, 3.5) [0.015469] lies strictly above the lower convex hull between (3.0, 4.0) and (3.5, 4.0).
+QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE: Dict[Tuple[float, float], float] = {
+    (3.0, 3.0): 0.030289,
+    (3.0, 4.0): 0.016786,
+    (3.5, 3.5): 0.015469,
+    (3.5, 4.0): 0.010887,
+    (3.5, 5.0): 0.007395,
+    (4.0, 4.0): 0.007881,
+    (4.0, 5.0): 0.004395,
+    (5.0, 5.0): 0.002160,
+}
+
+
+def normalize_empirical_eps_2d(
+    raw_eps_2d: Dict[Tuple[float, float], float],
+    sauce: bool = True,
+) -> Dict[Tuple[float, float], float]:
+    """Scale an empirical held-out relative-MSE table (from `probe-2d`) to the canonical KL-proxy scale
+    at `(4.0, 4.0)` or `(3.0, 3.0)` while preserving 100% of measured marginal slopes and convex-hull dominance."""
+    base = dict(DEFAULT_2D_EPS_SAUCE if sauce else DEFAULT_2D_EPS_STOCK)
+    if not raw_eps_2d:
+        return base
+    scale = 1.0
+    for anchor in ((4.0, 4.0), (3.0, 3.0), (2.0, 2.0)):
+        if anchor in raw_eps_2d and raw_eps_2d[anchor] > 1e-12:
+            # Only rescale if raw values are unnormalized relative MSE (differing by >2.5x from proxy scale)
+            ratio = base[anchor] / float(raw_eps_2d[anchor])
+            if ratio < 0.4 or ratio > 2.5:
+                scale = ratio
+            break
+    for k_pair, val in raw_eps_2d.items():
+        base[(float(k_pair[0]), float(k_pair[1]))] = float(val) * scale
+    return base
+
+
+def load_eps_2d_json(path: str) -> Dict[Tuple[float, float], float]:
+    """Parse an empirical 2D distortion JSON file (`{"3.5/5.0": 0.007395, ...}` or `{"eps_2d": {...}}`)."""
+    raw = json.load(open(path))
+    if "eps_2d" in raw and isinstance(raw["eps_2d"], dict):
+        raw = raw["eps_2d"]
+    out: Dict[Tuple[float, float], float] = {}
+    for k_str, val in raw.items():
+        sep = "/" if "/" in k_str else ","
+        a, b = k_str.split(sep)
+        out[(float(a.strip()), float(b.strip()))] = float(val)
+    return out
+
+
+def k_to_char(k: float) -> str:
+    if k in KCHAR:
+        return KCHAR[k]
+    if float(k).is_integer():
+        return str(int(k))
+    raise ValueError(f"Unsupported EXL3 bitrate for compact plan encoding: {k}")
+
+
+def lower_convex_hull_2d(
+    pairs: Sequence[Tuple[float, float]],
+    eps_2d: Dict[Tuple[float, float], float],
+) -> List[Tuple[float, float]]:
+    """Filter (K_gu, K_d) pairs to the strict lower convex hull in (avg_bpw, eps) space.
+    Guarantees strictly decreasing marginal error reduction per bit so greedy Lagrangian upgrades are globally optimal."""
+    pts = []
+    for p in pairs:
+        b = round(pair_bpw(p[0], p[1]), 6)
+        e = eps_2d[p]
+        pts.append((b, e, p))
+    pts.sort(key=lambda x: (x[0], x[1]))
+
+    mono = []
+    best_e = float("inf")
+    for b, e, p in pts:
+        if mono and abs(b - mono[-1][0]) < 1e-6:
+            continue
+        if e < best_e - 1e-12:
+            mono.append((b, e, p))
+            best_e = e
+
+    hull: List[Tuple[float, float, Tuple[float, float]]] = []
+    for b, e, p in mono:
+        while len(hull) >= 2:
+            b1, e1, _ = hull[-2]
+            b2, e2, _ = hull[-1]
+            slope_prev = (e1 - e2) / max(b2 - b1, 1e-12)
+            slope_next = (e2 - e) / max(b - b2, 1e-12)
+            if slope_prev <= slope_next + 1e-12:
+                hull.pop()
+            else:
+                break
+        hull.append((b, e, p))
+    return [p for _, _, p in hull]
+
+
+def default_v41_alpha(num_layers: int = 40) -> Dict[int, float]:
+    """Empirically measured L0->L39 output-KL sensitivity decay prior (4.71 at L0 -> 0.019 at L39)."""
+    if num_layers == 1:
+        return {0: 1.0}
+    decay = (0.019 / 4.71) ** (1.0 / float(num_layers - 1))
+    return {l: 4.71 * (decay ** l) for l in range(num_layers)}
+
+
+def load_alpha_json(path: str) -> Dict[int, float]:
+    raw = json.load(open(path))
+    if "alpha" in raw and isinstance(raw["alpha"], dict):
+        raw = raw["alpha"]
+    return {int(k): float(v) for k, v in raw.items()}
+
+
+def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, ExpertLayerStats]:
+    """Load real pass-0 layer_XX.json statistics (including agentic/code/decision domain shares if present)."""
+    out: Dict[int, ExpertLayerStats] = {}
+    for l in range(num_layers):
+        p = os.path.join(stats_dir, f"layer_{l:02d}.json")
+        d = json.load(open(p))
+        E = len(d["count"])
+        if "decision_tshare" in d:
+            dshare = [float(x) for x in d["decision_tshare"]]
+        elif "domains" in d and ("agentic" in d["domains"] or "code" in d["domains"]):
+            ag = d["domains"].get("agentic", {}).get("tshare", [0.0] * E)
+            cd = d["domains"].get("code", {}).get("tshare", [0.0] * E)
+            ins = d["domains"].get("instruct", {}).get("tshare", [0.0] * E)
+            dshare = [2.0 * float(ag[i]) + 0.6 * float(cd[i]) + 0.6 * float(ins[i]) for i in range(E)]
+        else:
+            dshare = [float(x) for x in d["tshare"]]
+        out[l] = ExpertLayerStats(
+            layer=l,
+            tokens=int(d["tokens"]),
+            counts=[int(round(x)) for x in d["count"]],
+            out_energy=[float(x) for x in d["out_energy"]],
+            tshare=[float(x) for x in d["tshare"]],
+            decision_share=dshare,
+        )
+    return out
+
+
+def synthetic_calibration_stats(model: ModelSpec, seed: int = 42) -> Dict[int, ExpertLayerStats]:
+    """Deterministic realistic pass-0 distribution (with 1 super-expert/layer + ~2% RTAQ termination experts)
+    used for Tier-0 dry-run planning and unit testing before real pass-0 calibration finishes."""
+    import random
+
+    rng = random.Random(seed)
+    out: Dict[int, ExpertLayerStats] = {}
+    E = model.num_routed_experts
+    total_tokens = 131_072
+    for l in range(model.num_layers):
+        counts: List[int] = []
+        energies: List[float] = []
+        tshares: List[float] = []
+        dshares: List[float] = []
+        super_idx = (l * 17 + 3) % E
+        rtaq_set = {((l * 31 + j * 13) % E) for j in range(max(1, round(E * 0.02)))}
+        for e in range(E):
+            zipf = 1.0 / ((1.0 + (e % 64) * 0.08))
+            cnt = max(16, int(total_tokens * (model.top_k_experts / float(E)) * zipf * rng.uniform(0.85, 1.15)))
+            tsh = (cnt / float(total_tokens)) * rng.uniform(0.9, 1.1)
+            en = tsh * rng.uniform(0.8, 1.2)
+            if e == super_idx:
+                cnt = int(total_tokens * 0.014)
+                tsh = 0.018
+                en = 42.0
+            dsh = tsh * (8.5 if e in rtaq_set else rng.uniform(0.2, 0.9))
+            counts.append(cnt)
+            energies.append(en)
+            tshares.append(tsh)
+            dshares.append(dsh)
+        tsum = max(sum(tshares), 1e-12)
+        tshares_norm = [(v / tsum) * (0.36 * total_tokens) for v in tshares]
+        out[l] = ExpertLayerStats(
+            layer=l,
+            tokens=total_tokens,
+            counts=counts,
+            out_energy=energies,
+            tshare=tshares_norm,
+            decision_share=dshares,
+        )
+    return out
+
+
+def _build_eps_2d_table(
+    recipe: CandidateRecipe,
+    raw_pairs: Sequence[Tuple[float, float]],
+    eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+) -> Dict[Tuple[float, float], float]:
+    sauce = recipe.encoder_sauce != "stock"
+    tbl = normalize_empirical_eps_2d(eps_2d, sauce=sauce) if eps_2d else dict(DEFAULT_2D_EPS_SAUCE if sauce else DEFAULT_2D_EPS_STOCK)
+    for gu, kd in raw_pairs:
+        if (gu, kd) not in tbl:
+            b = pair_bpw(gu, kd)
+            asym_bonus = 0.86 if kd > gu else (1.45 if gu > kd else 1.0)
+            sauce_bonus = 0.93 if sauce else 1.0
+            tbl[(gu, kd)] = 0.026 * (4.0 ** (-(b - 2.0))) * asym_bonus * sauce_bonus
+    return tbl
+
+
+def allocate_routed_experts_2d(
+    recipe: CandidateRecipe,
+    model: ModelSpec,
+    stats: Dict[int, ExpertLayerStats],
+    alpha_per_layer: Optional[Dict[int, float]] = None,
+    eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
+    """Convex Lagrangian greedy bit allocator over the 2D Asymmetric SwiGLU (K_gu, K_d) lower convex hull.
+    Returns (per_layer_k_gu, per_layer_k_down)."""
+    raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
+    if not raw_pairs:
+        raise ValueError("CandidateRecipe has neither allowed_2d_pairs nor allowed_k_grid")
+
+    tbl = _build_eps_2d_table(recipe, raw_pairs, eps_2d)
+    hull = lower_convex_hull_2d(raw_pairs, tbl)
+    bpws = [pair_bpw(p[0], p[1]) for p in hull]
+    epss = [tbl[p] for p in hull]
+
+    alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
+
+    def snap_floor_by_eps_or_bpw(min_k: float) -> int:
+        ref_eps = tbl.get((min_k, min_k), 0.026 * (4.0 ** (-(min_k - 2.0))))
+        for idx, (b, e) in enumerate(zip(bpws, epss)):
+            if e <= ref_eps * 1.02 or b >= min_k - 1e-6:
+                return idx
+        return len(hull) - 1
+
+    all_dscores: List[Tuple[float, int, int]] = []
+    for l in range(model.num_layers):
+        st = stats[l]
+        tot_d = max(sum(st.decision_share), 1e-12)
+        for e, dval in enumerate(st.decision_share):
+            all_dscores.append(((dval / tot_d) * (alpha[l] ** 0.25), l, e))
+    all_dscores.sort(reverse=True)
+    n_rtaq = int(round(recipe.rtaq_top_fraction * len(all_dscores)))
+    rtaq_pinned = {(l, e) for _, l, e in all_dscores[:n_rtaq]}
+
+    meta: Dict[Tuple[int, int], Tuple[float, float, int]] = {}
+    total_counts = sum(sum(stats[l].counts) for l in range(model.num_layers))
+    for l in range(model.num_layers):
+        st = stats[l]
+        tok = max(1, st.tokens)
+        etot = max(sum(st.out_energy), 1e-12)
+        fl_idx = 0
+        if recipe.include_drafter and l in model.drafter_reads_layers:
+            fl_idx = max(fl_idx, snap_floor_by_eps_or_bpw(recipe.drafter_Tap_min_k))
+
+        for e in range(model.num_routed_experts):
+            idx_floor = fl_idx
+            if recipe.super_expert_energy_share > 0 and (st.out_energy[e] / etot) >= recipe.super_expert_energy_share:
+                idx_floor = max(idx_floor, snap_floor_by_eps_or_bpw(recipe.super_expert_min_k))
+            if (l, e) in rtaq_pinned:
+                idx_floor = max(idx_floor, snap_floor_by_eps_or_bpw(recipe.rtaq_min_k))
+
+            base_imp = alpha[l] * (st.tshare[e] / float(tok))
+            rtaq_boost = 1.35 if (l, e) in rtaq_pinned else 1.0
+            imp = base_imp * rtaq_boost
+            usage = st.counts[e] / float(max(1, total_counts))
+            meta[(l, e)] = (imp, usage, idx_floor)
+
+    total_experts = model.total_routed_experts
+    target_bpw_sum = recipe.routed_target_bpw * total_experts
+
+    H_len = len(hull)
+    flat_meta = [
+        (l, e, meta[(l, e)][0], meta[(l, e)][1], meta[(l, e)][2])
+        for l in range(model.num_layers)
+        for e in range(model.num_routed_experts)
+    ]
+    taus = [(epss[i] - epss[i + 1]) / (bpws[i + 1] - bpws[i]) for i in range(H_len - 1)]
+
+    def solve_for_penalty(lam_usage: float) -> Tuple[Dict[int, List[int]], float]:
+        if H_len == 1:
+            idx_map = {l: [0] * model.num_routed_experts for l in range(model.num_layers)}
+            u = sum(u_e * bpws[0] for _, _, _, u_e, _ in flat_meta)
+            return idx_map, u
+
+        eff_imps = [imp / (1.0 + lam_usage * u_e * total_experts) for _, _, imp, u_e, _ in flat_meta]
+        max_eff = max(eff_imps) if eff_imps else 1.0
+        lo_mu, hi_mu = 0.0, max_eff * taus[0] * 1.05
+
+        for _ in range(22):
+            mu = 0.5 * (lo_mu + hi_mu)
+            cuts = [mu / t for t in taus]
+            tot_b = 0.0
+            for idx_f, (_, _, _, _, fl) in enumerate(flat_meta):
+                ei = eff_imps[idx_f]
+                pick = fl
+                while pick < H_len - 1 and ei >= cuts[pick]:
+                    pick += 1
+                tot_b += bpws[pick]
+            if tot_b > target_bpw_sum:
+                lo_mu = mu
+            else:
+                hi_mu = mu
+
+        cuts = [hi_mu / t for t in taus]
+        picks = [0] * len(flat_meta)
+        cur_sum = 0.0
+        cands = []
+        for idx_f, (_, _, _, _, fl) in enumerate(flat_meta):
+            ei = eff_imps[idx_f]
+            pick = fl
+            while pick < H_len - 1 and ei >= cuts[pick]:
+                pick += 1
+            picks[idx_f] = pick
+            cur_sum += bpws[pick]
+            if pick < H_len - 1:
+                cands.append((ei * taus[pick], idx_f))
+
+        if cur_sum < target_bpw_sum - 1e-4 and cands:
+            cands.sort(reverse=True)
+            for _, idx_f in cands:
+                p_cur = picks[idx_f]
+                db = bpws[p_cur + 1] - bpws[p_cur]
+                if cur_sum + db <= target_bpw_sum + 1e-6:
+                    picks[idx_f] = p_cur + 1
+                    cur_sum += db
+                if cur_sum >= target_bpw_sum - 1e-4:
+                    break
+
+        idx_map: Dict[int, List[int]] = {l: [0] * model.num_routed_experts for l in range(model.num_layers)}
+        usage_bpw = 0.0
+        for idx_f, (l, e, _, u_e, _) in enumerate(flat_meta):
+            p_fin = picks[idx_f]
+            idx_map[l][e] = p_fin
+            usage_bpw += u_e * bpws[p_fin]
+        return idx_map, usage_bpw
+
+    idx_sol, u_bpw = solve_for_penalty(0.0)
+    if recipe.decode_bpw_cap > 0 and u_bpw > recipe.decode_bpw_cap + 1e-4:
+        lo, hi = 0.0, 32.0
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            cand_idx, cand_u = solve_for_penalty(mid)
+            if cand_u > recipe.decode_bpw_cap:
+                lo = mid
+            else:
+                hi = mid
+                idx_sol = cand_idx
+
+    if recipe.k_bucket_penalty > 0 or len(hull) > 8:
+        for l in range(model.num_layers):
+            row = idx_sol[l]
+            counts_by_i: Dict[int, List[int]] = {}
+            for e, i in enumerate(row):
+                counts_by_i.setdefault(i, []).append(e)
+            for i, es in list(counts_by_i.items()):
+                if len(es) <= 2 and i > 0 and (i - 1) in counts_by_i:
+                    if all(meta[(l, e)][2] <= i - 1 for e in es):
+                        for e in es:
+                            row[e] = i - 1
+
+    k_gu_out = {l: [hull[i][0] for i in idx_sol[l]] for l in range(model.num_layers)}
+    k_d_out = {l: [hull[i][1] for i in idx_sol[l]] for l in range(model.num_layers)}
+    return k_gu_out, k_d_out
+
+
+def allocate_routed_experts(
+    recipe: CandidateRecipe,
+    model: ModelSpec,
+    stats: Dict[int, ExpertLayerStats],
+    alpha_per_layer: Optional[Dict[int, float]] = None,
+    eps_table: Optional[Dict[float, float]] = None,
+) -> Dict[int, List[float]]:
+    """Backwards-compatible 1D wrapper returning per_layer_k_gu."""
+    eps_2d = {(k, k): v for k, v in eps_table.items()} if eps_table else None
+    k_gu, _ = allocate_routed_experts_2d(recipe, model, stats, alpha_per_layer, eps_2d)
+    return k_gu
+
+
+def export_exl3_moe_plan(
+    recipe: CandidateRecipe,
+    model: ModelSpec,
+    stats: Optional[Dict[int, ExpertLayerStats]] = None,
+    alpha_per_layer: Optional[Dict[int, float]] = None,
+) -> dict:
+    """Export a vllm_exl3_moe / p4_pass1 compatible exl3_moe_plan.json (with asymmetric k & k_down + drafter)."""
+    if recipe.per_layer_k is None:
+        raise ValueError("Recipe must be allocated before exporting exl3_moe_plan.json")
+    k_gu_map = recipe.per_layer_k
+    k_d_map = recipe.per_layer_k_down or k_gu_map
+
+    layers_dict = {}
+    hist_2d: Dict[str, int] = {}
+    total_bpw_sum = 0.0
+    total_exp = 0
+    usage_num = 0.0
+    usage_den = 0.0
+
+    for l in range(model.num_layers):
+        gu_row = k_gu_map[l]
+        kd_row = k_d_map[l]
+        k_str = "".join(k_to_char(x) for x in gu_row)
+        kd_str = "".join(k_to_char(x) for x in kd_row)
+        entry = {"k": k_str}
+        if kd_str != k_str:
+            entry["k_down"] = kd_str
+        layers_dict[str(l)] = entry
+
+        st = (stats or {}).get(l)
+        for e, (gu, kd) in enumerate(zip(gu_row, kd_row)):
+            b = pair_bpw(gu, kd)
+            total_bpw_sum += b
+            total_exp += 1
+            tag = f"{int(gu) if gu.is_integer() else gu}/{int(kd) if kd.is_integer() else kd}"
+            hist_2d[tag] = hist_2d.get(tag, 0) + 1
+            cnt = float(st.counts[e]) if st else 1.0
+            usage_num += cnt * b
+            usage_den += cnt
+
+    avg_bpw = total_bpw_sum / max(1, total_exp)
+    dec_bpw = usage_num / max(1.0, usage_den)
+    params_one = model.single_expert_params
+    ov_bits_one = 3 * (model.hidden_size + model.moe_interm_size) * 16
+    gib_tp2 = (total_bpw_sum * params_one + total_exp * ov_bits_one) / 8.0 / 2.0 / (1024.0 ** 3)
+
+    plan = {
+        "format": "exl3_moe_plan",
+        "version": 1,
+        "base_model": model.hf_repo,
+        "codebook": "mul1",
+        "num_layers": model.num_layers,
+        "num_experts": model.num_routed_experts,
+        "hidden_size": model.hidden_size,
+        "moe_intermediate_size": model.moe_interm_size,
+        "layers": layers_dict,
+    }
+    if recipe.include_drafter and model.drafter_layers > 0 and model.drafter_routed_experts > 0:
+        d_per_layer = model.drafter_routed_experts // model.drafter_layers
+        dk_char = k_to_char(recipe.drafter_expert_k)
+        plan["drafter"] = {
+            "num_experts": d_per_layer,
+            "layers": {
+                str(model.num_layers + i): {"k": dk_char * d_per_layer}
+                for i in range(model.drafter_layers)
+            },
+        }
+    plan["summary"] = {
+        "recipe_name": recipe.name,
+        "encoder_sauce": recipe.encoder_sauce,
+        "bpw": round(avg_bpw, 4),
+        "decode_bpw": round(dec_bpw, 4),
+        "gib_per_rank_tp2": round(gib_tp2, 2),
+        "hist_2d": dict(sorted(hist_2d.items())),
+    }
+    return plan
+
+
+def allocate_routed_layers_2d(
+    recipe: CandidateRecipe,
+    model: ModelSpec,
+    stats: Dict[int, ExpertLayerStats],
+    alpha_per_layer: Optional[Dict[int, float]] = None,
+    eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
+    """Layer-wise 2D Asymmetric SwiGLU (K_gu(l), K_down(l)) convex-hull allocator for engines like stock ExLlamaV3
+    where MultiLinear requires uniform K_gu across a layer's gates/ups and uniform K_down across a layer's downs.
+    Applies high-bitrate cliff protection (`max_layer_bpw_drop=0.50` when `routed_target_bpw >= 3.55`) so no deep layer
+    crosses the 5.2x K_gu=3.0 SwiGLU product cliff, and tempers single-layer sigma=0.10 sensitivity (`gamma=0.22`)."""
+    raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
+    max_drop = recipe.max_layer_bpw_drop
+    if max_drop is None and recipe.routed_target_bpw >= 3.55:
+        max_drop = 0.50
+    if max_drop is not None and len(raw_pairs) > 1:
+        min_allowed = recipe.routed_target_bpw - max_drop
+        guarded = [p for p in raw_pairs if pair_bpw(p[0], p[1]) >= min_allowed - 1e-6]
+        if guarded and min(pair_bpw(p[0], p[1]) for p in guarded) <= recipe.routed_target_bpw + 1e-6:
+            raw_pairs = guarded
+
+    tbl = _build_eps_2d_table(recipe, raw_pairs, eps_2d)
+    hull = lower_convex_hull_2d(raw_pairs, tbl)
+    bpws = [pair_bpw(p[0], p[1]) for p in hull]
+    epss = [tbl[p] for p in hull]
+    raw_alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
+    gamma = recipe.alpha_temper_gamma
+    if gamma is None:
+        gamma = 0.22 if recipe.routed_target_bpw >= 3.55 else 1.0
+    alpha = {l: (max(v, 1e-12) ** gamma) for l, v in raw_alpha.items()}
+
+    layer_imp = []
+    for l in range(model.num_layers):
+        st = stats[l]
+        d_ratio = sum(st.decision_share) / max(sum(st.tshare), 1e-12)
+        fl = 0
+        if recipe.include_drafter and l in model.drafter_reads_layers:
+            for idx, b in enumerate(bpws):
+                if b >= recipe.drafter_Tap_min_k - 1e-6:
+                    fl = idx
+                    break
+        layer_imp.append((l, alpha[l] * (1.0 + 0.15 * min(d_ratio, 3.0)), fl))
+
+    picks = {l: fl for l, _, fl in layer_imp}
+    target_sum = recipe.routed_target_bpw * model.num_layers
+    cur_sum = sum(bpws[picks[l]] for l in range(model.num_layers))
+
+    while cur_sum < target_sum - 1e-6:
+        best_gain = -1.0
+        best_l = None
+        for l, imp, _ in layer_imp:
+            i = picks[l]
+            if i + 1 >= len(hull):
+                continue
+            db = bpws[i + 1] - bpws[i]
+            if cur_sum + db > target_sum + 1e-6:
+                continue
+            slope = imp * (epss[i] - epss[i + 1]) / max(db, 1e-12)
+            if slope > best_gain:
+                best_gain = slope
+                best_l = l
+        if best_l is None:
+            break
+        db = bpws[picks[best_l] + 1] - bpws[picks[best_l]]
+        picks[best_l] += 1
+        cur_sum += db
+
+    E = model.num_routed_experts
+    k_gu_out = {l: [hull[picks[l]][0]] * E for l in range(model.num_layers)}
+    k_d_out = {l: [hull[picks[l]][1]] * E for l in range(model.num_layers)}
+    return k_gu_out, k_d_out
