@@ -632,6 +632,13 @@
               <td>Myron verified all nine files and rejected all six damaged copies. The guard blocked training on a nested evaluation shard.</td>
               <td><code>310437e6ebe001f8…</code></td>
             </tr>
+            <tr>
+              <td><a href="#layby-audit"><code>receipt_markers.json</code></a></td>
+              <td class="col-ours">Core Ultra 9 275HX</td>
+              <td>CPU only</td>
+              <td>Myron preserved the receipt’s training restriction. All 12 checks passed, up from six.</td>
+              <td><code>e01ff751236f29b0…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -649,6 +656,11 @@
             <summary>What changed in the 26 checks?</summary>
             <p>Correct outcomes rose from 7 to 26. Ten checks covered file integrity, two covered training restrictions and fourteen covered text and identifier handling. The tests used temporary copies and synthetic examples.</p>
             <p>The separate chronological audit flagged 582 of 595 sessions. Removing every session with a text match left only 40 decisions, too few for a calibration update.</p>
+          </details>
+          <p>When I sealed the audit receipt, its marker forbade training but the manifest called it trainable. The guard still blocked training. Myron now preserves that restriction without classifying the receipt as a held-out evaluation.</p>
+          <details>
+            <summary>How did I check the fix?</summary>
+            <p>I downloaded the verified receipt, made disposable copies and changed their markers and flags. Correct outcomes went from 6 to 12 in 12 checks. The original 26 checks still passed.</p>
           </details>
         </article>
         <article class="journal-entry">

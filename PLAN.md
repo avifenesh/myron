@@ -41,6 +41,14 @@
 
 ---
 
+### Slice 1 follow-up — preserve restrictions on measurement receipts
+- **Status** `measured & shipped` in the local branch. See `benchmarks/receipts/receipt_markers.json`.
+- **Files** `myron/contracts/library_bridge.py`, `tests/test_library_contracts.py`, `benchmarks/bench_receipt_markers.py`, `benchmarks/receipts/receipt_markers.json`, `myron/README.md`, `JOURNAL.md`, `web/index.html`.
+- **Hardware** CPU only. No CUDA calls or Instabox rental.
+- **Pass criteria** Seal a real receipt with a training restriction while leaving its held-out field false. Verify an intact receipt and an unmarked control. Reject contradictory flags on native and library packages, missing or malformed markers, and attempts to seal a restricted child as trainable. Recheck the earlier 26 cases and the restored library copy against the same bytes.
+
+---
+
 ### Slice 2 — Giant-Vocab Fused Kernels, LoRA/DoRA/Sidecar SFT & Preference (`DPO`/`SMPO`) + Weight Ops
 - **Status:** `measured & shipped` (`benchmarks/receipts/slice1_2_cuda.json`, `248,320`-vocab Blackwell roofline + `DoRA`/`DeltaSidecar`/`SMPO`/`WiSE-FT` verified)
 - **Files:**

@@ -199,3 +199,75 @@ def test_empty_or_mislabeled_seal(tmp_path):
     build_sha256_manifest(tmp_path, "eval", "eval", held_out=True)
     assert verify_sha256_manifest(tmp_path)[0]
     assert training_blocked(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["receipt", "dataset", "checkpoints"])
+def test_marked_asset_is_protected_without_being_an_eval(tmp_path, kind):
+    (tmp_path / "NEVER-TRAIN.txt").write_text("do not train")
+    item = tmp_path / "rows.jsonl"
+    item.write_text('{"count": 1}')
+    doc = build_sha256_manifest(tmp_path, "measurements", kind)
+    assert doc["held_out"] is False and doc["never_train"] is True
+    assert doc["drive_tag"] == "NEVER-TRAIN"
+    assert training_blocked(item)
+    assert verify_sha256_manifest(tmp_path) == (True, [])
+    doc.update(never_train=False, drive_tag="TRAINABLE")
+    (tmp_path / "MANIFEST.json").write_text(json.dumps(doc))
+    assert not verify_sha256_manifest(tmp_path)[0]
+
+
+def test_library_root_marker_cannot_contradict_registry(exported):
+    root, doc = exported
+    doc["registry_entry"].update(kind="receipt", held_out=False)
+    _seal(root, doc)
+    assert verify_sha256_manifest(root) == (True, [])
+    doc["registry_entry"].update(never_train=False, drive_tag="TRAINABLE")
+    _seal(root, doc)
+    assert not verify_sha256_manifest(root)[0]
+    assert training_blocked(root / "data" / "shard")
+
+
+def test_child_cannot_lose_restriction_on_export(exported):
+    root, _ = exported
+    shard = root / "data" / "shard"
+    with pytest.raises(ValueError, match="NEVER-TRAIN"):
+        build_sha256_manifest(shard, "sample", "dataset")
+    assert not (shard / "MANIFEST.json").exists()
+    (shard / "NEVER-TRAIN.txt").touch()
+    assert build_sha256_manifest(shard, "sample", "dataset")["never_train"] is True
+    assert verify_sha256_manifest(shard) == (True, [])
+
+
+def test_missing_marker_does_not_reclassify_protected_asset(tmp_path):
+    marker = tmp_path / "NEVER-TRAIN.txt"
+    marker.touch()
+    (tmp_path / "results.csv").write_text("n\n1\n")
+    build_sha256_manifest(tmp_path, "measurements", "receipt")
+    original = (tmp_path / "MANIFEST.json").read_bytes()
+    marker.unlink()
+    with pytest.raises(ValueError, match="NEVER-TRAIN"):
+        build_sha256_manifest(tmp_path, "measurements", "receipt")
+    assert (tmp_path / "MANIFEST.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["directory", "link", "broken", "marker_only", "stub"])
+def test_invalid_marker_or_stub_never_seals(tmp_path, mode):
+    marker = tmp_path / "NEVER-TRAIN.txt"
+    if mode != "marker_only":
+        (tmp_path / "result").write_text("ok")
+    if mode == "directory":
+        marker.mkdir()
+    elif mode in {"link", "broken"}:
+        marker.symlink_to("result" if mode == "link" else "absent")
+    else:
+        marker.touch()
+    if mode == "stub":
+        (tmp_path / "SEALED_ON_DRIVE.txt").touch()
+    with pytest.raises(ValueError):
+        build_sha256_manifest(tmp_path, "receipt", "receipt")
+    assert not (tmp_path / "MANIFEST.json").exists()
+
+
+def test_legacy_protection_tag_blocks_training(tmp_path):
+    (tmp_path / "MANIFEST.json").write_text(json.dumps({"drive_tag": "HELD-OUT / NEVER TRAIN"}))
+    assert training_blocked(tmp_path)

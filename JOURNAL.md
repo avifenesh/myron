@@ -323,3 +323,11 @@ The real audit recovered 287 and 359 matching turn references from two withdrawn
 On Apple M5 Pro, Python 3.12.16 and PyTorch 2.15.0, 87 tests passed and the MLX smoke test was skipped. It passed separately with MLX 0.32.5 on CPU. No model download or new training run was required. [Receipt](benchmarks/receipts/layby_contracts.json) and [reproduction harness](benchmarks/bench_library_contracts.py). The split audit used private traces and exports counts only.
 
 The web receipt table links to the corresponding journal entry. A wide table pushed the journal past the mobile viewport. The grid now lets that column shrink. Keyboard navigation and the audit entry were checked at widths of 390, 1440, 2560 and 5120 pixels.
+
+## 2026-12-15 21:02 UTC · Slice 1 follow-up · Restrictions on measurement receipts
+
+**Finding.** A receipt exported from the library had a training restriction and no held-out examples. After I laid out a local copy in Myron's flat format, the old builder wrote `TRAINABLE` despite the marker. The verifier accepted that contradiction. The separate training guard did block the file. The original library export remained intact.
+
+**Design.** The library records two independent flags. A regular root marker sets `never_train` even when `held_out` remains false. A protected child must retain its own marker for export. The verifier rejects conflicting metadata, following the invalid-on-conflict option in [W3C ODRL §2.10](https://www.w3.org/TR/odrl-model/#conflict). A marker alone cannot count as a payload. A pointer to remote data cannot replace a restored copy. The guard recognizes older tag spellings, while verification requires the canonical spelling.
+
+**Measurement.** On Linux with a Core Ultra 9 275HX, Python 3.12.13 and PyTorch 2.14.0+cpu, the baseline at `602fd6f` passed 6 of 12 targeted checks on the downloaded receipt and disposable copies. The revised builder and verifier passed all 12. The prior 26 cases produced identical outcomes on the same files. These are CPU checks with no GPU or CUDA calls. On the Apple M5 Pro with Python 3.12.16 and PyTorch 2.15.0, 99 tests passed and one MLX check was skipped. [Measurement receipt](benchmarks/receipts/receipt_markers.json) and [benchmark](benchmarks/bench_receipt_markers.py).

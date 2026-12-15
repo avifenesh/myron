@@ -6,8 +6,9 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 
 def sha256_file(path: Path, chunk_bytes: int = 4 * 1024 * 1024) -> str:
@@ -31,8 +32,15 @@ def build_sha256_manifest(
 ) -> dict[str, Any]:
     if kind in ("eval", "evals") and not held_out:
         raise ValueError("Eval assets must be held out")
-    if held_out and not (asset_dir / "NEVER-TRAIN.txt").is_file():
-        raise ValueError("Held-out eval assets must include NEVER-TRAIN.txt before sealing")
+    if (asset_dir / "SEALED_ON_DRIVE.txt").exists():
+        raise ValueError("Restore the complete asset before sealing")
+    marker = asset_dir / "NEVER-TRAIN.txt"
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise ValueError("NEVER-TRAIN.txt must be a regular file")
+    never_train = marker.is_file()
+    # Receipts and failed mixtures can forbid training without being held-out evaluations.
+    if not never_train and (held_out or training_blocked(asset_dir)):
+        raise ValueError("Protected assets must include NEVER-TRAIN.txt before sealing")
 
     files_list = []
     total_bytes = 0
@@ -41,24 +49,22 @@ def build_sha256_manifest(
         total_bytes += sz
         files_list.append({"path": rel, "bytes": sz, "sha256": sha256_file(p)})
 
-    if not files_list:
+    if not any(item["path"] != "NEVER-TRAIN.txt" for item in files_list):
         raise ValueError("Cannot seal an empty payload")
     manifest: dict[str, Any] = {
         "id": asset_id,
         "kind": kind,
         "version": version,
         "held_out": held_out,
-        "never_train": held_out,
-        "drive_tag": "NEVER-TRAIN" if held_out else "TRAINABLE",
+        "never_train": never_train,
+        "drive_tag": "NEVER-TRAIN" if never_train else "TRAINABLE",
         "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "total_bytes": total_bytes,
         "file_count": len(files_list),
         "metadata": dict(metadata or {}),
         "files": files_list,
     }
-    (asset_dir / "MANIFEST.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=False) + "\n", encoding="utf-8"
-    )
+    (asset_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -67,7 +73,7 @@ def _protected(entry: dict) -> bool:
         entry.get("held_out")
         or entry.get("never_train")
         or entry.get("kind") in ("eval", "evals")
-        or entry.get("drive_tag") in ("NEVER-TRAIN", "NEVER TRAIN")
+        or entry.get("drive_tag") in ("NEVER-TRAIN", "NEVER TRAIN", "HELD-OUT / NEVER TRAIN")
     )
 
 
@@ -143,16 +149,18 @@ def _check_metadata(asset_dir: Path, doc: dict) -> tuple[dict, bool]:
         raise ValueError("Invalid training flags")
     if entry["kind"] in ("eval", "evals") and not entry["held_out"]:
         raise ValueError("Eval asset must be held out")
-    if _protected(entry):
+    marker = asset_dir / "NEVER-TRAIN.txt"
+    if _protected(entry) or marker.exists() or marker.is_symlink():
         if not entry["never_train"] or entry.get("drive_tag") != "NEVER-TRAIN":
             raise ValueError("Inconsistent NEVER-TRAIN flags")
-        marker = asset_dir / "NEVER-TRAIN.txt"
         if marker.is_symlink() or not marker.is_file():
             raise ValueError("Protected asset missing NEVER-TRAIN.txt")
 
     count = man["n_files" if nested else "file_count"]
     if not isinstance(man["files"], list) or not man["files"]:
         raise ValueError("Missing or empty payload list")
+    if not nested and all(item["path"] == "NEVER-TRAIN.txt" for item in man["files"]):
+        raise ValueError("Missing payload beyond the marker")
     if type(count) is not int or count != len(man["files"]):
         raise ValueError("Manifest file count mismatch")
     return man, nested
@@ -167,7 +175,7 @@ def verify_sha256_manifest(asset_dir: Path) -> tuple[bool, list[str]]:
             return False, ["Missing or linked MANIFEST.json"]
         doc = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
-            raise ValueError("Expected a manifest object")
+            raise TypeError("Expected a manifest object")
         man, nested = _check_metadata(asset_dir, doc)
         files = _payload(asset_dir / "data" if nested else asset_dir, flat=not nested)
         seen: set[str] = set()

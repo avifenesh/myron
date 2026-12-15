@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "utc": "2026-12-15T21:02:15+00:00",
+  "baseline_commit": "602fd6fee2cc841fd2b090d444f8b6a400ed6890",
+  "cpu": "Intel Core Ultra 9 275HX",
+  "bench_sha256": "589694899a85f0384e6e1ba8c2b7cd4a9a88ec0d7ae2732354dabc35c2ffea5e",
+  "before": {
+    "platform": "Linux",
+    "machine": "x86_64",
+    "python": "3.12.13",
+    "torch": "2.14.0+cpu",
+    "torch_cuda_build": null,
+    "device": "cpu",
+    "receipt_sha256": "310437e6ebe001f85b16a33e5630b12506951d2f13a13fa81b11915f9366b4ca",
+    "module_sha256": "34427aa95f5bbf524d7d0dcf6451c863ec758d195fd15cbedfbe47ebe0bf89db",
+    "checks": {
+      "intact_library_receipt": true,
+      "trainable_control": true,
+      "receipt_not_held_out": true,
+      "receipt_never_train": false,
+      "receipt_verifies": true,
+      "receipt_blocked": true,
+      "inherited_restriction": false,
+      "native_conflict_rejected": false,
+      "library_conflict_rejected": false,
+      "missing_marker_rejected": true,
+      "missing_marker_cannot_reseal": false,
+      "directory_marker_rejected": false
+    },
+    "passed": 6,
+    "total": 12
+  },
+  "after": {
+    "platform": "Linux",
+    "machine": "x86_64",
+    "python": "3.12.13",
+    "torch": "2.14.0+cpu",
+    "torch_cuda_build": null,
+    "device": "cpu",
+    "receipt_sha256": "310437e6ebe001f85b16a33e5630b12506951d2f13a13fa81b11915f9366b4ca",
+    "module_sha256": "fb35f0f9dcad0dfc566229100c9af6e03ec614ecad433c4f528f658217801aaa",
+    "checks": {
+      "intact_library_receipt": true,
+      "trainable_control": true,
+      "receipt_not_held_out": true,
+      "receipt_never_train": true,
+      "receipt_verifies": true,
+      "receipt_blocked": true,
+      "inherited_restriction": true,
+      "native_conflict_rejected": true,
+      "library_conflict_rejected": true,
+      "missing_marker_rejected": true,
+      "missing_marker_cannot_reseal": true,
+      "directory_marker_rejected": true
+    },
+    "passed": 12,
+    "total": 12
+  },
+  "rechecked_prior_cases": 26,
+  "prior_unchanged_except_timing": true,
+  "suite": {
+    "host": "Apple M5 Pro",
+    "python": "3.12.16",
+    "torch": "2.15.0",
+    "passed": 99,
+    "skipped": 1,
+    "skip_reason": "MLX unavailable in suite environment"
+  }
+}
