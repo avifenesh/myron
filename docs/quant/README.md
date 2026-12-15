@@ -60,6 +60,15 @@ Replace `--dflash2 q4` with `--tether` to plan for [Tether v4](https://huggingfa
 
 Both block drafters need target rollback storage. Each extra verification row adds about 61 MiB per live sequence for recurrent snapshots and convolution inputs. `rollback_bytes` includes the history and residual ring for a 128-token prefill chunk. It is part of runtime scratch, separate from KV.
 
+By default the planner assumes half the proposals are accepted. With seven proposals that predicts 4.5 tokens per round. On the [Tether workload](docs/tether-acceptance.json), Memra accepted 1,818 proposals in 1,232 rounds, or **2.48 tokens per round** including the known token. To use those counts:
+
+```bash
+drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
+  --tether --verify-tokens 8 --acceptance-json docs/tether-acceptance.json -o plan.json
+```
+
+The profile must match the model, drafter revision, precision and verification width. It supplies the yield estimate only. The example uses a workstation run of the published 24 GB checkpoint; a different target, workload or arithmetic can change acceptance. The plan records the target manifest, workload and receipt hashes so you can check which measurements you used. Timing remains an estimate.
+
 ## Development
 
 ```bash

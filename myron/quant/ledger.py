@@ -270,12 +270,19 @@ def evaluate_recipe(
 
     est_verify_ms = (verify_bytes / eff_bw_bytes_per_ms) + comm_and_launch_ms + drafter_round_ms + 2.4
 
-    base_accepted = 1.0 + 0.50 * max(0, eff_verify_tokens - 1)
-    if recipe.include_drafter and not model.block_draft and recipe.drafter_dense_k < 5.0:
-        base_accepted *= 0.93
-    if recipe.include_drafter and recipe.drafter_Tap_min_k < 3.0:
-        base_accepted *= 0.94
-    est_tok_s = (base_accepted * 1000.0 / est_verify_ms) if eff_verify_tokens > 1 else (1000.0 / est_m1_ms)
+    tokens_per_round = 1.0
+    if eff_verify_tokens > 1:
+        if model.block_acceptance:
+            if model.block_acceptance.verify_tokens != eff_verify_tokens:
+                raise ValueError("acceptance profile requires the measured verification width")
+            tokens_per_round = model.block_acceptance.tokens_per_round
+        else:
+            tokens_per_round += 0.50 * (eff_verify_tokens - 1)
+            if not model.block_draft and recipe.drafter_dense_k < 5.0:
+                tokens_per_round *= 0.93
+            if recipe.drafter_Tap_min_k < 3.0:
+                tokens_per_round *= 0.94
+    est_tok_s = tokens_per_round * 1000.0 / (est_verify_ms if eff_verify_tokens > 1 else est_m1_ms)
 
     return ByteAndSpeedLedger(
         recipe_name=recipe.name,
@@ -298,5 +305,6 @@ def evaluate_recipe(
         est_decode_m1_ms=est_m1_ms,
         est_verify_step_ms=est_verify_ms if eff_verify_tokens > 1 else est_m1_ms,
         est_tok_s_with_spec=est_tok_s,
+        est_tokens_per_round=tokens_per_round,
         est_kl_proxy=est_kl,
     )

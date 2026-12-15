@@ -159,6 +159,33 @@ def test_tether_matches_measured_cuda_pool_deltas():
         assert draft.rollback_bytes(door) == row["after"] - row["before"]
 
 
+def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path):
+    profile = Path(__file__).resolve().parents[1] / "docs/tether-acceptance.json"
+    output = tmp_path / "plan.json"
+    args = ["solve", "--model", "qwen4-35b-a3b", "--door", "rtx4090-24g",
+            "--rounds", "1", "--verify-tokens", "8", "-o", str(output)]
+    assert cli_main(args + ["--tether"]) == 0
+    default = json.loads(output.read_text())["ledger"]
+    measured = ["--acceptance-json", str(profile)]
+    assert cli_main(args + ["--tether"] + measured) == 0
+    plan = json.loads(output.read_text())
+    led = plan["ledger"]
+    assert plan["block_acceptance"]["receipt_sha256"] == json.loads(profile.read_text())["measurements"][-1]["receipt_sha256"]
+    assert default["est_tokens_per_round"] == 4.5
+    assert led["est_tokens_per_round"] == pytest.approx(3050 / 1232)
+    assert led["est_tok_s_with_spec"] * led["est_verify_step_ms"] == pytest.approx(1000 * 3050 / 1232)
+    assert led["total_resident_gib_per_rank"] == default["total_resident_gib_per_rank"]
+    for flags in ([], ["--dflash2", "bf16"], ["--tether", "--verify-tokens", "9"]):
+        with pytest.raises(SystemExit):
+            cli_main(args + flags + measured)
+    bad = json.loads(profile.read_text())
+    bad["measurements"][-1]["accepted"] = 8487
+    invalid = tmp_path / "bad.json"
+    invalid.write_text(json.dumps(bad))
+    with pytest.raises(SystemExit):
+        cli_main(args + ["--tether", "--acceptance-json", str(invalid)])
+
+
 def test_tether_charges_live_state_only_as_traffic(tmp_path):
     model = qwen4_tether()
     door = replace(DOORS["rtx4090-24g"], verify_tokens=4, max_concurrent_seqs=3)

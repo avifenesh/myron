@@ -1,0 +1,16 @@
+{
+  "model": "qwen4-35b-a3b",
+  "source": "Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
+  "precision": "bf16",
+  "target_manifest_sha256": "4e8f6e748ae644b773321b11501eb954c24095cdac506a6bba83fc08dbaf4571",
+  "workload_sha256": "9c44767ad04d6d5b7112fea51b4ac179d80488221b4335efebe4b74a7065ac0d",
+  "receipts": "https://github.com/avifenesh/memra/tree/61dd8ccebc66677420698f46b16d99ffe26fbcb9/research/modelplan-onboarding-qwen4-exl3-20261215/receipts/tether-workstation/v1/published/speed",
+  "selection": "RTX PRO 6000, published EXL3-24GB, BF16 trunk, Q8 KV, chunk 128. Sum spec counters over the 16 kind=speed rows of speed-k{verify_tokens-1}.jsonl.",
+  "measurements": [
+    {"verify_tokens": 3, "rounds": 1500, "accepted": 1546, "drafted": 2994, "receipt_sha256": "864ce9cad96e2c5cc998e90737e4bffd170da653bf36ad2cbe18d2b62887e465"},
+    {"verify_tokens": 4, "rounds": 1368, "accepted": 1678, "drafted": 4088, "receipt_sha256": "bfe9a6fcfa6f94ea139461b10672739a4f94e0c2536dc9a1f788e0836e752ead"},
+    {"verify_tokens": 5, "rounds": 1294, "accepted": 1754, "drafted": 5140, "receipt_sha256": "32a38c034796eef4a8aac681974847b07975cae40b66199242345942b1a1cc15"},
+    {"verify_tokens": 6, "rounds": 1272, "accepted": 1776, "drafted": 6296, "receipt_sha256": "41b634e134f6c858d2a7acfbfe944cf680000b69bd3d036bdb958bafb9cadd30"},
+    {"verify_tokens": 8, "rounds": 1232, "accepted": 1818, "drafted": 8486, "receipt_sha256": "d444d5bed4e6335b9959f2903f4042e2b6d91e09b24d5dfad52ec10307d1e69c"}
+  ]
+}

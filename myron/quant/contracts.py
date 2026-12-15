@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Dict, List, Optional, Tuple
 
 
@@ -101,6 +102,36 @@ class BlockDraft:
 
 
 @dataclass(frozen=True)
+class BlockAcceptance:
+    """Pooled proposal counts for one target, workload and verification width."""
+
+    model: str
+    source: str
+    precision: str
+    target_manifest_sha256: str
+    workload_sha256: str
+    receipt_sha256: str
+    verify_tokens: int
+    rounds: int
+    drafted: int
+    accepted: int
+
+    def __post_init__(self):
+        for digest in (self.target_manifest_sha256, self.workload_sha256, self.receipt_sha256):
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("expected a lowercase SHA-256 in acceptance profile")
+        if (any(type(x) is not int for x in (self.verify_tokens, self.rounds, self.drafted, self.accepted))
+                or self.rounds < 1 or not 0 <= self.accepted <= self.drafted
+                or not self.rounds <= self.drafted <= (self.verify_tokens - 1) * self.rounds):
+            raise ValueError("invalid block acceptance counters")
+
+    @property
+    def tokens_per_round(self) -> float:
+        # A truncated final round can contain fewer proposals than the configured depth.
+        return 1.0 + self.accepted / self.rounds
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     """Architecture strata of an LLM / VLM / Sparse-MoE checkpoint."""
 
@@ -138,11 +169,17 @@ class ModelSpec:
     # Optional fixed, mixed-precision sidecar; excludes expert banks and shared head.
     drafter_packed_dense_bytes: Optional[int] = None
     block_draft: Optional[BlockDraft] = None
+    block_acceptance: Optional[BlockAcceptance] = None
 
     def __post_init__(self):
         if self.block_draft and (self.drafter_layers < 1 or self.drafter_routed_experts
                                  or self.drafter_packed_dense_bytes is not None):
             raise ValueError("a dense block drafter must replace the original drafter")
+        if self.block_acceptance:
+            a, d = self.block_acceptance, self.block_draft
+            if (not d or a.model != self.id or a.source != d.source or a.precision != d.precision
+                    or a.verify_tokens > d.block_rows):
+                raise ValueError("acceptance profile does not match target model or draft configuration")
 
     @property
     def single_expert_params(self) -> int:
@@ -227,6 +264,7 @@ class ByteAndSpeedLedger:
     est_tok_s_with_spec: float
     est_kl_proxy: float
     pareto_optimal: bool = False
+    est_tokens_per_round: float = 1.0
 
 
 @dataclass

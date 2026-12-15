@@ -5,9 +5,11 @@ import json
 import os
 import sys
 from dataclasses import asdict, replace
+from pathlib import Path
 
 from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
 from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats
+from .contracts import BlockAcceptance
 from .doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from .solver import RecursiveQuantSolver
 
@@ -21,13 +23,30 @@ def cmd_doors(_args: argparse.Namespace) -> int:
     return 0
 
 
+def load_acceptance(path, width):
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("measurements"), list):
+        raise ValueError("expected a block acceptance profile with measurements")
+    keys = ("model", "source", "precision", "target_manifest_sha256", "workload_sha256")
+    common = {k: data[k] for k in keys}
+    rows = {}
+    for measurement in data["measurements"]:
+        row = BlockAcceptance(**common, **measurement)
+        if row.verify_tokens in rows:
+            raise ValueError("duplicate verification width in acceptance profile")
+        rows[row.verify_tokens] = row
+    if width not in rows:
+        raise ValueError(f"no acceptance measurement for verification width {width}")
+    return rows[width]
+
+
 def cmd_solve(args: argparse.Namespace) -> int:
     door = DOORS[args.door]
     model = MODELS[args.model]
     if args.verify_tokens is not None:
         door = replace(door, verify_tokens=args.verify_tokens)
     if args.dflash2 or args.tether:
-        model = qwen4_tether() if args.tether else qwen4_dflash2(args.dflash2)
+        model = args.block_model
         # Match the Memra BF16 probe: reconstructed trunk, F32 embedding
         # gathers on the host, and mapped n-grams on discrete GPUs.
         door = replace(door, resident_dense_bits=16, resident_embedding_bits=32,
@@ -49,6 +68,12 @@ def cmd_solve(args: argparse.Namespace) -> int:
     if model.block_draft:
         print(f"Draft : {model.block_draft.source} ({model.block_draft.precision}, "
               f"{door.verify_tokens - 1} proposals per round)")
+        if model.block_acceptance:
+            a = model.block_acceptance
+            print(f"Yield : {a.tokens_per_round:.3f} tokens/round from {a.rounds} measured rounds "
+                  f"(target manifest {a.target_manifest_sha256[:12]})")
+        else:
+            print("Yield : assuming half the proposals are accepted")
     print(f"Door  : {door.name} (ceiling {door.max_resident_model_gib_per_rank:.2f} GiB/rank, KL <= {door.max_kl_nats})")
     for rd in res.rounds:
         print(
@@ -113,6 +138,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
             },
         }
         if model.block_draft:
+            if model.block_acceptance:
+                payload["block_acceptance"] = asdict(model.block_acceptance)
             payload["target_layout"] = {
                 "resident_dense_bits": door.resident_dense_bits,
                 "resident_embedding_bits": door.resident_embedding_bits,
@@ -189,6 +216,7 @@ def main(argv=None) -> int:
     p_solve.add_argument("--model", default="dsv41-flash-1214", choices=sorted(MODELS.keys()))
     p_solve.add_argument("--rounds", type=int, default=3)
     p_solve.add_argument("--verify-tokens", type=int, help="Verification width including the known token")
+    p_solve.add_argument("--acceptance-json", help="Measured block proposal counts at this verification width")
     draft = p_solve.add_mutually_exclusive_group()
     draft.add_argument("--dflash2", choices=("q4", "q8", "mixed", "bf16"),
                        help="Plan causal DFlash2 instead of MTP")
@@ -233,6 +261,14 @@ def main(argv=None) -> int:
             if (args.model != draft.id or DOORS[args.door].tp_ranks != 1
                     or "exl3" not in DOORS[args.door].allowed_schemes or not 2 <= width <= limit):
                 ap.error(f"block drafting requires {draft.id}, a single EXL3 rank and --verify-tokens 2..{limit}")
+            if args.acceptance_json:
+                try:
+                    draft = replace(draft, block_acceptance=load_acceptance(args.acceptance_json, width))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    ap.error(f"--acceptance-json: {exc}")
+            args.block_model = draft
+        elif args.acceptance_json:
+            ap.error("--acceptance-json requires a block drafter")
     return args.func(args)
 
 
