@@ -50,6 +50,8 @@ I measured the CUDA pool on an RTX 5090 Laptop GPU with the 24 GB checkpoint in 
 
 With capacity fixed at 1,100 tokens and a 256-row residual ring, I measured the [extra storage for rolling back rejected tokens](tether-pool.json). At two verification rows it was 139,493,384 bytes. At nine it was 587,005,988 bytes. The planner matched every width in between. One row holds the known next token, so nine rows test eight proposals. These figures isolate rollback storage, not peak generation memory.
 
+With [prefix-only snapshots](tether-prefix-pool.json) on an RTX PRO 6000 Blackwell Max-Q workstation, the same allocation fell to 76,578,824 bytes at width two and 524,091,428 at width nine. The final recurrent state is already live. Skipping its duplicate saves 62,914,560 bytes per sequence across 30 recurrent layers. I checked all eight widths and both scan implementations. `--prefix-rollback` applies this layout to Tether and DFlash2, which share Memra’s verifier.
+
 ### DGX Spark fit check
 
 On one 128 GB DGX Spark, I loaded the 6.0 bpw build with a 1,048,576-token cache and generated short replies. CUDA allocated 49.56 GiB and Linux reported 63.89 GiB available. I haven't tested a million-token prompt.

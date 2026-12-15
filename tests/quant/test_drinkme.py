@@ -159,6 +159,26 @@ def test_tether_matches_measured_cuda_pool_deltas():
         assert draft.rollback_bytes(door) == row["after"] - row["before"]
 
 
+def test_prefix_rollback_matches_live_bytes_and_scales_with_sessions():
+    data = json.loads((Path(__file__).resolve().parents[1] / "docs/tether-prefix-pool.json").read_text())
+    assert [r["width"] for r in data["rollback"]] == list(range(2, 10))
+    for factory in (qwen4_tether, qwen4_dflash2):
+        old, new = factory(), factory(prefix_rollback=True)
+        for r in data["rollback"]:
+            if r["width"] > new.block_draft.block_rows:
+                continue
+            door = replace(DOORS["rtx4090-24g"], verify_tokens=r["width"], max_concurrent_seqs=3)
+            assert new.block_draft.rollback_bytes(door) == 3 * (r["after"] - r["before"])
+            rec = seed_candidates_for_door(door, new)[-1]
+            a, b = (evaluate_recipe(rec, door, model) for model in (old, new))
+            assert (a.runtime_scratch_gib_per_rank - b.runtime_scratch_gib_per_rank) * 2**30 == pytest.approx(3 * 62_914_560)
+            assert a.est_tokens_per_round == b.est_tokens_per_round
+            assert a.kv_gib_per_rank == b.kv_gib_per_rank
+            assert estimate_cliff_routed_bpw(door, new, dense_k=rec.dense_k, head_k=rec.head_k,
+                                             offload_embed_host=rec.offload_embed_host) > estimate_cliff_routed_bpw(
+                door, old, dense_k=rec.dense_k, head_k=rec.head_k, offload_embed_host=rec.offload_embed_host)
+
+
 def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path):
     profile = Path(__file__).resolve().parents[1] / "docs/tether-acceptance.json"
     output = tmp_path / "plan.json"

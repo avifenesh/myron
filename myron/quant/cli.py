@@ -217,6 +217,8 @@ def main(argv=None) -> int:
     p_solve.add_argument("--rounds", type=int, default=3)
     p_solve.add_argument("--verify-tokens", type=int, help="Verification width including the known token")
     p_solve.add_argument("--acceptance-json", help="Measured block proposal counts at this verification width")
+    p_solve.add_argument("--prefix-rollback", action="store_true",
+                         help="Plan a verifier that only snapshots proper recurrent prefixes")
     draft = p_solve.add_mutually_exclusive_group()
     draft.add_argument("--dflash2", choices=("q4", "q8", "mixed", "bf16"),
                        help="Plan causal DFlash2 instead of MTP")
@@ -256,7 +258,8 @@ def main(argv=None) -> int:
         if width < 1:
             ap.error("--verify-tokens must be positive")
         if args.dflash2 or args.tether:
-            draft = qwen4_tether() if args.tether else qwen4_dflash2(args.dflash2)
+            draft = (qwen4_tether(prefix_rollback=args.prefix_rollback) if args.tether else
+                     qwen4_dflash2(args.dflash2, prefix_rollback=args.prefix_rollback))
             limit = draft.block_draft.block_rows
             if (args.model != draft.id or DOORS[args.door].tp_ranks != 1
                     or "exl3" not in DOORS[args.door].allowed_schemes or not 2 <= width <= limit):
@@ -267,8 +270,8 @@ def main(argv=None) -> int:
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     ap.error(f"--acceptance-json: {exc}")
             args.block_model = draft
-        elif args.acceptance_json:
-            ap.error("--acceptance-json requires a block drafter")
+        elif args.acceptance_json or args.prefix_rollback:
+            ap.error("--acceptance-json and --prefix-rollback require a block drafter")
     return args.func(args)
 
 

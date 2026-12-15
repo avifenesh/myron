@@ -60,6 +60,8 @@ Replace `--dflash2 q4` with `--tether` to plan for [Tether v4](https://huggingfa
 
 Both block drafters need target rollback storage. Each extra verification row adds about 61 MiB per live sequence for recurrent snapshots and convolution inputs. `rollback_bytes` includes the history and residual ring for a 128-token prefill chunk. It is part of runtime scratch, separate from KV.
 
+Use `--prefix-rollback` for Memra builds that keep the final recurrent state live and save only shorter prefixes. This [saves 60 MiB per sequence](docs/results.md#tether-memory-check) at every supported width. The default budgets all snapshots for older verifiers.
+
 By default the planner assumes half the proposals are accepted. With eight proposals that predicts 5 tokens per round. On the [Tether workload](docs/tether-acceptance.json), Memra accepted 1,824 proposals in 1,226 rounds, or **2.49 tokens per round** including the known token. Seven proposals already gave 2.48. To plan from measured counts:
 
 ```bash
