@@ -60,14 +60,18 @@ Replace `--dflash2 q4` with `--tether` to plan for [Tether v4](https://huggingfa
 
 Both block drafters need target rollback storage. Each extra verification row adds about 61 MiB per live sequence for recurrent snapshots and convolution inputs. `rollback_bytes` includes the history and residual ring for a 128-token prefill chunk. It is part of runtime scratch, separate from KV.
 
-By default the planner assumes half the proposals are accepted. With seven proposals that predicts 4.5 tokens per round. On the [Tether workload](docs/tether-acceptance.json), Memra accepted 1,818 proposals in 1,232 rounds, or **2.48 tokens per round** including the known token. To use those counts:
+By default the planner assumes half the proposals are accepted. With eight proposals that predicts 5 tokens per round. On the [Tether workload](docs/tether-acceptance.json), Memra accepted 1,824 proposals in 1,226 rounds, or **2.49 tokens per round** including the known token. Seven proposals already gave 2.48. To plan from measured counts:
 
 ```bash
 drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
-  --tether --verify-tokens 8 --acceptance-json docs/tether-acceptance.json -o plan.json
+  --tether --verify-tokens 9 --acceptance-json docs/tether-acceptance.json -o tether.json
+drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
+  --dflash2 q4 --verify-tokens 4 --acceptance-json docs/dflash2-acceptance.json -o dflash2.json
 ```
 
-The profile must match the model, drafter revision, precision and verification width. It supplies the yield estimate only. The example uses a workstation run of the published 24 GB checkpoint; a different target, workload or arithmetic can change acceptance. The plan records the target manifest, workload and receipt hashes so you can check which measurements you used. Timing remains an estimate.
+The Tether profile covers widths 3, 4, 5, 6, 8 and 9 on an RTX PRO 6000 workstation. The [DFlash2 Q4 profile](docs/dflash2-acceptance.json) covers widths 3–5 on a physical RTX 4090. Both use the published 24 GB checkpoint. A profile supplies only the yield estimate; timing is still modeled. The planner checks the model, drafter revision, precision and width. Check the recorded target manifest, workload and receipt hashes before applying a profile to a different run.
+
+To rebuild either profile, run `python scripts/memra_acceptance.py SWEEP SPEED_JSONL --tether` (or `--dflash2 q4`). `SWEEP` is the `speed/` directory linked in the profile, with `program.sha256` in its parent. Use the [same input IDs](https://github.com/avifenesh/memra/blob/873e144fc2b434a87288fd5a76092c457caf83e8/research/modelplan-onboarding-qwen4-exl3-20261215/tether/speed.jsonl) for both. The importer checks every continuation against plain decoding and reconstructs proposal counts from round boundaries. It excludes warmups, first tokens and plain tail steps.
 
 ## Development
 

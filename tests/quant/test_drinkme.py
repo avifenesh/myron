@@ -163,7 +163,7 @@ def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path
     profile = Path(__file__).resolve().parents[1] / "docs/tether-acceptance.json"
     output = tmp_path / "plan.json"
     args = ["solve", "--model", "qwen4-35b-a3b", "--door", "rtx4090-24g",
-            "--rounds", "1", "--verify-tokens", "8", "-o", str(output)]
+            "--rounds", "1", "--verify-tokens", "9", "-o", str(output)]
     assert cli_main(args + ["--tether"]) == 0
     default = json.loads(output.read_text())["ledger"]
     measured = ["--acceptance-json", str(profile)]
@@ -171,19 +171,36 @@ def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path
     plan = json.loads(output.read_text())
     led = plan["ledger"]
     assert plan["block_acceptance"]["receipt_sha256"] == json.loads(profile.read_text())["measurements"][-1]["receipt_sha256"]
-    assert default["est_tokens_per_round"] == 4.5
-    assert led["est_tokens_per_round"] == pytest.approx(3050 / 1232)
-    assert led["est_tok_s_with_spec"] * led["est_verify_step_ms"] == pytest.approx(1000 * 3050 / 1232)
+    assert default["est_tokens_per_round"] == 5
+    assert led["est_tokens_per_round"] == pytest.approx(3050 / 1226)
+    assert led["est_tok_s_with_spec"] * led["est_verify_step_ms"] == pytest.approx(1000 * 3050 / 1226)
     assert led["total_resident_gib_per_rank"] == default["total_resident_gib_per_rank"]
-    for flags in ([], ["--dflash2", "bf16"], ["--tether", "--verify-tokens", "9"]):
+    for flags in ([], ["--dflash2", "bf16", "--verify-tokens", "4"], ["--tether", "--verify-tokens", "7"]):
         with pytest.raises(SystemExit):
             cli_main(args + flags + measured)
     bad = json.loads(profile.read_text())
-    bad["measurements"][-1]["accepted"] = 8487
+    bad["measurements"][-1]["accepted"] = 9623
     invalid = tmp_path / "bad.json"
     invalid.write_text(json.dumps(bad))
     with pytest.raises(SystemExit):
         cli_main(args + ["--tether", "--acceptance-json", str(invalid)])
+    dflash = ["--verify-tokens", "4", "--acceptance-json", str(profile.with_name("dflash2-acceptance.json"))]
+    with pytest.raises(SystemExit):
+        cli_main(args + dflash + ["--dflash2", "q8"])
+    assert cli_main(args + dflash + ["--dflash2", "q4"]) == 0
+    assert json.loads(output.read_text())["ledger"]["est_tokens_per_round"] == pytest.approx(3048 / 1440)
+
+
+def test_memra_acceptance_reconstructs_truncation_and_rejects_invented_counts():
+    from scripts.memra_acceptance import reconstruct
+
+    # First token, two accepted of three, one accepted of two, then a plain tail.
+    spec = dict(rounds=2, accepted=3, drafted=5, round_wall_ms=[[4, 20], [6, 32], [7, 39]])
+    assert reconstruct(spec, 7, 3, "example") == {"rounds": 2, "accepted": 3, "drafted": 5}
+    for change in ({"drafted": 6}, {"accepted": 2}, {"accept_hist": [1, 0, 0, 1]},
+                   {"round_wall_ms": [[4, 20], [6, 32]]}):
+        with pytest.raises(ValueError):
+            reconstruct({**spec, **change}, 7, 3, "example")
 
 
 def test_tether_charges_live_state_only_as_traffic(tmp_path):
