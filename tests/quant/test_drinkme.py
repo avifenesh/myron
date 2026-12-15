@@ -221,7 +221,8 @@ def test_block_sweep_requires_plain_target_plus_only_drafter_weights():
     check_residency({}, {}, weight, "legacy")
     check_residency(plain, plain, 0, "plain")
     check_residency(plain, tether, weight, "tether")
-    for cfg in ({}, dict(tether, mtp_loaded=True), dict(tether, target_pool_bytes={"used": 21_014_973_064}),
+    for cfg in ({}, dict(tether, mtp_loaded=True), dict(tether, loaded_pool_bytes=None),
+                dict(tether, target_pool_bytes={"used": 21_014_973_064}),
                 dict(tether, loaded_pool_bytes={"used": 21_078_181_129})):
         with pytest.raises(ValueError):
             check_residency(plain, cfg, weight, "bad")

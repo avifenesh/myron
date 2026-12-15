@@ -33,6 +33,9 @@ def check_residency(config, cfg, weight_bytes, path):
     require(cfg.get("mtp_loaded", False) is False, path, "unexpected MTP residency")
     if "target_pool_bytes" not in cfg and "loaded_pool_bytes" not in cfg:
         return
+    require(all(isinstance(r.get(k), dict) for r in (config, cfg)
+                for k in ("target_pool_bytes", "loaded_pool_bytes")), path,
+            "incomplete pool telemetry")
     base = config.get("target_pool_bytes", {}).get("used")
     target = cfg.get("target_pool_bytes", {}).get("used")
     loaded = cfg.get("loaded_pool_bytes", {}).get("used")
@@ -138,7 +141,14 @@ def profile(root, inputs, model, drafter):
         BlockAcceptance(**common, **measurement)
         measurements.append(measurement)
     require(measurements, root, "no block receipts")
+    residency = {}
+    if "target_pool_bytes" in config:
+        residency.update(target_live_bytes=config["target_pool_bytes"]["used"],
+                         draft_live_bytes=draft.device_weight_bytes)
+    if "mtp_loaded" in config:
+        residency["mtp_loaded"] = config["mtp_loaded"]
     return dict(**common, binary_sha256=meta["binary"], plain_sha256=plain_hash, timed_requests=timed,
+                **residency,
                 tf32_observed=list(tf32), chunk=config["chunk"], seams=config["seams"],
                 exl3_trunk_bf16=config["exl3_trunk_bf16"], measurements=measurements)
 

@@ -66,12 +66,14 @@ By default the planner assumes half the proposals are accepted. With eight propo
 
 ```bash
 drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
-  --tether --verify-tokens 9 --acceptance-json docs/tether-4090.json -o tether.json
+  --tether --prefix-rollback --verify-tokens 9 --acceptance-json docs/tether-4090.json -o tether.json
 drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
   --dflash2 q4 --verify-tokens 4 --acceptance-json docs/dflash2-acceptance.json -o dflash2.json
 ```
 
-The RTX 4090 profiles cover verification widths 3, 4, 5, 6, 8 and 9 for Tether and 3–5 for [DFlash2 Q4](docs/dflash2-acceptance.json). Both use the published 24 GB checkpoint. The [experimental target](docs/tether-4090-candidate.json) and [RTX PRO 6000 run](docs/tether-acceptance.json) have separate profiles. These early Tether runs did not record the TF32 override. A profile supplies only the yield estimate; timing is still modeled. The planner checks the model, drafter revision, precision and width. Check the recorded target manifest, workload and receipt hashes before applying a profile to a different run.
+The RTX 4090 profiles cover verification widths 3, 4, 5, 6, 8 and 9 for Tether and 3–5 for [DFlash2 Q4](docs/dflash2-acceptance.json). Both use the published 24 GB checkpoint. The [experimental target](docs/tether-4090-candidate.json) and [RTX PRO 6000 run](docs/tether-acceptance.json) have separate profiles. Both 4090 Tether sweeps recorded an unset TF32 override and exactly 787,128,960 additional live device bytes at load. The importer checks this difference against the drafter ledger at every depth. These bytes exclude request state and allocator reserves.
+
+A profile supplies only the yield estimate; timing is still modeled. The planner checks the model, drafter revision, precision and width. Check the recorded target manifest, workload and receipt hashes before applying a profile to a different run.
 
 To rebuild either profile, run `python scripts/memra_acceptance.py SWEEP SPEED_JSONL --tether` (or `--dflash2 q4`). `SWEEP` is the `speed/` directory linked in the profile, with `program.sha256` in its parent. Use the [same input IDs](https://github.com/avifenesh/memra/blob/873e144fc2b434a87288fd5a76092c457caf83e8/research/modelplan-onboarding-qwen4-exl3-20261215/tether/speed.jsonl) for both. The importer checks every continuation against plain decoding and reconstructs proposal counts from round boundaries. It excludes warmups, first tokens and plain tail steps.
 
