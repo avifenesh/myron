@@ -22,6 +22,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_INKLING_THINK_RE = re.compile(
+    r"<\|content_thinking\|>.*?(?:<\|end_message\|>|<\|content_text\|>)",
+    flags=re.DOTALL,
+)
+_SPECIAL_TAG_RE = re.compile(
+    r"<\|(?:message_model|message_assistant|content_text|end_message|content_model_end_sampling|endoftext|eot_id)\|>"
+)
 _OPEN_THINK_RE = re.compile(r"^.*?<think>.*?(?=<hex>|<code>|<outputs>|\\boxed\{)", flags=re.DOTALL | re.IGNORECASE)
 _HEX_TAG_RE = re.compile(r"<hex>(.*?)</hex>", flags=re.DOTALL | re.IGNORECASE)
 _CODE_TAG_RE = re.compile(r"<code>(.*?)</code>", flags=re.DOTALL | re.IGNORECASE)
@@ -658,7 +665,17 @@ def ensure_x86_runner_binary(build_dir: Path = Path("/tmp/myron_x86_bin")) -> Pa
 
 
 def strip_thinking(text: str) -> str:
-    cleaned = _THINK_RE.sub("", text)
+    cleaned = text
+    if "<|content_text|>" in cleaned:
+        cleaned = cleaned.rsplit("<|content_text|>", 1)[-1]
+    elif "<|content_thinking|>" in cleaned:
+        cleaned = _INKLING_THINK_RE.sub("", cleaned)
+        if "<|content_thinking|>" in cleaned:
+            # Unclosed Inkling thinking block (truncated before <|content_text|>)
+            m_ink = re.search(r"<\|content_thinking\|>.*?(?=<hex>|<code>|<outputs>|\\boxed\{)", cleaned, flags=re.DOTALL)
+            cleaned = cleaned[m_ink.end() :] if m_ink else ""
+    cleaned = _SPECIAL_TAG_RE.sub("", cleaned)
+    cleaned = _THINK_RE.sub("", cleaned)
     if "<think>" in cleaned.lower():
         # Unclosed <think>: keep content after last tag if <hex>/<code>/\boxed appears, else drop open think
         m = _OPEN_THINK_RE.search(cleaned)

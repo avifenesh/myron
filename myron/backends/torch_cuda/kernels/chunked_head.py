@@ -17,6 +17,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
         token_weights: Tensor | None,
         ignore_index: int,
         chunk_size: int,
+        logit_softcap: float | None,
     ) -> Tensor:
         orig_shape = hidden.shape[:-1]
         d_model = hidden.shape[-1]
@@ -59,9 +60,17 @@ class _ChunkedLinearCE(torch.autograd.Function):
         # Eliminates Python loop reference retention (cuts 248K-vocab ceiling by >2.3x).
         tile_rows = min(n_rows, chunk_size)
         same_fp32 = weight.dtype == torch.float32
+        use_softcap = logit_softcap is not None and float(logit_softcap) > 0.0
+        softcap_val = float(logit_softcap) if use_softcap else 0.0
+        inv_softcap = (1.0 / softcap_val) if use_softcap else 0.0
         buf_io = torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=weight.dtype)
         buf_fp32 = buf_io if same_fp32 else torch.empty(
             (tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32
+        )
+        buf_cap = (
+            torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32)
+            if (need_grad and use_softcap)
+            else None
         )
         neg_ones = torch.full((tile_rows, 1), -1.0, device=h_2d.device, dtype=torch.float32)
         w_t = weight.t()
@@ -85,6 +94,13 @@ class _ChunkedLinearCE(torch.autograd.Function):
                 io_slice.add_(bias.to(weight.dtype).unsqueeze(0))
 
             z = io_slice if same_fp32 else buf_fp32[:c_len].copy_(io_slice)
+            if use_softcap:
+                z.mul_(inv_softcap).tanh_()
+                if need_grad and buf_cap is not None:
+                    cap_deriv = buf_cap[:c_len]
+                    torch.mul(z, z, out=cap_deriv)
+                    cap_deriv.neg_().add_(1.0)
+                z.mul_(softcap_val)
             lse = torch.logsumexp(z, dim=-1)
             safe_t = t_c.clamp(min=0)
             gold_z = z.gather(1, safe_t.unsqueeze(1)).squeeze(1)
@@ -94,6 +110,8 @@ class _ChunkedLinearCE(torch.autograd.Function):
                 z.sub_(lse.unsqueeze(1)).exp_()
                 z.scatter_add_(1, safe_t.unsqueeze(1), neg_ones[:c_len])
                 z.mul_((w_c * inv_valid).unsqueeze(1))
+                if use_softcap and buf_cap is not None:
+                    z.mul_(buf_cap[:c_len])
 
                 if grad_b is not None:
                     grad_b.add_(z.sum(dim=0))
@@ -106,7 +124,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
                 if grad_w is not None:
                     grad_w.add_((z_cast.t() @ h_w).float())
 
-        del buf_fp32, buf_io
+        del buf_cap, buf_fp32, buf_io
         ctx.save_for_backward(
             grad_h,
             grad_w.to(weight.dtype) if grad_w is not None else None,
@@ -126,7 +144,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
         )
         out_w = (grad_w.float() * go).to(grad_w.dtype) if grad_w is not None else None
         out_b = (grad_b.float() * go).to(grad_b.dtype) if grad_b is not None else None
-        return out_h, out_w, out_b, None, None, None, None
+        return out_h, out_w, out_b, None, None, None, None, None
 
 
 def chunked_linear_cross_entropy(
@@ -137,9 +155,12 @@ def chunked_linear_cross_entropy(
     ignore_index: int = -100,
     chunk_size: int = 1024,
     token_weights: Tensor | None = None,
+    logit_softcap: float | None = None,
 ) -> Tensor:
-    """Compute (optionally payload-weighted) cross-entropy over [..., D] @ [V, D]^T in preallocated tiles."""
-    return _ChunkedLinearCE.apply(hidden, weight, bias, targets, token_weights, ignore_index, chunk_size)
+    """Compute (optionally payload-weighted and tanh-softcapped) cross-entropy over [..., D] @ [V, D]^T in preallocated tiles."""
+    return _ChunkedLinearCE.apply(
+        hidden, weight, bias, targets, token_weights, ignore_index, chunk_size, logit_softcap
+    )
 
 
 class _ChunkedTokenLogprobs(torch.autograd.Function):
@@ -153,6 +174,7 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
         targets: Tensor,
         ignore_index: int,
         chunk_size: int,
+        logit_softcap: float | None,
     ) -> Tensor:
         orig_shape = hidden.shape[:-1]
         d_model = hidden.shape[-1]
@@ -166,6 +188,9 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
 
         tile_rows = min(max(1, n_rows), chunk_size)
         same_fp32 = weight.dtype == torch.float32
+        use_softcap = logit_softcap is not None and float(logit_softcap) > 0.0
+        softcap_val = float(logit_softcap) if use_softcap else 0.0
+        inv_softcap = (1.0 / softcap_val) if use_softcap else 0.0
         buf_io = torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=weight.dtype)
         buf_fp32 = (
             buf_io
@@ -187,6 +212,8 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
             io_slice = buf_io[:c_len]
             torch.mm(h_w, w_t, out=io_slice)
             z = io_slice if same_fp32 else buf_fp32[:c_len].copy_(io_slice)
+            if use_softcap:
+                z.mul_(inv_softcap).tanh_().mul_(softcap_val)
 
             lse = torch.logsumexp(z, dim=-1)
             safe_t = t_c.clamp(min=0)
@@ -199,6 +226,7 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
         ctx.orig_shape = orig_shape
         ctx.ignore_index = ignore_index
         ctx.chunk_size = chunk_size
+        ctx.logit_softcap = logit_softcap
         return logp_out.reshape(*orig_shape)
 
     @staticmethod
@@ -207,12 +235,16 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
         need_gh = bool(ctx.needs_input_grad[0])
         need_gw = bool(ctx.needs_input_grad[1])
         if not (need_gh or need_gw):
-            return None, None, None, None, None
+            return None, None, None, None, None, None
 
         n_rows, d_model = h_2d.shape
         vocab_size = weight.shape[0]
         chunk_size = ctx.chunk_size
         ignore_index = ctx.ignore_index
+        logit_softcap = ctx.logit_softcap
+        use_softcap = logit_softcap is not None and float(logit_softcap) > 0.0
+        softcap_val = float(logit_softcap) if use_softcap else 0.0
+        inv_softcap = (1.0 / softcap_val) if use_softcap else 0.0
         g_1d = grad_logp.reshape(-1).float()
 
         grad_h = torch.zeros_like(h_2d) if need_gh else None
@@ -225,6 +257,11 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
             buf_io
             if same_fp32
             else torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32)
+        )
+        buf_cap = (
+            torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32)
+            if use_softcap
+            else None
         )
         pos_ones = torch.ones((tile_rows, 1), device=h_2d.device, dtype=torch.float32)
         w_t = weight.t()
@@ -243,12 +280,20 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
             io_slice = buf_io[:c_len]
             torch.mm(h_w, w_t, out=io_slice)
             z = io_slice if same_fp32 else buf_fp32[:c_len].copy_(io_slice)
+            if use_softcap and buf_cap is not None:
+                z.mul_(inv_softcap).tanh_()
+                cap_deriv = buf_cap[:c_len]
+                torch.mul(z, z, out=cap_deriv)
+                cap_deriv.neg_().add_(1.0)
+                z.mul_(softcap_val)
 
             # d(logp)/dz_m = 1[m == target] - exp(z_m - lse)
             z.sub_(lse_saved[s:e].unsqueeze(1)).exp_().neg_()
             safe_t = t_c.clamp(min=0)
             z.scatter_add_(1, safe_t.unsqueeze(1), pos_ones[:c_len])
             z.mul_(g_c.unsqueeze(1))
+            if use_softcap and buf_cap is not None:
+                z.mul_(buf_cap[:c_len])
 
             z_cast = z if same_fp32 else io_slice.copy_(z)
             if grad_h is not None:
@@ -259,10 +304,10 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
             if grad_w is not None:
                 grad_w.add_((z_cast.t() @ h_w).float())
 
-        del buf_fp32, buf_io
+        del buf_cap, buf_fp32, buf_io
         out_h = grad_h.reshape(*ctx.orig_shape, d_model) if grad_h is not None else None
         out_w = grad_w.to(weight.dtype) if grad_w is not None else None
-        return out_h, out_w, None, None, None
+        return out_h, out_w, None, None, None, None
 
 
 def chunked_token_logprobs(
@@ -271,6 +316,7 @@ def chunked_token_logprobs(
     targets: Tensor,
     ignore_index: int = -100,
     chunk_size: int = 1024,
+    logit_softcap: float | None = None,
 ) -> Tensor:
     """Return per-token log-probabilities [...,] in preallocated tiles (0 [N, V] allocation)."""
-    return _ChunkedTokenLogprobs.apply(hidden, weight, targets, ignore_index, chunk_size)
+    return _ChunkedTokenLogprobs.apply(hidden, weight, targets, ignore_index, chunk_size, logit_softcap)

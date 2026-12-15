@@ -17,6 +17,7 @@ from myron.backends.torch_cuda.kernels.chunked_head import (
 )
 from myron.backends.torch_cuda.rollout_sync import AdapterDeltaSyncManager
 from myron.backends.torch_cuda.runner import TorchTrainState
+from myron.hf import extract_model_logit_softcap
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.sft_pref import SftBatch
 
@@ -254,9 +255,16 @@ class OnlineGrpoRecipe:
         eos_token_ids: int | Sequence[int] | None = None,
         overlong_buffer: int = 256,
         overlong_max_penalty: float = 0.0,
+        logit_softcap: float | None = None,
+        filter_zero_variance_groups: bool = False,
+        max_resample_rounds: int = 3,
+        zero_var_eps: float = 1e-6,
     ) -> None:
         self.model_builder = model_builder
-        self.prompt_batches = prompt_batches
+        self._prompt_pool: tuple[GrpoGroupPromptBatch, ...] = (
+            tuple(prompt_batches) if isinstance(prompt_batches, (list, tuple)) else ()
+        )
+        self.prompt_batches = self._prompt_pool if self._prompt_pool else prompt_batches
         self.eval_slices = eval_slices
         self.reward_verifier = reward_verifier
         self.rollout_generator = rollout_generator
@@ -275,16 +283,27 @@ class OnlineGrpoRecipe:
         self.eos_token_ids = eos_token_ids
         self.overlong_buffer = overlong_buffer
         self.overlong_max_penalty = overlong_max_penalty
+        self.logit_softcap = logit_softcap
+        self.filter_zero_variance_groups = filter_zero_variance_groups
+        self.max_resample_rounds = max_resample_rounds
+        self.zero_var_eps = zero_var_eps
         self._replay_cursor = 0
+        self._resample_cursor = 0
         self._last_synced_step = -1
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
+        eff_softcap = (
+            self.logit_softcap
+            if self.logit_softcap is not None
+            else extract_model_logit_softcap(model)
+        )
         return TorchTrainState(
             model=model,
             extra={
                 "backbone_fn": backbone_fn,
                 "lm_head_weight": lm_head_weight,
+                "logit_softcap": eff_softcap,
                 "sync_calls": 0,
                 "last_sync_ms": 0.0,
             },
@@ -310,13 +329,16 @@ class OnlineGrpoRecipe:
         self,
         state: TorchTrainState,
         batch: GrpoGroupPromptBatch,
+        *,
+        skip_sync: bool = False,
     ) -> RolloutTrajectoryGroup:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
         dev = lm_head_w.device
 
-        if self.sync_manager is not None:
+        if self.sync_manager is not None and not skip_sync:
             rec = self.sync_manager.sync(state.model)
             state.extra["sync_calls"] = int(state.extra["sync_calls"]) + 1
             state.extra["last_sync_ms"] = rec.elapsed_ms
@@ -335,6 +357,9 @@ class OnlineGrpoRecipe:
             for _ in range(self.gen_len):
                 h_last = backbone_fn(seq)[:, -1, :]
                 logits = F.linear(h_last.to(lm_head_w.dtype), lm_head_w).float()
+                if softcap is not None and float(softcap) > 0.0:
+                    sc = float(softcap)
+                    logits = torch.tanh(logits / sc) * sc
                 probs = torch.softmax(logits / max(1e-4, self.rollout_temperature), dim=-1)
                 nxt = torch.multinomial(probs, num_samples=1)
                 toks.append(nxt)
@@ -349,7 +374,12 @@ class OnlineGrpoRecipe:
 
         h_old = backbone_fn(full_ids[:, :-1])
         old_lp = chunked_token_logprobs(
-            h_old, lm_head_w, labels[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
+            h_old,
+            lm_head_w,
+            labels[:, 1:],
+            ignore_index=-100,
+            chunk_size=self.chunk_size,
+            logit_softcap=softcap,
         )
         if was_train:
             state.model.train()
@@ -385,15 +415,37 @@ class OnlineGrpoRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
 
         traj = self._generate_group_rollouts(state, batch)
-        shift_labels = traj.response_labels[:, 1:]
-        valid_mask = shift_labels != -100
-
         adv, active_groups = compute_group_advantages(
             traj.rewards,
             normalize_by_std=(self.mode != "dr_grpo"),
+            zero_var_eps=self.zero_var_eps,
         )
+        resample_rounds_used = 0
+        if (
+            self.filter_zero_variance_groups
+            and not bool(active_groups.any().item())
+            and self._prompt_pool
+            and self.max_resample_rounds > 0
+        ):
+            while (
+                not bool(active_groups.any().item())
+                and resample_rounds_used < self.max_resample_rounds
+            ):
+                alt_batch = self._prompt_pool[self._resample_cursor % len(self._prompt_pool)]
+                self._resample_cursor += 1
+                resample_rounds_used += 1
+                traj = self._generate_group_rollouts(state, alt_batch, skip_sync=True)
+                adv, active_groups = compute_group_advantages(
+                    traj.rewards,
+                    normalize_by_std=(self.mode != "dr_grpo"),
+                    zero_var_eps=self.zero_var_eps,
+                )
+
+        shift_labels = traj.response_labels[:, 1:]
+        valid_mask = shift_labels != -100
 
         # Reference KL via 0-GiB disable_adapters() reusing frozen base model weights
         ref_lp: Tensor | None = None
@@ -401,12 +453,22 @@ class OnlineGrpoRecipe:
             with torch.no_grad(), disable_adapters(state.model):
                 h_ref = backbone_fn(traj.full_ids[:, :-1])
                 ref_lp = chunked_token_logprobs(
-                    h_ref, lm_head_w, shift_labels, ignore_index=-100, chunk_size=self.chunk_size
+                    h_ref,
+                    lm_head_w,
+                    shift_labels,
+                    ignore_index=-100,
+                    chunk_size=self.chunk_size,
+                    logit_softcap=softcap,
                 )
 
         h_new = backbone_fn(traj.full_ids[:, :-1])
         new_lp = chunked_token_logprobs(
-            h_new, lm_head_w, shift_labels, ignore_index=-100, chunk_size=self.chunk_size
+            h_new,
+            lm_head_w,
+            shift_labels,
+            ignore_index=-100,
+            chunk_size=self.chunk_size,
+            logit_softcap=softcap,
         )
 
         loss, rl_met = compute_rl_policy_loss(
@@ -440,6 +502,7 @@ class OnlineGrpoRecipe:
                 ignore_index=-100,
                 chunk_size=self.chunk_size,
                 token_weights=rp_w,
+                logit_softcap=softcap,
             )
             loss = loss + self.replay_weight * rp_ce
             replay_ce_val = float(rp_ce.detach().item())
@@ -448,6 +511,7 @@ class OnlineGrpoRecipe:
             "replay_ce": replay_ce_val,
             "mean_reward": float(traj.rewards.mean().item()),
             "active_group_frac": float(active_groups.float().mean().item()),
+            "resample_rounds_used": float(resample_rounds_used),
             "sync_ms": float(state.extra.get("last_sync_ms", 0.0)),
         }
 
@@ -459,6 +523,7 @@ class OnlineGrpoRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
         dev = lm_head_w.device
         tot_nll = 0.0
         n_b = 0
@@ -467,7 +532,12 @@ class OnlineGrpoRecipe:
             lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
             h = backbone_fn(in_ids[:, :-1])
             nll = chunked_linear_cross_entropy(
-                h, lm_head_w, lbls[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
+                h,
+                lm_head_w,
+                lbls[:, 1:],
+                ignore_index=-100,
+                chunk_size=self.chunk_size,
+                logit_softcap=softcap,
             )
             tot_nll += float(nll.item())
             n_b += 1

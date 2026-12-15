@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 from typing import Iterator, Sequence
 
 import torch
@@ -83,14 +84,31 @@ class LoRALinear(nn.Module):
         return mag_norm_scale * (base_out + delta.to(base_out.dtype))
 
 
+def matches_lora_target(mod_name: str, target_suffixes: Sequence[str] | str) -> bool:
+    """Match module path using exact HuggingFace PEFT target semantics (dotted suffix or regex)."""
+    if isinstance(target_suffixes, str):
+        return bool(re.fullmatch(target_suffixes, mod_name) or re.search(target_suffixes, mod_name))
+    for pat in target_suffixes:
+        if not pat:
+            continue
+        if mod_name == pat or mod_name.endswith(f".{pat}"):
+            return True
+        if any(ch in pat for ch in "^$*+?[]()|\\") and (
+            re.fullmatch(pat, mod_name) or re.search(pat, mod_name)
+        ):
+            return True
+    return False
+
+
 def inject_lora(
     model: nn.Module,
-    target_suffixes: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj"),
+    target_suffixes: Sequence[str] | str = ("q_proj", "k_proj", "v_proj", "o_proj"),
     rank: int = 16,
     alpha: float = 32.0,
     dropout: float = 0.0,
     use_rslora: bool = False,
     use_dora: bool = False,
+    exclude_modules: Sequence[str] = (),
 ) -> int:
     """Replace matching nn.Linear modules in-place with LoRALinear and freeze all base parameters."""
     for p in model.parameters():
@@ -98,7 +116,9 @@ def inject_lora(
 
     replacements: list[tuple[nn.Module, str, nn.Linear]] = []
     for name, mod in model.named_modules():
-        if isinstance(mod, nn.Linear) and any(name.endswith(suf) for suf in target_suffixes):
+        if isinstance(mod, nn.Linear) and matches_lora_target(name, target_suffixes):
+            if exclude_modules and matches_lora_target(name, exclude_modules):
+                continue
             parent_path, _, attr = name.rpartition(".")
             parent = model.get_submodule(parent_path) if parent_path else model
             replacements.append((parent, attr, mod))

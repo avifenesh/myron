@@ -18,7 +18,7 @@ Four design choices distinguish `myron` from monolithic CausalLM wrappers:
 
 1. **Tiled giant-vocabulary heads (`128K–262K` tokens):** [`myron/hf.py`](myron/hf.py) splits `(backbone_fn, lm_head_weight)` automatically across CausalLM and multimodal VLM checkpoints (verifying `0.0` split forward error before step 1) and streams CE, Top-$K$ tail-mass KL, Hybrid ULD, SMPO/DPO, and RL logprobs through a reusable `[C, V]` tile buffer with zero `[N, V]` autograd graph.
 2. **Decoupled `0 GiB`-teacher white-box distillation:** [`ShardFormat`](myron/contracts/shard_format.py) bit-packs `uint24` token IDs, error-diffused `int8` logprobs, and exact `fp16` residual tail mass (`583×–1,006×` smaller than `fp16` logits). The teacher is unloaded before student training begins, while selective per-token `token_alpha_kl` supervises `<think>`, post-`</think>` answers, and replay slices at independent KL strengths.
-3. **Anti-forgetting contracts & linear adapter geometry:** Pre-flight [`LeakageGuard`](myron/contracts/leak_guard.py) blocks `12`-gram text, `24`-byte binary, and PCM16 audio leaks; On-Policy Base-Student Self-Replay prevents cross-family CoT distribution collapse; [`ValDeltaGate`](myron/contracts/val_delta.py) holds `best/` whenever any non-target slice regresses; and [`lora_wise_ft`](myron/weight_ops/wise_ft.py) scales `lora_B` alone (`B_scaled = alpha_g * B`) for exact linear weight-space interpolation without quadratic $\alpha^2$ damping.
+3. **Strict data governance, held-out defense & linear adapter geometry:** Pre-flight [`LeakageGuard`](myron/contracts/leak_guard.py) and [`data_governance`](myron/contracts/data_governance.py) block `12`-gram text, `24`-byte binary, PCM16 audio, and `NEVER-TRAIN.txt` / `SEALED_ON_DRIVE.txt` leaks; stamp SHA-256 `MANIFEST.json` + `shard_manifest.json` lineage (`thinking` traces, `EPHEMERAL-DISTILL.txt` teacher shards, secret scans); verify `rclone check --one-way` + bidirectional parity before purging local payloads to compressed `METADATA.tar.zst` stubs; and combine On-Policy Base-Student Self-Replay, [`ValDeltaGate`](myron/contracts/val_delta.py), and Thin-QR SVD stage-anchored [`merge_peft_wise_ft`](myron/hf.py).
 4. **Zero-wrapper `torchrun` DDP & zero-dependency serving:** [`DistContext`](myron/backends/torch_cuda/dist.py) synchronizes unwrapped models via a single coalesced `fp32` `all_reduce` per step (`0.0` rank drift, full multi-forward `SMPO`/`GSPO` compatibility). Exported `PEFT` directories include automatic VLM `exclude_modules` (`vision_tower`, `multi_modal_projector`) and achieve `0.0` same-dtype `bf16` and `fp32` logit error in vanilla `peft.PeftModel`.
 
 ---
@@ -181,16 +181,38 @@ myron harvest \
 
 Edit `runs/harvest_control.json` atomically mid-flight (`max_concurrency`, `thinking_budget_tokens`, `pause`, `skip_task_ids`, `abort`) without restarting or dropping in-flight completions.
 
+### 4. Strict Data Governance, Thinking & Ephemeral Distillation Marking, and Google Drive Sealing
+
+```bash
+# 1. Inspect thinking formats (<|content_thinking|>, <think>, reasoning_content) & mark assets
+myron data mark data/train_pool --id x86_train_pool --kind datasets --thinking-policy required --languages en,he
+myron data mark evals/test_heldout --id x86_test_heldout --kind evals --held-out --languages en,he
+myron data mark runs/topk128_shards --id teacher_topk128 --kind datasets --ephemeral-distill \
+  --teacher-model thinkingmachines/Inkling-2-Small --source-dataset data/train_pool/train.jsonl
+
+# 2. Verify SHA-256 MANIFEST.json / shard_manifest.json integrity, markers, and zero secrets
+myron data verify data/train_pool
+myron data verify runs/topk128_shards
+
+# 3. Seal verified reusable dataset/eval to Google Drive (<remote>/<kind>/<id>/<version>/),
+#    require one-way + bidirectional rclone verification, and leave a compressed local stub
+myron data seal data/train_pool --remote drive:ml-library --purge-local --low-priority
+myron data restore data/train_pool   # stages in sibling dir & verifies pinned MANIFEST SHA-256
+
+# 4. Enforce local disk ceilings & purge consumed EPHEMERAL-DISTILL shards (protects NEVER-TRAIN)
+myron data clean runs/ --ceiling-gib 120 --include-intermediate-ckpts --apply
+```
+
 ---
 
 ## Repository Guide
 
 | Directory / Document | Contents |
 | :--- | :--- |
-| [`myron/`](myron/README.md) | Core engine package: `protocol.py` (`TaskRecipe`), Layer 0 `contracts/`, `backends/torch_cuda/` & `backends/mlx_metal/`, `adapters/`, `weight_ops/`, `recipes/`, `hf.py`, `data.py`, `harvester.py`, `fleet/`, and `cli.py`. |
-| [`benchmarks/`](benchmarks/README.md) | Multi-architecture CUDA benchmark scripts (`Blackwell SM120`, `Ampere SM80`, `Ada SM89`) and SHA-256-verified JSON hardware receipts. |
-| [`experiments/qwen_machine_code/`](experiments/qwen_machine_code/README.md) | Cross-family raw `x86-64` System V machine-code specialization benchmark, `PROT_EXEC` `mmap` silicon harness, 200-game Tic-Tac-Toe referee, and 8-arm `Qwen3-1.7B` & `Gemma-3 12B` campaigns against `TRL 1.20.0`. |
+| [`myron/`](myron/README.md) | Core engine package: `protocol.py` (`TaskRecipe`), Layer 0 `contracts/` (`leak_guard`, `data_governance`, `library_bridge`), `backends/torch_cuda/` & `backends/mlx_metal/`, `adapters/`, `weight_ops/`, `recipes/`, `hf.py`, `data.py`, `harvester.py`, `fleet/`, and `cli.py`. |
+| [`benchmarks/`](benchmarks/README.md) | Multi-architecture CUDA benchmark scripts (`Blackwell SM120`, `Ampere SM80`, `Ada SM89`, `GB10`) and SHA-256-verified JSON hardware receipts. |
+| [`experiments/qwen_machine_code/`](experiments/qwen_machine_code/README.md) | Cross-family raw `x86-64` System V machine-code specialization benchmark, `PROT_EXEC` `mmap` silicon harness, 200-game Tic-Tac-Toe referee, and 8-arm cross-family campaigns (`Qwen3-1.7B`, `Gemma-3 12B`, `Inkling-2-Mini`) against `TRL 1.20.0`. |
 | [`web/`](web/README.md) | Self-contained interactive architecture and empirical data-visualization monograph (`python3 -m http.server 8765 -d web`). |
-| [`tests/`](tests/) | Deterministic CPU/GPU unit, contract, shingling, VLM `PEFT` interop, harvester control, and analytical gradient-parity test suite (`42 passed`). |
-| [`PLAN.md`](PLAN.md) | Ordered 10-slice continuous delivery plan and hard pass/kill verification gates. |
+| [`tests/`](tests/) | Deterministic CPU/GPU unit, contract, data-governance, shingling, VLM/MoE `PEFT` interop, atomic restart, ASR distillation/ranking, harvester control, and analytical gradient-parity test suite (`250+ passed`). |
+| [`PLAN.md`](PLAN.md) | Ordered 11-slice continuous delivery plan and hard pass/kill verification gates. |
 | [`JOURNAL.md`](JOURNAL.md) | Chronological engineering lab notebook documenting SOTA baselines, mathematical & kernel catches, and hardware receipts. |

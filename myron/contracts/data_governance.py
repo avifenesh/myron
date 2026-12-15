@@ -1,0 +1,1579 @@
+"""Strict data governance for Myron: marking (thinking, temporary distillation, held-out),
+SHA-256 verification, Google Drive / remote sealing (`SEALED_ON_DRIVE.txt`), low-space disk
+ceiling relief, and post-use cleanup of ephemeral distillation shards.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from myron.contracts.library_bridge import (
+    build_sha256_manifest,
+    sha256_file,
+    training_blocked,
+    verify_sha256_manifest,
+)
+
+NEVER_TRAIN_MARKER = "NEVER-TRAIN.txt"
+SEALED_MARKER = "SEALED_ON_DRIVE.txt"
+EPHEMERAL_DISTILL_MARKER = "EPHEMERAL-DISTILL.txt"
+METADATA_STUB_ZST = "METADATA.tar.zst"
+METADATA_STUB_GZ = "METADATA.tar.gz"
+
+CANONICAL_KIND_MAP: dict[str, str] = {
+    "dataset": "datasets",
+    "datasets": "datasets",
+    "eval": "evals",
+    "evals": "evals",
+    "corpus": "corpora",
+    "corpora": "corpora",
+    "checkpoint": "checkpoints",
+    "checkpoints": "checkpoints",
+    "receipt": "receipts",
+    "receipts": "receipts",
+    "harness": "harness",
+}
+
+HELD_OUT_SPLITS: frozenset[str] = frozenset(
+    {"test", "eval", "evals", "held_out", "heldout", "benchmark", "never_train"}
+)
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("openai_or_sk_token", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{24,}\b")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{24,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
+    ("private_key_pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PRIVATE )?KEY-----")),
+)
+
+_TEXT_SCAN_SUFFIXES: frozenset[str] = frozenset(
+    {".json", ".jsonl", ".md", ".txt", ".yaml", ".yml", ".toml", ".env", ".csv"}
+)
+
+_INLINE_THINK_RE = re.compile(r"<think>.*?</think>|<\|thought\|>.*?<\|thought\|>", re.DOTALL)
+_STRUCTURED_THINK_RE = re.compile(r"<\|content_thinking\|>|<\|content_text\|>")
+_README_TAG_RE = re.compile(r"^\|\s*\*\*([^*]+)\*\*\s*\|\s*`([^`]*)`\s*\|", re.MULTILINE)
+_GOVERNANCE_ROOT_MARKERS: frozenset[str] = frozenset(
+    {
+        "shard_manifest.json",
+        "MANIFEST.json",
+        "README.md",
+        EPHEMERAL_DISTILL_MARKER,
+        NEVER_TRAIN_MARKER,
+        SEALED_MARKER,
+        "PURGED_EPHEMERAL_RECEIPT.json",
+        METADATA_STUB_ZST,
+        METADATA_STUB_GZ,
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class AssetInspection:
+    total_rows: int
+    target_rows: int
+    replay_rows: int
+    synthetic_rows: int
+    row_level_blocked_rows: int
+    thinking: dict[str, Any]
+    distillation: dict[str, Any]
+    provenance: dict[str, Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class AssetVerificationReceipt:
+    passed: bool
+    status: str
+    asset_dir: str
+    errors: list[str]
+    secret_findings: list[str]
+    has_manifest: bool
+    has_shard_manifest: bool
+    never_train: bool
+    held_out: bool
+    ephemeral_distill: bool
+    sealed_on_drive: bool
+    thinking: dict[str, Any]
+    distillation: dict[str, Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class SealReceipt:
+    asset_dir: str
+    remote_uri: str
+    manifest_sha256: str
+    verified_remote: bool
+    purged_local_payload: bool
+    reclaimed_bytes: int
+    purged_files: int
+    metadata_archive: str | None
+    dry_run: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class CleanupCandidate:
+    path: str
+    reason: str
+    reclaimable_bytes: int
+    priority: int
+
+
+@dataclasses.dataclass(frozen=True)
+class StorageCleanupReceipt:
+    dry_run: bool
+    ceiling_bytes: int | None
+    before_bytes: int
+    after_bytes: int
+    reclaimed_bytes: int
+    cleaned: list[CleanupCandidate]
+    protected_skipped: list[str]
+
+
+def canonical_kind(kind: str) -> str:
+    norm = kind.strip().lower()
+    if norm not in CANONICAL_KIND_MAP:
+        allowed = ", ".join(sorted(set(CANONICAL_KIND_MAP.values())))
+        raise ValueError(f"Unsupported asset kind '{kind}'; expected one of: {allowed}")
+    return CANONICAL_KIND_MAP[norm]
+
+
+def scan_for_secrets(root_or_file: str | Path, *, max_bytes_per_file: int = 64 * 1024 * 1024) -> tuple[bool, list[str]]:
+    """Scan text/metadata/JSONL files for accidental API tokens or private keys without logging values."""
+    target = Path(root_or_file)
+    paths: list[Path] = []
+    if target.is_file():
+        paths = [target]
+    elif target.is_dir():
+        for base, _, names in os.walk(target):
+            for name in sorted(names):
+                p = Path(base) / name
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() in _TEXT_SCAN_SUFFIXES:
+                    paths.append(p)
+    findings: list[str] = []
+    base_root = target if target.is_dir() else target.parent
+    for p in paths:
+        if p.stat().st_size > max_bytes_per_file:
+            continue
+        rel = p.relative_to(base_root).as_posix()
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as stream:
+                for line_no, line in enumerate(stream, start=1):
+                    for pat_name, regex in _SECRET_PATTERNS:
+                        if regex.search(line):
+                            findings.append(f"{rel}:{line_no}:{pat_name}")
+        except OSError as exc:
+            findings.append(f"{rel}:0:read_error:{exc}")
+    return (len(findings) == 0), findings
+
+
+def _classify_row_thinking(row: Mapping[str, Any]) -> tuple[str, list[str]]:
+    formats: set[str] = set()
+    boundaries: set[str] = set()
+    rc_top = str(row.get("reasoning_content") or "").strip()
+    if rc_top:
+        formats.add("reasoning_content_field")
+
+    texts: list[str] = []
+    for k in ("response", "chosen", "rejected", "completion", "output"):
+        val = row.get(k)
+        if isinstance(val, str) and val.strip():
+            texts.append(val)
+    msgs = row.get("messages")
+    if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+        for m in msgs:
+            if isinstance(m, Mapping):
+                if str(m.get("reasoning_content") or "").strip():
+                    formats.add("reasoning_content_field")
+                c = m.get("content")
+                if isinstance(c, str) and m.get("role") in ("assistant", "model"):
+                    texts.append(c)
+
+    for txt in texts:
+        if _STRUCTURED_THINK_RE.search(txt):
+            formats.add("structured_content_thinking")
+            if "<|content_text|>" in txt:
+                boundaries.add("<|content_text|>")
+        if _INLINE_THINK_RE.search(txt):
+            formats.add("inline_think_tags")
+            if "</think>" in txt:
+                boundaries.add("</think>")
+            if "<|thought|>" in txt:
+                boundaries.add("<|thought|>")
+
+    if not formats:
+        return "none", []
+    if "structured_content_thinking" in formats:
+        primary = "structured_content_thinking"
+    elif "reasoning_content_field" in formats:
+        primary = "reasoning_content_field"
+    else:
+        primary = "inline_think_tags"
+    return primary, sorted(boundaries)
+
+
+def _row_is_held_out(row: Mapping[str, Any]) -> bool:
+    if row.get("never_train") is True or row.get("held_out") is True:
+        return True
+    split = str(row.get("split") or "").strip().lower()
+    if split in HELD_OUT_SPLITS:
+        return True
+    tag = str(row.get("drive_tag") or "").strip().upper()
+    return tag in {"NEVER-TRAIN", "NEVER TRAIN", "HELD-OUT / NEVER TRAIN"}
+
+
+def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> AssetInspection:
+    """Stream JSONL files to summarize thinking format, teacher/distillation provenance, and held-out flags."""
+    total_rows = 0
+    replay_rows = 0
+    synthetic_rows = 0
+    blocked_rows = 0
+    fmt_counts: Counter[str] = Counter()
+    boundaries: set[str] = set()
+    teachers: set[str] = set()
+    slices: set[str] = set()
+    tasks: set[str] = set()
+    langs: set[str] = set()
+    licences: set[str] = set()
+    prov_sources: set[str] = set()
+
+    for raw_p in jsonl_paths:
+        p = Path(raw_p)
+        with p.open("r", encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, start=1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, Mapping):
+                    raise ValueError(f"{p}:{line_no}: expected JSON object")
+                total_rows += 1
+                if bool(row.get("is_replay")):
+                    replay_rows += 1
+                if _row_is_held_out(row):
+                    blocked_rows += 1
+                t_model = str(row.get("teacher_model") or "").strip()
+                if t_model:
+                    teachers.add(t_model)
+                if bool(row.get("is_synthetic") or row.get("synthetic") or t_model):
+                    synthetic_rows += 1
+                for key, bucket in (
+                    ("slice", slices),
+                    ("task_type", tasks),
+                    ("language", langs),
+                    ("lang", langs),
+                    ("licence", licences),
+                    ("license", licences),
+                ):
+                    v = str(row.get(key) or "").strip()
+                    if v:
+                        bucket.add(v)
+                prov = row.get("provenance")
+                if isinstance(prov, str) and prov.strip():
+                    prov_sources.add(prov.strip())
+                elif isinstance(prov, Mapping):
+                    src = str(prov.get("source") or prov.get("mode") or "").strip()
+                    if src:
+                        prov_sources.add(src)
+
+                fmt, b_toks = _classify_row_thinking(row)
+                fmt_counts[fmt] += 1
+                boundaries.update(b_toks)
+
+    thinking_rows = total_rows - fmt_counts.get("none", 0)
+    target_rows = max(0, total_rows - replay_rows)
+    thinking_summary = {
+        "has_thinking": thinking_rows > 0,
+        "thinking_rows": thinking_rows,
+        "non_thinking_rows": fmt_counts.get("none", 0),
+        "thinking_ratio": round(thinking_rows / max(1, total_rows), 4),
+        "formats": dict(sorted(fmt_counts.items())),
+        "payload_boundary_tokens": sorted(boundaries),
+    }
+    distill_summary = {
+        "has_teacher_traces": bool(teachers) or synthetic_rows > 0,
+        "teacher_models": sorted(teachers),
+        "synthetic_rows": synthetic_rows,
+        "replay_rows": replay_rows,
+    }
+    prov_summary = {
+        "slices": sorted(slices),
+        "task_types": sorted(tasks),
+        "languages": sorted(langs),
+        "licences": sorted(licences),
+        "sources": sorted(prov_sources),
+    }
+    return AssetInspection(
+        total_rows=total_rows,
+        target_rows=target_rows,
+        replay_rows=replay_rows,
+        synthetic_rows=synthetic_rows,
+        row_level_blocked_rows=blocked_rows,
+        thinking=thinking_summary,
+        distillation=distill_summary,
+        provenance=prov_summary,
+    )
+
+
+def inspect_asset_content(asset_dir: str | Path) -> AssetInspection:
+    root = Path(asset_dir)
+    jsonls: list[Path] = []
+    if root.is_file() and root.suffix.lower() == ".jsonl":
+        jsonls = [root]
+    elif root.is_dir():
+        for base, _, names in os.walk(root):
+            for name in sorted(names):
+                p = Path(base) / name
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".jsonl":
+                    jsonls.append(p)
+    base_insp = inspect_jsonl_thinking_and_metadata(jsonls) if jsonls else AssetInspection(
+        total_rows=0,
+        target_rows=0,
+        replay_rows=0,
+        synthetic_rows=0,
+        row_level_blocked_rows=0,
+        thinking={
+            "has_thinking": False,
+            "thinking_rows": 0,
+            "non_thinking_rows": 0,
+            "thinking_ratio": 0.0,
+            "formats": {},
+            "payload_boundary_tokens": [],
+        },
+        distillation={
+            "has_teacher_traces": False,
+            "teacher_models": [],
+            "synthetic_rows": 0,
+            "replay_rows": 0,
+        },
+        provenance={"slices": [], "task_types": [], "languages": [], "licences": [], "sources": []},
+    )
+
+    if root.is_dir() and (root / "shard_manifest.json").is_file():
+        sm = json.loads((root / "shard_manifest.json").read_text(encoding="utf-8"))
+        dist = dict(base_insp.distillation)
+        dist.update(
+            {
+                "is_topk_shards": True,
+                "format": sm.get("format", "myron_topk_shards_v1"),
+                "num_batches": int(sm.get("num_batches", 0)),
+                "num_examples": int(sm.get("num_examples", 0)),
+                "top_k": int(sm.get("top_k", 0)),
+                "vocab_size": int(sm.get("vocab_size", 0)),
+                "logit_softcap": sm.get("logit_softcap"),
+                "teacher_model": sm.get("teacher_model", ""),
+                "source_dataset_sha256": sm.get("source_dataset_sha256", ""),
+            }
+        )
+        if sm.get("teacher_model") and sm["teacher_model"] not in dist["teacher_models"]:
+            dist["teacher_models"] = sorted([*dist["teacher_models"], str(sm["teacher_model"])])
+        th = dict(base_insp.thinking)
+        if isinstance(sm.get("thinking"), Mapping):
+            th.update(dict(sm["thinking"]))
+        return dataclasses.replace(
+            base_insp,
+            total_rows=base_insp.total_rows or int(sm.get("num_examples", 0)),
+            thinking=th,
+            distillation=dist,
+        )
+    return base_insp
+
+
+def stamp_topk_shard_hashes(
+    shard_dir: str | Path,
+    *,
+    teacher_model: str = "",
+    teacher_revision: str = "",
+    teacher_quantization: str = "",
+    logit_softcap: float | None = None,
+    source_dataset_sha256: str = "",
+    thinking: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ensure every `.safetensors` and `_meta.npz` entry in `shard_manifest.json` carries exact `bytes` and `sha256`."""
+    sdir = Path(shard_dir)
+    mp = sdir / "shard_manifest.json"
+    if not mp.is_file():
+        raise FileNotFoundError(f"Missing shard_manifest.json in {sdir}")
+    doc = json.loads(mp.read_text(encoding="utf-8"))
+    total_bytes = 0
+    batch_files: set[str] = set()
+    for rec in doc.get("batches", []):
+        st_name = str(rec["file"])
+        mt_name = str(rec["meta_file"])
+        batch_files.add(st_name)
+        batch_files.add(mt_name)
+        st_p = sdir / st_name
+        mt_p = sdir / mt_name
+        if not st_p.is_file() or st_p.is_symlink():
+            raise FileNotFoundError(f"Missing or linked shard tensor file: {st_p}")
+        if not mt_p.is_file() or mt_p.is_symlink():
+            raise FileNotFoundError(f"Missing or linked shard meta file: {mt_p}")
+        st_sz = st_p.stat().st_size
+        mt_sz = mt_p.stat().st_size
+        rec["bytes"] = st_sz
+        rec["sha256"] = sha256_file(st_p)
+        rec["meta_bytes"] = mt_sz
+        rec["meta_sha256"] = sha256_file(mt_p)
+        total_bytes += st_sz + mt_sz
+
+    sidecar_records: list[dict[str, Any]] = []
+    for entry in sorted(sdir.iterdir()):
+        if entry.name.startswith(".") or entry.name in batch_files or entry.name in _GOVERNANCE_ROOT_MARKERS:
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            raise ValueError(f"Non-regular file or directory in Top-K shard directory: {entry.name}")
+        if entry.name.endswith((".safetensors", "_meta.npz", ".npz")):
+            raise ValueError(f"Unlisted shard tensor/meta file in {sdir}: {entry.name}")
+        sc_sz = entry.stat().st_size
+        sidecar_records.append({"file": entry.name, "bytes": sc_sz, "sha256": sha256_file(entry)})
+        total_bytes += sc_sz
+
+    doc["sidecar_files"] = sidecar_records
+    doc["total_verified_bytes"] = total_bytes
+    if teacher_model:
+        doc["teacher_model"] = teacher_model
+    if teacher_revision:
+        doc["teacher_revision"] = teacher_revision
+    if teacher_quantization:
+        doc["teacher_quantization"] = teacher_quantization
+    if logit_softcap is not None:
+        doc["logit_softcap"] = float(logit_softcap)
+    if source_dataset_sha256:
+        doc["source_dataset_sha256"] = source_dataset_sha256
+    if thinking is not None:
+        doc["thinking"] = dict(thinking)
+    doc["sha256_stamped"] = True
+    mp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+def verify_topk_shard_dir(
+    shard_dir: str | Path,
+    *,
+    require_hashes: bool = True,
+    expected_source_sha256: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify Top-K teacher shard directory integrity, detecting missing, mutated, or extra unlisted shards."""
+    sdir = Path(shard_dir)
+    mp = sdir / "shard_manifest.json"
+    errors: list[str] = []
+    if mp.is_symlink() or not mp.is_file():
+        return False, ["Missing or linked shard_manifest.json"]
+    try:
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        batches = doc.get("batches")
+        if not isinstance(batches, list) or not batches:
+            return False, ["Empty or invalid batches list in shard_manifest.json"]
+        if int(doc.get("num_batches", -1)) != len(batches):
+            errors.append("num_batches disagrees with len(batches)")
+        if expected_source_sha256:
+            recorded_src = str(doc.get("source_dataset_sha256") or "")
+            if recorded_src and recorded_src != expected_source_sha256:
+                errors.append(
+                    f"Stale distillation shards: source_dataset_sha256={recorded_src[:12]} != expected {expected_source_sha256[:12]}"
+                )
+        expected_files: set[str] = {"shard_manifest.json"}
+        for marker_name in (EPHEMERAL_DISTILL_MARKER, "MANIFEST.json", "README.md", NEVER_TRAIN_MARKER):
+            if (sdir / marker_name).is_file():
+                expected_files.add(marker_name)
+
+        for idx, rec in enumerate(batches):
+            for f_key, sz_key, sha_key in (
+                ("file", "bytes", "sha256"),
+                ("meta_file", "meta_bytes", "meta_sha256"),
+            ):
+                rel = str(rec.get(f_key) or "")
+                if not rel or "/" in rel or "\\" in rel:
+                    errors.append(f"Batch {idx}: invalid relative filename '{rel}'")
+                    continue
+                expected_files.add(rel)
+                fp = sdir / rel
+                if fp.is_symlink() or not fp.is_file():
+                    errors.append(f"Missing shard file: {rel}")
+                    continue
+                if sz_key in rec and fp.stat().st_size != int(rec[sz_key]):
+                    errors.append(f"Size mismatch for {rel}")
+                elif sha_key in rec:
+                    if sha256_file(fp) != str(rec[sha_key]):
+                        errors.append(f"SHA-256 mismatch for {rel}")
+                elif require_hashes:
+                    errors.append(f"Unstamped SHA-256 for {rel}")
+
+        for sc in doc.get("sidecar_files") or []:
+            rel = str(sc.get("file") or "")
+            if not rel or "/" in rel or "\\" in rel or rel.endswith((".safetensors", "_meta.npz")):
+                errors.append(f"Invalid shard sidecar entry: '{rel}'")
+                continue
+            expected_files.add(rel)
+            fp = sdir / rel
+            if fp.is_symlink() or not fp.is_file():
+                errors.append(f"Missing shard sidecar file: {rel}")
+            elif fp.stat().st_size != int(sc["bytes"]):
+                errors.append(f"Size mismatch for sidecar {rel}")
+            elif sha256_file(fp) != str(sc["sha256"]):
+                errors.append(f"SHA-256 mismatch for sidecar {rel}")
+
+        for entry in sorted(sdir.iterdir()):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_symlink():
+                errors.append(f"Symlink not permitted in shard directory: {entry.name}")
+            elif entry.is_file() and entry.name not in expected_files:
+                errors.append(f"Unlisted extra file in shard directory: {entry.name}")
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        errors.append(f"Invalid shard_manifest.json: {exc}")
+    return (len(errors) == 0), errors
+
+
+def _render_asset_readme(
+    *,
+    asset_id: str,
+    kind: str,
+    version: str,
+    lifecycle: str,
+    held_out: bool,
+    never_train: bool,
+    ephemeral_distill: bool,
+    inspection: AssetInspection,
+    metadata: Mapping[str, Any],
+) -> str:
+    drive_tag = "NEVER-TRAIN" if never_train else ("EPHEMERAL-DISTILL" if ephemeral_distill else "TRAINABLE")
+    th = inspection.thinking
+    dist = metadata.get("distillation", {})
+    prov = metadata.get("provenance", {})
+    langs = ", ".join(prov.get("languages") or ["unspecified"])
+    tasks = ", ".join(prov.get("task_types") or prov.get("slices") or ["general"])
+    licences = ", ".join(prov.get("licences") or ["internal-verified"])
+    quality = str(metadata.get("quality_tier") or "verified")
+
+    lines = [
+        f"# `{asset_id}` (`{kind}/{asset_id}/{version}`)",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Drive Tag** | `{drive_tag}` |",
+        f"| **Lifecycle** | `{lifecycle}` |",
+        f"| **Held-Out Eval** | `{str(held_out).lower()}` |",
+        f"| **Never Train** | `{str(never_train).lower()}` |",
+        f"| **Ephemeral Distillation** | `{str(ephemeral_distill).lower()}` |",
+        f"| **Rows / Examples** | `{inspection.total_rows}` (`target={inspection.target_rows}`, `replay={inspection.replay_rows}`) |",
+        f"| **Thinking / CoT** | `has_thinking={str(th['has_thinking']).lower()}` (`{th['thinking_rows']}/{inspection.total_rows}`, formats=`{json.dumps(th['formats'])}`) |",
+        f"| **Languages** | `{langs}` |",
+        f"| **Tasks / Slices** | `{tasks}` |",
+        f"| **Licences** | `{licences}` |",
+        f"| **Quality Tier** | `{quality}` |",
+    ]
+    if dist.get("teacher_model") or dist.get("teacher_models"):
+        t_str = dist.get("teacher_model") or ", ".join(dist.get("teacher_models") or [])
+        lines.append(f"| **Teacher Model** | `{t_str}` |")
+    if dist.get("teacher_quantization"):
+        lines.append(f"| **Teacher Quantization** | `{dist['teacher_quantization']}` |")
+    if dist.get("source_dataset_sha256"):
+        lines.append(f"| **Source Dataset SHA-256** | `{dist['source_dataset_sha256']}` |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _read_existing_protections(root: Path) -> tuple[bool, bool, bool]:
+    """Read existing `held_out`, `never_train`, and `ephemeral_distill` protections before any writes."""
+    nt_marker = root / NEVER_TRAIN_MARKER
+    if nt_marker.is_symlink() or (nt_marker.exists() and not nt_marker.is_file()):
+        raise ValueError(f"{NEVER_TRAIN_MARKER} must be a regular file")
+    ep_marker = root / EPHEMERAL_DISTILL_MARKER
+    if ep_marker.is_symlink() or (ep_marker.exists() and not ep_marker.is_file()):
+        raise ValueError(f"{EPHEMERAL_DISTILL_MARKER} must be a regular file")
+
+    existing_ephem = ep_marker.is_file()
+    existing_held_out = False
+    existing_never_train = nt_marker.is_file() or training_blocked(root)
+
+    man_p = root / "MANIFEST.json"
+    if man_p.is_symlink() or (man_p.exists() and not man_p.is_file()):
+        raise ValueError("MANIFEST.json must be a regular file")
+    if man_p.is_file():
+        doc = json.loads(man_p.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            raise ValueError("Existing MANIFEST.json must be a JSON object")
+        entry = doc.get("registry_entry", doc)
+        if not isinstance(entry, Mapping):
+            raise ValueError("Existing MANIFEST.json registry_entry must be a JSON object")
+        if bool(entry.get("held_out")) or str(entry.get("kind") or "") in ("eval", "evals"):
+            existing_held_out = True
+        tag = str(entry.get("drive_tag") or "").strip().upper()
+        if existing_held_out or bool(entry.get("never_train")) or tag in (
+            "NEVER-TRAIN",
+            "NEVER TRAIN",
+            "HELD-OUT / NEVER TRAIN",
+        ):
+            existing_never_train = True
+        md = entry.get("metadata")
+        if isinstance(md, Mapping):
+            lc = str(md.get("lifecycle") or "")
+            if lc == "held_out_eval":
+                existing_held_out = True
+                existing_never_train = True
+            elif lc == "protected_never_train":
+                existing_never_train = True
+            elif lc == "ephemeral_distill":
+                existing_ephem = True
+            dist = md.get("distillation")
+            if isinstance(dist, Mapping) and bool(dist.get("is_temp_distillation")):
+                existing_ephem = True
+
+    return existing_held_out, existing_never_train, existing_ephem
+
+
+def mark_asset(
+    asset_dir: str | Path,
+    *,
+    asset_id: str,
+    kind: str,
+    version: str = "v1",
+    held_out: bool = False,
+    never_train: bool = False,
+    ephemeral_distill: bool = False,
+    thinking_policy: str = "auto",
+    teacher_model: str = "",
+    teacher_revision: str = "",
+    teacher_quantization: str = "",
+    logit_softcap: float | None = None,
+    source_dataset_path: str | Path | None = None,
+    languages: Sequence[str] = (),
+    licences: Sequence[str] = (),
+    quality_tier: str = "verified",
+    extra_metadata: Mapping[str, Any] | None = None,
+    write_readme: bool = True,
+) -> dict[str, Any]:
+    """Mark an asset directory with held-out/ephemeral markers, thinking & distillation metadata, README.md, and SHA-256 MANIFEST.json."""
+    root = Path(asset_dir)
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError(f"Asset directory must be an existing non-symlink directory: {root}")
+    if (root / SEALED_MARKER).exists() or (root / SEALED_MARKER).is_symlink():
+        raise ValueError("Cannot mark a sealed stub; restore payload first")
+
+    c_kind = canonical_kind(kind)
+    ex_held_out, ex_never_train, ex_ephem = _read_existing_protections(root)
+    held_out = bool(held_out or ex_held_out or c_kind == "evals")
+    never_train = bool(never_train or held_out or ex_never_train)
+
+    if never_train and (ephemeral_distill or ex_ephem):
+        raise ValueError("An asset cannot combine NEVER-TRAIN / held-out protection with EPHEMERAL-DISTILL")
+    if thinking_policy not in ("auto", "required", "forbidden"):
+        raise ValueError(f"Unsupported thinking_policy '{thinking_policy}'")
+
+    clean_secrets, secret_hits = scan_for_secrets(root)
+    if not clean_secrets:
+        raise ValueError(f"Refusing to mark asset containing secret pattern(s): {', '.join(secret_hits[:5])}")
+
+    src_sha = ""
+    src_thinking: dict[str, Any] | None = None
+    if source_dataset_path is not None:
+        sp = Path(source_dataset_path)
+        src_sha = sha256_file(sp) if sp.is_file() else sha256_file(sp / "MANIFEST.json")
+        src_insp = inspect_asset_content(sp)
+        if src_insp.total_rows > 0:
+            src_thinking = src_insp.thinking
+
+    insp = inspect_asset_content(root)
+    if not never_train and insp.row_level_blocked_rows > 0:
+        raise ValueError(
+            f"Found {insp.row_level_blocked_rows} row(s) with held_out/never_train flags inside trainable asset {root}"
+        )
+
+    if insp.total_rows > 0 and not (root / "shard_manifest.json").is_file():
+        if thinking_policy == "required" and insp.thinking["thinking_rows"] < insp.target_rows:
+            raise ValueError(
+                f"thinking_policy='required' violated: only {insp.thinking['thinking_rows']}/{insp.target_rows} target rows carry thinking traces"
+            )
+        if thinking_policy == "forbidden" and insp.thinking["thinking_rows"] > 0:
+            raise ValueError(
+                f"thinking_policy='forbidden' violated: {insp.thinking['thinking_rows']} row(s) contain thinking traces"
+            )
+
+    if (root / "shard_manifest.json").is_file():
+        eff_shard_thinking = src_thinking if (src_thinking is not None and not insp.thinking["formats"]) else (
+            insp.thinking if insp.thinking["formats"] else None
+        )
+        stamp_topk_shard_hashes(
+            root,
+            teacher_model=teacher_model,
+            teacher_revision=teacher_revision,
+            teacher_quantization=teacher_quantization,
+            logit_softcap=logit_softcap,
+            source_dataset_sha256=src_sha,
+            thinking=eff_shard_thinking,
+        )
+        insp = inspect_asset_content(root)
+
+    if never_train:
+        marker_p = root / NEVER_TRAIN_MARKER
+        if not marker_p.exists():
+            marker_p.write_text(
+                f"NEVER-TRAIN: id={asset_id} kind={c_kind} version={version} held_out={held_out}\n",
+                encoding="utf-8",
+            )
+
+    lifecycle = (
+        "held_out_eval"
+        if held_out
+        else ("protected_never_train" if never_train else ("ephemeral_distill" if ephemeral_distill else "trainable_dataset"))
+    )
+
+    ephem_p = root / EPHEMERAL_DISTILL_MARKER
+    existing_consumed: list[dict[str, Any]] = []
+    if ephem_p.is_file():
+        try:
+            old_ephem = json.loads(ephem_p.read_text(encoding="utf-8"))
+            if isinstance(old_ephem, Mapping) and isinstance(old_ephem.get("consumed_by_runs"), list):
+                existing_consumed = list(old_ephem["consumed_by_runs"])
+        except ValueError:
+            pass
+
+    if ephemeral_distill:
+        ephem_doc = {
+            "marker": "EPHEMERAL-DISTILL",
+            "id": asset_id,
+            "kind": c_kind,
+            "version": version,
+            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "teacher_model": teacher_model or insp.distillation.get("teacher_model", ""),
+            "teacher_revision": teacher_revision,
+            "teacher_quantization": teacher_quantization,
+            "logit_softcap": logit_softcap if logit_softcap is not None else insp.distillation.get("logit_softcap"),
+            "source_dataset_sha256": src_sha or insp.distillation.get("source_dataset_sha256", ""),
+            "auto_purge_after_use": True,
+            "consumed_by_runs": existing_consumed,
+        }
+        ephem_p.write_text(json.dumps(ephem_doc, indent=2) + "\n", encoding="utf-8")
+    elif ephem_p.exists():
+        ephem_p.unlink()
+
+    merged_langs = sorted(set(insp.provenance["languages"]) | {s.strip() for s in languages if s.strip()})
+    merged_lics = sorted(set(insp.provenance["licences"]) | {s.strip() for s in licences if s.strip()})
+    prov_meta = {
+        **insp.provenance,
+        "languages": merged_langs,
+        "licences": merged_lics,
+    }
+    dist_meta = {
+        **insp.distillation,
+        "is_temp_distillation": bool(ephemeral_distill),
+        "teacher_model": teacher_model or insp.distillation.get("teacher_model", ""),
+        "teacher_revision": teacher_revision,
+        "teacher_quantization": teacher_quantization,
+        "source_dataset_sha256": src_sha or insp.distillation.get("source_dataset_sha256", ""),
+        "consumed_by_runs": existing_consumed,
+    }
+    if logit_softcap is not None:
+        dist_meta["logit_softcap"] = float(logit_softcap)
+
+    meta: dict[str, Any] = {
+        "lifecycle": lifecycle,
+        "quality_tier": quality_tier,
+        "thinking_policy": thinking_policy,
+        "rows": {
+            "total": insp.total_rows,
+            "target": insp.target_rows,
+            "replay": insp.replay_rows,
+            "synthetic": insp.synthetic_rows,
+        },
+        "thinking": insp.thinking,
+        "distillation": dist_meta,
+        "provenance": prov_meta,
+    }
+    if extra_metadata:
+        meta.update(dict(extra_metadata))
+
+    if write_readme:
+        readme_txt = _render_asset_readme(
+            asset_id=asset_id,
+            kind=c_kind,
+            version=version,
+            lifecycle=lifecycle,
+            held_out=held_out,
+            never_train=never_train,
+            ephemeral_distill=ephemeral_distill,
+            inspection=insp,
+            metadata=meta,
+        )
+        (root / "README.md").write_text(readme_txt, encoding="utf-8")
+
+    return build_sha256_manifest(
+        asset_dir=root,
+        asset_id=asset_id,
+        kind=c_kind,
+        version=version,
+        held_out=held_out,
+        metadata=meta,
+    )
+
+
+def verify_asset(
+    asset_dir: str | Path,
+    *,
+    check_secrets: bool = True,
+    require_shard_hashes: bool = True,
+) -> AssetVerificationReceipt:
+    """Verify an asset's SHA-256 MANIFEST.json, Top-K shard_manifest.json, sealed stub state, and secret hygiene."""
+    root = Path(asset_dir)
+    errors: list[str] = []
+    secret_hits: list[str] = []
+
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return AssetVerificationReceipt(
+            passed=False,
+            status="invalid_directory",
+            asset_dir=str(root),
+            errors=["Asset directory does not exist or is a symlink"],
+            secret_findings=[],
+            has_manifest=False,
+            has_shard_manifest=False,
+            never_train=False,
+            held_out=False,
+            ephemeral_distill=False,
+            sealed_on_drive=False,
+            thinking={},
+            distillation={},
+        )
+
+    if check_secrets:
+        ok_sec, secret_hits = scan_for_secrets(root)
+        if not ok_sec:
+            errors.extend(f"Secret detected: {h}" for h in secret_hits)
+
+    for m_chk in (NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER, SEALED_MARKER, "MANIFEST.json", "README.md"):
+        mp_chk = root / m_chk
+        if mp_chk.is_symlink():
+            errors.append(f"Symlink marker/metadata not permitted: {m_chk}")
+
+    has_man = (root / "MANIFEST.json").is_file() and not (root / "MANIFEST.json").is_symlink()
+    has_shard = (root / "shard_manifest.json").is_file() and not (root / "shard_manifest.json").is_symlink()
+    is_sealed = (root / SEALED_MARKER).is_file() and not (root / SEALED_MARKER).is_symlink()
+    is_ephem = (root / EPHEMERAL_DISTILL_MARKER).is_file() and not (root / EPHEMERAL_DISTILL_MARKER).is_symlink()
+    never_tr = (root / NEVER_TRAIN_MARKER).exists() or (root / NEVER_TRAIN_MARKER).is_symlink()
+    held_out = False
+    md_lifecycle = ""
+    thinking_meta: dict[str, Any] = {}
+    distill_meta: dict[str, Any] = {}
+
+    if has_man:
+        try:
+            doc = json.loads((root / "MANIFEST.json").read_text(encoding="utf-8"))
+            entry = doc.get("registry_entry", doc) if isinstance(doc, Mapping) else {}
+            if isinstance(entry, Mapping):
+                tag_val = str(entry.get("drive_tag") or "").strip().upper()
+                never_tr = (
+                    never_tr
+                    or bool(entry.get("never_train"))
+                    or bool(entry.get("held_out"))
+                    or str(entry.get("kind") or "") in ("eval", "evals")
+                    or tag_val in ("NEVER-TRAIN", "NEVER TRAIN", "HELD-OUT / NEVER TRAIN")
+                )
+                held_out = bool(entry.get("held_out")) or str(entry.get("kind") or "") in ("eval", "evals")
+                md = entry.get("metadata")
+                if isinstance(md, Mapping):
+                    md_lifecycle = str(md.get("lifecycle") or "")
+                    thinking_meta = dict(md.get("thinking") or {})
+                    distill_meta = dict(md.get("distillation") or {})
+        except (OSError, ValueError) as exc:
+            errors.append(f"Unreadable MANIFEST.json: {exc}")
+
+    if not is_sealed and training_blocked(root) and not never_tr:
+        never_tr = True
+        errors.append("Asset sits under a training-blocked ancestor without root NEVER-TRAIN protection")
+
+    is_temp_meta = bool(distill_meta.get("is_temp_distillation")) or md_lifecycle == "ephemeral_distill"
+    if (never_tr or held_out) and (is_ephem or is_temp_meta):
+        errors.append("Conflicting NEVER-TRAIN/held-out and EPHEMERAL-DISTILL restrictions")
+    if is_ephem and has_man and md_lifecycle and md_lifecycle != "ephemeral_distill":
+        errors.append(f"EPHEMERAL-DISTILL.txt conflicts with metadata.lifecycle='{md_lifecycle}'")
+    if not is_ephem and is_temp_meta:
+        errors.append("ephemeral_distill metadata present without EPHEMERAL-DISTILL.txt marker")
+
+    if md_lifecycle:
+        expected_lc = (
+            "held_out_eval"
+            if held_out
+            else ("protected_never_train" if never_tr else ("ephemeral_distill" if is_ephem else "trainable_dataset"))
+        )
+        if md_lifecycle != expected_lc:
+            errors.append(f"Inconsistent metadata.lifecycle='{md_lifecycle}' (expected '{expected_lc}')")
+
+    readme_p = root / "README.md"
+    if readme_p.is_file() and not readme_p.is_symlink():
+        try:
+            r_tags = dict(_README_TAG_RE.findall(readme_p.read_text(encoding="utf-8")))
+            exp_drive_tag = "NEVER-TRAIN" if never_tr else ("EPHEMERAL-DISTILL" if is_ephem else "TRAINABLE")
+            exp_lc = (
+                "held_out_eval"
+                if held_out
+                else ("protected_never_train" if never_tr else ("ephemeral_distill" if is_ephem else "trainable_dataset"))
+            )
+            for t_name, exp_val in (
+                ("Drive Tag", exp_drive_tag),
+                ("Lifecycle", exp_lc),
+                ("Held-Out Eval", str(held_out).lower()),
+                ("Never Train", str(never_tr).lower()),
+                ("Ephemeral Distillation", str(is_ephem).lower()),
+            ):
+                if t_name in r_tags and r_tags[t_name] != exp_val:
+                    errors.append(f"README.md '{t_name}' is '{r_tags[t_name]}' (expected '{exp_val}')")
+        except OSError as exc:
+            errors.append(f"Unreadable README.md: {exc}")
+
+    if is_sealed:
+        if not has_man:
+            errors.append("Sealed stub missing MANIFEST.json")
+        else:
+            try:
+                seal_doc = json.loads((root / SEALED_MARKER).read_text(encoding="utf-8"))
+                exp_sha = str(seal_doc.get("manifest_sha256") or "")
+                if not exp_sha or sha256_file(root / "MANIFEST.json") != exp_sha:
+                    errors.append("Sealed stub MANIFEST.json SHA-256 does not match SEALED_ON_DRIVE.txt")
+                if not str(seal_doc.get("remote_uri") or ""):
+                    errors.append("SEALED_ON_DRIVE.txt missing remote_uri")
+                if not ((root / METADATA_STUB_ZST).is_file() or (root / METADATA_STUB_GZ).is_file()):
+                    errors.append("Sealed stub missing compressed METADATA.tar.zst / METADATA.tar.gz archive")
+                if (never_tr or held_out) and not (root / NEVER_TRAIN_MARKER).is_file():
+                    errors.append("Protected sealed stub missing NEVER-TRAIN.txt")
+            except (OSError, ValueError) as exc:
+                errors.append(f"Invalid SEALED_ON_DRIVE.txt: {exc}")
+        status = "sealed_stub" if not errors else "corrupt_sealed_stub"
+    else:
+        if not has_man and not has_shard:
+            errors.append("Neither MANIFEST.json nor shard_manifest.json present")
+        if has_man:
+            ok_m, m_errs = verify_sha256_manifest(root)
+            if not ok_m:
+                errors.extend(m_errs)
+        if has_shard:
+            ok_s, s_errs = verify_topk_shard_dir(root, require_hashes=require_shard_hashes)
+            if not ok_s:
+                errors.extend(s_errs)
+        if not thinking_meta and not distill_meta:
+            insp = inspect_asset_content(root)
+            thinking_meta = insp.thinking
+            distill_meta = insp.distillation
+        status = "verified" if not errors else "verification_failed"
+
+    return AssetVerificationReceipt(
+        passed=(len(errors) == 0),
+        status=status,
+        asset_dir=str(root),
+        errors=errors,
+        secret_findings=secret_hits,
+        has_manifest=has_man,
+        has_shard_manifest=has_shard,
+        never_train=never_tr,
+        held_out=held_out,
+        ephemeral_distill=is_ephem,
+        sealed_on_drive=is_sealed,
+        thinking=thinking_meta,
+        distillation=distill_meta,
+    )
+
+
+def _find_enclosing_manifest_dir(path: Path) -> Path | None:
+    cur = path if path.is_dir() else path.parent
+    for cand in (cur.absolute(), cur.resolve()):
+        for parent in (cand, *cand.parents):
+            if (parent / "MANIFEST.json").is_file():
+                return parent
+    return None
+
+
+def assert_trainable_input(
+    path: str | Path,
+    *,
+    verify_hashes: bool = True,
+    expected_source_sha256: str | None = None,
+) -> None:
+    """Hard pre-training guard: blocks NEVER-TRAIN, SEALED_ON_DRIVE stubs, row-level held-out leaks, and corrupt SHA manifests."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Training input does not exist: {p}")
+    if training_blocked(p):
+        raise PermissionError(
+            f"Training blocked on '{p}': protected dataset (NEVER-TRAIN, held_out/never_train manifest, or SEALED_ON_DRIVE stub)."
+        )
+
+    if verify_hashes:
+        man_root = _find_enclosing_manifest_dir(p)
+        if man_root is not None:
+            ok_m, m_errs = verify_sha256_manifest(man_root)
+            if not ok_m:
+                raise ValueError(f"SHA-256 MANIFEST verification failed for '{man_root}': {'; '.join(m_errs[:5])}")
+        if p.is_dir() and (p / "shard_manifest.json").is_file():
+            sm_doc = json.loads((p / "shard_manifest.json").read_text(encoding="utf-8"))
+            has_stamped = bool(sm_doc.get("sha256_stamped")) or any(
+                "sha256" in b for b in sm_doc.get("batches", []) if isinstance(b, Mapping)
+            )
+            ok_s, s_errs = verify_topk_shard_dir(
+                p,
+                require_hashes=has_stamped,
+                expected_source_sha256=expected_source_sha256,
+            )
+            if not ok_s:
+                raise ValueError(f"Top-K shard verification failed for '{p}': {'; '.join(s_errs[:5])}")
+
+    if p.is_file() and p.suffix.lower() == ".jsonl":
+        with p.open("r", encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, start=1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if isinstance(row, Mapping) and _row_is_held_out(row):
+                    raise PermissionError(
+                        f"Training blocked on '{p}:{line_no}': row carries held_out/never_train exclusion flag."
+                    )
+
+
+def _is_local_archive_root(remote_root: str) -> bool:
+    s = remote_root.strip()
+    if s.startswith(("file://", "/", "./", "../", "~")):
+        return True
+    return ":" not in s
+
+
+def _resolve_local_archive_path(remote_uri: str) -> Path:
+    if remote_uri.startswith("file://"):
+        return Path(remote_uri[len("file://") :]).expanduser().resolve()
+    return Path(remote_uri).expanduser().resolve()
+
+
+def _write_compressed_metadata_stub(asset_dir: Path, keep_files: Sequence[str]) -> str:
+    raw_tar = io.BytesIO()
+    with tarfile.open(fileobj=raw_tar, mode="w") as tf:
+        for rel in keep_files:
+            fp = asset_dir / rel
+            if fp.is_file():
+                tf.add(fp, arcname=rel)
+    tar_bytes = raw_tar.getvalue()
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is not None:
+        zst_p = asset_dir / METADATA_STUB_ZST
+        proc = subprocess.run(
+            [zstd_bin, "-q", "-f", "-19", "-o", str(zst_p)],
+            input=tar_bytes,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and zst_p.is_file():
+            return METADATA_STUB_ZST
+
+    gz_p = asset_dir / METADATA_STUB_GZ
+    with tarfile.open(gz_p, mode="w:gz") as tf_gz:
+        for rel in keep_files:
+            fp = asset_dir / rel
+            if fp.is_file():
+                tf_gz.add(fp, arcname=rel)
+    return METADATA_STUB_GZ
+
+
+def _run_remote_cmd(cmd: list[str], *, low_priority: bool) -> subprocess.CompletedProcess[str]:
+    full_cmd = list(cmd)
+    if low_priority and shutil.which("systemd-run") is not None:
+        full_cmd = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "-p",
+            "CPUWeight=20",
+            "-p",
+            "IOWeight=20",
+            "-p",
+            "MemoryMax=4G",
+            "--",
+            *full_cmd,
+        ]
+    return subprocess.run(full_cmd, capture_output=True, text=True, check=False)
+
+
+def seal_asset(
+    asset_dir: str | Path,
+    remote_root: str = "drive:ml-library",
+    *,
+    purge_local_payload: bool = False,
+    allow_ephemeral: bool = False,
+    overwrite_remote: bool = False,
+    low_priority: bool = False,
+    rclone_bin: str = "rclone",
+    dry_run: bool = False,
+) -> SealReceipt:
+    """Verify SHA-256s + zero secrets, copy to `<remote_root>/<kind>/<id>/<version>/`, run one-way check, and optionally purge local bulky files into a `SEALED_ON_DRIVE.txt` stub."""
+    root = Path(asset_dir)
+    if (root / SEALED_MARKER).exists():
+        raise ValueError(f"Asset '{root}' is already a sealed stub")
+    if (root / EPHEMERAL_DISTILL_MARKER).exists() and not allow_ephemeral:
+        raise ValueError(
+            f"Refusing to seal temporary distillation asset '{root}' to permanent storage; clean after use or pass allow_ephemeral=True."
+        )
+
+    ver = verify_asset(root, check_secrets=True)
+    if not ver.passed or not ver.has_manifest:
+        reasons = "; ".join(ver.errors) if ver.errors else "MANIFEST.json is required before sealing"
+        raise ValueError(f"Pre-seal verification failed for '{root}': {reasons}")
+
+    man_path = root / "MANIFEST.json"
+    man_sha = sha256_file(man_path)
+    doc = json.loads(man_path.read_text(encoding="utf-8"))
+    entry = doc.get("registry_entry", doc)
+    c_kind = canonical_kind(str(entry["kind"]))
+    asset_id = str(entry["id"]).strip()
+    version = str(entry.get("version") or "v1").strip()
+    remote_clean = remote_root.rstrip("/")
+    remote_uri = f"{remote_clean}/{c_kind}/{asset_id}/{version}"
+
+    if dry_run:
+        keep_set = {"MANIFEST.json", "README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER}
+        est_bytes = sum(
+            p.stat().st_size
+            for base, _, names in os.walk(root)
+            for name in names
+            if (p := Path(base) / name).is_file() and p.relative_to(root).as_posix() not in keep_set
+        )
+        return SealReceipt(
+            asset_dir=str(root),
+            remote_uri=remote_uri,
+            manifest_sha256=man_sha,
+            verified_remote=False,
+            purged_local_payload=False,
+            reclaimed_bytes=(est_bytes if purge_local_payload else 0),
+            purged_files=0,
+            metadata_archive=None,
+            dry_run=True,
+        )
+
+    if _is_local_archive_root(remote_root):
+        dest_dir = _resolve_local_archive_path(remote_uri)
+        if dest_dir.is_symlink() or (dest_dir.exists() and not dest_dir.is_dir()):
+            raise ValueError(f"Invalid archive destination '{dest_dir}'")
+        has_existing = dest_dir.exists() and any(dest_dir.iterdir())
+        if has_existing and not overwrite_remote:
+            rem_man = dest_dir / "MANIFEST.json"
+            rem_ok = (
+                rem_man.is_file()
+                and not rem_man.is_symlink()
+                and sha256_file(rem_man) == man_sha
+                and verify_asset(dest_dir, check_secrets=False).passed
+            )
+            if not rem_ok:
+                raise ValueError(
+                    f"Immutable archive target '{dest_dir}' already exists with conflicting or extra files; bump version or pass overwrite_remote=True"
+                )
+        else:
+            dest_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dest = Path(tempfile.mkdtemp(prefix=f".{asset_id}.seal-", dir=str(dest_dir.parent)))
+            try:
+                shutil.rmtree(stage_dest)
+                shutil.copytree(root, stage_dest)
+                ok_rem, rem_errs = verify_sha256_manifest(stage_dest)
+                if not ok_rem:
+                    raise RuntimeError(
+                        f"One-way verification failed on archive target '{dest_dir}': {'; '.join(rem_errs)}"
+                    )
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir)
+                os.replace(stage_dest, dest_dir)
+            finally:
+                if stage_dest.exists():
+                    shutil.rmtree(stage_dest, ignore_errors=True)
+    else:
+        if not overwrite_remote:
+            ls_res = _run_remote_cmd(
+                [rclone_bin, "lsf", "--files-only", "--recursive", remote_uri],
+                low_priority=low_priority,
+            )
+            if ls_res.returncode == 0 and isinstance(ls_res.stdout, str) and ls_res.stdout.strip():
+                with tempfile.TemporaryDirectory() as td:
+                    rem_man_tmp = Path(td) / "MANIFEST.json"
+                    cp_m = _run_remote_cmd(
+                        [rclone_bin, "copyto", f"{remote_uri}/MANIFEST.json", str(rem_man_tmp)],
+                        low_priority=low_priority,
+                    )
+                    if cp_m.returncode != 0 or not rem_man_tmp.is_file() or sha256_file(rem_man_tmp) != man_sha:
+                        raise ValueError(
+                            f"Immutable remote target '{remote_uri}' already holds a different or missing MANIFEST.json; bump version or pass overwrite_remote=True"
+                        )
+                bi_pre = _run_remote_cmd([rclone_bin, "check", str(root), remote_uri], low_priority=low_priority)
+                if bi_pre.returncode != 0:
+                    raise ValueError(
+                        f"Immutable remote target '{remote_uri}' already holds conflicting or extra files; bump version or pass overwrite_remote=True"
+                    )
+
+        cp_res = _run_remote_cmd([rclone_bin, "copy", str(root), remote_uri], low_priority=low_priority)
+        if cp_res.returncode != 0:
+            raise RuntimeError(f"rclone copy failed (exit {cp_res.returncode}): {cp_res.stderr.strip()}")
+        chk_res = _run_remote_cmd([rclone_bin, "check", "--one-way", str(root), remote_uri], low_priority=low_priority)
+        if chk_res.returncode != 0:
+            raise RuntimeError(
+                f"rclone check --one-way failed (exit {chk_res.returncode}); aborting local purge: {chk_res.stderr.strip()}"
+            )
+        bi_res = _run_remote_cmd([rclone_bin, "check", str(root), remote_uri], low_priority=low_priority)
+        if bi_res.returncode != 0:
+            raise RuntimeError(
+                f"Bidirectional rclone check detected extra or mismatched remote files at '{remote_uri}' (exit {bi_res.returncode}); aborting local purge: {bi_res.stderr.strip()}"
+            )
+
+    reclaimed = 0
+    purged_count = 0
+    archive_name: str | None = None
+    if purge_local_payload:
+        keep_names = ["MANIFEST.json"]
+        for opt_keep in ("README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER):
+            if (root / opt_keep).is_file():
+                keep_names.append(opt_keep)
+        archive_name = _write_compressed_metadata_stub(root, keep_names)
+        protected_rel = set(keep_names) | {archive_name, SEALED_MARKER}
+
+        for base, _, names in os.walk(root, topdown=False):
+            for name in names:
+                fp = Path(base) / name
+                rel = fp.relative_to(root).as_posix()
+                if rel not in protected_rel:
+                    reclaimed += fp.stat().st_size
+                    fp.unlink()
+                    purged_count += 1
+            b_path = Path(base)
+            if b_path != root and not any(b_path.iterdir()):
+                b_path.rmdir()
+
+        seal_doc = {
+            "status": "SEALED_ON_DRIVE",
+            "id": asset_id,
+            "kind": c_kind,
+            "version": version,
+            "remote_uri": remote_uri,
+            "manifest_sha256": man_sha,
+            "verified_one_way": True,
+            "sealed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "purged_files": purged_count,
+            "reclaimed_bytes": reclaimed,
+            "metadata_archive": archive_name,
+        }
+        (root / SEALED_MARKER).write_text(json.dumps(seal_doc, indent=2) + "\n", encoding="utf-8")
+
+    return SealReceipt(
+        asset_dir=str(root),
+        remote_uri=remote_uri,
+        manifest_sha256=man_sha,
+        verified_remote=True,
+        purged_local_payload=purge_local_payload,
+        reclaimed_bytes=reclaimed,
+        purged_files=purged_count,
+        metadata_archive=archive_name,
+        dry_run=False,
+    )
+
+
+def restore_sealed_asset(
+    asset_dir: str | Path,
+    *,
+    remote_override: str = "",
+    rclone_bin: str = "rclone",
+) -> AssetVerificationReceipt:
+    """Stage remote payload in a sibling directory, verify pinned `manifest_sha256` and all bytes, then atomically replace the stub."""
+    root = Path(asset_dir).resolve()
+    seal_p = root / SEALED_MARKER
+    if seal_p.is_symlink() or not seal_p.is_file():
+        raise ValueError(f"No regular {SEALED_MARKER} found in '{root}'")
+    man_p = root / "MANIFEST.json"
+    if man_p.is_symlink() or not man_p.is_file():
+        raise ValueError(f"Missing regular MANIFEST.json in sealed stub '{root}'")
+
+    seal_doc = json.loads(seal_p.read_text(encoding="utf-8"))
+    exp_sha = str(seal_doc.get("manifest_sha256") or "")
+    if not exp_sha or sha256_file(man_p) != exp_sha:
+        raise RuntimeError("Local MANIFEST.json SHA-256 does not match SEALED_ON_DRIVE.txt; refusing untrusted restore")
+
+    remote_uri = remote_override.strip() or str(seal_doc.get("remote_uri") or "").strip()
+    if not remote_uri:
+        raise ValueError("No remote_uri specified in SEALED_ON_DRIVE.txt")
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{root.name}.restore-", dir=str(root.parent)))
+    try:
+        if _is_local_archive_root(remote_uri):
+            src_dir = _resolve_local_archive_path(remote_uri)
+            if not src_dir.is_dir() or src_dir.is_symlink():
+                raise FileNotFoundError(f"Archive directory does not exist or is a symlink: {src_dir}")
+            for base, dirs, names in os.walk(src_dir):
+                for d_name in dirs:
+                    if (Path(base) / d_name).is_symlink():
+                        raise RuntimeError(f"Linked directory in remote archive: {d_name}")
+                for name in names:
+                    sp = Path(base) / name
+                    if sp.is_symlink() or not sp.is_file():
+                        raise RuntimeError(f"Non-regular file in remote archive: {name}")
+                    rel = sp.relative_to(src_dir)
+                    dp = stage_dir / rel
+                    dp.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sp, dp)
+        else:
+            cp_res = subprocess.run(
+                [rclone_bin, "copy", remote_uri, str(stage_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp_res.returncode != 0:
+                raise RuntimeError(f"rclone copy restore failed (exit {cp_res.returncode}): {cp_res.stderr.strip()}")
+
+        if (stage_dir / SEALED_MARKER).exists() or (stage_dir / SEALED_MARKER).is_symlink():
+            raise RuntimeError("Remote archive contains a sealed stub rather than the full payload")
+        staged_man = stage_dir / "MANIFEST.json"
+        if staged_man.is_symlink() or not staged_man.is_file():
+            raise RuntimeError("Retrieved payload is missing regular MANIFEST.json")
+        if sha256_file(staged_man) != exp_sha:
+            raise RuntimeError(
+                "Retrieved MANIFEST.json SHA-256 does not match pinned SEALED_ON_DRIVE.txt manifest_sha256"
+            )
+
+        staged_ver = verify_asset(stage_dir, check_secrets=False)
+        if not staged_ver.passed:
+            raise RuntimeError(
+                f"Restored payload failed SHA-256 verification: {'; '.join(staged_ver.errors)}"
+            )
+
+        backup_dir = Path(tempfile.mkdtemp(prefix=f".{root.name}.stub-bak-", dir=str(root.parent)))
+        backup_dir.rmdir()
+        os.replace(root, backup_dir)
+        try:
+            os.replace(stage_dir, root)
+        except Exception:
+            if not root.exists() and backup_dir.exists():
+                os.replace(backup_dir, root)
+            raise
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    return verify_asset(root, check_secrets=False)
+
+
+def mark_distill_consumed(
+    shard_dir: str | Path,
+    *,
+    run_id: str,
+    metrics_summary: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record that an ephemeral Top-K distillation directory has been consumed by a completed training run."""
+    root = Path(shard_dir)
+    ephem_p = root / EPHEMERAL_DISTILL_MARKER
+    if ephem_p.is_file():
+        doc = json.loads(ephem_p.read_text(encoding="utf-8"))
+    elif (root / "shard_manifest.json").is_file():
+        sm = json.loads((root / "shard_manifest.json").read_text(encoding="utf-8"))
+        doc = {
+            "marker": "EPHEMERAL-DISTILL",
+            "id": root.name,
+            "kind": "datasets",
+            "version": "v1",
+            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "teacher_model": sm.get("teacher_model", ""),
+            "source_dataset_sha256": sm.get("source_dataset_sha256", ""),
+            "auto_purge_after_use": True,
+            "consumed_by_runs": [],
+        }
+    else:
+        raise ValueError(f"'{root}' is neither marked {EPHEMERAL_DISTILL_MARKER} nor a Top-K shard directory")
+
+    consumed = list(doc.get("consumed_by_runs") or [])
+    consumed.append(
+        {
+            "run_id": run_id,
+            "consumed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "metrics": dict(metrics_summary or {}),
+        }
+    )
+    doc["consumed_by_runs"] = consumed
+    ephem_p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    man_p = root / "MANIFEST.json"
+    if man_p.is_file() and not (root / SEALED_MARKER).exists():
+        man_doc = json.loads(man_p.read_text(encoding="utf-8"))
+        if "registry_entry" not in man_doc:
+            md = dict(man_doc.get("metadata") or {})
+            dist_md = dict(md.get("distillation") or {})
+            dist_md["consumed_by_runs"] = consumed
+            md["distillation"] = dist_md
+            build_sha256_manifest(
+                asset_dir=root,
+                asset_id=str(man_doc["id"]),
+                kind=str(man_doc["kind"]),
+                version=str(man_doc.get("version") or "v1"),
+                held_out=bool(man_doc.get("held_out")),
+                metadata=md,
+            )
+    return doc
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    if path.is_file() and not path.is_symlink():
+        return path.stat().st_size
+    if not path.is_dir() or path.is_symlink():
+        return 0
+    for base, _, names in os.walk(path):
+        for name in names:
+            fp = Path(base) / name
+            if fp.is_file() and not fp.is_symlink():
+                total += fp.stat().st_size
+    return total
+
+
+def clean_workspace_storage(
+    roots: Sequence[str | Path],
+    *,
+    ceiling_gib: float | None = None,
+    clean_consumed_distill: bool = True,
+    max_unconsumed_distill_age_hours: float | None = None,
+    clean_intermediate_checkpoints: bool = False,
+    dry_run: bool = True,
+) -> StorageCleanupReceipt:
+    """Enforce disk ceilings and clean consumed ephemeral distillation shards while strictly defending held-out evals and unsealed datasets."""
+    root_paths = [Path(r).resolve() for r in roots]
+    before_bytes = sum(_dir_bytes(r) for r in root_paths if r.exists())
+    ceiling_bytes = int(ceiling_gib * (1024**3)) if ceiling_gib is not None else None
+
+    candidates: list[CleanupCandidate] = []
+    protected_skipped: list[str] = []
+    visited: set[Path] = set()
+    now_s = time.time()
+
+    for r in root_paths:
+        if not r.is_dir():
+            continue
+        for base, dirs, _ in os.walk(r, topdown=True):
+            cur = Path(base)
+            if cur in visited:
+                continue
+            visited.add(cur)
+
+            if (cur / SEALED_MARKER).is_file():
+                dirs[:] = []
+                continue
+            if (cur / NEVER_TRAIN_MARKER).exists() or training_blocked(cur):
+                protected_skipped.append(str(cur))
+                dirs[:] = []
+                continue
+
+            ephem_p = cur / EPHEMERAL_DISTILL_MARKER
+            if ephem_p.is_file():
+                dirs[:] = []
+                try:
+                    ep_doc = json.loads(ephem_p.read_text(encoding="utf-8"))
+                except ValueError:
+                    ep_doc = {}
+                consumed = bool(ep_doc.get("consumed_by_runs"))
+                age_h = (now_s - ephem_p.stat().st_mtime) / 3600.0
+                keep_meta = {EPHEMERAL_DISTILL_MARKER, "PURGED_EPHEMERAL_RECEIPT.json"}
+                reclaim_b = sum(
+                    fp.stat().st_size
+                    for b2, _, n2 in os.walk(cur)
+                    for nm in n2
+                    if (fp := Path(b2) / nm).is_file() and fp.name not in keep_meta
+                )
+                if reclaim_b == 0:
+                    continue
+                if clean_consumed_distill and consumed:
+                    candidates.append(
+                        CleanupCandidate(
+                            path=str(cur),
+                            reason="consumed_ephemeral_distillation",
+                            reclaimable_bytes=reclaim_b,
+                            priority=1,
+                        )
+                    )
+                elif max_unconsumed_distill_age_hours is not None and age_h >= max_unconsumed_distill_age_hours:
+                    candidates.append(
+                        CleanupCandidate(
+                            path=str(cur),
+                            reason=f"expired_ephemeral_distillation_{age_h:.1f}h",
+                            reclaimable_bytes=reclaim_b,
+                            priority=3,
+                        )
+                    )
+                else:
+                    protected_skipped.append(str(cur))
+                continue
+
+            if clean_intermediate_checkpoints and (cur / "best").is_dir():
+                for child in sorted(cur.iterdir()):
+                    if child.is_dir() and not child.is_symlink() and re.fullmatch(r"step_\d+", child.name):
+                        sz = _dir_bytes(child)
+                        if sz > 0:
+                            candidates.append(
+                                CleanupCandidate(
+                                    path=str(child),
+                                    reason="intermediate_step_checkpoint_with_best_present",
+                                    reclaimable_bytes=sz,
+                                    priority=2,
+                                )
+                            )
+
+    candidates.sort(key=lambda c: (c.priority, -c.reclaimable_bytes, c.path))
+
+    cleaned: list[CleanupCandidate] = []
+    reclaimed = 0
+    current_bytes = before_bytes
+    for cand in candidates:
+        if ceiling_bytes is not None and current_bytes <= ceiling_bytes:
+            break
+        c_path = Path(cand.path)
+        if not dry_run:
+            if cand.reason.startswith(("consumed_ephemeral_distillation", "expired_ephemeral_distillation")):
+                keep_meta = {EPHEMERAL_DISTILL_MARKER, "PURGED_EPHEMERAL_RECEIPT.json"}
+                freed_here = 0
+                for b2, _, n2 in os.walk(c_path, topdown=False):
+                    for nm in n2:
+                        fp = Path(b2) / nm
+                        if fp.name not in keep_meta and fp.is_file() and not fp.is_symlink():
+                            freed_here += fp.stat().st_size
+                            fp.unlink()
+                    bp = Path(b2)
+                    if bp != c_path and not any(bp.iterdir()):
+                        bp.rmdir()
+                receipt = {
+                    "status": "PURGED_EPHEMERAL_DISTILL",
+                    "reason": cand.reason,
+                    "purged_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "reclaimed_bytes": freed_here,
+                }
+                (c_path / "PURGED_EPHEMERAL_RECEIPT.json").write_text(
+                    json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+                )
+                actual_freed = max(0, freed_here - (c_path / "PURGED_EPHEMERAL_RECEIPT.json").stat().st_size)
+            else:
+                actual_freed = _dir_bytes(c_path)
+                shutil.rmtree(c_path)
+        else:
+            actual_freed = cand.reclaimable_bytes
+
+        reclaimed += actual_freed
+        current_bytes = max(0, current_bytes - actual_freed)
+        cleaned.append(dataclasses.replace(cand, reclaimable_bytes=actual_freed))
+
+    return StorageCleanupReceipt(
+        dry_run=dry_run,
+        ceiling_bytes=ceiling_bytes,
+        before_bytes=before_bytes,
+        after_bytes=max(0, before_bytes - reclaimed),
+        reclaimed_bytes=reclaimed,
+        cleaned=cleaned,
+        protected_skipped=sorted(set(protected_skipped)),
+    )

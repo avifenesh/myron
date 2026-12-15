@@ -13,6 +13,16 @@ from typing import Any, Mapping, Sequence
 
 import torch
 
+from myron.contracts.data_governance import (
+    assert_trainable_input,
+    clean_workspace_storage,
+    inspect_asset_content,
+    mark_asset,
+    mark_distill_consumed,
+    restore_sealed_asset,
+    seal_asset,
+    verify_asset,
+)
 from myron.contracts.jsonl_audit import run_leak_audit
 from myron.contracts.library_bridge import training_blocked
 from myron.contracts.val_delta import ValDeltaGate
@@ -59,6 +69,8 @@ def train_causal_lm(
     export_peft_dir: str | Path | None = None,
     wise_ft_attn_alpha: float | None = None,
     wise_ft_mlp_alpha: float | None = None,
+    mark_shards_used: bool = True,
+    clean_used_shards: bool = False,
     dtype: torch.dtype = torch.bfloat16,
     gradient_checkpointing: bool = True,
     seed: int = 42,
@@ -77,8 +89,16 @@ def train_causal_lm(
     from myron.recipes.sft_pref import SftPreferenceRecipe
 
     run_path = Path(out_dir)
-    if isinstance(train_jsonl, (str, Path)) and training_blocked(Path(train_jsonl)):
-        raise RuntimeError("Pre-flight LeakageGuard blocked training: protected dataset")
+    if isinstance(train_jsonl, (str, Path)):
+        try:
+            assert_trainable_input(Path(train_jsonl))
+        except (PermissionError, ValueError) as exc:
+            raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
+    if shard_dir is not None:
+        try:
+            assert_trainable_input(Path(shard_dir))
+        except (PermissionError, ValueError) as exc:
+            raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
     if eval_jsonl is not None and train_jsonl is not None and isinstance(train_jsonl, (str, Path)) and isinstance(eval_jsonl, (str, Path)):
         audit = run_leak_audit([train_jsonl], [eval_jsonl])
         if not audit.passed:
@@ -241,6 +261,14 @@ def train_causal_lm(
                 + "\n",
                 encoding="utf-8",
             )
+            if shard_dir is not None and (mark_shards_used or clean_used_shards):
+                mark_distill_consumed(
+                    shard_dir,
+                    run_id=run_path.name,
+                    metrics_summary={"best_step": receipt.best_step, "best_primary": receipt.best_primary},
+                )
+                if clean_used_shards:
+                    clean_workspace_storage([shard_dir], clean_consumed_distill=True, dry_run=False)
         dctx.barrier()
         return receipt, peft_dest
     finally:
@@ -327,6 +355,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         export_peft_dir=args.export_peft,
         wise_ft_attn_alpha=args.wise_ft_attn,
         wise_ft_mlp_alpha=args.wise_ft_mlp,
+        mark_shards_used=not args.keep_shards_unmarked,
+        clean_used_shards=args.clean_used_shards,
         dtype=dt,
         gradient_checkpointing=not args.no_grad_ckpt,
         seed=args.seed,
@@ -352,8 +382,19 @@ def _cmd_wise_ft(args: argparse.Namespace) -> int:
         args.out_dir,
         attn_alpha=args.attn_alpha,
         mlp_alpha=args.mlp_alpha,
+        anchor_dir=(args.anchor_adapter or None),
     )
-    print(json.dumps({"merged_peft_dir": str(dest), "attn_alpha": args.attn_alpha, "mlp_alpha": args.mlp_alpha}, indent=2))
+    print(
+        json.dumps(
+            {
+                "merged_peft_dir": str(dest),
+                "anchor_adapter": args.anchor_adapter or None,
+                "attn_alpha": args.attn_alpha,
+                "mlp_alpha": args.mlp_alpha,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -445,6 +486,100 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_data_inspect(args: argparse.Namespace) -> int:
+    insp = inspect_asset_content(args.path)
+    print(json.dumps(dataclasses.asdict(insp), indent=2))
+    return 0
+
+
+def _cmd_data_mark(args: argparse.Namespace) -> int:
+    langs = [x.strip() for x in args.languages.split(",") if x.strip()]
+    lics = [x.strip() for x in args.licences.split(",") if x.strip()]
+    man = mark_asset(
+        args.asset_dir,
+        asset_id=args.asset_id,
+        kind=args.kind,
+        version=args.version,
+        held_out=args.held_out,
+        never_train=args.never_train,
+        ephemeral_distill=args.ephemeral_distill,
+        thinking_policy=args.thinking_policy,
+        teacher_model=args.teacher_model,
+        teacher_revision=args.teacher_revision,
+        teacher_quantization=args.teacher_quantization,
+        logit_softcap=args.logit_softcap,
+        source_dataset_path=(args.source_dataset or None),
+        languages=langs,
+        licences=lics,
+        quality_tier=args.quality_tier,
+    )
+    print(
+        json.dumps(
+            {
+                "id": man["id"],
+                "kind": man["kind"],
+                "version": man["version"],
+                "drive_tag": man["drive_tag"],
+                "held_out": man["held_out"],
+                "never_train": man["never_train"],
+                "file_count": man["file_count"],
+                "total_bytes": man["total_bytes"],
+                "lifecycle": man["metadata"]["lifecycle"],
+                "thinking": man["metadata"]["thinking"],
+                "distillation": man["metadata"]["distillation"],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_data_verify(args: argparse.Namespace) -> int:
+    rec = verify_asset(
+        args.asset_dir,
+        check_secrets=not args.no_secret_scan,
+        require_shard_hashes=not args.allow_unstamped_shards,
+    )
+    print(json.dumps(dataclasses.asdict(rec), indent=2))
+    return 0 if rec.passed else 2
+
+
+def _cmd_data_seal(args: argparse.Namespace) -> int:
+    rec = seal_asset(
+        args.asset_dir,
+        remote_root=args.remote,
+        purge_local_payload=args.purge_local,
+        allow_ephemeral=args.allow_ephemeral,
+        low_priority=args.low_priority,
+        rclone_bin=args.rclone_bin,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(dataclasses.asdict(rec), indent=2))
+    return 0
+
+
+def _cmd_data_restore(args: argparse.Namespace) -> int:
+    rec = restore_sealed_asset(
+        args.asset_dir,
+        remote_override=args.remote_override,
+        rclone_bin=args.rclone_bin,
+    )
+    print(json.dumps(dataclasses.asdict(rec), indent=2))
+    return 0 if rec.passed else 2
+
+
+def _cmd_data_clean(args: argparse.Namespace) -> int:
+    rec = clean_workspace_storage(
+        args.roots,
+        ceiling_gib=args.ceiling_gib,
+        max_unconsumed_distill_age_hours=args.max_age_hours,
+        clean_intermediate_checkpoints=args.include_intermediate_ckpts,
+        dry_run=not args.apply,
+    )
+    print(json.dumps(dataclasses.asdict(rec), indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="myron",
@@ -507,14 +642,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--export-peft", default=None, help="Optional output path for HuggingFace PEFT adapter directory")
     p_tr.add_argument("--wise-ft-attn", type=float, default=None, help="Optional post-train exact linear lora_wise_ft attention alpha")
     p_tr.add_argument("--wise-ft-mlp", type=float, default=None, help="Optional post-train exact linear lora_wise_ft MLP alpha")
+    p_tr.add_argument("--keep-shards-unmarked", action="store_true", help="Do not mark EPHEMERAL-DISTILL shards consumed on completion")
+    p_tr.add_argument("--clean-used-shards", action="store_true", help="Purge consumed EPHEMERAL-DISTILL shard binaries immediately after training")
     p_tr.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     p_tr.add_argument("--no-grad-ckpt", action="store_true")
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.set_defaults(func=_cmd_train)
 
     # 4. wise-ft
-    p_wf = sub.add_parser("wise-ft", help="Merge 1+ PEFT adapters via uniform SWA soup + exact linear decoupled lora_wise_ft")
+    p_wf = sub.add_parser("wise-ft", help="Merge 1+ PEFT adapters via Thin-QR SVD weight-space SWA soup + stage-anchored WiSE-FT")
     p_wf.add_argument("--adapters", nargs="+", required=True, help="One or more PEFT adapter directories")
+    p_wf.add_argument("--anchor-adapter", default="", help="Optional Stage-A anchor PEFT directory for `(1 - alpha) ΔW_anchor + alpha ΔW_soup`")
     p_wf.add_argument("--out-dir", required=True, help="Output PEFT adapter directory")
     p_wf.add_argument("--attn-alpha", type=float, default=0.94)
     p_wf.add_argument("--mlp-alpha", type=float, default=0.88)
@@ -539,6 +677,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_hv.add_argument("--control-file", default="")
     p_hv.add_argument("--boxed-exact", action="store_true", help="Verify \\boxed{answer} against `answer` field")
     p_hv.set_defaults(func=_cmd_harvest)
+
+    # 6. data (strict data governance: inspect, mark, verify, seal, restore, clean)
+    p_dt = sub.add_parser(
+        "data",
+        help="Strict data governance: mark thinking/temp-distillation/held-out, verify SHA-256, seal to Drive, and clean storage",
+    )
+    dt_sub = p_dt.add_subparsers(dest="data_command", required=True)
+
+    p_di = dt_sub.add_parser("inspect", help="Inspect thinking traces, teacher provenance, and row-level held-out markers")
+    p_di.add_argument("path", help="Dataset/eval/shard directory or JSONL file")
+    p_di.set_defaults(func=_cmd_data_inspect)
+
+    p_dm = dt_sub.add_parser("mark", help="Write NEVER-TRAIN / EPHEMERAL-DISTILL markers, README.md, and SHA-256 MANIFEST.json")
+    p_dm.add_argument("asset_dir", help="Target asset directory")
+    p_dm.add_argument("--id", required=True, dest="asset_id", help="Canonical asset identifier")
+    p_dm.add_argument("--kind", required=True, help="datasets, evals, corpora, checkpoints, receipts, or harness")
+    p_dm.add_argument("--version", default="v1")
+    p_dm.add_argument("--held-out", action="store_true", help="Mark as held-out evaluation benchmark (writes NEVER-TRAIN.txt)")
+    p_dm.add_argument("--never-train", action="store_true", help="Forbid training without marking as evaluation benchmark")
+    p_dm.add_argument("--ephemeral-distill", action="store_true", help="Mark as temporary teacher distillation artifact eligible for post-use cleanup")
+    p_dm.add_argument("--thinking-policy", choices=("auto", "required", "forbidden"), default="auto")
+    p_dm.add_argument("--teacher-model", default="")
+    p_dm.add_argument("--teacher-revision", default="")
+    p_dm.add_argument("--teacher-quantization", default="")
+    p_dm.add_argument("--logit-softcap", type=float, default=None)
+    p_dm.add_argument("--source-dataset", default="", help="Optional source JSONL/asset directory for SHA-256 lineage binding")
+    p_dm.add_argument("--languages", default="", help="Comma-separated ISO codes or language names")
+    p_dm.add_argument("--licences", default="", help="Comma-separated licence identifiers")
+    p_dm.add_argument("--quality-tier", default="verified")
+    p_dm.set_defaults(func=_cmd_data_mark)
+
+    p_dv = dt_sub.add_parser("verify", help="Verify MANIFEST.json / shard_manifest.json SHA-256 integrity, markers, and secret hygiene")
+    p_dv.add_argument("asset_dir")
+    p_dv.add_argument("--no-secret-scan", action="store_true")
+    p_dv.add_argument("--allow-unstamped-shards", action="store_true")
+    p_dv.set_defaults(func=_cmd_data_verify)
+
+    p_ds = dt_sub.add_parser("seal", help="Seal verified asset to Drive/remote (<remote>/<kind>/<id>/<version>/), verify one-way, and optionally purge local bulky files")
+    p_ds.add_argument("asset_dir")
+    p_ds.add_argument("--remote", default="drive:ml-library", help="rclone remote root (e.g. drive:ml-library) or local archive directory")
+    p_ds.add_argument("--purge-local", action="store_true", help="Leave compressed metadata stub + SEALED_ON_DRIVE.txt after one-way check succeeds")
+    p_ds.add_argument("--allow-ephemeral", action="store_true", help="Permit sealing an EPHEMERAL-DISTILL asset")
+    p_ds.add_argument("--low-priority", action="store_true", help="Run transfer under low CPU/IO weight (systemd-run when available)")
+    p_ds.add_argument("--rclone-bin", default="rclone")
+    p_ds.add_argument("--dry-run", action="store_true")
+    p_ds.set_defaults(func=_cmd_data_seal)
+
+    p_dr = dt_sub.add_parser("restore", help="Restore a SEALED_ON_DRIVE.txt stub and verify every SHA-256 in MANIFEST.json")
+    p_dr.add_argument("asset_dir")
+    p_dr.add_argument("--remote-override", default="")
+    p_dr.add_argument("--rclone-bin", default="rclone")
+    p_dr.set_defaults(func=_cmd_data_restore)
+
+    p_dc = dt_sub.add_parser("clean", help="Clean consumed EPHEMERAL-DISTILL shards and enforce disk ceilings (protects NEVER-TRAIN & unsealed datasets)")
+    p_dc.add_argument("roots", nargs="+", help="One or more workspace/data directories to scan")
+    p_dc.add_argument("--ceiling-gib", type=float, default=None, help="Optional target disk ceiling in GiB")
+    p_dc.add_argument("--max-age-hours", type=float, default=None, help="Also clean unconsumed ephemeral distillation older than H hours")
+    p_dc.add_argument("--include-intermediate-ckpts", action="store_true", help="Also prune step_* checkpoints when best/ exists")
+    p_dc.add_argument("--apply", action="store_true", help="Execute deletions (defaults to safe dry-run)")
+    p_dc.set_defaults(func=_cmd_data_clean)
 
     return p
 

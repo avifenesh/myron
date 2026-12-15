@@ -34,6 +34,7 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
         shortlist_m: int,
         ignore_index: int,
         chunk_size: int,
+        logit_softcap: float | None,
     ):
         orig_shape = hidden.shape[:-1]
         d_model = hidden.shape[-1]
@@ -80,9 +81,17 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
         # Preallocate reusable tile buffers (zero per-iteration [C, V] allocations!)
         tile_rows = min(n_rows, chunk_size)
         same_fp32 = weight.dtype == torch.float32
+        use_softcap = logit_softcap is not None and float(logit_softcap) > 0.0
+        softcap_val = float(logit_softcap) if use_softcap else 0.0
+        inv_softcap = (1.0 / softcap_val) if use_softcap else 0.0
         buf_io = torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=weight.dtype)
         buf_fp32 = buf_io if same_fp32 else torch.empty(
             (tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32
+        )
+        buf_cap = (
+            torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32)
+            if (need_grad and use_softcap)
+            else None
         )
         buf_qt = (
             torch.empty((tile_rows, vocab_size), device=h_2d.device, dtype=torch.float32)
@@ -118,11 +127,19 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
             io_slice = buf_io[:c_len]
             torch.mm(h_w, w_t, out=io_slice)
             z = io_slice if same_fp32 else buf_fp32[:c_len].copy_(io_slice)
+            has_valid = bool((v_f > 0.0).any().item())
+            if use_softcap:
+                z.mul_(inv_softcap).tanh_()
+                if need_grad and has_valid and buf_cap is not None:
+                    cap_deriv = buf_cap[:c_len]
+                    torch.mul(z, z, out=cap_deriv)
+                    cap_deriv.neg_().add_(1.0)
+                z.mul_(softcap_val)
 
             _, topm_idx = torch.topk(z, k=min(shortlist_m, vocab_size), dim=-1)
             shortlist_out[s:e] = topm_idx
 
-            if not bool((v_f > 0.0).any().item()):
+            if not has_valid:
                 continue
 
             safe_t = t_c.clamp(min=0)
@@ -223,6 +240,8 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
                             z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce_col)
 
                 z.mul_(row_scale)
+                if use_softcap and buf_cap is not None:
+                    z.mul_(buf_cap[:c_len])
                 gz_cast = z if same_fp32 else io_slice.copy_(z)
                 if grad_h is not None:
                     if h_2d.dtype == weight.dtype:
@@ -232,7 +251,7 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
                 if grad_w is not None:
                     grad_w.add_((gz_cast.t() @ h_w).float())
 
-        del buf_qt, buf_fp32, buf_io
+        del buf_cap, buf_qt, buf_fp32, buf_io
         ce_mean = ce_acc * inv_valid
         kl_mean = kl_acc * inv_valid
         total_loss = (tot_acc * inv_valid) if alpha_1d is not None else (w_ce * ce_mean + w_kl * kl_mean)
@@ -261,7 +280,7 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
             else None
         )
         out_w = (grad_w.float() * go).to(grad_w.dtype) if grad_w is not None else None
-        return out_h, out_w, None, None, None, None, None, None, None, None, None, None, None
+        return out_h, out_w, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 def fused_shortlist_topk_kl(
@@ -278,6 +297,7 @@ def fused_shortlist_topk_kl(
     chunk_size: int = 1024,
     token_weights: Tensor | None = None,
     token_alpha_kl: Tensor | None = None,
+    logit_softcap: float | None = None,
 ) -> ShortlistKLOutput:
     """Single-GEMM preallocated-tile Top-K Soft-KL + CE + Top-M shortlist + D-PACE overlap."""
     tot, ce, kl, sl, ov = _FusedShortlistTopKKL.apply(
@@ -294,6 +314,7 @@ def fused_shortlist_topk_kl(
         int(shortlist_m),
         int(ignore_index),
         int(chunk_size),
+        logit_softcap,
     )
     return ShortlistKLOutput(
         total_loss=tot,

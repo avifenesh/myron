@@ -15,6 +15,7 @@ from myron.backends.torch_cuda.kernels.shortlist_kl import fused_shortlist_topk_
 from myron.backends.torch_cuda.kernels.uld_loss import AlignedSpan, hybrid_cross_tokenizer_uld_loss
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.contracts.shard_format import TopKShard, load_topk_shard, unpack_topk_logits
+from myron.hf import extract_model_logit_softcap
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.sft_pref import SftBatch
 
@@ -70,6 +71,7 @@ class OfflineTopKDistillRecipe:
         t2s_vocab_map: Tensor | None = None,
         parity_checker: Callable[[nn.Module], ParityReport] | None = None,
         slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
+        logit_softcap: float | None = None,
     ) -> None:
         self.model_builder = model_builder
         self.train_batches = train_batches
@@ -80,12 +82,22 @@ class OfflineTopKDistillRecipe:
         self.t2s_vocab_map = t2s_vocab_map
         self.parity_checker = parity_checker
         self.slice_evaluator = slice_evaluator
+        self.logit_softcap = logit_softcap
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
+        eff_softcap = (
+            self.logit_softcap
+            if self.logit_softcap is not None
+            else extract_model_logit_softcap(model)
+        )
         return TorchTrainState(
             model=model,
-            extra={"backbone_fn": backbone_fn, "lm_head_weight": lm_head_weight},
+            extra={
+                "backbone_fn": backbone_fn,
+                "lm_head_weight": lm_head_weight,
+                "logit_softcap": eff_softcap,
+            },
         )
 
     def build_data(
@@ -111,6 +123,7 @@ class OfflineTopKDistillRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
 
         dev = lm_head_w.device
         in_ids = batch.input_ids.to(dev) if batch.input_ids.device != dev else batch.input_ids
@@ -135,6 +148,7 @@ class OfflineTopKDistillRecipe:
                 alpha_uld=self.alpha_kl,
                 temperature=self.temperature,
                 chunk_size=self.chunk_size,
+                logit_softcap=softcap,
             )
             return uld_out.total_loss, {
                 "ce_loss": float(uld_out.ce_loss.item()),
@@ -164,6 +178,7 @@ class OfflineTopKDistillRecipe:
             chunk_size=self.chunk_size,
             token_weights=shift_weights,
             token_alpha_kl=shift_alpha,
+            logit_softcap=softcap,
         )
         return out.total_loss, {
             "ce_loss": float(out.ce_loss.item()),
@@ -179,6 +194,7 @@ class OfflineTopKDistillRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
         dev = lm_head_w.device
         tot_nll = 0.0
         n_b = 0
@@ -187,7 +203,12 @@ class OfflineTopKDistillRecipe:
             lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
             h = backbone_fn(in_ids[:, :-1])
             nll = chunked_linear_cross_entropy(
-                h, lm_head_w, lbls[:, 1:], ignore_index=-100, chunk_size=self.chunk_size
+                h,
+                lm_head_w,
+                lbls[:, 1:],
+                ignore_index=-100,
+                chunk_size=self.chunk_size,
+                logit_softcap=softcap,
             )
             tot_nll += float(nll.item())
             n_b += 1

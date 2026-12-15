@@ -119,6 +119,7 @@ def hybrid_cross_tokenizer_uld_loss(
     temperature: float = 1.0,
     ignore_index: int = -100,
     chunk_size: int = 1024,
+    logit_softcap: float | None = None,
 ) -> ULDLossOutput:
     """Tiled Hybrid ULD loss: works online or from offline Top-K shards with 0 [N, V] allocation.
 
@@ -133,7 +134,12 @@ def hybrid_cross_tokenizer_uld_loss(
     k_top = teacher_topk_ids.shape[-1]
 
     ce_loss = chunked_linear_cross_entropy(
-        h_2d, student_lm_head, t_1d, ignore_index=ignore_index, chunk_size=chunk_size
+        h_2d,
+        student_lm_head,
+        t_1d,
+        ignore_index=ignore_index,
+        chunk_size=chunk_size,
+        logit_softcap=logit_softcap,
     )
 
     valid_spans = [
@@ -176,6 +182,9 @@ def hybrid_cross_tokenizer_uld_loss(
         ptail_c = t_tail_sync[s0:e0]
 
         z_c = F.linear(h_c.to(student_lm_head.dtype), student_lm_head).float()
+        if logit_softcap is not None and float(logit_softcap) > 0.0:
+            sc = float(logit_softcap)
+            z_c = torch.tanh(z_c / sc) * sc
         u_c = z_c * inv_temp if temperature != 1.0 else z_c
         lse_c = torch.logsumexp(u_c, dim=-1, keepdim=True)  # [C, 1]
 

@@ -22,6 +22,7 @@ class DistContext:
     local_rank: int = 0
     world_size: int = 1
     owns_process_group: bool = False
+    use_cuda: bool = True
 
     @property
     def is_distributed(self) -> bool:
@@ -33,34 +34,39 @@ class DistContext:
 
     @property
     def device(self) -> torch.device:
-        if torch.cuda.is_available():
+        if self.use_cuda and torch.cuda.is_available() and self.local_rank < torch.cuda.device_count():
             return torch.device(f"cuda:{self.local_rank}")
         return torch.device("cpu")
 
     @classmethod
     def detect_and_init(cls) -> DistContext:
         """Auto-detect `torchrun` (`WORLD_SIZE`, `RANK`, `LOCAL_RANK`) or existing `torch.distributed` group."""
+        forced_backend = os.environ.get("MYRON_DIST_BACKEND", "").strip().lower()
+        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+
         if dist.is_available() and dist.is_initialized():
             rk = dist.get_rank()
             ws = dist.get_world_size()
-            lrk = int(os.environ.get("LOCAL_RANK", str(rk % max(1, torch.cuda.device_count())))) if torch.cuda.is_available() else 0
-            if torch.cuda.is_available():
+            cur_backend = str(dist.get_backend()).lower()
+            lrk = int(os.environ.get("LOCAL_RANK", str(rk)))
+            can_cuda = (cur_backend != "gloo") and (n_gpus > 0) and (lrk < n_gpus)
+            if can_cuda:
                 torch.cuda.set_device(lrk)
-            return cls(rank=rk, local_rank=lrk, world_size=ws, owns_process_group=False)
+            return cls(rank=rk, local_rank=lrk, world_size=ws, owns_process_group=False, use_cuda=can_cuda)
 
         ws_env = int(os.environ.get("WORLD_SIZE", "1"))
         if ws_env <= 1:
-            return cls(rank=0, local_rank=0, world_size=1, owns_process_group=False)
+            return cls(rank=0, local_rank=0, world_size=1, owns_process_group=False, use_cuda=(n_gpus > 0))
 
         rk_env = int(os.environ.get("RANK", "0"))
         lrk_env = int(os.environ.get("LOCAL_RANK", "0"))
-        if torch.cuda.is_available():
+        backend = forced_backend or ("nccl" if n_gpus > 0 else "gloo")
+        can_cuda = (backend != "gloo") and (n_gpus > 0)
+        if can_cuda:
             torch.cuda.set_device(lrk_env)
 
-        forced_backend = os.environ.get("MYRON_DIST_BACKEND", "").strip().lower()
-        backend = forced_backend or ("nccl" if torch.cuda.is_available() else "gloo")
         dist.init_process_group(backend=backend, rank=rk_env, world_size=ws_env)
-        return cls(rank=rk_env, local_rank=lrk_env, world_size=ws_env, owns_process_group=True)
+        return cls(rank=rk_env, local_rank=lrk_env, world_size=ws_env, owns_process_group=True, use_cuda=can_cuda)
 
     @torch.no_grad()
     def broadcast_trainable_params(self, trainable: Sequence[nn.Parameter]) -> None:

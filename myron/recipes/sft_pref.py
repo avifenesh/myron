@@ -13,6 +13,7 @@ from torch import Tensor
 from myron.adapters.lora import disable_adapters
 from myron.backends.torch_cuda.kernels.chunked_head import chunked_linear_cross_entropy
 from myron.backends.torch_cuda.runner import TorchTrainState
+from myron.hf import extract_model_logit_softcap
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 
 
@@ -37,6 +38,7 @@ def _sequence_mean_logprob(
     input_ids: Tensor,
     labels: Tensor,
     chunk_size: int = 2048,
+    logit_softcap: float | None = None,
 ) -> Tensor:
     """Compute length-normalized per-sequence log-probability without materializing [B, L, V]."""
     bsz, seq_len = input_ids.shape
@@ -51,7 +53,12 @@ def _sequence_mean_logprob(
             continue
         # chunked_linear_cross_entropy returns mean negative log-likelihood over valid tokens
         nll = chunked_linear_cross_entropy(
-            hidden[b], lm_head_weight, shift_labels[b], ignore_index=-100, chunk_size=chunk_size
+            hidden[b],
+            lm_head_weight,
+            shift_labels[b],
+            ignore_index=-100,
+            chunk_size=chunk_size,
+            logit_softcap=logit_softcap,
         )
         out_logp.append(-nll)
     return torch.stack(out_logp, dim=0)
@@ -66,10 +73,16 @@ def compute_smpo_loss(
     sft_anchor_weight: float = 0.10,
     model_for_ref_dpo: nn.Module | None = None,
     chunk_size: int = 2048,
+    logit_softcap: float | None = None,
 ) -> tuple[Tensor, dict[str, float]]:
     """Simple Margin Preference Optimization (SMPO) or zero-copy reference DPO when model_for_ref_dpo is set."""
     pi_chosen = _sequence_mean_logprob(
-        backbone_fn, lm_head_weight, batch.chosen_ids, batch.chosen_labels, chunk_size=chunk_size
+        backbone_fn,
+        lm_head_weight,
+        batch.chosen_ids,
+        batch.chosen_labels,
+        chunk_size=chunk_size,
+        logit_softcap=logit_softcap,
     )
     pi_rejected = _sequence_mean_logprob(
         backbone_fn,
@@ -77,6 +90,7 @@ def compute_smpo_loss(
         batch.rejected_ids,
         batch.rejected_labels,
         chunk_size=chunk_size,
+        logit_softcap=logit_softcap,
     )
 
     if model_for_ref_dpo is not None:
@@ -87,6 +101,7 @@ def compute_smpo_loss(
                 batch.chosen_ids,
                 batch.chosen_labels,
                 chunk_size=chunk_size,
+                logit_softcap=logit_softcap,
             )
             ref_rejected = _sequence_mean_logprob(
                 backbone_fn,
@@ -94,6 +109,7 @@ def compute_smpo_loss(
                 batch.rejected_ids,
                 batch.rejected_labels,
                 chunk_size=chunk_size,
+                logit_softcap=logit_softcap,
             )
         logits = beta * ((pi_chosen - ref_chosen) - (pi_rejected - ref_rejected))
     else:
@@ -122,6 +138,7 @@ class SftPreferenceRecipe:
         parity_checker: Callable[[nn.Module], ParityReport] | None = None,
         use_ref_dpo: bool = False,
         slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
+        logit_softcap: float | None = None,
     ) -> None:
         self.model_builder = model_builder
         self.train_batches = train_batches
@@ -130,12 +147,22 @@ class SftPreferenceRecipe:
         self.parity_checker = parity_checker
         self.use_ref_dpo = use_ref_dpo
         self.slice_evaluator = slice_evaluator
+        self.logit_softcap = logit_softcap
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
+        eff_softcap = (
+            self.logit_softcap
+            if self.logit_softcap is not None
+            else extract_model_logit_softcap(model)
+        )
         return TorchTrainState(
             model=model,
-            extra={"backbone_fn": backbone_fn, "lm_head_weight": lm_head_weight},
+            extra={
+                "backbone_fn": backbone_fn,
+                "lm_head_weight": lm_head_weight,
+                "logit_softcap": eff_softcap,
+            },
         )
 
     def build_data(
@@ -161,6 +188,7 @@ class SftPreferenceRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
 
         dev = lm_head_w.device
         if isinstance(batch, PreferenceBatch):
@@ -177,6 +205,7 @@ class SftPreferenceRecipe:
                 batch,
                 model_for_ref_dpo=state.model if self.use_ref_dpo else None,
                 chunk_size=self.chunk_size,
+                logit_softcap=softcap,
             )
 
         in_ids = batch.input_ids.to(dev) if batch.input_ids.device != dev else batch.input_ids
@@ -195,6 +224,7 @@ class SftPreferenceRecipe:
             ignore_index=-100,
             chunk_size=self.chunk_size,
             token_weights=shift_weights,
+            logit_softcap=softcap,
         )
         return loss, {"ce_loss": float(loss.detach().item())}
 
@@ -206,6 +236,7 @@ class SftPreferenceRecipe:
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
         dev = lm_head_w.device
 
         total_nll = 0.0
@@ -216,7 +247,12 @@ class SftPreferenceRecipe:
             hidden = backbone_fn(in_ids[:, :-1])
             labels = lbls[:, 1:]
             nll = chunked_linear_cross_entropy(
-                hidden, lm_head_w, labels, ignore_index=-100, chunk_size=self.chunk_size
+                hidden,
+                lm_head_w,
+                labels,
+                ignore_index=-100,
+                chunk_size=self.chunk_size,
+                logit_softcap=softcap,
             )
             total_nll += float(nll.item())
             n_batches += 1
