@@ -258,10 +258,15 @@ MODELS: Dict[str, ModelSpec] = {
         engram_or_ple_bytes_fp8=20_800_491_544,  # ng8 ngram_embedding.safetensors
         vision_bytes_bf16=893_000_000,
         drafter_layers=1,
-        drafter_dense_params=859_000_000,
-        drafter_routed_experts=0,
-        drafter_top_k=0,
-        drafter_expert_params_each=0,
+        # mtp4: 6/8-bit projections plus FP16/BF16 norms, mixers and router.
+        # The routed weights are resident together but only eight are read per proposal.
+        drafter_dense_params=53_318_400,
+        drafter_routed_experts=256,
+        drafter_top_k=8,
+        drafter_expert_params_each=3 * 2048 * 512,
+        drafter_shares_head=True,
+        default_drafter_expert_k=4.0,
+        drafter_packed_dense_bytes=64_511_784,
         drafter_reads_layers=(39,),
         kv_bytes_per_token_fp8=13_520,
         lookup_table_mode="cpu_ram",

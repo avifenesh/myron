@@ -33,6 +33,25 @@ def dense_resident_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, wo_a_
     )
 
 
+def drafter_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, expert_k: float,
+                  overhead_bpw: float, head_bytes: float) -> Tuple[float, float]:
+    """Resident and single-proposal bytes before sharding, excluding KV."""
+    if not model.drafter_layers:
+        return 0.0, 0.0
+    if door.resident_dense_bits is not None:
+        dense = model.drafter_dense_params * door.resident_dense_bits / 8
+    elif model.drafter_packed_dense_bytes is not None:
+        dense = model.drafter_packed_dense_bytes
+    else:
+        dense = model.drafter_dense_params * (dense_k + 0.08) / 8
+    expert = model.drafter_expert_params_each * (expert_k + overhead_bpw) / 8
+    resident = dense + model.drafter_routed_experts * expert
+    reads = dense + model.drafter_layers * model.drafter_top_k * expert
+    if model.drafter_shares_head:
+        reads += head_bytes
+    return resident, reads
+
+
 def lookup_placement(door: DoorSpec, model: ModelSpec, offload_embed: bool, offload_table: bool) -> Tuple[float, float, float]:
     """Device, host, and mapped file bytes before sharding. Reserve the table first."""
     host_cap = door.host_ram_offload_gib * GIB
@@ -160,14 +179,12 @@ def evaluate_recipe(
     head_embed_gib_rank = ((resident_embed_bytes + head_bytes) / tp) / GIB
 
     # 4. Speculative Drafter (DSpark / MTP)
-    if recipe.include_drafter and model.drafter_layers > 0:
-        drafter_bytes = (
-            model.drafter_dense_params * ((recipe.drafter_dense_k + 0.08) / 8.0)
-            + model.drafter_routed_experts * model.drafter_expert_params_each * ((recipe.drafter_expert_k + ov_bpw) / 8.0)
+    draft_resident = draft_read = 0.0
+    if recipe.include_drafter:
+        draft_resident, draft_read = drafter_bytes(
+            door, model, recipe.drafter_dense_k, recipe.drafter_expert_k, ov_bpw, head_bytes
         )
-    else:
-        drafter_bytes = 0.0
-    drafter_gib_rank = (drafter_bytes / tp) / GIB
+    drafter_gib_rank = (draft_resident / tp) / GIB
 
     # 5. KV Cache Pool & Runtime Scratch
     kv_gib_rank = kv_resident_gib(door, model)
@@ -203,7 +220,7 @@ def evaluate_recipe(
 
     # 7. Roofline Timing
     eff_bw_bytes_per_ms = door.bw_gbs_per_rank * door.measured_stream_eff * 1e6
-    eff_verify_tokens = door.verify_tokens if recipe.include_drafter else 1
+    eff_verify_tokens = door.verify_tokens if recipe.include_drafter and model.drafter_layers else 1
 
     m1_unique = float(model.top_k_experts) if model.is_moe else 0.0
     verify_unique = expected_unique_experts(model.num_routed_experts, model.top_k_experts, eff_verify_tokens) if model.is_moe else 0.0
@@ -228,11 +245,7 @@ def evaluate_recipe(
     drafter_round_ms = 0.0
     if recipe.include_drafter and model.drafter_layers > 0 and eff_verify_tokens > 1:
         draft_steps = eff_verify_tokens - 1
-        d_unique = float(model.drafter_top_k) if model.drafter_routed_experts > 0 else 0.0
-        d_step_bytes = (
-            model.drafter_dense_params * ((recipe.drafter_dense_k + 0.08) / 8.0)
-            + model.drafter_layers * d_unique * model.drafter_expert_params_each * ((recipe.drafter_expert_k + ov_bpw) / 8.0)
-        ) / tp
+        d_step_bytes = draft_read / tp
         drafter_round_ms = draft_steps * ((d_step_bytes / eff_bw_bytes_per_ms) + 0.32)
 
     est_verify_ms = (verify_bytes / eff_bw_bytes_per_ms) + comm_and_launch_ms + drafter_round_ms + 2.4

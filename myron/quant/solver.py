@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .allocator import allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha, synthetic_calibration_stats
 from .contracts import ByteAndSpeedLedger, CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec
-from .ledger import GIB, dense_resident_bytes, evaluate_recipe, exl3_overhead_bpw, kv_resident_gib, lookup_placement
+from .ledger import GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_overhead_bpw, kv_resident_gib, lookup_placement
 
 
 @dataclass
@@ -66,7 +66,7 @@ def estimate_cliff_routed_bpw(
     head_k: float = 6.0,
     include_drafter: bool = True,
     drafter_dense_k: float = 5.0,
-    drafter_expert_k: float = 3.0,
+    drafter_expert_k: Optional[float] = None,
     offload_embed_host: bool = False,
     offload_engram_nvme: bool = True,
     drop_vision_tower: bool = True,
@@ -81,17 +81,15 @@ def estimate_cliff_routed_bpw(
     embed_bytes, _, _ = lookup_placement(door, model, offload_embed_host, offload_engram_nvme)
     head_bytes = model.head_params * ((head_k + 0.06) / 8.0)
 
-    drafter_bytes = 0.0
-    if include_drafter and model.drafter_layers > 0:
-        drafter_bytes = (
-            model.drafter_dense_params * ((drafter_dense_k + 0.08) / 8.0)
-            + model.drafter_routed_experts * model.drafter_expert_params_each * ((drafter_expert_k + ov_bpw) / 8.0)
-        )
+    draft_resident = 0.0
+    if include_drafter:
+        expert_k = model.default_drafter_expert_k if drafter_expert_k is None else drafter_expert_k
+        draft_resident, _ = drafter_bytes(door, model, drafter_dense_k, expert_k, ov_bpw, head_bytes)
 
     kv_gib_rank = kv_resident_gib(door, model)
 
     runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
-    fixed_gib_rank = ((dense_bytes + embed_bytes + head_bytes + drafter_bytes) / tp) / GIB + kv_gib_rank + runtime_scratch_gib_rank
+    fixed_gib_rank = ((dense_bytes + embed_bytes + head_bytes + draft_resident) / tp) / GIB + kv_gib_rank + runtime_scratch_gib_rank
     avail_routed_gib_rank = door.max_resident_model_gib_per_rank - fixed_gib_rank
     avail_routed_bytes_total = avail_routed_gib_rank * GIB * tp
     if avail_routed_bytes_total <= 0:
@@ -177,7 +175,7 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
                 k_bucket_penalty=0.0,
                 offload_embed_host=False,
                 drop_vision_tower=False,
-                include_drafter=True,
+                include_drafter=inc_drafter,
             ),
             CandidateRecipe(
                 name="ctrl_uniform_1d_4.00bpw_d5h6",
@@ -255,7 +253,7 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
                             wo_a_k=wo_a_k,
                             head_k=head_k,
                             drafter_dense_k=5.0,
-                            drafter_expert_k=3.0,
+                            drafter_expert_k=model.default_drafter_expert_k,
                             super_expert_energy_share=super_share,
                             super_expert_min_k=5.0 if super_share > 0 else 4.0,
                             rtaq_top_fraction=rtaq_frac,
@@ -321,6 +319,9 @@ class RecursiveQuantSolver:
                 r.offload_embed_host,
                 r.drop_vision_tower,
                 r.include_drafter,
+                r.drafter_dense_k,
+                r.drafter_expert_k,
+                r.drafter_Tap_min_k,
             )
 
         queue = seed_candidates_for_door(self.door, self.model)

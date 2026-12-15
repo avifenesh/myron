@@ -72,6 +72,30 @@ def test_runtime_residency_cliff_and_shared_host_budget():
         replace(mapped, nvme_mmap_allowed=False)
 
 
+def test_draft_bank_residency_and_shared_head_traffic():
+    door = replace(DOORS["rtx4090-24g"], verify_tokens=3, resident_dense_bits=16, mmap_cpu_lookup=True)
+    model = MODELS["qwen4-35b-a3b"]
+    recipe = seed_candidates_for_door(door, model)[-1]
+    assert recipe.include_drafter and recipe.drafter_expert_k == 4
+    cliff = estimate_cliff_routed_bpw(door, model, dense_k=recipe.dense_k, head_k=recipe.head_k,
+                                      offload_embed_host=recipe.offload_embed_host)
+    recipe = replace(recipe, routed_target_bpw=cliff)
+    led = evaluate_recipe(recipe, door, model)
+    assert led.total_resident_gib_per_rank == pytest.approx(door.max_resident_model_gib_per_rank)
+    # K4 bank = 384 MiB codes + 3.75 MiB scales, independent of top-k.
+    assert led.drafter_gib_per_rank == pytest.approx((387.75 * 2**20 + 53_318_400 * 2) / 2**30)
+    packed = evaluate_recipe(recipe, replace(door, resident_dense_bits=None), model)
+    # mtp4.safetensors tensor payload, minus the 768 four-byte MUL1 scalars.
+    assert packed.drafter_gib_per_rank * 2**30 == 471_100_200 - 768 * 4
+    fewer = evaluate_recipe(recipe, door, replace(model, drafter_top_k=4))
+    no_read = evaluate_recipe(recipe, door, replace(model, drafter_shares_head=False))
+    assert fewer.total_resident_gib_per_rank == no_read.total_resident_gib_per_rank == led.total_resident_gib_per_rank
+    assert no_read.est_verify_step_ms < fewer.est_verify_step_ms < led.est_verify_step_ms
+    assert no_read.est_decode_m1_ms == led.est_decode_m1_ms
+    no_mtp = evaluate_recipe(recipe, door, replace(model, drafter_layers=0))
+    assert no_mtp.est_verify_step_ms == no_mtp.est_decode_m1_ms
+
+
 def test_pixelml_3bpw_pruned_on_2x_spark_1m():
     door = DOORS["2x-spark-1m"]
     model = MODELS["dsv41-flash-1214"]

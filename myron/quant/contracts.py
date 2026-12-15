@@ -80,6 +80,12 @@ class ModelSpec:
     drafter_reads_layers: Tuple[int, ...]
     kv_bytes_per_token_fp8: int
     lookup_table_mode: str = "nvme_mmap"  # "nvme_mmap" (DeepSeek Engram) or "cpu_ram" (Qwen4 PLE: 0 GPU VRAM on discrete PCIe, full bytes on UMA!)
+    # Drafter expert count spans all draft layers. A tied head is resident
+    # once, but each proposal reads it again.
+    drafter_shares_head: bool = False
+    default_drafter_expert_k: float = 3.0
+    # Optional fixed, mixed-precision sidecar; excludes expert banks and shared head.
+    drafter_packed_dense_bytes: Optional[int] = None
 
     @property
     def single_expert_params(self) -> int:
