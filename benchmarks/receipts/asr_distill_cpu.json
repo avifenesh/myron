@@ -1,0 +1,232 @@
+{
+  "cases": [
+    {
+      "batch_time_hidden_vocab": [
+        8,
+        25,
+        64,
+        521
+      ],
+      "control_positions": 8,
+      "dtype": "torch.float32",
+      "ignored_gradient_nonzero": 0,
+      "ignored_positions": 20,
+      "labeled_positions": 180,
+      "loss_error": 4.76837158203125e-07,
+      "max_gradient_error": 4.6566128730773926e-09,
+      "reference_loss": 7.41350793838501,
+      "relative_gradient_l2_error": 5.476126148096228e-07,
+      "student_forward_backward": {
+        "dense_1536": {
+          "max_increment_bytes": null,
+          "median_s": 0.0002950001507997513,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0002950001507997513
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0002852079924196005
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.00038299988955259323
+            }
+          ]
+        },
+        "myron_128": {
+          "max_increment_bytes": null,
+          "median_s": 0.0005434579215943813,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0005434579215943813
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0005234167911112309
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0006319999229162931
+            }
+          ]
+        }
+      },
+      "teacher": {
+        "ids_or_order_changed": 0,
+        "max_sorted_logp_error": 0.0,
+        "support_changed": 0
+      },
+      "teacher_only": {
+        "tile_128": {
+          "max_increment_bytes": null,
+          "median_s": 0.00027804216369986534,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0002785411197692156
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.00027804216369986534
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.00026358291506767273
+            }
+          ]
+        },
+        "tile_1536": {
+          "max_increment_bytes": null,
+          "median_s": 0.00025095907039940357,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0002677908632904291
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.00025095907039940357
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.00025016721338033676
+            }
+          ]
+        }
+      },
+      "tiled_loss": 7.413508415222168
+    },
+    {
+      "batch_time_hidden_vocab": [
+        8,
+        25,
+        64,
+        521
+      ],
+      "control_positions": 8,
+      "dtype": "torch.bfloat16",
+      "ignored_gradient_nonzero": 0,
+      "ignored_positions": 20,
+      "labeled_positions": 180,
+      "loss_error": 4.76837158203125e-07,
+      "max_gradient_error": 3.0517578125e-05,
+      "reference_loss": 7.414035797119141,
+      "relative_gradient_l2_error": 0.0038835257291793823,
+      "student_forward_backward": {
+        "dense_1536": {
+          "max_increment_bytes": null,
+          "median_s": 0.0015709579456597567,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0016074588056653738
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0015709579456597567
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.001570792170241475
+            }
+          ]
+        },
+        "myron_128": {
+          "max_increment_bytes": null,
+          "median_s": 0.0018554581329226494,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0018554581329226494
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0019116669427603483
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0017762500792741776
+            }
+          ]
+        }
+      },
+      "teacher": {
+        "ids_or_order_changed": 0,
+        "max_sorted_logp_error": 0.0,
+        "support_changed": 0
+      },
+      "teacher_only": {
+        "tile_128": {
+          "max_increment_bytes": null,
+          "median_s": 0.000641167163848877,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0006929999217391014
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.000641167163848877
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0006090828683227301
+            }
+          ]
+        },
+        "tile_1536": {
+          "max_increment_bytes": null,
+          "median_s": 0.0006107501685619354,
+          "trials": [
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0006120838224887848
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0006107501685619354
+            },
+            {
+              "increment_bytes": null,
+              "peak_bytes": null,
+              "seconds": 0.0005998339038342237
+            }
+          ]
+        }
+      },
+      "tiled_loss": 7.414036273956299
+    }
+  ],
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "python": "3.12.16",
+  "torch": "2.15.0",
+  "workload": "synthetic ASR sparse decoder supervision"
+}
