@@ -13,160 +13,12 @@ from typing import Any, Mapping, Sequence
 
 import torch
 
-from myron.contracts.leak_guard import AuditReceipt, LeakageGuard
+from myron.contracts.jsonl_audit import run_leak_audit
+from myron.contracts.library_bridge import training_blocked
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, StageReceipt
 
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
-
-
-def _extract_row_prompt(r: Mapping[str, Any]) -> str:
-    txt = str(r.get("prompt") or r.get("instruction") or r.get("text") or "")
-    if not txt and "messages" in r:
-        txt = " ".join(str(m.get("content", "")) for m in r["messages"] if m.get("role") == "user")
-    return txt
-
-
-def run_leak_audit(
-    train_paths: Sequence[str | Path],
-    eval_paths: Sequence[str | Path],
-    *,
-    shingle_k: int = 12,
-    audit_field: str | None = None,
-    hex_shingle_k: int = 24,
-    boilerplate_min_eval_df: int = 4,
-) -> AuditReceipt:
-    """Audit training JSONL files against held-out evaluation JSONL files (`0` shingle/exact/group overlap required).
-
-    - Full rendered prompts are always checked for exact normalized collisions and `group_id` overlap.
-    - When rows carry `audit_field` / `audit_text` / `spec_text`, 12-word semantic shingling runs on that clean
-      problem specification (avoiding false-positive boundary shingles across shared system/ABI prompt templates),
-      and `raw_hex` payloads are audited with `hex_shingle_k` (`24`-byte `.text` blocks).
-    - For plain-prompt eval sets (`>= 8` rows), ubiquitous formatting instructions repeated verbatim across
-      `>= boilerplate_min_eval_df` distinct eval items are excluded from shingle bans while remaining in exact-match bans.
-    """
-    from collections import Counter
-
-    from myron.contracts.leak_guard import normalize_text, word_shingles
-    from myron.data import load_jsonl_rows
-
-    eval_rows: list[dict[str, Any]] = []
-    never_train_in_train = False
-    for ep in eval_paths:
-        eval_rows.extend(load_jsonl_rows(Path(ep)))
-
-    exact_guard = LeakageGuard(shingle_k=shingle_k)
-    sem_shingle_df: Counter[bytes] = Counter()
-    eval_sem_texts: list[tuple[str, str | None, bool]] = []
-    hex_guard = LeakageGuard(shingle_k=hex_shingle_k)
-
-    for r in eval_rows:
-        full_txt = _extract_row_prompt(r)
-        grp = str(r.get("group_id") or r.get("task_id") or r.get("id") or "").strip() or None
-        if full_txt:
-            norm_full = normalize_text(full_txt)
-            if norm_full:
-                exact_guard._banned_exact.add(norm_full)
-        if grp:
-            exact_guard._banned_groups.add(grp)
-
-        raw_hex = str(r.get("raw_hex") or r.get("gcc_ref_hex") or "").strip()
-        if raw_hex:
-            hex_guard.register_held_out_text(raw_hex, group_id=grp)
-
-        explicit_sem = (
-            str(r.get(audit_field) or "").strip()
-            if audit_field
-            else str(r.get("audit_text") or r.get("spec_text") or "").strip()
-        )
-        if explicit_sem:
-            eval_sem_texts.append((explicit_sem, grp, True))
-        elif not raw_hex and full_txt:
-            eval_sem_texts.append((full_txt, grp, False))
-            for g in word_shingles(full_txt, shingle_k):
-                sem_shingle_df[g] += 1
-
-    plain_eval_count = sum(1 for _, _, is_exp in eval_sem_texts if not is_exp)
-    df_cap = max(boilerplate_min_eval_df, int(0.20 * plain_eval_count)) if plain_eval_count >= 8 else 10**9
-
-    sem_guard = LeakageGuard(shingle_k=shingle_k)
-    for sem_txt, grp, is_explicit in eval_sem_texts:
-        norm = normalize_text(sem_txt)
-        if norm:
-            sem_guard._banned_exact.add(norm)
-            for g in word_shingles(sem_txt, shingle_k):
-                if is_explicit or sem_shingle_df[g] < df_cap:
-                    sem_guard._banned_shingles.add(g)
-        if grp:
-            sem_guard._banned_groups.add(grp)
-
-    total_rows = 0
-    group_overlap = 0
-    shingle_hits = 0
-    exact_hits = 0
-    nonspeech_hits = 0
-
-    for tp in train_paths:
-        tp_path = Path(tp)
-        if (tp_path.parent / "NEVER-TRAIN.txt").exists():
-            never_train_in_train = True
-        for r in load_jsonl_rows(tp_path):
-            total_rows += 1
-            if r.get("is_nonspeech", False) and _extract_row_prompt(r).strip():
-                nonspeech_hits += 1
-                continue
-            grp = str(r.get("group_id") or r.get("task_id") or "").strip()
-            if grp and grp in exact_guard._banned_groups:
-                group_overlap += 1
-
-            full_txt = _extract_row_prompt(r)
-            if full_txt and normalize_text(full_txt) in exact_guard._banned_exact:
-                exact_hits += 1
-
-            raw_hex = str(r.get("raw_hex") or "").strip()
-            hex_sh_hit = False
-            if raw_hex:
-                ex_h, sh_h = hex_guard.is_text_leaked(raw_hex)
-                if ex_h:
-                    exact_hits += 1
-                if sh_h:
-                    hex_sh_hit = True
-
-            explicit_sem = (
-                str(r.get(audit_field) or "").strip()
-                if audit_field
-                else str(r.get("audit_text") or r.get("spec_text") or "").strip()
-            )
-            sem_sh_hit = False
-            if explicit_sem:
-                ex_s, sh_s = sem_guard.is_text_leaked(explicit_sem)
-                if ex_s:
-                    exact_hits += 1
-                sem_sh_hit = sh_s
-            elif not raw_hex and full_txt:
-                _, sem_sh_hit = sem_guard.is_text_leaked(full_txt)
-
-            if sem_sh_hit or hex_sh_hit:
-                shingle_hits += 1
-
-    passed = (
-        not never_train_in_train
-        and group_overlap == 0
-        and shingle_hits == 0
-        and exact_hits == 0
-        and nonspeech_hits == 0
-    )
-    return AuditReceipt(
-        passed=passed,
-        total_rows=total_rows,
-        train_val_group_overlap=group_overlap,
-        shingle_hits=shingle_hits,
-        exact_text_hits=exact_hits,
-        pcm_md5_hits=0,
-        nonspeech_nonempty_hits=nonspeech_hits,
-        never_train_marker_found=never_train_in_train,
-        disallowed_licenses={},
-    )
 
 
 def train_causal_lm(
@@ -225,6 +77,8 @@ def train_causal_lm(
     from myron.recipes.sft_pref import SftPreferenceRecipe
 
     run_path = Path(out_dir)
+    if isinstance(train_jsonl, (str, Path)) and training_blocked(Path(train_jsonl)):
+        raise RuntimeError("Pre-flight LeakageGuard blocked training: protected dataset")
     if eval_jsonl is not None and train_jsonl is not None and isinstance(train_jsonl, (str, Path)) and isinstance(eval_jsonl, (str, Path)):
         audit = run_leak_audit([train_jsonl], [eval_jsonl])
         if not audit.passed:
@@ -394,12 +248,14 @@ def train_causal_lm(
 
 
 def _cmd_audit_leak(args: argparse.Namespace) -> int:
-    rec = run_leak_audit(
-        args.train_jsonl,
-        args.eval_jsonl,
-        shingle_k=args.shingle_k,
-        audit_field=(args.audit_field or None),
-    )
+    try:
+        rec = run_leak_audit(
+            args.train_jsonl, args.eval_jsonl,
+            shingle_k=args.shingle_k, audit_field=(args.audit_field or None),
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"passed": False, "error": str(exc)}))
+        return 2
     out = dataclasses.asdict(rec)
     print(json.dumps(out, indent=2))
     return 0 if rec.passed else 2

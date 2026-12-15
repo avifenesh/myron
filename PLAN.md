@@ -33,6 +33,14 @@
 
 ---
 
+### Slice 1 follow-up — verify held-out payloads and trace split collisions
+- **Status** `measured & shipped` in the local branch. See `benchmarks/receipts/layby_contracts.json`.
+- **Files** `myron/contracts/{library_bridge,leak_guard,jsonl_audit}.py`, `myron/cli.py`, `tests/test_library_contracts.py`, `tests/test_layby_audit.py`, `benchmarks/bench_library_contracts.py`, `benchmarks/receipts/layby_contracts.json`, `JOURNAL.md`, `web/`.
+- **Hardware** CPU-only file and text checks on Linux and macOS. No CUDA work or Instabox rental for these contracts.
+- **Pass criteria** Read both the library's nested manifest and Myron's flat format. Verify the entire payload, file sizes, SHA-256 digests, counts, digest of the embedded manifest and held-out markers. Accept the intact reference. Reject missing data, changes of equal length, extra and repeated paths, inconsistent flags and incomplete manifests. Check the marker from inside the data directory in the API and CLI. Reproduce historical user or turn overlap with positive controls and measure identity, exact and partial text collisions separately on the replacement split. Retain aggregate evidence only. Reject empty input files and sealed stubs. Probe short Unicode text, individual turns and shared templates. Verify matching on both the CLI and API, including counts for a single row with multiple matching fields. Any unexplained conflict blocks a clean split claim.
+
+---
+
 ### Slice 2 — Giant-Vocab Fused Kernels, LoRA/DoRA/Sidecar SFT & Preference (`DPO`/`SMPO`) + Weight Ops
 - **Status:** `measured & shipped` (`benchmarks/receipts/slice1_2_cuda.json`, `248,320`-vocab Blackwell roofline + `DoRA`/`DeltaSidecar`/`SMPO`/`WiSE-FT` verified)
 - **Files:**

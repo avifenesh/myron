@@ -1,0 +1,404 @@
+{
+  "schema": 1,
+  "utc": "2026-12-15T20:54:39+00:00",
+  "baseline_commit": "3376873bedbe2bd413297dfa96ea167fbf3bd470",
+  "source_sha256": {
+    "myron/contracts/library_bridge.py": "34427aa95f5bbf524d7d0dcf6451c863ec758d195fd15cbedfbe47ebe0bf89db",
+    "myron/contracts/leak_guard.py": "0809d98a1c0d848b81db7c827d7c006eb5c8afe46269aa5bc0e14f7ec7595744",
+    "myron/contracts/jsonl_audit.py": "fc3dfe69b801eed63ecfe09249ca6c297c8710dece8a34d1f56de95dcc6b1051",
+    "myron/cli.py": "19d07a89e0793b5c822b99e69eba99e5a1add6b832fdcf918ff6837b6ce69294",
+    "benchmarks/bench_library_contracts.py": "52669405246243c529abafd6a89e6d2760c762f3e5a150cd6db0f00efd8c8f77"
+  },
+  "cpu": "Intel Core Ultra 9 275HX",
+  "before": {
+    "platform": "Linux",
+    "machine": "x86_64",
+    "python": "3.12.13",
+    "torch": "2.14.0+cpu",
+    "torch_cuda_build": null,
+    "device": "cpu",
+    "gpu_used": false,
+    "bytes": 8029168,
+    "files": 9,
+    "checks": {
+      "missing_payload": {
+        "accepted": true,
+        "expected": false,
+        "errors": 0,
+        "elapsed_us": 29
+      },
+      "intact": {
+        "accepted": true,
+        "expected": true,
+        "errors": 0,
+        "elapsed_us": 47
+      },
+      "marker_removed": {
+        "accepted": true,
+        "expected": false,
+        "errors": 0,
+        "elapsed_us": 24
+      },
+      "changed_one_bit": {
+        "accepted": true,
+        "expected": false,
+        "errors": 0,
+        "elapsed_us": 25
+      },
+      "one_file_missing": {
+        "accepted": true,
+        "expected": false,
+        "errors": 0,
+        "elapsed_us": 20
+      },
+      "unlisted_file": {
+        "accepted": true,
+        "expected": false,
+        "errors": 0,
+        "elapsed_us": 20
+      },
+      "restored": {
+        "accepted": true,
+        "expected": true,
+        "errors": 0,
+        "elapsed_us": 22
+      },
+      "conflicting_flag": {
+        "accepted": true,
+        "expected": false,
+        "errors": 0,
+        "elapsed_us": 26
+      },
+      "native_flat": {
+        "accepted": true,
+        "expected": true,
+        "errors": 0,
+        "elapsed_us": 34
+      },
+      "native_flat_changed": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 30
+      }
+    },
+    "marker_blocked": {
+      "api": false,
+      "cli": false
+    },
+    "audit": {
+      "different": {
+        "accepted": true,
+        "expected": true
+      },
+      "empty_training": {
+        "accepted": true,
+        "expected": false
+      },
+      "empty_eval": {
+        "accepted": true,
+        "expected": false
+      },
+      "no_content": {
+        "accepted": true,
+        "expected": false
+      },
+      "short_unicode": {
+        "accepted": true,
+        "expected": false
+      },
+      "hebrew_points": {
+        "accepted": true,
+        "expected": false
+      },
+      "second_turn": {
+        "accepted": true,
+        "expected": false
+      },
+      "answer_copies_task": {
+        "accepted": true,
+        "expected": false
+      },
+      "reasoning_copies_span": {
+        "accepted": true,
+        "expected": false
+      },
+      "same_answer_only": {
+        "accepted": true,
+        "expected": true
+      },
+      "zero_group": {
+        "accepted": true,
+        "expected": false
+      },
+      "row_id": {
+        "accepted": true,
+        "expected": false
+      },
+      "partial": {
+        "accepted": false,
+        "expected": false
+      },
+      "sealed_stub": {
+        "accepted": true,
+        "expected": false
+      }
+    },
+    "passed": false,
+    "correct_of_26": 7
+  },
+  "after": {
+    "platform": "Linux",
+    "machine": "x86_64",
+    "python": "3.12.13",
+    "torch": "2.14.0+cpu",
+    "torch_cuda_build": null,
+    "device": "cpu",
+    "gpu_used": false,
+    "bytes": 8029168,
+    "files": 9,
+    "checks": {
+      "missing_payload": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 104
+      },
+      "intact": {
+        "accepted": true,
+        "expected": true,
+        "errors": 0,
+        "elapsed_us": 5045
+      },
+      "marker_removed": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 80
+      },
+      "changed_one_bit": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 4967
+      },
+      "one_file_missing": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 324
+      },
+      "unlisted_file": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 4794
+      },
+      "restored": {
+        "accepted": true,
+        "expected": true,
+        "errors": 0,
+        "elapsed_us": 4666
+      },
+      "conflicting_flag": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 62
+      },
+      "native_flat": {
+        "accepted": true,
+        "expected": true,
+        "errors": 0,
+        "elapsed_us": 75
+      },
+      "native_flat_changed": {
+        "accepted": false,
+        "expected": false,
+        "errors": 1,
+        "elapsed_us": 71
+      }
+    },
+    "marker_blocked": {
+      "api": true,
+      "cli": true
+    },
+    "audit": {
+      "different": {
+        "accepted": true,
+        "expected": true
+      },
+      "empty_training": {
+        "accepted": false,
+        "expected": false
+      },
+      "empty_eval": {
+        "accepted": false,
+        "expected": false
+      },
+      "no_content": {
+        "accepted": false,
+        "expected": false
+      },
+      "short_unicode": {
+        "accepted": false,
+        "expected": false
+      },
+      "hebrew_points": {
+        "accepted": false,
+        "expected": false
+      },
+      "second_turn": {
+        "accepted": false,
+        "expected": false
+      },
+      "answer_copies_task": {
+        "accepted": false,
+        "expected": false
+      },
+      "reasoning_copies_span": {
+        "accepted": false,
+        "expected": false
+      },
+      "same_answer_only": {
+        "accepted": true,
+        "expected": true
+      },
+      "zero_group": {
+        "accepted": false,
+        "expected": false
+      },
+      "row_id": {
+        "accepted": false,
+        "expected": false
+      },
+      "partial": {
+        "accepted": false,
+        "expected": false
+      },
+      "sealed_stub": {
+        "accepted": false,
+        "expected": false
+      }
+    },
+    "passed": true,
+    "correct_of_26": 26
+  },
+  "scan_note": "Seven pinned parquet inputs including development, before eligibility filtering. Each group type was checked independently. Positive controls use eligible turn references. Body text excludes the tool and model header. An exact hit can be a single word. Short means fewer than six words. Span12 means at least one consecutive 12-word match. Categories overlap. No frequency exclusions. Timings include I/O on a throttled CPU and cannot serve as throughput comparisons.",
+  "group_and_text": {
+    "baseline": {
+      "raw_input_rows": 3653558,
+      "inputs": 7,
+      "training_rows": 3388260,
+      "historical_training_rows": 3235673,
+      "group_hits": {
+        "user": 0,
+        "session": 0,
+        "ref": 0
+      },
+      "prior_overlapping_turns": {
+        "glm2026": 359,
+        "glm2027": 287
+      },
+      "retired_eligible_turns_in_refit": 825,
+      "serving": {
+        "rows": 1069,
+        "sessions": 78,
+        "bodies": 357,
+        "hit_rows": {
+          "any": 56,
+          "exact": 13,
+          "short": 3,
+          "span12": 45
+        },
+        "hit_sessions": {
+          "any": 13,
+          "exact": 3,
+          "short": 1,
+          "span12": 13
+        }
+      },
+      "chronological": {
+        "rows": 36920,
+        "sessions": 595,
+        "bodies": 36046,
+        "hit_rows": {
+          "any": 29202,
+          "exact": 26634,
+          "short": 3354,
+          "span12": 4674
+        },
+        "hit_sessions": {
+          "any": 582,
+          "exact": 563,
+          "short": 473,
+          "span12": 522
+        }
+      },
+      "wall_seconds": 541.924,
+      "pyarrow": "25.0.1"
+    },
+    "revised": {
+      "raw_input_rows": 3653558,
+      "inputs": 7,
+      "training_rows": 3388260,
+      "historical_training_rows": 3235673,
+      "group_hits": {
+        "user": 0,
+        "session": 0,
+        "ref": 0
+      },
+      "prior_overlapping_turns": {
+        "glm2026": 359,
+        "glm2027": 287
+      },
+      "retired_eligible_turns_in_refit": 825,
+      "serving": {
+        "rows": 1069,
+        "sessions": 78,
+        "bodies": 357,
+        "hit_rows": {
+          "any": 56,
+          "exact": 13,
+          "short": 3,
+          "span12": 45
+        },
+        "hit_sessions": {
+          "any": 13,
+          "exact": 3,
+          "short": 1,
+          "span12": 13
+        }
+      },
+      "chronological": {
+        "rows": 36920,
+        "sessions": 595,
+        "bodies": 36046,
+        "hit_rows": {
+          "any": 29202,
+          "exact": 26634,
+          "short": 3354,
+          "span12": 4674
+        },
+        "hit_sessions": {
+          "any": 582,
+          "exact": 563,
+          "short": 473,
+          "span12": 522
+        }
+      },
+      "wall_seconds": 495.477,
+      "pyarrow": "25.0.1"
+    }
+  },
+  "tests": {
+    "cpu": "Apple M5 Pro",
+    "python": "3.12.16",
+    "torch": "2.15.0",
+    "cuda": null,
+    "suite_passed": 87,
+    "suite_skipped": 1,
+    "mlx": "0.32.5",
+    "mlx_cpu_separate_passed": 1
+  }
+}

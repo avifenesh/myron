@@ -1533,16 +1533,17 @@
       group: "Core Protocol & Contracts",
       path: "contracts/leak_guard.py",
       tag: "Pre-Flight Audit",
-      summary: "Blocks training before step 1 on any text shingle, PCM audio hash, group_id split overlap, or license violation.",
+      summary: "Checks turns, shared text and group identifiers. The Python guard also supports PCM hashes and license allowlists.",
       code: `@dataclass(frozen=True)
 class AuditReceipt:
     passed: bool
     train_val_group_overlap: int      # Must equal 0
-    shingle_12gram_hits: int          # 0 overlap against held-out evals
+    shingle_hits: int                 # Rows with a matching shingle
+    exact_text_hits: int              # Includes short questions
     pcm_md5_hits: int                 # 0 audio overlap against eval splits
     disallowed_licenses: dict[str, int]`,
-      invariants: "Hard abort on NEVER-TRAIN eval paths or non-empty transcripts on nonspeech rows.",
-      provenance: "Generalizes mini-train 12-word shingle check + stt_pipeline/04_verify_and_audit_corpus.py.",
+      invariants: "Rejects empty input and checks for a NEVER-TRAIN marker above each training shard.",
+      provenance: "The Layby audit found text matches in 13 of 78 serving sessions with no matching user, session or turn ID.",
     },
     {
       group: "Core Protocol & Contracts",
@@ -1843,7 +1844,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "1 · Contracts & Runners",
       title: "Slice 1 [MEASURED & SHIPPED] — Layer 0 Contracts + Dual Runners (CUDA & MLX)",
       ships: "LeakageGuard, ShardFormat (962.48× compression), ValDeltaGate, ParityGate, LengthMatchedGroupSampler, atomic slot resume.",
-      gate: "PASSED on RTX PRO 6000 Blackwell: kill/resume abs_diff = 0.00000000; 26.61× straggler bubble cut (66.93% -> 2.52%); 10/10 unit tests.",
+      gate: "Exact resume on RTX PRO 6000 Blackwell. Padding fell from 66.93% to 2.52%. The CPU follow-up passed all 26 input checks, including six damaged library exports.",
     },
     {
       id: 2,

@@ -548,7 +548,7 @@
           <thead>
             <tr>
               <th scope="col">Hardware Receipt</th>
-              <th scope="col" class="col-ours">Measured GPU Architecture</th>
+              <th scope="col" class="col-ours">Measured hardware</th>
               <th scope="col">VRAM</th>
               <th scope="col">Certified Empirical Milestone</th>
               <th scope="col">SHA-256 Digest</th>
@@ -625,11 +625,32 @@
               <td>8-arm <code>Gemma-3 12B/27B</code> VLM (<code>V = 262,208</code>, <code>65.5M</code> LoRA): <strong><code>1,006.1×</code> Top-128 shards in <code>26.22 GiB</code>/rank vs TRL <code>74.79 GiB</code> OOM · <code>0.0</code> bf16 PEFT err · <code>66.7%</code> unseen test retention (<code>+18.8 pp</code> vs Base)</strong></td>
               <td><code>f96d1a8f5e42...</code></td>
             </tr>
+            <tr>
+              <td><a href="#layby-audit"><code>layby_contracts.json</code></a></td>
+              <td class="col-ours">Core Ultra 9 275HX</td>
+              <td>CPU only</td>
+              <td>Myron verified all nine files and rejected all six damaged copies. The guard blocked training on a nested evaluation shard.</td>
+              <td><code>310437e6ebe001f8…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="layby-audit">
+          <div class="journal-meta">
+            <span>15 December 2026 · Slice 1 · Layby</span>
+            <span>Receipt SHA-256 <code>310437e6ebe001f8…</code></span>
+          </div>
+          <h3>The verifier accepted an evaluation with no data files</h3>
+          <p>The old verifier looked for the file list at the top level. The library stored it one level deeper. Myron now checks every file and follows the training restriction from the version directory down to each shard.</p>
+          <p>Myron recovered all 646 repeated turns in two retired workloads. In the replacement sample, no user, session or turn identifier matched the training or development files. Text still repeated in 13 of 78 serving sessions.</p>
+          <details>
+            <summary>What changed in the 26 checks?</summary>
+            <p>Correct outcomes rose from 7 to 26. Ten checks covered file integrity, two covered training restrictions and fourteen covered text and identifier handling. The tests used temporary copies and synthetic examples.</p>
+            <p>The separate chronological audit flagged 582 of 595 sessions. Removing every session with a text match left only 40 decisions, too few for a calibration update.</p>
+          </details>
+        </article>
         <article class="journal-entry">
           <div class="journal-meta">
             <span>2026-12-15 · Entry 010 · Slice 10 Shipped on 2× A100-SXM4-40GB: Cross-Family Google Gemma-3 12B-IT / 27B-IT (V = 262,208 VLM) vs TRL 1.20.0</span>

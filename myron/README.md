@@ -12,6 +12,8 @@ Nothing in `myron` requires a workload to subclass `transformers.PreTrainedModel
 | :--- | :--- | :--- |
 | [`protocol.py`](protocol.py) | Seam | Typed 5-hook `TaskRecipe` (`build_state`, `build_data`, `parity_gate`, `forward_and_loss`, `evaluate_slice`), `RunConfig`, `SliceMetric`, `StageReceipt`. |
 | [`contracts/leak_guard.py`](contracts/leak_guard.py) | Layer 0 | Pre-flight 12-word semantic shingling, 24-byte `.text` opcode-block shingling, PCM16 MD5 audio hashing, `group_id` split checks, and `NEVER-TRAIN.txt` enforcement. |
+| [`contracts/jsonl_audit.py`](contracts/jsonl_audit.py) | Layer 0 | Streams training rows against held-out turns and specifications. Rejects empty files and reports each matching row once per criterion. |
+| [`contracts/library_bridge.py`](contracts/library_bridge.py) | Layer 0 | Checks native seals and the library's nested, data-relative SHA-256 manifests. Reads protection flags and markers above shards. |
 | [`contracts/shard_format.py`](contracts/shard_format.py) | Layer 0 | Zero-copy `safetensors` layout for bit-packed `uint24` Top-$K$ teacher distributions (`~583×–1,006×` smaller than `fp16` logits) and multi-layer hidden/GDN states. |
 | [`contracts/val_delta.py`](contracts/val_delta.py) | Layer 0 | Sample-size-scaled multi-slice Pareto promotion gate separating regression-free `best/` weights from unconstrained `best_raw/`. |
 | [`contracts/parity.py`](contracts/parity.py) | Layer 0 | Pre-step-1 forward numerical verification between training graphs and quantized/compiled serving runtimes (`vLLM`, `SGLang`, `oMLX`). |
@@ -43,3 +45,15 @@ Materializing float32 logits and gradients of shape `[N, V]` at `N = 16,384, V =
 ### 3. Zero-Wrapper `torchrun` Distributed Data Parallelism
 - Standard `DistributedDataParallel` wraps models in `.module.` (mutating `state_dict` keys) and breaks when a single step runs multiple uneven forward passes (`SMPO` chosen/rejected, `OnlineGrpoRecipe` reference pass via `disable_adapters()`).
 - [`DistContext`](backends/torch_cuda/dist.py) leaves the model unwrapped, broadcasts Rank-0 weights at step 0, shards length-matched batch super-groups across ranks, coalesces trainable gradients into a single `fp32` buffer for `dist.all_reduce(AVG)`, and broadcasts Rank-0 `ValDeltaGate` decisions (`0.0` Rank-0 vs Rank-1 parameter drift).
+
+### Auditing a library export
+
+Run `verify_sha256_manifest(version_dir)` on a complete local copy. It returns a boolean and a list of errors. Supply the version directory containing the trusted `MANIFEST.json` and its `data/` child. A staging directory with only metadata, a pointer to remote storage or a partial copy cannot validate the payload. Verifying consistency with a manifest assumes the manifest itself comes from a trusted source.
+
+Run `myron audit-leak --train-jsonl train.jsonl --eval-jsonl eval.jsonl` on uncompressed JSONL. The command exits 0 on success and 2 on a failed check or an unreadable input. Each file needs at least one auditable row. The guard follows only ancestors of a training shard and its resolved path. Evaluation directories beside a training directory can safely carry their own markers.
+
+The comparison uses NFC, case folding, optional Hebrew vowel and cantillation mark removal and word boundaries. It checks each user turn, looks for held-out tasks in model responses and checks long copied passages in answers. A shared short answer label alone does not imply a shared question. For templates, supply `audit_text` or `spec_text` to focus partial comparisons on the problem. By default, shingling uses 12 words. Six to eleven words produce one key for the entire text. Shorter questions still participate in exact comparisons. Use stable group IDs, as the fallback fields are `task_id` and `id`.
+
+To attribute text matches to evaluation sessions, build a local reverse index with `word_shingles` and join its keys against `LeakageGuard.match_text(text).shared`. Check normalized equality separately for short messages. Keep matching keys and text private. Report overlaps in user, session and record IDs separately from text matches. Shared commands and repeated templates warrant inspection.
+
+The CLI checks text, identifiers and training protection. To check PCM or license allowlists, call `LeakageGuard.audit_rows` with the audio lookup or the configured licenses. File access guards apply where a path is available. Materializing rows in memory loses their directory provenance.

@@ -4,21 +4,42 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping
 
 import numpy as np
+
+from myron.contracts.library_bridge import training_blocked
 
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 
 
+_HEBREW_MARKS = dict.fromkeys(i for i in range(0x0591, 0x05C8) if unicodedata.category(chr(i)) == "Mn")
+
+
+def _words(text: str) -> list[str]:
+    # Keep accents in other scripts. Hebrew vowel and cantillation marks are optional.
+    folded = text.casefold()
+    if not folded.isascii():
+        folded = unicodedata.normalize("NFC", folded)
+        if any("\u0591" <= ch <= "\u05c7" for ch in folded):
+            folded = folded.translate(_HEBREW_MARKS)
+    return _WORD_RE.findall(folded)
+
+
 def normalize_text(text: str) -> str:
-    return " ".join(_WORD_RE.findall(text.lower()))
+    return " ".join(_words(text))
 
 
 def word_shingles(text: str, k: int = 12) -> set[bytes]:
-    words = _WORD_RE.findall(text.lower())
+    return _shingles(_words(text), k)
+
+
+def _shingles(words: list[str], k: int) -> set[bytes]:
+    if k < 1:
+        raise ValueError("shingle size must be positive")
     if len(words) < k:
         if len(words) >= 6:
             joined = " ".join(words).encode("utf-8")
@@ -37,6 +58,54 @@ def pcm16_md5(samples: np.ndarray) -> str:
 
 
 @dataclass(frozen=True)
+class TextMatch:
+    """Local attribution keys for a single comparison. Never publish the keys."""
+
+    exact: bool
+    shingle_hit: bool
+    shared: frozenset[bytes]
+    total_shingles: int
+
+
+def group_key(row: Mapping[str, Any]) -> str:
+    for key in ("group_id", "task_id", "id"):
+        value = row.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def text_fields(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Return deduplicated user inputs and model outputs without crossing message boundaries."""
+    inputs = [row.get(k) for k in ("prompt", "instruction", "input", "text", "question")]
+    outputs = [
+        row.get(k)
+        for k in (
+            "response",
+            "answer",
+            "reference",
+            "output",
+            "reasoning_content",
+            "completion",
+            "chosen",
+            "rejected",
+        )
+    ]
+    for msg in row.get("messages") or []:
+        if not isinstance(msg, Mapping):
+            raise ValueError("Expected a JSON object for each chat message")
+        if msg.get("role") == "user":
+            inputs.append(msg.get("content"))
+        elif msg.get("role") == "assistant":
+            outputs.extend((msg.get("content"), msg.get("reasoning_content")))
+
+    def unique(values: list) -> list[str]:
+        return list(dict.fromkeys(str(x).strip() for x in values if x is not None and str(x).strip()))
+
+    return unique(inputs), unique(outputs)
+
+
+@dataclass(frozen=True)
 class AuditReceipt:
     passed: bool
     total_rows: int
@@ -47,6 +116,7 @@ class AuditReceipt:
     nonspeech_nonempty_hits: int
     never_train_marker_found: bool
     disallowed_licenses: Mapping[str, int] = field(default_factory=dict)
+    unauditable_rows: int = 0
 
 
 class LeakageGuard:
@@ -58,6 +128,8 @@ class LeakageGuard:
         min_shingle_matches: int = 1,
         allowed_licenses: set[str] | None = None,
     ) -> None:
+        if shingle_k < 1 or min_shingle_matches < 1:
+            raise ValueError("Shingle size and match threshold must be positive")
         self.shingle_k = shingle_k
         self.min_shingle_matches = min_shingle_matches
         self.allowed_licenses = allowed_licenses
@@ -67,27 +139,33 @@ class LeakageGuard:
         self._banned_pcm_md5: set[str] = set()
 
     def register_held_out_text(self, text: str, group_id: str | None = None) -> None:
-        norm = normalize_text(text)
-        if norm:
-            self._banned_exact.add(norm)
-            self._banned_shingles.update(word_shingles(text, self.shingle_k))
-        if group_id:
-            self._banned_groups.add(group_id)
+        words = _words(text)
+        if words:
+            self._banned_exact.add(" ".join(words))
+            self._banned_shingles.update(_shingles(words, self.shingle_k))
+        self.register_held_out_group(group_id)
+
+    def register_held_out_group(self, group_id: str | int | None) -> None:
+        if group_id is not None and str(group_id).strip():
+            self._banned_groups.add(str(group_id).strip())
 
     def register_held_out_audio(self, pcm16: np.ndarray, group_id: str | None = None) -> None:
         self._banned_pcm_md5.add(pcm16_md5(pcm16))
-        if group_id:
-            self._banned_groups.add(group_id)
+        self.register_held_out_group(group_id)
 
     def is_text_leaked(self, text: str) -> tuple[bool, bool]:
         """Return (exact_hit, shingle_hit)."""
-        norm = normalize_text(text)
-        if not norm:
-            return False, False
-        exact = norm in self._banned_exact
-        grams = word_shingles(text, self.shingle_k)
-        hits = sum(1 for g in grams if g in self._banned_shingles)
-        return exact, hits >= self.min_shingle_matches
+        match = self.match_text(text)
+        return match.exact, match.shingle_hit
+
+    def match_text(self, text: str) -> TextMatch:
+        """Expose the actual matching keys so a caller can flag every affected evaluation group."""
+        words = _words(text)
+        grams = _shingles(words, self.shingle_k)
+        shared = frozenset(grams.intersection(self._banned_shingles))
+        return TextMatch(
+            " ".join(words) in self._banned_exact, len(shared) >= self.min_shingle_matches, shared, len(grams)
+        )
 
     def audit_rows(
         self,
@@ -95,9 +173,7 @@ class LeakageGuard:
         dataset_dir: Path | None = None,
         audio_lookup: Mapping[str, np.ndarray] | None = None,
     ) -> AuditReceipt:
-        never_train = False
-        if dataset_dir is not None and (dataset_dir / "NEVER-TRAIN.txt").exists():
-            never_train = True
+        never_train = dataset_dir is not None and training_blocked(dataset_dir)
 
         train_groups: set[str] = set()
         val_groups: set[str] = set()
@@ -107,12 +183,13 @@ class LeakageGuard:
         pcm_hits = 0
         nonspeech_nonempty = 0
         banned_group_hits = 0
+        unauditable = 0
         total = 0
 
         for row in rows:
             total += 1
             split = str(row.get("split", "train"))
-            grp = str(row.get("group_id", "")).strip()
+            grp = group_key(row)
             if grp:
                 if split == "train":
                     train_groups.add(grp)
@@ -126,25 +203,26 @@ class LeakageGuard:
                 if lic not in self.allowed_licenses:
                     bad_lic[lic] = bad_lic.get(lic, 0) + 1
 
-            txt = str(row.get("text") or row.get("prompt") or "")
-            if row.get("is_nonspeech", False):
-                if txt.strip():
+            prompts, outputs = ([], []) if grp and len(row) == 1 else text_fields(row)
+            if prompts or outputs:
+                if row.get("is_nonspeech", False):
                     nonspeech_nonempty += 1
-            elif txt.strip():
-                ex, sh = self.is_text_leaked(txt)
-                if ex:
-                    exact_hits += 1
-                if sh:
-                    shingle_hits += 1
+                hits = [self.is_text_leaked(s) for s in prompts + outputs]
+                exact_hits += any(ex for ex, _ in hits)
+                shingle_hits += any(sh for _, sh in hits)
 
             audio_key = row.get("audio_id") or row.get("audio")
-            if audio_lookup is not None and audio_key in audio_lookup:
-                if pcm16_md5(audio_lookup[audio_key]) in self._banned_pcm_md5:
-                    pcm_hits += 1
+            has_audio = audio_lookup is not None and audio_key in audio_lookup
+            if has_audio and pcm16_md5(audio_lookup[audio_key]) in self._banned_pcm_md5:
+                pcm_hits += 1
+            if not (grp or prompts or outputs or has_audio or self.allowed_licenses is not None):
+                unauditable += 1
 
         group_overlap = len(train_groups & val_groups) + banned_group_hits
         passed = (
-            not never_train
+            total > 0
+            and not never_train
+            and unauditable == 0
             and group_overlap == 0
             and shingle_hits == 0
             and exact_hits == 0
@@ -162,4 +240,5 @@ class LeakageGuard:
             nonspeech_nonempty_hits=nonspeech_nonempty,
             never_train_marker_found=never_train,
             disallowed_licenses=bad_lic,
+            unauditable_rows=unauditable,
         )

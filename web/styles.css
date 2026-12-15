@@ -850,6 +850,34 @@ figure.plate figcaption strong {
   margin-bottom: 0.7em;
   max-width: 75ch;
 }
+#layby-audit {
+  scroll-margin-top: 4rem;
+  overflow-wrap: anywhere;
+}
+#layby-audit h3 {
+  font-size: 1.34rem;
+  line-height: 1.28;
+  margin: 0.75em 0 0.5em;
+  text-wrap: balance;
+}
+#layby-audit summary {
+  color: var(--teal-deep);
+  font-weight: 650;
+  cursor: pointer;
+  width: fit-content;
+  padding-block: 0.6rem;
+}
+#layby-audit summary:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+#layby-audit summary:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 3px;
+}
+#layby-audit details[open] {
+  padding-bottom: 0.5rem;
+}
 .journal-entry p:last-child {
   margin-bottom: 0;
 }
@@ -881,7 +909,7 @@ figure.plate figcaption strong {
   .two-plate,
   .explorer-shell,
   .slice-detail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .tree-pane {
     border-right: 0;
