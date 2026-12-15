@@ -10,6 +10,7 @@ import torch
 from myron.contracts.shard_format import load_topk_shard, unpack_topk_logits
 from myron.data import load_offline_topk_batches
 
+from .artifacts import verify_files
 from .inkling2 import Inkling2SmallConfig
 from .inkling2_stream import (
     DEVICE,
@@ -28,7 +29,7 @@ from .inkling2_stream import (
     read_state,
     sha,
 )
-from .inkling2_verify import MIX_FALLBACK, verify_file
+from .inkling2_verify import MIX_FALLBACK
 
 
 def check(condition, message):
@@ -98,9 +99,14 @@ def evaluate(model, ev):
 
 
 def evidence(metrics):
-    plan = json.loads((ROOT / "plan.json").read_text())
-    inputs = json.loads((ROOT / "inputs.json").read_text())
+    plan_bytes = (ROOT / "plan.json").read_bytes()
+    plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+    plan = json.loads(plan_bytes)
+    input_bytes = (ROOT / "inputs.json").read_bytes()
+    check(hashlib.sha256(input_bytes).hexdigest() == plan["input_sha256"], "Input binding")
+    inputs = json.loads(input_bytes)
     layers = []
+    packed = []
     for i in range(SPEC.num_layers):
         nat = json.loads((ROOT / f"natural-{i}.json").read_text())
         q = json.loads((ROOT / f"quant-{i}.json").read_text())
@@ -115,14 +121,14 @@ def evidence(metrics):
         j = 0
         for r in q["batches"]:
             check(
-                r["first"] == j < r["end"] and r["plan"] == sha(ROOT / "plan.json"),
+                r["first"] == j < r["end"] and r["plan"] == plan_sha,
                 f"Expert coverage {i}:{j}",
             )
             check(
                 r["prefix"] == KD_TAG and r["calibration_sha256"] == q["calibration_sha256"],
                 f"Wrong calibration {i}:{j}",
             )
-            r.update(verify_file(DRIVE / "packed" / f"exl-{i}-{j}.safetensors", r))
+            packed.append((DRIVE / "packed" / f"exl-{i}-{j}.safetensors", r))
             j = r["end"]
         check(j == q["experts"] == SPEC.num_routed_experts, f"Incomplete layer {i}")
         q["natural_s"] = nat["seconds"]
@@ -135,6 +141,14 @@ def evidence(metrics):
             f"Invalid replay evidence {i}",
         )
         layers.append(q)
+    start = time.monotonic()
+    proofs = verify_files(packed)
+    for (_, batch), proof in zip(packed, proofs, strict=True):
+        batch.update(proof)
+    check(sha(ROOT / "plan.json") == plan_sha, "Plan changed during verification")
+    check(sha(ROOT / "inputs.json") == plan["input_sha256"], "Inputs changed during verification")
+    log("packed SHA-256", len(proofs), "files", sum(p["file_bytes"] for p in proofs),
+        "bytes", round(time.monotonic() - start, 3), "seconds")
     fixed = sum(l["fixed_parameters"] for l in layers)
     routed_bytes = sum(l["nbytes"] for l in layers)
     seconds = sum(l["encode_s"] for l in layers)
