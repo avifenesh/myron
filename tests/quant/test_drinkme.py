@@ -172,6 +172,25 @@ def test_tether_charges_live_state_only_as_traffic(tmp_path):
     assert len(block["target_layers"]) == 10 and "drafter" not in plan["exl3_moe_plan"]
 
 
+@pytest.mark.parametrize("model", [qwen4_tether(), qwen4_dflash2()])
+def test_block_verify_width_moves_the_residency_cliff(model):
+    door = replace(DOORS["rtx4090-24g"], verify_tokens=3, max_concurrent_seqs=2)
+    rec = seed_candidates_for_door(door, model)[-1]
+    cliff = estimate_cliff_routed_bpw(door, model, dense_k=rec.dense_k, head_k=rec.head_k,
+                                      offload_embed_host=rec.offload_embed_host)
+    rec = replace(rec, routed_target_bpw=cliff - 0.001)
+    small = evaluate_recipe(rec, door, model)
+    large = evaluate_recipe(rec, replace(door, verify_tokens=4), model)
+    assert small.total_resident_gib_per_rank < door.max_resident_model_gib_per_rank
+    assert large.total_resident_gib_per_rank > door.max_resident_model_gib_per_rank
+    assert large.kv_gib_per_rank == small.kv_gib_per_rank
+    # One additional retained row in each session, independent of draft precision.
+    extra = (large.total_resident_gib_per_rank - small.total_resident_gib_per_rank) * 2**30
+    assert extra == pytest.approx(2 * 63_930_372)
+    plain = replace(rec, include_drafter=False)
+    assert evaluate_recipe(plain, door, model).runtime_scratch_gib_per_rank == 1.20
+
+
 def test_block_draft_shared_head_is_read_once_per_round():
     model = qwen4_dflash2()
     door = DOORS["rtx4090-24g"]

@@ -125,6 +125,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 **asdict(model.block_draft), "target_layers": model.drafter_reads_layers,
                 "verify_tokens": door.verify_tokens, "kv_bytes": model.block_draft.kv_bytes(door),
                 "target_read_bytes_per_round": model.block_draft.target_read_bytes(door),
+                "rollback_bytes": model.block_draft.rollback_bytes(door),
             }
         with open(args.out, "w") as f:
             json.dump(payload, f, indent=2)

@@ -69,12 +69,16 @@ class BlockDraft:
     target_state_bytes: int = 0
     target_kv_bytes_per_row: int = 0
     target_kv_window: Optional[int] = None
+    # Extra rollback storage held by each target sequence during verification.
+    rollback_fixed_bytes: int = 0
+    rollback_bytes_per_row: int = 0
 
     def __post_init__(self):
         if self.block_rows < 2 or self.device_weight_bytes <= 0:
             raise ValueError("invalid proposal block or weight size")
         if min(self.host_weight_bytes, self.kv_bytes_per_row, self.kv_extra_rows,
-               self.target_state_bytes, self.target_kv_bytes_per_row) < 0:
+               self.target_state_bytes, self.target_kv_bytes_per_row,
+               self.rollback_fixed_bytes, self.rollback_bytes_per_row) < 0:
             raise ValueError("invalid block draft allocation")
         if self.target_kv_window is not None and self.target_kv_window < 1:
             raise ValueError("invalid target read window")
@@ -90,6 +94,10 @@ class BlockDraft:
     def target_read_bytes(self, door: DoorSpec) -> int:
         rows = min(door.context_tokens, self.target_kv_window or door.context_tokens)
         return self.target_state_bytes + rows * self.target_kv_bytes_per_row
+
+    def rollback_bytes(self, door: DoorSpec) -> int:
+        per_sequence = self.rollback_fixed_bytes + self.rollback_bytes_per_row * door.verify_tokens
+        return per_sequence * door.max_concurrent_seqs
 
 
 @dataclass(frozen=True)

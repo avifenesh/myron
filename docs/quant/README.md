@@ -58,6 +58,8 @@ Four verification rows mean one known token and three proposals. This estimates 
 
 Replace `--dflash2 q4` with `--tether` to plan for [Tether v4](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether). Memra reads the target’s recurrent state, last residual and up to 1,024 Q8 cache rows per tap. The plan counts those reads as traffic and allocates no separate draft KV. The BF16 drafter requires about 751 MiB on device and 243 MiB of host codebooks.
 
+Both block drafters need target rollback storage. Each extra verification row adds about 61 MiB per live sequence for recurrent snapshots and convolution inputs. `rollback_bytes` includes the history and residual ring for a 128-token prefill chunk. It is part of runtime scratch, separate from KV.
+
 ## Development
 
 ```bash

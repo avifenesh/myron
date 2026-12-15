@@ -5,7 +5,8 @@ from typing import Dict, List, Optional, Tuple
 
 from .allocator import allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha, synthetic_calibration_stats
 from .contracts import ByteAndSpeedLedger, CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec
-from .ledger import GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_overhead_bpw, kv_resident_gib, lookup_placement
+from .ledger import (GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_overhead_bpw,
+                     kv_resident_gib, lookup_placement, runtime_scratch_gib)
 
 
 @dataclass
@@ -88,7 +89,7 @@ def estimate_cliff_routed_bpw(
 
     kv_gib_rank = kv_resident_gib(door, model, include_drafter)
 
-    runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
+    runtime_scratch_gib_rank = runtime_scratch_gib(door, model, include_drafter)
     fixed_gib_rank = ((dense_bytes + embed_bytes + head_bytes + draft_resident) / tp) / GIB + kv_gib_rank + runtime_scratch_gib_rank
     avail_routed_gib_rank = door.max_resident_model_gib_per_rank - fixed_gib_rank
     avail_routed_bytes_total = avail_routed_gib_rank * GIB * tp

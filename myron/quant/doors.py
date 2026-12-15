@@ -6,6 +6,15 @@ from typing import Dict
 from .contracts import BlockDraft, DoorSpec, ModelSpec
 
 
+# Memra spec_arm_ring, 128-token prefill chunks. Reserve the full 256-row
+# residual ring even for short prompts. All histories and snapshots are F32.
+_QWEN4_ROLLBACK = {
+    "rollback_fixed_bytes": 4 * (30 * 3 * 8192 + (9 + 256) * 4 * 2048),
+    # GDN state and QKV, PLE normalized streams, and one u32 argmax.
+    "rollback_bytes_per_row": 4 * (30 * (32 * 128 * 128 + 8192) + 4 * 2048 + 1),
+}
+
+
 def qwen4_dflash2(precision: str = "q4", *, ring: bool = True) -> ModelSpec:
     """Qwen4 with the causal RadixArk export in Memra's single-GPU layout."""
     # Census of 81 tensors. Only the 2D projections use the draft weight codec;
@@ -21,6 +30,7 @@ def qwen4_dflash2(precision: str = "q4", *, ring: bool = True) -> ModelSpec:
         host_weight_bytes=2 * 248_320 * 256 * 2,
         kv_bytes_per_row=5 * 2 * 2 * 128 * 4, kv_extra_rows=block,
         kv_max_rows=2 * (window + block) + block if ring else None,
+        **_QWEN4_ROLLBACK,
     )
     return replace(MODELS["qwen4-35b-a3b"], block_draft=draft, drafter_layers=5,
                    drafter_dense_params=proj + ffn + scalar, drafter_packed_dense_bytes=None,
@@ -41,6 +51,7 @@ def qwen4_tether() -> ModelSpec:
         target_state_bytes=(5 * 32 * 128 * 128 + 4 * 2048) * 4,
         target_kv_bytes_per_row=5 * 2 * 2 * (256 // 32) * 34,
         target_kv_window=1024,
+        **_QWEN4_ROLLBACK,
     )
     return replace(MODELS["qwen4-35b-a3b"], block_draft=draft, drafter_layers=5,
                    drafter_dense_params=matrices + scalars, drafter_packed_dense_bytes=None,

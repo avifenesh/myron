@@ -93,6 +93,12 @@ def kv_resident_gib(door: DoorSpec, model: ModelSpec, include_drafter: bool = Fa
     return target + draft / (door.tp_ranks * GIB)
 
 
+def runtime_scratch_gib(door: DoorSpec, model: ModelSpec, include_drafter: bool) -> float:
+    base = 1.95 if door.tp_ranks > 1 else 1.20
+    rollback = model.block_draft.rollback_bytes(door) if include_drafter and model.block_draft else 0
+    return base + rollback / (door.tp_ranks * GIB)
+
+
 def evaluate_recipe(
     recipe: CandidateRecipe,
     door: DoorSpec,
@@ -203,7 +209,7 @@ def evaluate_recipe(
     # 5. KV Cache Pool & Runtime Scratch
     kv_gib_rank = kv_resident_gib(door, model, recipe.include_drafter)
 
-    runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
+    runtime_scratch_gib_rank = runtime_scratch_gib(door, model, recipe.include_drafter)
 
     total_resident_gib_rank = (
         routed_gib_rank + dense_gib_rank + head_embed_gib_rank + drafter_gib_rank + kv_gib_rank + runtime_scratch_gib_rank
