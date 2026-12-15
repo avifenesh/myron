@@ -11,7 +11,8 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from .inkling2_stream import DRIVE, KD_TAG, OUT, RAW, RECEIPT, ROOT, SPEC, atomic, sha
+from .artifacts import sha, verify_file
+from .inkling2_stream import DRIVE, KD_TAG, OUT, RAW, RECEIPT, ROOT, SPEC, atomic
 
 AUDIT = RECEIPT.with_name("inkling2_small_artifact_verification.json")
 MIX_FALLBACK = {
@@ -22,22 +23,6 @@ MIX_FALLBACK = {
     "mlp_layers": list(range(42, 48)),
     "output_collapse": True,
 }
-
-
-def verify_file(path, record):
-    before = path.stat()
-    digest = sha(path)
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise ValueError(f"Changed during read: {path}")
-    if digest != record["sha256"]:
-        raise ValueError(f"SHA-256 mismatch: {path}")
-    return {
-        "file": str(path),
-        "sha256": digest,
-        "file_bytes": after.st_size,
-        "mtime_ns": after.st_mtime_ns,
-    }
 
 
 def verify_layer(i):

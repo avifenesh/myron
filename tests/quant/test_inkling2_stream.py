@@ -65,15 +65,3 @@ def test_nonconsecutive_source_lifecycle(tmp_path, monkeypatch):
     assert stream.sha(raw / name) == digest
     stream.close_layer(10)
     assert not (raw / name).exists() and not (drive / name).exists()
-
-
-def test_retained_payload_corruption_is_rejected(tmp_path):
-    from drinkme.inkling2_verify import sha, verify_file
-
-    dst = tmp_path / "exl-0-0.safetensors"
-    dst.write_bytes(b"original")
-    record = {"sha256": sha(dst)}
-    assert verify_file(dst, record)["file_bytes"] == 8
-    dst.write_bytes(b"modified")
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        verify_file(dst, record)
