@@ -21,6 +21,49 @@ def exl3_overhead_bpw(hidden_size: int, interm_size: int) -> float:
     return ((hidden_size + interm_size) * 16.0) / float(hidden_size * interm_size)
 
 
+def dense_resident_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, wo_a_k: float, drop_vision: bool) -> float:
+    def bits(k):
+        return door.resident_dense_bits or (k + 0.08)
+
+    return (
+        model.num_layers * (model.dense_params_per_layer * bits(dense_k)
+                            + model.wo_a_params_per_layer * bits(wo_a_k)) / 8
+        + model.norm_gate_params * 2
+        + (0 if drop_vision else model.vision_bytes_bf16)
+    )
+
+
+def lookup_placement(door: DoorSpec, model: ModelSpec, offload_embed: bool, offload_table: bool) -> Tuple[float, float, float]:
+    """Device, host, and mapped file bytes before sharding. Reserve the table first."""
+    host_cap = door.host_ram_offload_gib * GIB
+    device = host = mapped = 0.0
+    size = model.engram_or_ple_bytes_fp8
+    cpu_lookup = model.lookup_table_mode == "cpu_ram"
+    if size:
+        if cpu_lookup and door.mmap_cpu_lookup and offload_table:
+            # Direct host gathers need no persistent device staging allocation.
+            mapped = size
+        elif not cpu_lookup and offload_table and door.nvme_mmap_allowed:
+            mapped = size
+            device += 96 * 1024 * 1024
+        elif size <= host_cap:
+            host += size
+        else:
+            device += size
+    embed = model.embed_params * door.resident_embedding_bits / 8
+    if offload_embed and host + embed <= host_cap:
+        host += embed
+    else:
+        device += embed
+    return device, host, mapped
+
+
+def kv_resident_gib(door: DoorSpec, model: ModelSpec) -> float:
+    if door.kv_pool_gib_per_rank is not None:
+        return door.kv_pool_gib_per_rank
+    return model.kv_bytes_per_token_fp8 * door.context_tokens * door.max_concurrent_seqs / (door.tp_ranks * GIB)
+
+
 def evaluate_recipe(
     recipe: CandidateRecipe,
     door: DoorSpec,
@@ -105,42 +148,14 @@ def evaluate_recipe(
     routed_gib_rank = (routed_bytes / tp) / GIB
 
     # 2. Dense backbone projections + norms/routers
-    dense_ov = 0.08
-    dense_bytes = (
-        model.num_layers * model.dense_params_per_layer * ((recipe.dense_k + dense_ov) / 8.0)
-        + model.num_layers * model.wo_a_params_per_layer * ((recipe.wo_a_k + dense_ov) / 8.0)
-        + model.norm_gate_params * 2.0
-    )
-    if not recipe.drop_vision_tower:
-        dense_bytes += model.vision_bytes_bf16
+    dense_bytes = dense_resident_bytes(door, model, recipe.dense_k, recipe.wo_a_k, recipe.drop_vision_tower)
     dense_gib_rank = (dense_bytes / tp) / GIB
 
     # 3. Embeddings, LM Head, and Engram/PLE tables
-    embed_bytes = model.embed_params * 2.0
     head_bytes = model.head_params * ((recipe.head_k + 0.06) / 8.0)
-    host_pinned_bytes = 0.0
-    if recipe.offload_embed_host and door.host_ram_offload_gib > 0:
-        host_pinned_bytes += embed_bytes
-        resident_embed_bytes = 0.0
-    else:
-        resident_embed_bytes = embed_bytes
-
-    nvme_mmap_bytes = 0.0
-    if model.engram_or_ple_bytes_fp8 > 0:
-        if getattr(model, "lookup_table_mode", "nvme_mmap") == "cpu_ram":
-            # CPU-resident lookup table (e.g. Qwen4 PLE): 0 GPU VRAM on discrete PCIe GPUs with host RAM,
-            # full co-resident bytes on unified-memory doors (DGX Spark / Apple Silicon where host_ram_offload_gib == 0)!
-            if door.host_ram_offload_gib * GIB >= model.engram_or_ple_bytes_fp8:
-                host_pinned_bytes += model.engram_or_ple_bytes_fp8
-            else:
-                resident_embed_bytes += model.engram_or_ple_bytes_fp8
-        elif recipe.offload_engram_nvme and door.nvme_mmap_allowed:
-            nvme_mmap_bytes += model.engram_or_ple_bytes_fp8
-            resident_embed_bytes += 96 * 1024 * 1024
-        elif door.host_ram_offload_gib * GIB >= model.engram_or_ple_bytes_fp8:
-            host_pinned_bytes += model.engram_or_ple_bytes_fp8
-        else:
-            resident_embed_bytes += model.engram_or_ple_bytes_fp8
+    resident_embed_bytes, host_pinned_bytes, nvme_mmap_bytes = lookup_placement(
+        door, model, recipe.offload_embed_host, recipe.offload_engram_nvme
+    )
 
     head_embed_gib_rank = ((resident_embed_bytes + head_bytes) / tp) / GIB
 
@@ -155,11 +170,7 @@ def evaluate_recipe(
     drafter_gib_rank = (drafter_bytes / tp) / GIB
 
     # 5. KV Cache Pool & Runtime Scratch
-    if door.kv_pool_gib_per_rank is not None:
-        kv_gib_rank = door.kv_pool_gib_per_rank
-    else:
-        kv_bytes = float(model.kv_bytes_per_token_fp8) * door.context_tokens * min(2, door.max_concurrent_seqs)
-        kv_gib_rank = (kv_bytes / tp) / GIB
+    kv_gib_rank = kv_resident_gib(door, model)
 
     runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
 

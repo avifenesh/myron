@@ -32,6 +32,17 @@ class DoorSpec:
     allowed_schemes: Tuple[str, ...]
     expert_granularity: str = "per_expert"  # "per_expert" (exl3_smoe) or "per_layer_2d" (stock ExLlamaV3 MultiLinear)
     notes: str = ""
+    # Some executors expand packed dense weights at load time. The head and
+    # routed banks remain packed; checkpoint precision still drives distortion.
+    resident_dense_bits: Optional[int] = None
+    resident_embedding_bits: int = 16
+    mmap_cpu_lookup: bool = False
+
+    def __post_init__(self):
+        if self.resident_dense_bits not in (None, 16, 32) or self.resident_embedding_bits not in (16, 32):
+            raise ValueError("unsupported resident precision")
+        if self.mmap_cpu_lookup and not self.nvme_mmap_allowed:
+            raise ValueError("mapped CPU lookup requested but mmap is disabled")
 
     @property
     def max_resident_model_gib_per_rank(self) -> float:

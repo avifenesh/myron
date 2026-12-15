@@ -20,7 +20,7 @@ from drinkme.contracts import CandidateRecipe
 from drinkme.doors import DOORS, MODELS
 from drinkme.killtests import eval_fusion_tax_killtest, eval_headroom_killtest, eval_proxy_rank_killtest, kendall_tau
 from drinkme.ledger import evaluate_recipe, expected_unique_experts
-from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw
+from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw, seed_candidates_for_door
 from drinkme.qwen4_4090_proof import bind_build_inputs
 
 
@@ -44,6 +44,32 @@ def test_unique_expert_verify_math():
     u = expected_unique_experts(384, 6, 8, concentration=1.0)
     assert 45.0 <= u <= 46.0
     assert expected_unique_experts(384, 6, 1) == 6.0
+
+
+def test_runtime_residency_cliff_and_shared_host_budget():
+    model = MODELS["qwen4-35b-a3b"]
+    door = replace(DOORS["rtx4090-24g"], host_ram_offload_gib=20, resident_embedding_bits=32,
+                   resident_dense_bits=16, kv_pool_gib_per_rank=None, max_concurrent_seqs=4,
+                   context_tokens=8192)
+    recipe = replace(seed_candidates_for_door(door, model)[-1], offload_embed_host=True)
+    pinned = evaluate_recipe(recipe, door, model)
+    # 20 GiB can fit the table alone, but not the table plus F32 embeddings.
+    assert pinned.host_pinned_gib == model.engram_or_ple_bytes_fp8 / 2**30
+    assert pinned.kv_gib_per_rank == model.kv_bytes_per_token_fp8 * 32768 / 2**30
+    mapped = replace(door, mmap_cpu_lookup=True)
+    ceiling = estimate_cliff_routed_bpw(mapped, model, dense_k=recipe.dense_k, wo_a_k=recipe.wo_a_k,
+                                        head_k=recipe.head_k, include_drafter=False, offload_embed_host=True)
+    result = evaluate_recipe(replace(recipe, routed_target_bpw=ceiling), mapped, model)
+    assert result.total_resident_gib_per_rank == pytest.approx(mapped.max_resident_model_gib_per_rank)
+    assert result.nvme_mmap_gib == pinned.host_pinned_gib
+    assert result.host_pinned_gib == model.embed_params * 4 / 2**30
+    assert pinned.head_embed_gib_per_rank - result.head_embed_gib_per_rank == pytest.approx(result.host_pinned_gib)
+    f32 = evaluate_recipe(recipe, replace(door, resident_dense_bits=32), model)
+    assert f32.est_kl_proxy == pinned.est_kl_proxy
+    assert f32.dense_gib_per_rank > pinned.dense_gib_per_rank
+    assert f32.est_decode_m1_ms > pinned.est_decode_m1_ms
+    with pytest.raises(ValueError, match="mmap is disabled"):
+        replace(mapped, nvme_mmap_allowed=False)
 
 
 def test_pixelml_3bpw_pruned_on_2x_spark_1m():

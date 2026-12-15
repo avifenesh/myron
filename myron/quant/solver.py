@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .allocator import allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha, synthetic_calibration_stats
 from .contracts import ByteAndSpeedLedger, CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec
-from .ledger import GIB, evaluate_recipe, exl3_overhead_bpw
+from .ledger import GIB, dense_resident_bytes, evaluate_recipe, exl3_overhead_bpw, kv_resident_gib, lookup_placement
 
 
 @dataclass
@@ -77,23 +77,8 @@ def estimate_cliff_routed_bpw(
     tp = float(door.tp_ranks)
     ov_bpw = exl3_overhead_bpw(model.hidden_size, model.moe_interm_size) if scheme == "exl3" else 0.50
 
-    dense_bytes = (
-        model.num_layers * model.dense_params_per_layer * ((dense_k + 0.08) / 8.0)
-        + model.num_layers * model.wo_a_params_per_layer * ((wo_a_k + 0.08) / 8.0)
-        + model.norm_gate_params * 2.0
-    )
-    if not drop_vision_tower:
-        dense_bytes += model.vision_bytes_bf16
-
-    embed_bytes = 0.0 if (offload_embed_host and door.host_ram_offload_gib > 0) else (model.embed_params * 2.0)
-    if model.engram_or_ple_bytes_fp8 > 0:
-        if getattr(model, "lookup_table_mode", "nvme_mmap") == "cpu_ram":
-            if door.host_ram_offload_gib * GIB < model.engram_or_ple_bytes_fp8:
-                embed_bytes += model.engram_or_ple_bytes_fp8
-        elif offload_engram_nvme and door.nvme_mmap_allowed:
-            embed_bytes += 96 * 1024 * 1024
-        elif door.host_ram_offload_gib * GIB < model.engram_or_ple_bytes_fp8:
-            embed_bytes += model.engram_or_ple_bytes_fp8
+    dense_bytes = dense_resident_bytes(door, model, dense_k, wo_a_k, drop_vision_tower)
+    embed_bytes, _, _ = lookup_placement(door, model, offload_embed_host, offload_engram_nvme)
     head_bytes = model.head_params * ((head_k + 0.06) / 8.0)
 
     drafter_bytes = 0.0
@@ -103,11 +88,7 @@ def estimate_cliff_routed_bpw(
             + model.drafter_routed_experts * model.drafter_expert_params_each * ((drafter_expert_k + ov_bpw) / 8.0)
         )
 
-    if door.kv_pool_gib_per_rank is not None:
-        kv_gib_rank = door.kv_pool_gib_per_rank
-    else:
-        kv_bytes = float(model.kv_bytes_per_token_fp8) * door.context_tokens * min(2, door.max_concurrent_seqs)
-        kv_gib_rank = (kv_bytes / tp) / GIB
+    kv_gib_rank = kv_resident_gib(door, model)
 
     runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
     fixed_gib_rank = ((dense_bytes + embed_bytes + head_bytes + drafter_bytes) / tp) / GIB + kv_gib_rank + runtime_scratch_gib_rank
