@@ -180,6 +180,35 @@ DOORS: Dict[str, DoorSpec] = {
 }
 
 MODELS: Dict[str, ModelSpec] = {
+    "inkling2-small": ModelSpec(
+        id="inkling2-small",
+        name="Inkling-2-Small (594B MoE, 17B active)",
+        hf_repo="thinkingmachines/Inkling-2-Small",
+        revision="885d78bfca61a7e9a498e33cfa7ad35850533b8c",
+        num_layers=48,
+        hidden_size=4608,
+        vocab_size=201024,
+        is_moe=True,
+        num_routed_experts=384,
+        top_k_experts=8,
+        moe_interm_size=2304,
+        routed_proj_count=3,
+        dense_params_per_layer=4608 * (3 * 6144 + 2 * 1024 + 768 + 48),
+        wo_a_params_per_layer=0,
+        embed_params=4608 * 201024,
+        head_params=4608 * 201024,
+        norm_gate_params=90_000_000,
+        engram_or_ple_bytes_fp8=0,
+        vision_bytes_bf16=2 * 327_693_312,
+        # The optional MTP sidecar isn't part of the released text backbone.
+        drafter_layers=0,
+        drafter_dense_params=0,
+        drafter_routed_experts=0,
+        drafter_top_k=0,
+        drafter_expert_params_each=0,
+        drafter_reads_layers=(),
+        kv_bytes_per_token_fp8=48 * 2 * 8 * 128,  # upper bound before sliding-window eviction
+    ),
     "dsv41-flash-1214": ModelSpec(
         id="dsv41-flash-1214",
         name="DeepSeek-V4.1-Flash-1214 (552B MoE + 203 GB Engram + DSpark)",

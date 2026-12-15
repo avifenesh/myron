@@ -22,6 +22,31 @@ def _fmt_k(k: float):
     return int(k) if float(k).is_integer() else float(k)
 
 
+def swiglu(g, u, limit=0.0, activation="silu", jacobian=False):
+    """Return A and, optionally, its gate and up partials in the original basis."""
+    if activation == "inkling2":
+        tg, tu = (g / 4).tanh(), (u / 25).tanh()
+        gate, up = 4 * tg, 25 * tu
+        s = g.sigmoid()  # Inkling caps only the linear factor
+        a = gate * s * up
+        if not jacobian:
+            return a
+        return a, up * s * (1 - tg.square() + gate * (1 - s)), gate * s * (1 - tu.square())
+    if activation != "silu":
+        raise ValueError(f"Unknown SwiGLU activation: {activation}")
+    gate = g.clamp(max=limit) if limit > 0 else g
+    up = u.clamp(-limit, limit) if limit > 0 else u
+    f = F.silu(gate)
+    if not jacobian:
+        return f * up
+    s = gate.sigmoid()
+    df = s * (1 + gate * (1 - s))
+    if limit > 0:
+        df = torch.where(g <= limit, df, 0.0)
+        return f * up, up * df, torch.where(u.abs() <= limit, f, 0.0)
+    return f * up, up * df, f
+
+
 def refit_two_sided(
     W_kn: torch.Tensor,
     Q_kn: torch.Tensor,
@@ -34,26 +59,32 @@ def refit_two_sided(
     """Closed-form alternating suh/svh scale refit under tr((W - diag(r) Q diag(c))^T H_in (...) H_out)."""
     Q = Q_kn.float().clone()
     W = W_kn.float()
-    su = suh.float().flatten().clone()
-    sv = svh.float().flatten().clone()
+    su = suh.float().reshape(W.shape[:-1]).clone()
+    sv = svh.float().reshape(W.shape[:-2] + (W.size(-1),)).clone()
     HinW_Hout = (H_in @ W) @ H_out
     for _ in range(rounds):
-        Ac = (Q.t() @ (H_in @ Q)) * H_out
-        Ac.diagonal().add_(1e-5 * Ac.diagonal().mean().clamp_min(1e-12))
-        bc = (Q * HinW_Hout).sum(dim=0)
-        c = torch.linalg.solve(Ac, bc)
+        Ac = (Q.mT @ (H_in @ Q)) * H_out
+        bc = (Q * HinW_Hout).sum(dim=-2)
+        c = _refit_solve(Ac, bc)
         c = torch.where(torch.isfinite(c) & (c > 0), c.clamp(0.70, 1.40), torch.ones_like(c))
-        Q *= c.unsqueeze(0)
+        Q *= c.unsqueeze(-2)
         sv *= c
 
-        Ar = ((Q @ H_out) @ Q.t()) * H_in
-        Ar.diagonal().add_(1e-5 * Ar.diagonal().mean().clamp_min(1e-12))
-        br = (Q * HinW_Hout).sum(dim=1)
-        r = torch.linalg.solve(Ar, br)
+        Ar = ((Q @ H_out) @ Q.mT) * H_in
+        br = (Q * HinW_Hout).sum(dim=-1)
+        r = _refit_solve(Ar, br)
         r = torch.where(torch.isfinite(r) & (r > 0), r.clamp(0.70, 1.40), torch.ones_like(r))
-        Q *= r.unsqueeze(1)
+        Q *= r.unsqueeze(-1)
         su *= r
     return Q, su.to(torch.half).contiguous(), sv.to(torch.half).contiguous()
+
+
+def _refit_solve(a, b):
+    diag = a.diagonal(dim1=-2, dim2=-1)
+    diag.add_(1e-5 * diag.mean(-1, keepdim=True).clamp_min(1e-12))
+    if a.ndim == 2:
+        return torch.linalg.solve(a, b)
+    return torch.cholesky_solve(b.unsqueeze(-1), torch.linalg.cholesky(a)).squeeze(-1)
 
 
 def refit_cross_w2(
@@ -68,23 +99,22 @@ def refit_cross_w2(
     """Closed-form alternating suh/svh refit for w2 against true unquantized SwiGLU target A_nat W2^T."""
     Q = Q2_kn.float().clone()
     W = W2_kn.float()
-    su = suh.float().flatten().clone()
-    sv = svh.float().flatten().clone()
+    su = suh.float().reshape(W.shape[:-1]).clone()
+    sv = svh.float().reshape(W.shape[:-2] + (W.size(-1),)).clone()
     HW_cross = H_q_nat_damped @ W
     for _ in range(rounds):
         HQ = H_qq_damped @ Q
-        num_c = (Q * HW_cross).sum(dim=0)
-        den_c = (Q * HQ).sum(dim=0)
+        num_c = (Q * HW_cross).sum(dim=-2)
+        den_c = (Q * HQ).sum(dim=-2)
         c = torch.where(den_c > 1e-20, (num_c / den_c.clamp_min(1e-20)).clamp(0.80, 1.25), torch.ones_like(num_c))
-        Q *= c.unsqueeze(0)
+        Q *= c.unsqueeze(-2)
         sv *= c
 
-        Ar = (Q @ Q.t()) * H_qq_damped
-        Ar.diagonal().add_(1e-5 * Ar.diagonal().mean().clamp_min(1e-12))
-        br = (Q * HW_cross).sum(dim=1)
-        r = torch.linalg.solve(Ar, br)
+        Ar = (Q @ Q.mT) * H_qq_damped
+        br = (Q * HW_cross).sum(dim=-1)
+        r = _refit_solve(Ar, br)
         r = torch.where(torch.isfinite(r) & (r > 0), r.clamp(0.80, 1.25), torch.ones_like(r))
-        Q *= r.unsqueeze(1)
+        Q *= r.unsqueeze(-1)
         su *= r
     return su.to(torch.half).contiguous(), sv.to(torch.half).contiguous()
 
@@ -258,6 +288,24 @@ def quantize_gate_up_2hess_pair(
 
 
 @torch.inference_mode()
+def encode_swiglu_expert_batch_sauce(
+    W1, W3, W2, x_routed, g_routed, tok_weights, x_prior, H_all_prior_mean,
+    mean_g2_layer, k_gu, k_d, limit, tau, seed, work_dir, device_idx=0,
+    expert_chunk=2048, sigma_reg=0.025, activation="silu",
+):
+    """Encode a resident batch of experts. Routed inputs are ragged lists, prior shared.
+
+    Returns a list of single-expert dictionaries. Expert j uses seed + 3*j so
+    changing batch size or resuming mid-layer preserves the sign choices.
+    """
+    from .sauce_batch import encode_batch
+
+    return encode_batch(W1, W3, W2, x_routed, g_routed, tok_weights, x_prior,
+                        H_all_prior_mean, mean_g2_layer, k_gu, k_d, limit, tau, seed,
+                        work_dir, device_idx, expert_chunk, sigma_reg, activation)
+
+
+@torch.inference_mode()
 def encode_swiglu_expert_sauce(
     W1: torch.Tensor,
     W3: torch.Tensor,
@@ -277,6 +325,7 @@ def encode_swiglu_expert_sauce(
     device_idx: int = 0,
     expert_chunk: int = 32768,
     sigma_reg: float = 0.025,
+    activation: str = "silu",
 ) -> Dict[str, dict]:
     """Full chunked, OOM-safe Secret-Sauce SwiGLU Expert Encoder for DeepSeek-V4.1 (supports 0..200K routed tokens)."""
     from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
@@ -304,21 +353,13 @@ def encode_swiglu_expert_sauce(
         # Prior contribution to Cov_d1, Cov_d3
         gpr = F.linear(x_prior.half(), W1_h).float()
         upr = F.linear(x_prior.half(), W3_h).float()
-        gpc = gpr.clamp(max=limit) if limit > 0 else gpr
-        upc = upr.clamp(-limit, limit) if limit > 0 else upr
-        sp = torch.sigmoid(gpc)
-        dsp = sp * (1.0 + gpc * (1.0 - sp))
-        if limit > 0:
-            dsp = torch.where(gpr <= limit, dsp, torch.zeros_like(dsp))
-            ump = torch.where(upr.abs() <= limit, torch.ones_like(upr), torch.zeros_like(upr))
-        else:
-            ump = torch.ones_like(upr)
-        d1_p = (pr_scale * sqrt_mg2) * (upc * dsp)
-        d3_p = (pr_scale * sqrt_mg2) * (F.silu(gpc) * ump)
+        ap, d1_p, d3_p = swiglu(gpr, upr, limit, activation, jacobian=True)
+        d1_p *= pr_scale * sqrt_mg2
+        d3_p *= pr_scale * sqrt_mg2
         Cov_d1.addmm_(d1_p.t(), d1_p)
         Cov_d3.addmm_(d3_p.t(), d3_p)
-        apr_nat_w = (pr_scale * sqrt_mg2) * (F.silu(gpc) * upc)
-        del gpr, upr, gpc, upc, sp, dsp, ump, d1_p, d3_p
+        apr_nat_w = (pr_scale * sqrt_mg2) * ap
+        del gpr, upr, ap, d1_p, d3_p
 
         for c in range(0, n_e, expert_chunk):
             xc = x_routed[c : c + expert_chunk]
@@ -332,21 +373,12 @@ def encode_swiglu_expert_sauce(
 
             gfr = F.linear(xc.half(), W1_h).float()
             ufr = F.linear(xc.half(), W3_h).float()
-            gfc = gfr.clamp(max=limit) if limit > 0 else gfr
-            ufc = ufr.clamp(-limit, limit) if limit > 0 else ufr
-            sf = torch.sigmoid(gfc)
-            dsf = sf * (1.0 + gfc * (1.0 - sf))
-            if limit > 0:
-                dsf = torch.where(gfr <= limit, dsf, torch.zeros_like(dsf))
-                umf = torch.where(ufr.abs() <= limit, torch.ones_like(ufr), torch.zeros_like(ufr))
-            else:
-                umf = torch.ones_like(ufr)
-
-            d1_c = scale_c * (ufc * dsf)
-            d3_c = scale_c * (F.silu(gfc) * umf)
+            _, d1_c, d3_c = swiglu(gfr, ufr, limit, activation, jacobian=True)
+            d1_c *= scale_c
+            d3_c *= scale_c
             Cov_d1.addmm_(d1_c.t(), d1_c)
             Cov_d3.addmm_(d3_c.t(), d3_c)
-            del gfr, ufr, gfc, ufc, sf, dsf, umf, d1_c, d3_c
+            del gfr, ufr, d1_c, d3_c
 
         denom_tot = max(1.0, n_eff + tau)
         H_out_1 = G_w2 * (Cov_d1 / denom_tot)
@@ -377,10 +409,7 @@ def encode_swiglu_expert_sauce(
         # 3) Accumulate H_qq = A_q^T A_q and H_q_nat = A_q^T A_nat in chunks through ACTUALLY quantized (rw1, rw3)
         gqp = F.linear(x_prior.half(), rw1).float()
         uqp = F.linear(x_prior.half(), rw3).float()
-        if limit > 0:
-            gqp = gqp.clamp(max=limit)
-            uqp = uqp.clamp(-limit, limit)
-        apr_q_w = (pr_scale * sqrt_mg2) * (F.silu(gqp) * uqp)
+        apr_q_w = (pr_scale * sqrt_mg2) * swiglu(gqp, uqp, limit, activation)
         del gqp, uqp
 
         H_qq = apr_q_w.t() @ apr_q_w
@@ -397,11 +426,8 @@ def encode_swiglu_expert_sauce(
             ufn = F.linear(xc.half(), W3_h).float()
             gfq = F.linear(xc.half(), rw1).float()
             ufq = F.linear(xc.half(), rw3).float()
-            if limit > 0:
-                gfn = gfn.clamp(max=limit); ufn = ufn.clamp(-limit, limit)
-                gfq = gfq.clamp(max=limit); ufq = ufq.clamp(-limit, limit)
-            an_c = (F.silu(gfn) * ufn) * scale_c
-            aq_c = (F.silu(gfq) * ufq) * scale_c
+            an_c = swiglu(gfn, ufn, limit, activation) * scale_c
+            aq_c = swiglu(gfq, ufq, limit, activation) * scale_c
             H_qq.addmm_(aq_c.t(), aq_c)
             H_q_nat.addmm_(aq_c.t(), an_c)
             del gfn, ufn, gfq, ufq, an_c, aq_c
