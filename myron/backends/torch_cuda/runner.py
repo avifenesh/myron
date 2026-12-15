@@ -3,25 +3,74 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import json
 import math
 import os
 import random
-import shutil
+import tempfile
 import time
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 
 from myron.backends.torch_cuda.dist import DistContext
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import CpuEmaTracker
+
+
+def _atomic_torch_save(value: Any, path: Path) -> None:
+    """Publish one complete file without removing the previous checkpoint."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f"{path.name}.tmp.{os.getpid()}.", delete=False
+        ) as stream:
+            cleanup.callback(Path(stream.name).unlink, missing_ok=True)
+            torch.save(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stream.name, path)
+        cleanup.pop_all()
+
+
+def _resume_signature(
+    recipe: TaskRecipe[Any, Any], cfg: RunConfig, gate: ValDeltaGate, world_size: int
+) -> str | None:
+    """Opt-in recipe.resume_identity() binds the exact stream to a training trajectory."""
+    hook = getattr(recipe, "resume_identity", None)
+    if hook is None:
+        return None
+    stream = hook() if callable(hook) else None
+    if not isinstance(stream, str) or not stream.strip():
+        raise ValueError("resume_identity() must return a nonempty string")
+    # Moving a run or changing when it checkpoints or pauses must remain possible.
+    settings = asdict(cfg)
+    for key in ("run_dir", "stop_at_step", "deadline_minutes", "ckpt_every"):
+        settings.pop(key)
+    contract = {
+        "version": 1,
+        "recipe": f"{type(recipe).__module__}.{type(recipe).__qualname__}",
+        "stream": stream,
+        "world_size": world_size,
+        "settings": settings,
+        "gate": {
+            "higher_is_better": gate.higher_is_better,
+            "large_slice_tol": gate.large_slice_tol,
+            "small_slice_tol": gate.small_slice_tol,
+            "small_slice_cutoff": gate.small_slice_cutoff,
+            "slice_overrides": gate.slice_overrides,
+        },
+    }
+    raw = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _export_cpu_state_dict(model: nn.Module, trainable_only: bool) -> tuple[dict[str, torch.Tensor], bool]:
@@ -60,6 +109,7 @@ class CudaEngineRunner:
     def __init__(self, cfg: RunConfig, gate: ValDeltaGate | None = None) -> None:
         self.cfg = cfg
         self.gate = gate or ValDeltaGate(higher_is_better=cfg.higher_is_better)
+        self._resume_identity: str | None = None
 
     def _seed_all(self, seed: int) -> None:
         random.seed(seed)
@@ -77,11 +127,6 @@ class CudaEngineRunner:
         optimizer: torch.optim.Optimizer,
         ema: CpuEmaTracker | None,
     ) -> None:
-        tmp_dir = ckpt_dir.parent / f".tmp_{ckpt_dir.name}_{os.getpid()}"
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir)
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-
         mut_sd, is_partial = _export_cpu_state_dict(model, self.cfg.save_trainable_only)
         payload: dict[str, Any] = {
             "step": step,
@@ -101,10 +146,9 @@ class CudaEngineRunner:
             },
             "ema": ema.state_dict() if ema is not None else None,
         }
-        torch.save(payload, tmp_dir / "trainer_state.pt")
-        if ckpt_dir.exists():
-            shutil.rmtree(ckpt_dir)
-        tmp_dir.rename(ckpt_dir)
+        if self._resume_identity is not None:
+            payload["resume_identity"] = self._resume_identity
+        _atomic_torch_save(payload, ckpt_dir / "trainer_state.pt")
 
     def _try_resume(
         self,
@@ -117,6 +161,17 @@ class CudaEngineRunner:
         if not pt_file.exists():
             return 0, 0
         payload = torch.load(pt_file, map_location="cpu", weights_only=False)
+        if payload.get("resume_identity") != self._resume_identity:
+            raise ValueError("Cannot resume: input stream or training settings differ from the checkpoint")
+        if self._resume_identity is not None:
+            step, cursor = payload.get("step"), payload.get("batches_consumed")
+            if (
+                type(step) is not int
+                or not 0 <= step <= self.cfg.total_steps
+                or type(cursor) is not int
+                or cursor != step * self.cfg.grad_accum
+            ):
+                raise ValueError("Cannot resume: invalid checkpoint step or batch cursor")
         model.load_state_dict(payload["model"], strict=not bool(payload.get("is_partial", False)))
         optimizer.load_state_dict(payload["optimizer"])
         random.setstate(payload["py_rng"])
@@ -169,16 +224,12 @@ class CudaEngineRunner:
             decision = self.gate.evaluate(scores)
 
             if decision.promote_best:
-                best_dir = self.cfg.run_dir / "best"
-                best_dir.mkdir(parents=True, exist_ok=True)
                 best_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
-                torch.save(best_sd, best_dir / "weights.pt")
+                _atomic_torch_save(best_sd, self.cfg.run_dir / "best" / "weights.pt")
 
         if decision.save_best_raw:
-            raw_dir = self.cfg.run_dir / "best_raw"
-            raw_dir.mkdir(parents=True, exist_ok=True)
             raw_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
-            torch.save(raw_sd, raw_dir / "weights.pt")
+            _atomic_torch_save(raw_sd, self.cfg.run_dir / "best_raw" / "weights.pt")
 
         if was_training:
             state.model.train()
@@ -230,6 +281,22 @@ class CudaEngineRunner:
             )
 
             train_stream, eval_streams = recipe.build_data(self.cfg)
+            # All ranks enter the same collectives, even if only one hook is missing or fails.
+            identity_error = None
+            try:
+                self._resume_identity = _resume_signature(recipe, self.cfg, self.gate, dctx.world_size)
+            except Exception as exc:
+                if not dctx.is_distributed:
+                    raise
+                self._resume_identity = None
+                identity_error = exc
+            if dctx.is_distributed:
+                expected = dctx.broadcast_object(self._resume_identity)
+                mismatch = float(identity_error is not None or expected != self._resume_identity)
+                if dctx.all_reduce_scalar(mismatch, trainable[0].device):
+                    raise ValueError(
+                        "Cannot resume: ranks failed to verify the same unsharded input stream"
+                    ) from identity_error
             latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
             step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema)
             dctx.broadcast_trainable_params(trainable)
