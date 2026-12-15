@@ -1,5 +1,6 @@
 """PyTorch / CUDA execution backend."""
 
+from myron.backends.torch_cuda.dist import DistContext
 from myron.backends.torch_cuda.rollout_sync import (
     AdapterDeltaPayload,
     AdapterDeltaSyncManager,
@@ -15,6 +16,7 @@ __all__ = [
     "AdapterDeltaPayload",
     "AdapterDeltaSyncManager",
     "CudaEngineRunner",
+    "DistContext",
     "InProcessRolloutTransport",
     "LengthMatchedGroupSampler",
     "PaddingReport",

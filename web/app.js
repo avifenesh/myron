@@ -21,7 +21,7 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: clampInt(parseInt(params.get("slice"), 10), 1, 8, 8),
+    slice: clampInt(parseInt(params.get("slice"), 10), 1, 9, 9),
     dfview: ["pareto_dev", "pareto_test", "resources"].includes(params.get("dfview"))
       ? params.get("dfview")
       : "pareto_dev",
@@ -46,7 +46,7 @@
     if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
-    if (state.slice !== 8) p.set("slice", String(state.slice));
+    if (state.slice !== 9) p.set("slice", String(state.slice));
     if (state.dfview !== "pareto_dev") p.set("dfview", state.dfview);
     if (state.dfarm !== 7) p.set("dfarm", String(state.dfarm));
     const qs = p.toString();
@@ -1378,6 +1378,18 @@ class AuditReceipt:
     },
     {
       group: "Native Execution Backends",
+      path: "backends/torch_cuda/dist.py",
+      tag: "torchrun DDP",
+      summary: "Zero-wrapper NCCL/Gloo data-parallel coordinator synchronizing trainable LoRA/DoRA/Sidecar gradients via one coalesced fp32 all_reduce.",
+      code: `class DistContext:
+    # Auto-detects torchrun (WORLD_SIZE, RANK, LOCAL_RANK), broadcasts Rank-0 weights at step 0,
+    # coalesces trainable grads into 1 contiguous fp32 buffer for dist.all_reduce(SUM)/world_size,
+    # and syncs Rank-0 ValDeltaGate promotions — avoiding DDP .module. drift & multi-forward crashes.`,
+      invariants: "Measured 0.0 NCCL Rank-0 vs Rank-1 weight diff & 1.94× 2-GPU scaling (96.8% eff) on 2× A100-SXM4.",
+      provenance: "Built in Slice 9 to support multi-GPU SFT, Top-K KD, SMPO/DPO, and GSPO without DDP wrapper lock-in.",
+    },
+    {
+      group: "Native Execution Backends",
       path: "backends/torch_cuda/kernels/shortlist_kl.py",
       tag: "1-GEMM Vocab",
       summary: "Single-pass preallocated-tile 248K-vocab projection computing shortlist, D-PACE, selective per-token token_alpha_kl Soft-KL, payload token_weights, and analytical grad_h.",
@@ -1526,6 +1538,38 @@ class AuditReceipt:
       invariants: "Produces drive:ml-library/<kind>/<id>/v1/{README.md, MANIFEST.json, data/} verified via SHA-256.",
       provenance: "Automates multi-stage post-training handoffs & training-library sealing rules.",
     },
+    {
+      group: "Turnkey CLI, Data & HF Interop",
+      path: "hf.py",
+      tag: "0.0 PEFT Bridge",
+      summary: "Auto-splits (trunk, lm_head) on any HF CausalLM with pre-step-1 parity check and exports/imports canonical PEFT & WiSE-FT bundles.",
+      code: `wrapped = wrap_hf_causal_lm("Qwen/Qwen3-1.7B", lora_r=16, lora_targets="all-linear")
+# Excludes MoE .gate routers; verifies F.linear(backbone_fn(ids), lm_head.weight) == model(ids).logits
+wrapped.save_peft_pretrained("runs/peft_adapter")  # Loadable directly by peft.PeftModel / vLLM / SGLang`,
+      invariants: "0.0 fp32 & 0.0 bf16 same-dtype logit error in vanilla peft.PeftModel (0 myron imports at serve time).",
+      provenance: "Eliminates bespoke CausalLM head-splitting & serves trained LoRA/RsLoRA/DoRA everywhere.",
+    },
+    {
+      group: "Turnkey CLI, Data & HF Interop",
+      path: "data.py",
+      tag: "Shards & Slices",
+      summary: "Turnkey JSONL chat tokenization, exact token-budget </think> truncation, ValDelta slice grouping, and 1-call Top-K shard capture.",
+      code: `# Normalizes OpenAI messages / prompt-response / instruction-output with multi-turn -100 masks
+capture_topk_shards("Qwen/Qwen3-4B", tok, "train.jsonl", "shards/", top_k=128)
+batches = load_offline_topk_batches("shards/", tok, payload_weight=4.5, target_think_alpha=0.05)`,
+      invariants: "582.74× shard compression in 6.15 s; binary-searched token budget preserves </think> across all tokenizers.",
+      provenance: "Replaces ~350 lines of per-campaign collation, replay, and Top-K shard capture boilerplate.",
+    },
+    {
+      group: "Turnkey CLI, Data & HF Interop",
+      path: "cli.py",
+      tag: "CLI + 1-Call API",
+      summary: "5-command CLI (audit-leak, capture-topk, train, wise-ft, harvest) + 8-line train_causal_lm Python entrypoint (1 GPU or torchrun).",
+      code: `# CLI: myron audit-leak | myron capture-topk | torchrun --nproc_per_node=2 -m myron.cli train | myron wise-ft
+receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="topk_kd", shard_dir="shards/")`,
+      invariants: "Pre-flight LeakageGuard blocks training automatically on eval overlap; lazy __getattr__ avoids runpy warnings.",
+      provenance: "Turnkey external entrypoint dogfooded in clean-room /data/tmp/stranger_cleanroom on 2× A100.",
+    },
   ];
 
   function renderRepoExplorer() {
@@ -1636,6 +1680,14 @@ class AuditReceipt:
       ships: "harvester.py (4.41× pace, 62.4% ceiling, live control.json), LoRALinear 4.745 GiB fix, token_weights, selective token_alpha_kl, On-Policy Self-Replay, lora_wise_ft.",
       gate: "PASSED on RTX PRO 6000 Blackwell (8 matched arms, 17.43M LoRA params): 2.80× lower KD VRAM & 13.04× faster than TRL DistillationTrainer; 68.8% dev / 56.3% test retention vs TRL 31.3%/14.6%; 12.50% dev MC (8.33% raw-hex synthesis).",
     },
+    {
+      id: 9,
+      status: "SHIPPED",
+      short: "9 · CLI, PEFT & 2×DDP",
+      title: "Slice 9 [MEASURED & SHIPPED] — Turnkey HF/PEFT Bridge, Data/Shard Builders, CLI & 2-GPU torchrun DDP",
+      ships: "hf.py (auto trunk/head split + canonical PEFT & WiSE-FT I/O), data.py (chat tokenizer + Top-K shard builder), dist.py (coalesced fp32 all_reduce DDP), cli.py + README.md.",
+      gate: "PASSED on 2× A100-SXM4-40GB (clean-room /tmp install): 0.0 fp32 & 0.0 bf16 vanilla peft.PeftModel logit error (0 myron imports; 3.8e-5 DoRA in 2.03 GiB); 0.0 NCCL Rank-0/1 weight diff; 1.68× iso-batch & 1.94× weak-scale 2-GPU KD throughput (96.8% eff).",
+    },
   ];
 
   function renderSlicesSvg() {
@@ -1655,6 +1707,7 @@ class AuditReceipt:
         ["Audio RNNT", "& Multimodal"],
         ["Autonomous", "Fleet Sealer"],
         ["Qwen3-1.7B", "vs TRL 1.20"],
+        ["Turnkey CLI,", "PEFT & 2×DDP"],
       ][idx];
       const shipped = s.status === "SHIPPED";
       const isNext = s.status === "NEXT";

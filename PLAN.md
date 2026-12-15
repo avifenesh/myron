@@ -132,3 +132,22 @@
 - **Hard Pass/Kill Measurement Gate:**
   1. `LeakageGuard` certified `0` 12-word text shingle & `0` 24-byte `.text` binary overlap between `train_pool` (`332` rows) and both `dev_heldout` & `test_heldout` (`NEVER-TRAIN.txt` enforced).
   2. Verified 8-arm matched-parameter (`17,432,576`) head-to-head campaign on `NVIDIA RTX PRO 6000 Blackwell` (`CUDA 13.2`, `torch 2.15.0+cu132`, `trl 1.20.0`), pulling all JSON receipts and tearing down compute to `$0/hr` (`0` active `myron` sandboxes).
+
+---
+
+### Slice 9 — Turnkey External Usability: `myron.hf` PEFT Bridge, `myron.data` Builders, Multi-GPU `torchrun` DDP, CLI & Clean-Room Verification
+- **Status:** `measured & shipped`
+- **Measured `instabox --gpu` Hardware:** `2× NVIDIA A100-SXM4-40GB` (`39.49 GiB × 2`, `CUDA 13.2`, `torch 2.15.0+cu132`, `transformers 5.27.1`, `peft 0.22.0`) — receipt `benchmarks/receipts/slice9_usability_ddp_cuda.json` (`SHA-256: f02cfe392cb1b1aa1a2f8fc0355ea08102cb3907a78cf8f8e27f001489c7b15e`), torn down to `$0/hr`.
+- **Files:**
+  - `myron/hf.py` (`WrappedCausalLM`, `discover_hf_trunk_and_head`, `wrap_hf_causal_lm`, `save_peft_pretrained`, `load_peft_pretrained`, `merge_and_save_pretrained`, `merge_peft_wise_ft`)
+  - `myron/data.py` (`load_jsonl_rows`, `normalize_chat_messages`, `tokenize_chat_dataset`, `build_sft_batches`, `build_eval_slices`, `build_preference_batches`, `capture_topk_shards`, `load_offline_topk_batches`, `harvest_on_policy_replay`)
+  - `myron/backends/torch_cuda/dist.py` (`DistContext`: `torchrun` NCCL/Gloo init, coalesced fp32 trainable-gradient `all_reduce`, rank-sharded streams, rank-0 `ValDeltaGate` broadcast)
+  - `myron/backends/torch_cuda/runner.py`, `myron/backends/torch_cuda/rollout_sync.py`, & `myron/adapters/lora.py` (detached-norm DoRA `2.033 GiB` VRAM optimization)
+  - `myron/cli.py` (`myron audit-leak`, `myron harvest`, `myron capture-topk`, `myron train`, `myron wise-ft`, `train_causal_lm`, `run_leak_audit`)
+  - `pyproject.toml`, `myron/__init__.py`, & `README.md`
+  - `tests/test_slice9_usability_hf_cli.py` & `benchmarks/bench_slice9_usability_ddp_cuda.py`
+  - `benchmarks/receipts/slice9_usability_ddp_cuda.json`
+- **Hard Pass/Kill Measurement Gate (ALL PASSED):**
+  1. **Zero-glue `<10`-line Python & 1-command CLI training:** Clean-room `/data/tmp/stranger_cleanroom` (`uv pip install "/data/tmp/myron[hf,dev]"`) certified `myron audit-leak` (`exit 0` clean / `exit 2` planted leak), `myron capture-topk` (`Qwen/Qwen3-1.7B` $\rightarrow$ `16` Top-128 shards, `6.71 MiB = 582.74×` compression in `6.145 s`), `wrap_hf_causal_lm` pre-step-1 split self-check (`split_parity_max_err_bf16 = 0.0` on `Qwen/Qwen3-0.6B`, `10,092,544` `all-linear` params), and 8-line Python `train_causal_lm(..., use_dora=True)` in **`2.033 GiB` Peak VRAM**.
+  2. **Bit-exact vanilla HuggingFace `PEFT` round-trip (`0` `myron` imports at serve time):** Isolated `/tmp` subprocess (`assert "myron" not in sys.modules`) loaded trained `rslora_wise_ft` (`392` tensors) and `dora_sft` (`588` tensors) into `AutoModelForCausalLM` + `peft.PeftModel.from_pretrained()`: certified **`0.0` `fp32` and `0.0` `bf16` same-dtype max logit error (`100.0%` top-1 token agreement)** on RsLoRA+WiSE-FT, **`3.77e-5` `fp32` max logit error & `100.0%` `bf16` top-1 agreement** on DoRA, and **`0.0` round-trip `load_peft_pretrained` weight diff**.
+  3. **Real Multi-GPU `torchrun --nproc_per_node=2` DDP Parity & Scaling (`2× A100-SXM4-40GB`):** Certified **`max_rank_weight_diff == 0.0` and `rank_loss_abs_diff == 0.0`** across `cuda:0` and `cuda:1` after 12 NCCL `all_reduce` steps, **`1.68×` strong-scaling wall-clock speedup** at iso-global-batch (`32.84 s -> 19.56 s`, `1,650 -> 2,770 tok/s`, `2.031 GiB`/rank), and **`1.94×` weak-scaling throughput (`3,193.5 tok/s`, `96.8%` parallel efficiency)**, with receipt pulled and `myron-ddp2` deleted immediately to `$0/hr`.

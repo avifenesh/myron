@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "myron"
 version = "0.1.0"
 description = "Serving-coupled dual-backend (PyTorch CUDA + Apple MLX) post-training engine"
-readme = "PLAN.md"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = [
@@ -14,8 +14,12 @@ dependencies = [
   "safetensors>=0.4.3",
 ]
 
+[project.scripts]
+myron = "myron.cli:main"
+
 [project.optional-dependencies]
-cuda = ["torch>=2.4"]
+cuda = ["torch>=2.4", "transformers>=4.45"]
+hf = ["torch>=2.4", "transformers>=4.45", "peft>=0.13"]
 mlx = ["mlx>=0.18"]
 dev = ["pytest>=8.0"]
 

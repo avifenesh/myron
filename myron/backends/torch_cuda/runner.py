@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from myron.backends.torch_cuda.dist import DistContext
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import CpuEmaTracker
@@ -96,6 +97,7 @@ class CudaEngineRunner:
                 "step0": self.gate.step0,
                 "best_primary": self.gate.best_primary,
                 "best_raw_primary": self.gate.best_raw_primary,
+                "best_step": self.gate.best_step,
             },
             "ema": ema.state_dict() if ema is not None else None,
         }
@@ -127,6 +129,7 @@ class CudaEngineRunner:
         self.gate.step0 = g["step0"]
         self.gate.best_primary = g["best_primary"]
         self.gate.best_raw_primary = g["best_raw_primary"]
+        self.gate.best_step = int(g.get("best_step", 0))
         if ema is not None and payload.get("ema") is not None:
             ema.load_state_dict(payload["ema"])
         return int(payload["step"]), int(payload["batches_consumed"])
@@ -196,145 +199,184 @@ class CudaEngineRunner:
 
     def run(self, recipe: TaskRecipe[TorchTrainState, Any]) -> StageReceipt:
         t0 = time.perf_counter()
-        self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
-        self._seed_all(self.cfg.seed)
+        dctx = DistContext.detect_and_init()
+        try:
+            if dctx.is_main:
+                self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
+            dctx.barrier()
+            self._seed_all(self.cfg.seed)
 
-        state = recipe.build_state(self.cfg)
-        parity = recipe.parity_gate(state)
-        if not parity.passed:
-            raise RuntimeError(f"Pre-step-1 serving ParityGate failed: {parity.detail}")
+            state = recipe.build_state(self.cfg)
+            parity = recipe.parity_gate(state)
+            if not parity.passed:
+                raise RuntimeError(f"Pre-step-1 serving ParityGate failed: {parity.detail}")
 
-        trainable = [p for p in state.model.parameters() if p.requires_grad]
-        if not trainable:
-            raise ValueError("Model has 0 trainable parameters")
+            trainable = [p for p in state.model.parameters() if p.requires_grad]
+            if not trainable:
+                raise ValueError("Model has 0 trainable parameters")
 
-        optimizer = state.optimizer or torch.optim.AdamW(
-            trainable,
-            lr=self.cfg.lr,
-            weight_decay=self.cfg.weight_decay,
-            betas=(0.9, 0.95),
-        )
-        state.optimizer = optimizer
+            optimizer = state.optimizer or torch.optim.AdamW(
+                trainable,
+                lr=self.cfg.lr,
+                weight_decay=self.cfg.weight_decay,
+                betas=(0.9, 0.95),
+            )
+            state.optimizer = optimizer
 
-        ema = (
-            CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
-            if self.cfg.ema_decay > 0.0
-            else None
-        )
+            ema = (
+                CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
+                if (self.cfg.ema_decay > 0.0 and dctx.is_main)
+                else None
+            )
 
-        train_stream, eval_streams = recipe.build_data(self.cfg)
-        latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
-        step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema)
+            train_stream, eval_streams = recipe.build_data(self.cfg)
+            latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
+            step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema)
+            dctx.broadcast_trainable_params(trainable)
 
-        def infinite_batches() -> Iterable[Any]:
-            while True:
-                yield from train_stream
+            def infinite_batches() -> Iterable[Any]:
+                while True:
+                    yield from train_stream
 
-        batch_iter = iter(infinite_batches())
-        if batches_consumed > 0:
-            # Fast-forward deterministic data stream cursor to exact pre-kill batch index
-            for _ in itertools.islice(batch_iter, batches_consumed):
-                pass
+            global_iter = iter(infinite_batches())
+            batch_iter = (
+                itertools.islice(global_iter, dctx.rank, None, dctx.world_size)
+                if dctx.is_distributed
+                else global_iter
+            )
+            if batches_consumed > 0:
+                # Fast-forward deterministic data stream cursor to exact pre-kill batch index
+                for _ in itertools.islice(batch_iter, batches_consumed):
+                    pass
 
-        log_path = self.cfg.run_dir / "log.jsonl"
-        stopped_by_deadline = False
-        last_loss = 0.0
-        eval_seconds_total = 0.0
-        train_peak_bytes = 0
-        target_step = (
-            min(self.cfg.total_steps, self.cfg.stop_at_step)
-            if self.cfg.stop_at_step is not None
-            else self.cfg.total_steps
-        )
+            log_path = self.cfg.run_dir / "log.jsonl"
+            stopped_by_deadline = False
+            last_loss = 0.0
+            eval_seconds_total = 0.0
+            train_peak_bytes = 0
+            target_step = (
+                min(self.cfg.total_steps, self.cfg.stop_at_step)
+                if self.cfg.stop_at_step is not None
+                else self.cfg.total_steps
+            )
 
-        def _run_isolated_eval(cur_step: int) -> None:
-            nonlocal eval_seconds_total, train_peak_bytes
-            if torch.cuda.is_available() and cur_step > 0:
-                torch.cuda.synchronize()
-                train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
-            t_ev0 = time.perf_counter()
-            self._run_validation(cur_step, recipe, state, eval_streams, log_f, ema=ema)
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats()
-            eval_seconds_total += time.perf_counter() - t_ev0
-
-        with log_path.open("a", encoding="utf-8") as log_f:
-            if step == 0 and eval_streams:
-                _run_isolated_eval(0)
-
-            state.model.train()
-            while step < target_step:
-                if (
-                    self.cfg.deadline_minutes > 0.0
-                    and (time.perf_counter() - t0) >= self.cfg.deadline_minutes * 60.0
-                ):
-                    stopped_by_deadline = True
-                    self._atomic_save_ckpt(
-                        latest_ckpt, step, batches_consumed, state.model, optimizer, ema
+            def _run_isolated_eval(cur_step: int, log_handle) -> None:
+                nonlocal eval_seconds_total, train_peak_bytes
+                if torch.cuda.is_available() and cur_step > 0:
+                    torch.cuda.synchronize()
+                    train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
+                t_ev0 = time.perf_counter()
+                if dctx.is_main:
+                    self._run_validation(cur_step, recipe, state, eval_streams, log_handle, ema=ema)
+                if dctx.is_distributed:
+                    synced = dctx.broadcast_object(
+                        (self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step)
                     )
-                    break
+                    self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step = synced
+                    dctx.barrier()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats()
+                eval_seconds_total += time.perf_counter() - t_ev0
 
-                lr_now = cosine_lr(step, self.cfg)
-                for pg in optimizer.param_groups:
-                    scale = float(pg.get("lr_mult", 1.0))
-                    pg["lr"] = lr_now * scale
+            log_ctx = log_path.open("a", encoding="utf-8") if dctx.is_main else contextlib.nullcontext(None)
+            with log_ctx as log_f:
+                if step == 0 and eval_streams:
+                    _run_isolated_eval(0, log_f)
 
-                optimizer.zero_grad(set_to_none=True)
-                step_loss = 0.0
-                agg_metrics: dict[str, float] = {}
+                state.model.train()
+                while step < target_step:
+                    hit_deadline = (
+                        self.cfg.deadline_minutes > 0.0
+                        and (time.perf_counter() - t0) >= self.cfg.deadline_minutes * 60.0
+                    )
+                    if dctx.is_distributed:
+                        hit_deadline = bool(dctx.broadcast_object(hit_deadline))
+                    if hit_deadline:
+                        stopped_by_deadline = True
+                        if dctx.is_main:
+                            self._atomic_save_ckpt(
+                                latest_ckpt, step, batches_consumed, state.model, optimizer, ema
+                            )
+                        dctx.barrier()
+                        break
 
-                for _ in range(self.cfg.grad_accum):
-                    batch = next(batch_iter)
-                    batches_consumed += 1
-                    loss, met = recipe.forward_and_loss(state, batch)
-                    scaled_loss = loss / float(self.cfg.grad_accum)
-                    scaled_loss.backward()
-                    step_loss += float(loss.detach().item()) / float(self.cfg.grad_accum)
-                    for k, v in met.items():
-                        agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) / float(
-                            self.cfg.grad_accum
+                    lr_now = cosine_lr(step, self.cfg)
+                    for pg in optimizer.param_groups:
+                        scale = float(pg.get("lr_mult", 1.0))
+                        pg["lr"] = lr_now * scale
+
+                    optimizer.zero_grad(set_to_none=True)
+                    step_loss = 0.0
+                    agg_metrics: dict[str, float] = {}
+
+                    for _ in range(self.cfg.grad_accum):
+                        batch = next(batch_iter)
+                        batches_consumed += 1
+                        loss, met = recipe.forward_and_loss(state, batch)
+                        scaled_loss = loss / float(self.cfg.grad_accum)
+                        scaled_loss.backward()
+                        step_loss += float(loss.detach().item()) / float(self.cfg.grad_accum)
+                        for k, v in met.items():
+                            agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) / float(
+                                self.cfg.grad_accum
+                            )
+
+                    dctx.all_reduce_trainable_grads(trainable)
+                    if dctx.is_distributed:
+                        step_loss = dctx.all_reduce_scalar(step_loss, trainable[0].device)
+
+                    if self.cfg.max_grad_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
+
+                    optimizer.step()
+                    if torch.cuda.is_available():
+                        train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
+                    if ema is not None:
+                        ema.update(state.model)
+
+                    step += 1
+                    last_loss = step_loss
+                    if dctx.is_main and log_f is not None:
+                        log_f.write(
+                            json.dumps(
+                                {
+                                    "event": "step",
+                                    "step": step,
+                                    "loss": step_loss,
+                                    "lr": lr_now,
+                                    "world_size": dctx.world_size,
+                                    **agg_metrics,
+                                }
+                            )
+                            + "\n"
                         )
 
-                if self.cfg.max_grad_norm > 0.0:
-                    torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
+                    if self.cfg.eval_every > 0 and (
+                        step % self.cfg.eval_every == 0 or step == self.cfg.total_steps
+                    ):
+                        _run_isolated_eval(step, log_f)
 
-                optimizer.step()
-                if torch.cuda.is_available():
-                    train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
-                if ema is not None:
-                    ema.update(state.model)
+                    if self.cfg.ckpt_every > 0 and (
+                        step % self.cfg.ckpt_every == 0 or step == target_step
+                    ):
+                        if dctx.is_main:
+                            self._atomic_save_ckpt(
+                                latest_ckpt, step, batches_consumed, state.model, optimizer, ema
+                            )
+                        dctx.barrier()
 
-                step += 1
-                last_loss = step_loss
-                log_f.write(
-                    json.dumps(
-                        {"event": "step", "step": step, "loss": step_loss, "lr": lr_now, **agg_metrics}
-                    )
-                    + "\n"
-                )
-
-                if self.cfg.eval_every > 0 and (
-                    step % self.cfg.eval_every == 0 or step == self.cfg.total_steps
-                ):
-                    _run_isolated_eval(step)
-
-                if self.cfg.ckpt_every > 0 and (
-                    step % self.cfg.ckpt_every == 0 or step == target_step
-                ):
-                    self._atomic_save_ckpt(
-                        latest_ckpt, step, batches_consumed, state.model, optimizer, ema
-                    )
-
-        return StageReceipt(
-            completed_steps=step,
-            stopped_by_deadline=stopped_by_deadline,
-            elapsed_seconds=time.perf_counter() - t0,
-            best_primary=self.gate.best_primary,
-            best_raw_primary=self.gate.best_raw_primary,
-            final_loss=last_loss,
-            eval_elapsed_seconds=eval_seconds_total,
-            train_peak_vram_bytes=train_peak_bytes,
-            best_step=self.gate.best_step,
-        )
+            return StageReceipt(
+                completed_steps=step,
+                stopped_by_deadline=stopped_by_deadline,
+                elapsed_seconds=time.perf_counter() - t0,
+                best_primary=self.gate.best_primary,
+                best_raw_primary=self.gate.best_raw_primary,
+                final_loss=last_loss,
+                eval_elapsed_seconds=eval_seconds_total,
+                train_peak_vram_bytes=train_peak_bytes,
+                best_step=self.gate.best_step,
+            )
+        finally:
+            dctx.cleanup()

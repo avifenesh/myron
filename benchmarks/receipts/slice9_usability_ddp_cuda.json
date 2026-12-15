@@ -1,0 +1,99 @@
+{
+  "slice": "Slice 9 \u2014 Turnkey External Usability: Zero-Glue HF/PEFT Bridge, Data/Shard Builders, CLI, & Multi-GPU torchrun DDP",
+  "timestamp_utc": "2026-12-15T05:40:56Z",
+  "hardware": {
+    "gpu_count": 2,
+    "gpu_names": [
+      "NVIDIA A100-SXM4-40GB",
+      "NVIDIA A100-SXM4-40GB"
+    ],
+    "vram_per_gpu_gib": 39.49,
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2",
+    "transformers_version": "5.27.1",
+    "peft_version": "0.22.0"
+  },
+  "models": {
+    "teacher_model": "Qwen/Qwen3-1.7B",
+    "student_model": "Qwen/Qwen3-0.6B",
+    "vocab_size": 151936,
+    "trainable_params_rslora": 10092544,
+    "split_parity_max_err_bf16": 0.0
+  },
+  "gate_1_cleanroom_cli": {
+    "working_dir": "/data/tmp/stranger_cleanroom",
+    "audit_leak_clean_passed": true,
+    "audit_leak_planted_blocked": true,
+    "capture_topk_receipt": {
+      "shard_dir": "/data/tmp/stranger_cleanroom/topk128_shards",
+      "num_batches": 16,
+      "num_examples": 64,
+      "top_k": 128,
+      "vocab_size": 151936,
+      "total_shard_bytes": 7031228,
+      "compression_ratio_vs_fp16": 582.74,
+      "elapsed_seconds": 6.145
+    },
+    "python_api_dora_steps": 16,
+    "python_api_dora_peak_vram_gib": 2.033
+  },
+  "gate_2_vanilla_peft_zero_myron_parity": {
+    "rslora_wise_ft": {
+      "loaded_adapter_tensors": 392,
+      "roundtrip_weight_max_diff": 0.0,
+      "fp32_max_logit_abs_err": 0.0,
+      "bf16_same_dtype_max_logit_abs_err": 0.0,
+      "bf16_same_dtype_top1_agreement": 1.0,
+      "bf16_upcast_adapter_max_logit_abs_err": 0.56640625,
+      "bf16_upcast_top1_token_agreement": 1.0,
+      "myron_imported": false
+    },
+    "dora_sft": {
+      "loaded_adapter_tensors": 588,
+      "roundtrip_weight_max_diff": 0.0,
+      "fp32_max_logit_abs_err": 3.7670135498046875e-05,
+      "bf16_same_dtype_max_logit_abs_err": 0.875,
+      "bf16_same_dtype_top1_agreement": 1.0,
+      "bf16_upcast_adapter_max_logit_abs_err": 0.779296875,
+      "bf16_upcast_top1_token_agreement": 1.0,
+      "myron_imported": false
+    }
+  },
+  "gate_3_multi_gpu_torchrun_ddp": {
+    "steps": 32,
+    "avg_seq_tokens_per_microbatch": 846.8,
+    "arm_1gpu_grad_accum2": {
+      "train_seconds": 32.844,
+      "total_seconds": 34.833,
+      "tok_per_sec": 1650.0,
+      "peak_vram_gib": 2.071,
+      "final_loss": 0.24136,
+      "best_primary": -2.45775
+    },
+    "arm_2gpu_iso_global_batch_grad_accum1": {
+      "train_seconds": 19.564,
+      "total_seconds": 21.34,
+      "tok_per_sec": 2769.9,
+      "speedup_vs_1gpu": 1.679,
+      "peak_vram_per_rank_gib": 2.031,
+      "final_loss": 0.24081,
+      "best_primary": -2.40464
+    },
+    "arm_2gpu_weak_scaling_grad_accum2": {
+      "train_seconds": 33.939,
+      "total_seconds": 35.699,
+      "tok_per_sec": 3193.5,
+      "throughput_scaling_vs_1gpu": 1.935,
+      "peak_vram_per_rank_gib": 2.068,
+      "final_loss": 0.19491,
+      "best_primary": -2.6355
+    },
+    "nccl_rank0_vs_rank1_parity": {
+      "verified_steps": 12,
+      "max_rank_weight_diff": 0.0,
+      "rank_loss_abs_diff": 0.0
+    }
+  },
+  "total_benchmark_elapsed_seconds": 257.44,
+  "all_gates_passed": true
+}

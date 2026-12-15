@@ -19,6 +19,7 @@ from torch import Tensor
 
 from myron.adapters.lora import LoRALinear
 from myron.adapters.sidecars import DeltaSidecar
+from myron.hf import save_peft_pretrained
 
 
 @dataclass(frozen=True)
@@ -82,54 +83,14 @@ def export_peft_staging_dir(
     payload: AdapterDeltaPayload,
     staging_root: Path,
 ) -> Path:
-    """Atomically write PEFT-compatible adapter_model.safetensors + adapter_config.json for vLLM/SGLang."""
+    """Atomically write canonical PEFT adapter_model.safetensors + adapter_config.json for vLLM/SGLang."""
     staging_root.mkdir(parents=True, exist_ok=True)
     final_dir = staging_root / f"{payload.adapter_name}_v{payload.version}"
-    tmp_dir = staging_root / f".tmp_{payload.adapter_name}_v{payload.version}_{os.getpid()}"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    cpu_tensors = {k: v.detach().to("cpu") for k, v in payload.tensors.items()}
-    save_file(cpu_tensors, str(tmp_dir / "adapter_model.safetensors"))
-
-    rank = 16
-    alpha = 32.0
-    targets: list[str] = []
-    use_rslora = False
-    use_dora = False
-    for mod_name, mod in model.named_modules():
-        if isinstance(mod, LoRALinear):
-            rank = mod.rank
-            alpha = mod.alpha
-            use_rslora = mod.use_rslora
-            use_dora = mod.use_dora
-            leaf = mod_name.split(".")[-1]
-            if leaf not in targets:
-                targets.append(leaf)
-        elif isinstance(mod, DeltaSidecar):
-            leaf = mod_name.split(".")[-1]
-            if leaf not in targets:
-                targets.append(leaf)
-
-    adapter_cfg = {
-        "peft_type": "LORA",
-        "r": rank,
-        "lora_alpha": alpha,
-        "target_modules": targets,
-        "use_rslora": use_rslora,
-        "use_dora": use_dora,
-        "bias": "none",
-        "myron_version": payload.version,
-        "sha256": payload.sha256_digest,
-    }
-    (tmp_dir / "adapter_config.json").write_text(
-        json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8"
+    return save_peft_pretrained(
+        model,
+        out_dir=final_dir,
+        extra_meta={"myron_version": payload.version, "sha256": payload.sha256_digest},
     )
-    if final_dir.exists():
-        shutil.rmtree(final_dir)
-    tmp_dir.rename(final_dir)
-    return final_dir
 
 
 class InProcessRolloutTransport:

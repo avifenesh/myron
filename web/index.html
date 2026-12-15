@@ -473,12 +473,12 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 8-SLICE CONTINUOUS DELIVERY    -->
+    <!-- SECTION 5: CODE BLUEPRINT EXPLORER & 9-SLICE CONTINUOUS DELIVERY    -->
     <!-- =================================================================== -->
     <section id="blueprint" class="section-block">
       <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
       <p>
-        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in eight consecutive vertical slices—culminating in a real 8-arm dogfood campaign against <code>TRL 1.20.0</code>. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in nine consecutive vertical slices—from core contracts and kernels through the 8-arm <code>Qwen3-1.7B</code> vs <code>TRL 1.20.0</code> campaign and turnkey <code>PEFT</code> / <code>torchrun</code> multi-GPU packaging. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
       </p>
 
       <div class="explorer-shell">
@@ -509,12 +509,12 @@
       <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
       <figure class="plate" style="margin-top:14px;">
         <div class="plate-top">
-          <span class="plate-meta">8 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <span class="plate-meta">9 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
           <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
         </div>
 
         <div class="svg-scroll">
-          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1004 94" role="img" aria-label="Eight sequential delivery slices from core contracts and dual runners through the real Qwen3-1.7B vs TRL 1.20.0 machine-code campaign."></svg>
+          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1126 94" role="img" aria-label="Nine sequential delivery slices from core contracts and dual runners through the Qwen3-1.7B vs TRL 1.20.0 campaign and turnkey CLI, PEFT, and 2-GPU torchrun DDP verification."></svg>
         </div>
 
         <div class="slice-detail" aria-live="polite">
@@ -607,11 +607,30 @@
               <td>8-arm <code>Qwen3-1.7B</code> vs <code>TRL 1.20</code>: <strong><code>4.745 GiB</code> (<code>2.80×</code> &lt; TRL KD) · <code>13.0×</code> faster KD · <code>68.8%</code> dev / <code>56.3%</code> test retention · <code>12.5%</code> dev MC (<code>8.3%</code> raw-hex syn)</strong></td>
               <td><code>23bf3426530e...</code></td>
             </tr>
+            <tr>
+              <td><code>slice9_usability_ddp_cuda.json</code></td>
+              <td class="col-ours">2× A100-SXM4-40GB (SM80)</td>
+              <td><code>39.49 GiB × 2</code></td>
+              <td>Clean-room CLI + <code>0</code>-<code>myron</code> <code>peft.PeftModel</code>: <strong><code>0.0</code> fp32 &amp; bf16 logit err (<code>3.8e-5</code> DoRA in <code>2.03 GiB</code>) · <code>0.0</code> NCCL Rank-0/1 diff · <code>1.94×</code> 2-GPU KD scaling (<code>96.8%</code> eff)</strong></td>
+              <td><code>f02cfe392cb1...</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry">
+          <div class="journal-meta">
+            <span>2026-12-15 · Entry 009 · Slice 9 Shipped on 2× A100-SXM4-40GB: Turnkey HF/PEFT Bridge, Data/Shard Builders, CLI &amp; Zero-Wrapper torchrun DDP</span>
+            <span>Receipt SHA-256: f02cfe392cb1b1aa...</span>
+          </div>
+          <p>
+            <strong>Zero-Glue HuggingFace Splitter, Detached-Norm DoRA &amp; Zero-Dependency <code>PEFT</code> Parity:</strong> <code>myron/hf.py</code> auto-discovers <code>(trunk, lm_head)</code> across Qwen, Llama, Gemma, Mistral, GPT-2, NeoX, and VLM trunks (<code>split_parity_max_err_bf16 = 0.0</code> on <code>Qwen3-0.6B</code>, excluding MoE <code>.gate</code> routers) and exports clean <code>peft.LoraConfig</code> bundles. Detaching <code>||W_0 + sBA||_2</code> in <code>LoRALinear.forward</code> kept <code>[D_out, D_in]</code> off the autograd tape so 28-layer <code>all-linear</code> DoRA trained in <strong><code>2.033 GiB</code> Peak VRAM</strong>. Loaded in an isolated <code>/tmp</code> subprocess importing only <code>transformers</code> + <code>peft.PeftModel</code> (<code>assert "myron" not in sys.modules</code>), trained RsLoRA+WiSE-FT (<code>392</code> tensors) achieved <strong><code>0.0</code> <code>fp32</code> and <code>0.0</code> <code>bf16</code> same-dtype max logit error (<code>100%</code> top-1 agreement)</strong> and DoRA (<code>588</code> tensors) achieved <strong><code>3.77e-5</code> <code>fp32</code> max error and <code>100%</code> <code>bf16</code> top-1 agreement</strong>.
+          </p>
+          <p>
+            <strong>Stranger Clean-Room CLI &amp; Coalesced 2-GPU <code>torchrun</code> Scaling:</strong> Installed from scratch into <code>/data/tmp/stranger_cleanroom</code>, <code>myron audit-leak</code> blocked planted 12-gram leaks (<code>exit 2</code>), <code>myron capture-topk</code> packed <code>Qwen3-1.7B</code> Top-128 shards at <strong><code>582.74×</code> compression in <code>6.15 s</code></strong>, and <code>DistContext</code> coalesced trainable gradients into a single <code>fp32</code> <code>all_reduce</code> buffer (avoiding PyTorch DDP <code>.module.</code> drift and multi-forward bucket crashes), certifying <strong><code>0.0</code> NCCL Rank-0 vs Rank-1 weight difference</strong>, <strong><code>1.68×</code> iso-batch wall-clock speedup (<code>32.84 → 19.56 s</code>)</strong>, and <strong><code>1.94×</code> weak-scaling throughput (<code>3,193.5 tok/s</code>, <code>96.8%</code> 2-GPU parallel efficiency)</strong>.
+          </p>
+        </article>
         <article class="journal-entry">
           <div class="journal-meta">
             <span>2026-12-15 · Entry 008 · Slice 8 Shipped on RTX PRO 6000 Blackwell: Real Qwen3-1.7B x86-64 Machine-Code Dogfood Campaign (myron vs TRL 1.20.0) &amp; Harvester Control Plane</span>

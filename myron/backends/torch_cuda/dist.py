@@ -1,0 +1,127 @@
+"""Zero-wrapper multi-GPU `torchrun` data-parallel coordinator (`NCCL` / `Gloo`).
+
+Synchronizes trainable adapter/sidecar/drafter gradients via a single coalesced `fp32`
+`all_reduce(AVG)` per optimizer step. Avoids `DistributedDataParallel` `.module.` prefix
+drift and double-forward autograd bucket errors on SMPO/DPO/GSPO recipes.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+
+
+@dataclass
+class DistContext:
+    rank: int = 0
+    local_rank: int = 0
+    world_size: int = 1
+    owns_process_group: bool = False
+
+    @property
+    def is_distributed(self) -> bool:
+        return self.world_size > 1
+
+    @property
+    def is_main(self) -> bool:
+        return self.rank == 0
+
+    @property
+    def device(self) -> torch.device:
+        if torch.cuda.is_available():
+            return torch.device(f"cuda:{self.local_rank}")
+        return torch.device("cpu")
+
+    @classmethod
+    def detect_and_init(cls) -> DistContext:
+        """Auto-detect `torchrun` (`WORLD_SIZE`, `RANK`, `LOCAL_RANK`) or existing `torch.distributed` group."""
+        if dist.is_available() and dist.is_initialized():
+            rk = dist.get_rank()
+            ws = dist.get_world_size()
+            lrk = int(os.environ.get("LOCAL_RANK", str(rk % max(1, torch.cuda.device_count())))) if torch.cuda.is_available() else 0
+            if torch.cuda.is_available():
+                torch.cuda.set_device(lrk)
+            return cls(rank=rk, local_rank=lrk, world_size=ws, owns_process_group=False)
+
+        ws_env = int(os.environ.get("WORLD_SIZE", "1"))
+        if ws_env <= 1:
+            return cls(rank=0, local_rank=0, world_size=1, owns_process_group=False)
+
+        rk_env = int(os.environ.get("RANK", "0"))
+        lrk_env = int(os.environ.get("LOCAL_RANK", "0"))
+        if torch.cuda.is_available():
+            torch.cuda.set_device(lrk_env)
+
+        forced_backend = os.environ.get("MYRON_DIST_BACKEND", "").strip().lower()
+        backend = forced_backend or ("nccl" if torch.cuda.is_available() else "gloo")
+        dist.init_process_group(backend=backend, rank=rk_env, world_size=ws_env)
+        return cls(rank=rk_env, local_rank=lrk_env, world_size=ws_env, owns_process_group=True)
+
+    @torch.no_grad()
+    def broadcast_trainable_params(self, trainable: Sequence[nn.Parameter]) -> None:
+        """Broadcast initial trainable parameters from Rank 0 so all ranks start bit-identically."""
+        if not self.is_distributed or not trainable:
+            return
+        for p in trainable:
+            dist.broadcast(p.data, src=0)
+
+    @torch.no_grad()
+    def all_reduce_trainable_grads(self, trainable: Sequence[nn.Parameter]) -> None:
+        """Coalesce trainable gradients into one contiguous fp32 buffer and run a single `all_reduce`."""
+        if not self.is_distributed or not trainable:
+            return
+        dev = trainable[0].device
+        total_numel = sum(p.numel() for p in trainable)
+        flat = torch.empty((total_numel,), device=dev, dtype=torch.float32)
+
+        offset = 0
+        for p in trainable:
+            n = p.numel()
+            if p.grad is None:
+                flat[offset : offset + n].zero_()
+            else:
+                flat[offset : offset + n].copy_(p.grad.detach().reshape(-1).float())
+            offset += n
+
+        # Use SUM + manual `/ world_size` so both NCCL and Gloo behave identically across dtypes
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        flat.mul_(1.0 / float(self.world_size))
+
+        offset = 0
+        for p in trainable:
+            n = p.numel()
+            chunk = flat[offset : offset + n].view_as(p).to(dtype=p.dtype)
+            if p.grad is None:
+                p.grad = chunk.clone()
+            else:
+                p.grad.copy_(chunk)
+            offset += n
+
+    @torch.no_grad()
+    def all_reduce_scalar(self, value: float, device: torch.device) -> float:
+        if not self.is_distributed:
+            return value
+        t = torch.tensor([value], device=device, dtype=torch.float32)
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+        return float(t.item()) / float(self.world_size)
+
+    def broadcast_object(self, obj: Any) -> Any:
+        if not self.is_distributed:
+            return obj
+        box = [obj if self.is_main else None]
+        dist.broadcast_object_list(box, src=0)
+        return box[0]
+
+    def barrier(self) -> None:
+        if self.is_distributed:
+            dist.barrier()
+
+    def cleanup(self) -> None:
+        if self.owns_process_group and dist.is_initialized():
+            dist.destroy_process_group()
+            self.owns_process_group = False

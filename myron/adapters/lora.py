@@ -63,20 +63,24 @@ class LoRALinear(nn.Module):
         if not self.adapter_enabled:
             return base_out
 
+        # Cast tiny [rank, D] fp32 master adapter weights to x.dtype rather than casting giant [B, T, D] activations!
+        x_d = self.drop(x)
+        a_cast = self.lora_a.to(dtype=x_d.dtype)
+        b_cast = self.lora_b.to(dtype=x_d.dtype)
+        delta = F.linear(F.linear(x_d, a_cast), b_cast) * self.scaling
         if not self.use_dora:
-            # Cast tiny [rank, D] fp32 master adapter weights to x.dtype rather than casting giant [B, T, D] activations!
-            x_d = self.drop(x)
-            a_cast = self.lora_a.to(dtype=x_d.dtype)
-            b_cast = self.lora_b.to(dtype=x_d.dtype)
-            delta = F.linear(F.linear(x_d, a_cast), b_cast) * self.scaling
             return base_out + delta.to(base_out.dtype)
 
-        # DoRA: decompose merged direction (W_0 + s * B A) and apply trainable row magnitude m
-        w_eff = self.base.weight.float() + self.delta_weight(dtype=torch.float32)
-        norm = w_eff.norm(p=2, dim=1, keepdim=True).clamp(min=1e-8)
-        w_dora = (self.dora_m.unsqueeze(1) * (w_eff / norm)).to(x.dtype)
-        bias = self.base.bias.to(x.dtype) if self.base.bias is not None else None
-        return F.linear(self.drop(x), w_dora, bias)
+        # DoRA (Liu et al., ICML 2024 Sec. 4.2 & PEFT DoraLinearLayer): detach ||W_0 + s B A||_2 so
+        # [D_out, D_in] is never retained on the autograd tape, preserving LoRA-level VRAM on 7B+ models.
+        with torch.no_grad():
+            w_eff = self.base.weight.detach().float() + self.delta_weight(dtype=torch.float32).detach()
+            weight_norm = w_eff.norm(p=2, dim=1).clamp(min=1e-8)
+        mag_norm_scale = (self.dora_m / weight_norm).to(dtype=base_out.dtype)
+        if self.base.bias is not None:
+            base_no_bias = F.linear(x, self.base.weight)
+            return mag_norm_scale * (base_no_bias + delta.to(base_out.dtype)) + self.base.bias.to(base_out.dtype)
+        return mag_norm_scale * (base_out + delta.to(base_out.dtype))
 
 
 def inject_lora(
