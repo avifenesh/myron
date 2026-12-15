@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
@@ -197,6 +198,21 @@ def write_sha256_manifest(ckpt_dir: str) -> int:
     return len(entries)
 
 
+def bind_build_inputs(directory: Path, inputs: dict) -> None:
+    """A resumed sequential build must have the same upstream quantized layers."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ".drinkme-build.json"
+    blob = json.dumps(inputs, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    if path.exists():
+        if path.read_text() != blob:
+            raise ValueError("Build inputs changed; choose a fresh output directory")
+        return
+    if any(directory.glob("*.safetensors")) or (directory / "_layers_tmp").exists() or (directory / "DONE_MARKER.json").exists():
+        raise ValueError("Cannot verify prior build inputs; choose a fresh output directory")
+    with path.open("x") as f:
+        f.write(blob)
+
+
 def build_drinkme_qwen4_4090(
     bf16_dir: str,
     non_moe_base_dir: str,
@@ -258,6 +274,18 @@ def build_drinkme_qwen4_4090(
         gu, kd = layer_plan[l]
         print(f"  L{l:02d} ({'QSA' if (l+1)%4==0 else 'GDN'} | alpha={alpha[l]:.4f}): K_gu={gu}, K_down={kd} (avg={pair_bpw(gu, kd):.3f} bpw)", flush=True)
 
+    def source_signature(root):
+        root = Path(root)
+        return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                for name in ("config.json", "model.safetensors.index.json", "MANIFEST.sha256")
+                if (root / name).is_file()}
+
+    bind_build_inputs(Path(out_ckpt_dir), {
+        "bf16": source_signature(bf16_dir), "backbone": source_signature(non_moe_base_dir),
+        "plan": layer_plan, "head_k": float(head_k), "shared_expert_k": float(shared_expert_k),
+        "calibration_shape": list(cal_ids.shape), "decision_ids": sorted(set(dec_ids)),
+        "calibration_sha256": hashlib.sha256(cal_ids.cpu().long().contiguous().numpy().tobytes()).hexdigest(),
+    })
     if os.path.exists(os.path.join(out_ckpt_dir, "DONE_MARKER.json")):
         print(f"[qwen4_4090] Checkpoint {out_ckpt_dir} already complete!", flush=True)
         return json.load(open(os.path.join(out_ckpt_dir, "DONE_MARKER.json")))
@@ -728,12 +756,14 @@ def evaluate_on_4090_cap(
             "hebrew": "הסבר בעברית בשלושה משפטים מהו זיכרון מטמון.",
         }
         for name, text in tasks.items():
+            limit = 1024 if name in ("math", "code") else 420
             prompt = encoder.render_string([{"role": "user", "content": text}], reasoning_effort="off", add_generation_prompt=True)
             answer, info = gen.generate(
-                prompt=prompt, max_new_tokens=420, add_bos=False, encode_special_tokens=True,
+                prompt=prompt, max_new_tokens=limit, add_bos=False, encode_special_tokens=True,
                 stop_conditions=sorted(stops), completion_only=True, return_last_results=True, sampler=GreedySampler(),
             )
-            live_outputs[name] = {"text": answer, "stop_reason": info.get("eos_reason"), "new_tokens": info["new_tokens"]}
+            live_outputs[name] = {"text": answer, "stop_reason": info.get("eos_reason"),
+                                  "new_tokens": info["new_tokens"], "max_new_tokens": limit}
         live_outputs["math"]["exact_match"] = live_outputs["math"]["text"].strip() == "2000"
         del gen
 

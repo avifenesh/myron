@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+import pytest
 
 from drinkme.allocator import (
     QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE,
@@ -20,6 +21,23 @@ from drinkme.doors import DOORS, MODELS
 from drinkme.killtests import eval_fusion_tax_killtest, eval_headroom_killtest, eval_proxy_rank_killtest, kendall_tau
 from drinkme.ledger import evaluate_recipe, expected_unique_experts
 from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw
+from drinkme.qwen4_4090_proof import bind_build_inputs
+
+
+def test_sequential_resume_rejects_stale_layers_and_finished_heads(tmp_path):
+    recipe = {"plan": {0: (3.5, 4.0)}, "head_k": 6, "calibration_sha256": "a"}
+    bind_build_inputs(tmp_path, recipe)
+    (tmp_path / "_layers_tmp").mkdir()
+    bind_build_inputs(tmp_path, recipe)
+    for change in ({"plan": {0: (4.0, 5.0)}}, {"calibration_sha256": "b"}):
+        with pytest.raises(ValueError, match="inputs changed"):
+            bind_build_inputs(tmp_path, {**recipe, **change})
+    (tmp_path / "DONE_MARKER.json").write_text("{}")
+    with pytest.raises(ValueError, match="inputs changed"):
+        bind_build_inputs(tmp_path, {**recipe, "head_k": 8})
+    (tmp_path / ".drinkme-build.json").unlink()
+    with pytest.raises(ValueError, match="Cannot verify"):
+        bind_build_inputs(tmp_path, recipe)
 
 
 def test_unique_expert_verify_math():
