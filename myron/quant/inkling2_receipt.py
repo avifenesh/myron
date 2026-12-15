@@ -28,6 +28,7 @@ from .inkling2_stream import (
     read_state,
     sha,
 )
+from .inkling2_verify import MIX_FALLBACK, verify_file
 
 
 def check(condition, message):
@@ -121,8 +122,7 @@ def evidence(metrics):
                 r["prefix"] == KD_TAG and r["calibration_sha256"] == q["calibration_sha256"],
                 f"Wrong calibration {i}:{j}",
             )
-            r["file"] = str(DRIVE / "packed" / f"exl-{i}-{j}.safetensors")
-            check((DRIVE / "packed" / f"exl-{i}-{j}.safetensors").is_file(), r["file"])
+            r.update(verify_file(DRIVE / "packed" / f"exl-{i}-{j}.safetensors", r))
             j = r["end"]
         check(j == q["experts"] == SPEC.num_routed_experts, f"Incomplete layer {i}")
         q["natural_s"] = nat["seconds"]
@@ -171,6 +171,9 @@ def evidence(metrics):
         bpw_basis="trellis, fp16 scales, mul1 markers; 16-bit fixed text weights; no headers",
         teacher="drinkme EXL3, fp16 inter-layer residual slots, fp32 head",
         kd_teacher=KD_TAG,
+        kd_shifted_positions=inputs["kd_tokens"],
+        kd_assistant_targets=inputs["kd_targets"],
+        mix_fallback=MIX_FALLBACK,
         natural_use="dev reference only",
         evaluation="84 dev references; KL(natural || EXL3) over all nonpad next tokens; "
         "assistant delta = EXL3 minus natural; top128 overlap fraction",
