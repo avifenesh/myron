@@ -1,0 +1,61 @@
+{
+  "model": "qwen4-35b-a3b",
+  "source": "Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
+  "precision": "bf16",
+  "target_manifest_sha256": "4e8f6e748ae644b773321b11501eb954c24095cdac506a6bba83fc08dbaf4571",
+  "workload_sha256": "9c44767ad04d6d5b7112fea51b4ac179d80488221b4335efebe4b74a7065ac0d",
+  "binary_sha256": "84c978465ebec60a509f644ec0d5757cf24f7a79d44e9db8e26e47c655a176e6",
+  "plain_sha256": "fad284f4cd1832e94485e8c50dd99c7154bab30a6c0c06efb273ada53ca19197",
+  "timed_requests": 16,
+  "tf32_observed": [],
+  "chunk": 128,
+  "seams": "kvq,idxq=q8,trunkw8=0,graph=0",
+  "exl3_trunk_bf16": true,
+  "device": "NVIDIA GeForce RTX 4090",
+  "receipts": "https://github.com/avifenesh/memra/tree/238b87e52c99d50f071b02b227c2e32618162ef1/research/modelplan-onboarding-qwen4-exl3-20261215/tether/ada-v2/published/speed",
+  "selection": "Pool full-budget kind=speed rows; exclude warmups, primes and plain tail steps.",
+  "measurements": [
+    {
+      "verify_tokens": 3,
+      "rounds": 1506,
+      "accepted": 1542,
+      "drafted": 3006,
+      "receipt_sha256": "cf7c3bd1660be7c9a86ec64ff7fb15e286bb5086031d73836d162a163011e0f6"
+    },
+    {
+      "verify_tokens": 4,
+      "rounds": 1386,
+      "accepted": 1660,
+      "drafted": 4142,
+      "receipt_sha256": "6bcacd7a3577fabbaf841b04f921251d3a53a4e656e2200fa97a26f9100c0bb2"
+    },
+    {
+      "verify_tokens": 5,
+      "rounds": 1318,
+      "accepted": 1730,
+      "drafted": 5222,
+      "receipt_sha256": "9758e818002e1ae5431bda339797a198b008700e025938452a1c33473897a59e"
+    },
+    {
+      "verify_tokens": 6,
+      "rounds": 1292,
+      "accepted": 1756,
+      "drafted": 6390,
+      "receipt_sha256": "ffc0b299ca10188234db1ffae97e35e41fad8af1e4fbff2fa85ce2bb6301157f"
+    },
+    {
+      "verify_tokens": 8,
+      "rounds": 1258,
+      "accepted": 1792,
+      "drafted": 8656,
+      "receipt_sha256": "5ffe545f762dc19dfeaa7e8f30563129208931203cf3861303b39c6310bd1bc8"
+    },
+    {
+      "verify_tokens": 9,
+      "rounds": 1252,
+      "accepted": 1798,
+      "drafted": 9818,
+      "receipt_sha256": "f5b935ff37956134f89fcc5985b55a4bd7a2157e33783a871af41c50d505421c"
+    }
+  ]
+}

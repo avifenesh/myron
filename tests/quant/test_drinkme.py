@@ -217,7 +217,10 @@ def test_memra_acceptance_reconstructs_truncation_and_rejects_invented_counts():
     # First token, two accepted of three, one accepted of two, then a plain tail.
     spec = dict(rounds=2, accepted=3, drafted=5, round_wall_ms=[[4, 20], [6, 32], [7, 39]])
     assert reconstruct(spec, 7, 3, "example") == {"rounds": 2, "accepted": 3, "drafted": 5}
+    assert reconstruct(dict(spec, block_widths=[[3, 3], [2, 2]]), 7, 3, "example")["drafted"] == 5
     for change in ({"drafted": 6}, {"accepted": 2}, {"accept_hist": [1, 0, 0, 1]},
+                   {"adaptive": True}, {"cutoff": 0.15}, {"fixed_cost": 4.5},
+                   {"block_widths": [[3, 2], [2, 2]]}, {"block_widths": [[3, 3]]},
                    {"round_wall_ms": [[4, 20], [6, 32]]}):
         with pytest.raises(ValueError):
             reconstruct({**spec, **change}, 7, 3, "example")

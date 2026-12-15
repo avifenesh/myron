@@ -28,13 +28,19 @@ def read(path):
 
 def reconstruct(spec, limit, depth, path):
     """Derive counts from committed positions, including truncated final blocks."""
+    require(not spec.get("adaptive") and not spec.get("cutoff") and not spec.get("fixed_cost"),
+            path, "variable admission is not a fixed-depth measurement")
     pos = 1
     rounds = accepted = drafted = tail = 0
     hist = [0] * (depth + 1)
+    widths = spec.get("block_widths")
     for end, _ in spec["round_wall_ms"]:
         n = min(depth, limit - pos - 1)
         require(type(end) is int and pos < end <= pos + n + 1, path, "invalid round boundary")
         if n:
+            if widths is not None:
+                require(rounds < len(widths) and widths[rounds] == [n, n], path,
+                        "unexpected computed or admitted width")
             matches = end - pos - 1
             hist[matches] += 1
             rounds += 1
@@ -43,6 +49,7 @@ def reconstruct(spec, limit, depth, path):
         else:
             tail += 1
         pos = end
+    require(widths is None or len(widths) == rounds, path, "inconsistent width trace")
     require(pos == limit and tail == spec.get("plain_steps", tail)
             and hist == spec.get("accept_hist", hist), path, "inconsistent generation trace")
     counts = dict(rounds=rounds, accepted=accepted, drafted=drafted)
@@ -82,6 +89,7 @@ def profile(root, inputs, model, drafter):
         digest, (cfg, *rows) = read(path)
         info = json.loads(path.with_suffix(".meta.json").read_text())
         require(all(info[k] == meta[k] for k in ("manifest", "inputs", "binary", "settings"))
+                and ("tf32_override" in cfg) == ("tf32_override" in config)
                 and all(cfg[k] == config[k] for k in ("chunk", "seams", "exl3_trunk_bf16",
                                                      "draft_width", "tokens_in_vocab")),
                 path, "program changed")
