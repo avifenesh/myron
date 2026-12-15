@@ -26,6 +26,22 @@ def read(path):
     return hashlib.sha256(raw).hexdigest(), [json.loads(line) for line in raw.splitlines()]
 
 
+def check_residency(config, cfg, weight_bytes, path):
+    """Legacy sweeps may predate telemetry. Never mix schemas within a sweep."""
+    for key in ("mtp_loaded", "target_pool_bytes", "loaded_pool_bytes"):
+        require((key in config) == (key in cfg), path, "mixed residency telemetry")
+    require(cfg.get("mtp_loaded", False) is False, path, "unexpected MTP residency")
+    if "target_pool_bytes" not in cfg and "loaded_pool_bytes" not in cfg:
+        return
+    base = config.get("target_pool_bytes", {}).get("used")
+    target = cfg.get("target_pool_bytes", {}).get("used")
+    loaded = cfg.get("loaded_pool_bytes", {}).get("used")
+    require(type(base) is int and base > 0 and type(target) is int and target == base,
+            path, "target residency changed")
+    require(type(loaded) is int and loaded - base == weight_bytes,
+            path, "drafter residency disagrees with ledger")
+
+
 def reconstruct(spec, limit, depth, path):
     """Derive counts from committed positions, including truncated final blocks."""
     require(not spec.get("adaptive") and not spec.get("cutoff") and not spec.get("fixed_cost"),
@@ -97,6 +113,10 @@ def profile(root, inputs, model, drafter):
             if key in source:
                 tf32.add(source[key])
         require(len(tf32) <= 1, path, "conflicting TF32 settings")
+        check_residency(config, cfg, draft.device_weight_bytes if depth else 0, path)
+        require(all(not row.get("compact") and not row.get("compact_rounds")
+                    and not row.get("audit_head") for row in rows), path,
+                "compact draft head is not a full-vocabulary measurement")
         if not depth:
             continue
         require(cfg["drafter"] == drafter and cfg["depth"] == depth, path, "wrong drafter or depth")

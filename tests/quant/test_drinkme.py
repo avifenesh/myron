@@ -211,6 +211,22 @@ def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path
     assert json.loads(output.read_text())["ledger"]["est_tokens_per_round"] == pytest.approx(3048 / 1440)
 
 
+def test_block_sweep_requires_plain_target_plus_only_drafter_weights():
+    from scripts.memra_acceptance import check_residency
+
+    plain = dict(mtp_loaded=False, target_pool_bytes={"used": 20_291_052_168},
+                 loaded_pool_bytes={"used": 20_291_052_168})
+    tether = dict(plain, loaded_pool_bytes={"used": 21_078_181_128})
+    weight = qwen4_tether().block_draft.device_weight_bytes
+    check_residency({}, {}, weight, "legacy")
+    check_residency(plain, plain, 0, "plain")
+    check_residency(plain, tether, weight, "tether")
+    for cfg in ({}, dict(tether, mtp_loaded=True), dict(tether, target_pool_bytes={"used": 21_014_973_064}),
+                dict(tether, loaded_pool_bytes={"used": 21_078_181_129})):
+        with pytest.raises(ValueError):
+            check_residency(plain, cfg, weight, "bad")
+
+
 def test_memra_acceptance_reconstructs_truncation_and_rejects_invented_counts():
     from scripts.memra_acceptance import reconstruct
 
