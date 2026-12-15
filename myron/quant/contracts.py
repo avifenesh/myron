@@ -37,16 +37,47 @@ class DoorSpec:
     resident_dense_bits: Optional[int] = None
     resident_embedding_bits: int = 16
     mmap_cpu_lookup: bool = False
+    unified_memory: bool = False
 
     def __post_init__(self):
         if self.resident_dense_bits not in (None, 16, 32) or self.resident_embedding_bits not in (16, 32):
             raise ValueError("unsupported resident precision")
         if self.mmap_cpu_lookup and not self.nvme_mmap_allowed:
             raise ValueError("mapped CPU lookup requested but mmap is disabled")
+        if self.unified_memory and self.host_ram_offload_gib:
+            raise ValueError("unified memory cannot provide a separate host RAM budget")
 
     @property
     def max_resident_model_gib_per_rank(self) -> float:
         return self.usable_vram_gib_per_rank - self.safety_headroom_gib_per_rank
+
+
+@dataclass(frozen=True)
+class BlockDraft:
+    """Fixed dense sidecar, one parallel proposal block per verification round."""
+
+    source: str
+    precision: str
+    block_rows: int  # includes the known anchor
+    device_weight_bytes: int
+    host_weight_bytes: int
+    kv_bytes_per_row: int
+    kv_extra_rows: int = 0
+    kv_max_rows: Optional[int] = None  # physical cap including scratch rows
+
+    def __post_init__(self):
+        if self.block_rows < 2 or self.device_weight_bytes <= 0:
+            raise ValueError("invalid proposal block or weight size")
+        if min(self.host_weight_bytes, self.kv_bytes_per_row, self.kv_extra_rows) < 0:
+            raise ValueError("invalid block draft allocation")
+        if self.kv_max_rows is not None and self.kv_max_rows < self.block_rows:
+            raise ValueError("draft KV cap smaller than one block")
+
+    def kv_bytes(self, door: DoorSpec) -> int:
+        rows = door.context_tokens + self.kv_extra_rows
+        if self.kv_max_rows is not None:
+            rows = min(rows, self.kv_max_rows)
+        return rows * self.kv_bytes_per_row * door.max_concurrent_seqs
 
 
 @dataclass(frozen=True)
@@ -81,11 +112,17 @@ class ModelSpec:
     kv_bytes_per_token_fp8: int
     lookup_table_mode: str = "nvme_mmap"  # "nvme_mmap" (DeepSeek Engram) or "cpu_ram" (Qwen4 PLE: 0 GPU VRAM on discrete PCIe, full bytes on UMA!)
     # Drafter expert count spans all draft layers. A tied head is resident
-    # once, but each proposal reads it again.
+    # once, but each draft forward reads it again.
     drafter_shares_head: bool = False
     default_drafter_expert_k: float = 3.0
     # Optional fixed, mixed-precision sidecar; excludes expert banks and shared head.
     drafter_packed_dense_bytes: Optional[int] = None
+    block_draft: Optional[BlockDraft] = None
+
+    def __post_init__(self):
+        if self.block_draft and (self.drafter_layers < 1 or self.drafter_routed_experts
+                                 or self.drafter_packed_dense_bytes is not None):
+            raise ValueError("a dense block drafter must replace the original drafter")
 
     @property
     def single_expert_params(self) -> int:

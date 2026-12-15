@@ -4,10 +4,11 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import asdict, replace
 
 from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
 from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats
-from .doors import DOORS, MODELS
+from .doors import DOORS, MODELS, qwen4_dflash2
 from .solver import RecursiveQuantSolver
 
 
@@ -23,6 +24,14 @@ def cmd_doors(_args: argparse.Namespace) -> int:
 def cmd_solve(args: argparse.Namespace) -> int:
     door = DOORS[args.door]
     model = MODELS[args.model]
+    if args.verify_tokens is not None:
+        door = replace(door, verify_tokens=args.verify_tokens)
+    if args.dflash2:
+        model = qwen4_dflash2(args.dflash2)
+        # Match the Memra BF16 probe: reconstructed trunk, F32 embedding
+        # gathers on the host, and mapped n-grams on discrete GPUs.
+        door = replace(door, resident_dense_bits=16, resident_embedding_bits=32,
+                       mmap_cpu_lookup=door.nvme_mmap_allowed and not door.unified_memory)
     eps_table = None
     if args.eps:
         eps_table = {float(k): float(v) for k, v in (item.split(":") for item in args.eps.split(","))}
@@ -37,6 +46,9 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
     print("=== drinkme planning estimates (not measured inference results) ===")
     print(f"Model : {model.name}")
+    if model.block_draft:
+        print(f"Draft : {model.block_draft.source} ({model.block_draft.precision}, "
+              f"{door.verify_tokens - 1} proposals per round)")
     print(f"Door  : {door.name} (ceiling {door.max_resident_model_gib_per_rank:.2f} GiB/rank, KL <= {door.max_kl_nats})")
     for rd in res.rounds:
         print(
@@ -67,6 +79,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
         moe_plan = export_exl3_moe_plan(rec, model, stats, alpha) if rec.per_layer_k else {}
         payload = {
             "door": door.id,
+            "verify_tokens": door.verify_tokens,
             "model": model.id,
             "revision": model.revision,
             "recipe": {
@@ -99,6 +112,19 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 for l, ks in (rec.per_layer_k or {}).items()
             },
         }
+        if model.block_draft:
+            payload["target_layout"] = {
+                "resident_dense_bits": door.resident_dense_bits,
+                "resident_embedding_bits": door.resident_embedding_bits,
+                "mmap_cpu_lookup": door.mmap_cpu_lookup,
+                "unified_memory": door.unified_memory,
+            }
+            payload["recipe"].pop("drafter_dense_k")
+            payload["recipe"].pop("drafter_expert_k")
+            payload["recipe"]["block_draft"] = {
+                **asdict(model.block_draft), "target_layers": model.drafter_reads_layers,
+                "verify_tokens": door.verify_tokens, "kv_bytes": model.block_draft.kv_bytes(door),
+            }
         with open(args.out, "w") as f:
             json.dump(payload, f, indent=2)
         print(f"\nSaved recommended {model.num_layers}-layer 2D allocation plan to {args.out}")
@@ -160,6 +186,9 @@ def main(argv=None) -> int:
     p_solve.add_argument("--door", default="2x-spark-1m", choices=sorted(DOORS.keys()))
     p_solve.add_argument("--model", default="dsv41-flash-1214", choices=sorted(MODELS.keys()))
     p_solve.add_argument("--rounds", type=int, default=3)
+    p_solve.add_argument("--verify-tokens", type=int, help="Verification width including the known token")
+    p_solve.add_argument("--dflash2", choices=("q4", "q8", "mixed", "bf16"),
+                         help="Plan the Qwen4 Memra block drafter instead of MTP")
     p_solve.add_argument("--eps", default="", help="Empirical 1D eps(K) table, e.g. 2:0.024,3:0.0041,4:0.00055,5:0.00009")
     p_solve.add_argument("--eps2d-json", default="", help="Empirical 2D eps(K_gu/K_d) JSON from `drinkme probe-2d`")
     p_solve.add_argument("--alpha-json", default="", help="Measured per-layer output-KL sensitivity alpha_l JSON")
@@ -190,6 +219,14 @@ def main(argv=None) -> int:
     p_p2d.set_defaults(func=cmd_probe_2d)
 
     args = ap.parse_args(argv)
+    if args.cmd == "solve":
+        width = DOORS[args.door].verify_tokens if args.verify_tokens is None else args.verify_tokens
+        if width < 1:
+            ap.error("--verify-tokens must be positive")
+        if args.dflash2 and (args.model != "qwen4-35b-a3b" or DOORS[args.door].tp_ranks != 1
+                             or "exl3" not in DOORS[args.door].allowed_schemes
+                             or not 2 <= width <= 8):
+            ap.error("--dflash2 requires qwen4-35b-a3b, a single EXL3 rank and --verify-tokens 2..8")
     return args.func(args)
 
 

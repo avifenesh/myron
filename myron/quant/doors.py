@@ -1,8 +1,31 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Dict
 
-from .contracts import DoorSpec, ModelSpec
+from .contracts import BlockDraft, DoorSpec, ModelSpec
+
+
+def qwen4_dflash2(precision: str = "q4", *, ring: bool = True) -> ModelSpec:
+    """Qwen4 with the causal RadixArk export in Memra's single-GPU layout."""
+    # Census of 81 tensors. Only the 2D projections use the draft weight codec;
+    # norms and convolution bases expand to F32, both BF16 codebooks stay on host.
+    proj, ffn, scalar = 79_167_488, 188_743_680, 107_776
+    bits = {"q4": (4.5, 4.5), "q8": (8.5, 8.5), "mixed": (16, 8.5), "bf16": (16, 16)}
+    p, f = bits[precision]
+    block, window = 8, 2048
+    draft = BlockDraft(
+        source="RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+        precision=precision, block_rows=block,
+        device_weight_bytes=int((proj * p + ffn * f) / 8) + scalar * 4,
+        host_weight_bytes=2 * 248_320 * 256 * 2,
+        kv_bytes_per_row=5 * 2 * 2 * 128 * 4, kv_extra_rows=block,
+        kv_max_rows=2 * (window + block) + block if ring else None,
+    )
+    return replace(MODELS["qwen4-35b-a3b"], block_draft=draft, drafter_layers=5,
+                   drafter_dense_params=proj + ffn + scalar, drafter_packed_dense_bytes=None,
+                   drafter_routed_experts=0, drafter_top_k=0, drafter_expert_params_each=0,
+                   drafter_reads_layers=(19, 23, 27, 31, 35))
 
 DOORS: Dict[str, DoorSpec] = {
     "2x-spark-1m": DoorSpec(
@@ -13,6 +36,7 @@ DOORS: Dict[str, DoorSpec] = {
         usable_vram_gib_per_rank=105.72,
         safety_headroom_gib_per_rank=2.5,
         host_ram_offload_gib=0.0,  # unified memory: host RAM == GPU RAM
+        unified_memory=True,
         nvme_mmap_allowed=True,
         bw_gbs_per_rank=273.0,
         measured_stream_eff=0.82,
@@ -120,6 +144,7 @@ DOORS: Dict[str, DoorSpec] = {
         usable_vram_gib_per_rank=112.0,
         safety_headroom_gib_per_rank=8.0,
         host_ram_offload_gib=0.0,  # unified memory: CPU-resident PLE shares the 121 GiB UMA pool!
+        unified_memory=True,
         nvme_mmap_allowed=True,
         bw_gbs_per_rank=273.0,
         measured_stream_eff=0.83,
@@ -158,6 +183,7 @@ DOORS: Dict[str, DoorSpec] = {
     ),
     "m5pro-64g-256k": DoorSpec(
         id="m5pro-64g-256k",
+        unified_memory=True,
         name="Apple Mac mini M5 Pro (64 GB UMA · 58.5 GiB Cap · 256K)",
         arch="metal4",
         tp_ranks=1,

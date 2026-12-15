@@ -78,7 +78,7 @@ def estimate_cliff_routed_bpw(
     ov_bpw = exl3_overhead_bpw(model.hidden_size, model.moe_interm_size) if scheme == "exl3" else 0.50
 
     dense_bytes = dense_resident_bytes(door, model, dense_k, wo_a_k, drop_vision_tower)
-    embed_bytes, _, _ = lookup_placement(door, model, offload_embed_host, offload_engram_nvme)
+    embed_bytes, _, _ = lookup_placement(door, model, offload_embed_host, offload_engram_nvme, include_drafter)
     head_bytes = model.head_params * ((head_k + 0.06) / 8.0)
 
     draft_resident = 0.0
@@ -86,7 +86,7 @@ def estimate_cliff_routed_bpw(
         expert_k = model.default_drafter_expert_k if drafter_expert_k is None else drafter_expert_k
         draft_resident, _ = drafter_bytes(door, model, drafter_dense_k, expert_k, ov_bpw, head_bytes)
 
-    kv_gib_rank = kv_resident_gib(door, model)
+    kv_gib_rank = kv_resident_gib(door, model, include_drafter)
 
     runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
     fixed_gib_rank = ((dense_bytes + embed_bytes + head_bytes + draft_resident) / tp) / GIB + kv_gib_rank + runtime_scratch_gib_rank

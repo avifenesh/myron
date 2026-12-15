@@ -35,9 +35,12 @@ def dense_resident_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, wo_a_
 
 def drafter_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, expert_k: float,
                   overhead_bpw: float, head_bytes: float) -> Tuple[float, float]:
-    """Resident and single-proposal bytes before sharding, excluding KV."""
+    """Resident bytes and one draft forward's weight traffic, excluding KV."""
     if not model.drafter_layers:
         return 0.0, 0.0
+    if model.block_draft:
+        dense = model.block_draft.device_weight_bytes
+        return dense, dense + (head_bytes if model.drafter_shares_head else 0)
     if door.resident_dense_bits is not None:
         dense = model.drafter_dense_params * door.resident_dense_bits / 8
     elif model.drafter_packed_dense_bytes is not None:
@@ -52,20 +55,24 @@ def drafter_bytes(door: DoorSpec, model: ModelSpec, dense_k: float, expert_k: fl
     return resident, reads
 
 
-def lookup_placement(door: DoorSpec, model: ModelSpec, offload_embed: bool, offload_table: bool) -> Tuple[float, float, float]:
-    """Device, host, and mapped file bytes before sharding. Reserve the table first."""
+def lookup_placement(door: DoorSpec, model: ModelSpec, offload_embed: bool, offload_table: bool,
+                     include_drafter: bool = False) -> Tuple[float, float, float]:
+    """Reserve mandatory host weights before placing the table and embeddings."""
     host_cap = door.host_ram_offload_gib * GIB
-    device = host = mapped = 0.0
+    device = mapped = 0.0
+    host = model.block_draft.host_weight_bytes if include_drafter and model.block_draft else 0
+    if door.unified_memory:
+        device, host = host, 0
     size = model.engram_or_ple_bytes_fp8
     cpu_lookup = model.lookup_table_mode == "cpu_ram"
     if size:
-        if cpu_lookup and door.mmap_cpu_lookup and offload_table:
+        if cpu_lookup and door.mmap_cpu_lookup and offload_table and not door.unified_memory:
             # Direct host gathers need no persistent device staging allocation.
             mapped = size
         elif not cpu_lookup and offload_table and door.nvme_mmap_allowed:
             mapped = size
             device += 96 * 1024 * 1024
-        elif size <= host_cap:
+        elif host + size <= host_cap:
             host += size
         else:
             device += size
@@ -77,10 +84,12 @@ def lookup_placement(door: DoorSpec, model: ModelSpec, offload_embed: bool, offl
     return device, host, mapped
 
 
-def kv_resident_gib(door: DoorSpec, model: ModelSpec) -> float:
-    if door.kv_pool_gib_per_rank is not None:
-        return door.kv_pool_gib_per_rank
-    return model.kv_bytes_per_token_fp8 * door.context_tokens * door.max_concurrent_seqs / (door.tp_ranks * GIB)
+def kv_resident_gib(door: DoorSpec, model: ModelSpec, include_drafter: bool = False) -> float:
+    target = door.kv_pool_gib_per_rank
+    if target is None:
+        target = model.kv_bytes_per_token_fp8 * door.context_tokens * door.max_concurrent_seqs / (door.tp_ranks * GIB)
+    draft = model.block_draft.kv_bytes(door) if include_drafter and model.block_draft else 0
+    return target + draft / (door.tp_ranks * GIB)
 
 
 def evaluate_recipe(
@@ -173,8 +182,12 @@ def evaluate_recipe(
     # 3. Embeddings, LM Head, and Engram/PLE tables
     head_bytes = model.head_params * ((recipe.head_k + 0.06) / 8.0)
     resident_embed_bytes, host_pinned_bytes, nvme_mmap_bytes = lookup_placement(
-        door, model, recipe.offload_embed_host, recipe.offload_engram_nvme
+        door, model, recipe.offload_embed_host, recipe.offload_engram_nvme, recipe.include_drafter
     )
+    if host_pinned_bytes > door.host_ram_offload_gib * GIB:
+        prune_reasons.append("mandatory draft weights exceed host RAM budget")
+    if recipe.include_drafter and model.block_draft and door.verify_tokens > model.block_draft.block_rows:
+        prune_reasons.append("verify width exceeds draft block size")
 
     head_embed_gib_rank = ((resident_embed_bytes + head_bytes) / tp) / GIB
 
@@ -187,7 +200,7 @@ def evaluate_recipe(
     drafter_gib_rank = (draft_resident / tp) / GIB
 
     # 5. KV Cache Pool & Runtime Scratch
-    kv_gib_rank = kv_resident_gib(door, model)
+    kv_gib_rank = kv_resident_gib(door, model, recipe.include_drafter)
 
     runtime_scratch_gib_rank = 1.95 if door.tp_ranks > 1 else 1.20
 
@@ -244,14 +257,14 @@ def evaluate_recipe(
     verify_bytes = static_step_bytes_per_rank + model.num_layers * verify_unique * expert_bytes_one_per_rank
     drafter_round_ms = 0.0
     if recipe.include_drafter and model.drafter_layers > 0 and eff_verify_tokens > 1:
-        draft_steps = eff_verify_tokens - 1
+        draft_steps = 1 if model.block_draft else eff_verify_tokens - 1
         d_step_bytes = draft_read / tp
         drafter_round_ms = draft_steps * ((d_step_bytes / eff_bw_bytes_per_ms) + 0.32)
 
     est_verify_ms = (verify_bytes / eff_bw_bytes_per_ms) + comm_and_launch_ms + drafter_round_ms + 2.4
 
     base_accepted = 1.0 + 0.50 * max(0, eff_verify_tokens - 1)
-    if recipe.include_drafter and recipe.drafter_dense_k < 5.0:
+    if recipe.include_drafter and not model.block_draft and recipe.drafter_dense_k < 5.0:
         base_accepted *= 0.93
     if recipe.include_drafter and recipe.drafter_Tap_min_k < 3.0:
         base_accepted *= 0.94

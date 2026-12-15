@@ -45,6 +45,17 @@ The runtime limits the choices. Qwen4 uses one pair per layer so ExLlamaV3 can r
 
 For an existing model, pass measured distortion with `--eps2d-json`, layer sensitivity with `--alpha-json`, and routing statistics with `--stats-dir`. To add a model, start with the [model and hardware contracts](src/drinkme/contracts.py), [memory accounting](src/drinkme/ledger.py) and [allocator](src/drinkme/allocator.py). Encoding requires CUDA, ExLlamaV3 and model-specific code.
 
+### Planning a parallel drafter
+
+```bash
+drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
+  --dflash2 q4 --verify-tokens 4 -o plan.json
+```
+
+Four verification rows mean one known token and three proposals. This estimates Memra’s BF16 trunk with F32 host embeddings and the RadixArk DFlash2 sidecar in place of MTP. The plan counts both host codebooks, the draft KV cache for each sequence and one shared-head read per proposal block. On unified memory the codebooks and lookup table count against the same pool as the model.
+
+`--dflash2` accepts `q4`, `q8`, `mixed` or `bf16`. These settings change draft storage. Measure acceptance and peak memory on the target device before choosing a plan.
+
 ## Development
 
 ```bash

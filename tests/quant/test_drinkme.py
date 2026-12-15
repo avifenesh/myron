@@ -17,7 +17,7 @@ from drinkme.allocator import (
 )
 from drinkme.cli import main as cli_main
 from drinkme.contracts import CandidateRecipe
-from drinkme.doors import DOORS, MODELS
+from drinkme.doors import DOORS, MODELS, qwen4_dflash2
 from drinkme.killtests import eval_fusion_tax_killtest, eval_headroom_killtest, eval_proxy_rank_killtest, kendall_tau
 from drinkme.ledger import evaluate_recipe, expected_unique_experts
 from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw, seed_candidates_for_door
@@ -94,6 +94,70 @@ def test_draft_bank_residency_and_shared_head_traffic():
     assert no_read.est_decode_m1_ms == led.est_decode_m1_ms
     no_mtp = evaluate_recipe(recipe, door, replace(model, drafter_layers=0))
     assert no_mtp.est_verify_step_ms == no_mtp.est_decode_m1_ms
+
+
+def test_block_draft_census_ring_and_placement():
+    door = replace(DOORS["rtx4090-24g"], verify_tokens=4, resident_dense_bits=16,
+                   mmap_cpu_lookup=True, context_tokens=16384, max_concurrent_seqs=2)
+    model = qwen4_dflash2()
+    rec = seed_candidates_for_door(door, model)[-1]
+    cliff = estimate_cliff_routed_bpw(door, model, dense_k=rec.dense_k, head_k=rec.head_k,
+                                      offload_embed_host=rec.offload_embed_host)
+    rec = replace(rec, routed_target_bpw=cliff)
+    led = evaluate_recipe(rec, door, model)
+    assert led.total_resident_gib_per_rank == pytest.approx(door.max_resident_model_gib_per_rank)
+    assert led.drafter_gib_per_rank * 2**30 == 151_131_136
+    assert (led.kv_gib_per_rank - door.kv_pool_gib_per_rank) * 2**30 == 2 * 4120 * 10240
+    assert led.host_pinned_gib * 2**30 == model.embed_params * 2 + 254_279_680
+    unbounded = evaluate_recipe(rec, door, qwen4_dflash2("bf16", ring=False))
+    assert unbounded.drafter_gib_per_rank * 2**30 == 536_253_440
+    assert (unbounded.kv_gib_per_rank - led.kv_gib_per_rank) * 2**30 == 2 * (16392 - 4120) * 10240
+    short = evaluate_recipe(rec, replace(door, context_tokens=256), model)
+    assert (short.kv_gib_per_rank - door.kv_pool_gib_per_rank) * 2**30 == 2 * 264 * 10240
+    # Codebooks must fit before the optional embedding can be placed.
+    tight = replace(door, host_ram_offload_gib=1)
+    placed = evaluate_recipe(rec, tight, model)
+    assert placed.host_pinned_gib * 2**30 == 254_279_680
+    assert (placed.head_embed_gib_per_rank - led.head_embed_gib_per_rank) * 2**30 == pytest.approx(model.embed_params * 2)
+    assert not evaluate_recipe(rec, replace(tight, host_ram_offload_gib=0), model).feasible
+    assert not evaluate_recipe(rec, replace(door, verify_tokens=9), model).feasible
+    plain = evaluate_recipe(replace(rec, include_drafter=False), door, model)
+    assert plain.drafter_gib_per_rank == 0 and plain.kv_gib_per_rank == door.kv_pool_gib_per_rank
+    assert plain.host_pinned_gib * 2**30 == model.embed_params * 2
+    uma = replace(DOORS["1x-spark-128g"], mmap_cpu_lookup=True)
+    shared = evaluate_recipe(rec, uma, model)
+    assert shared.host_pinned_gib == shared.nvme_mmap_gib == 0
+    assert (shared.head_embed_gib_per_rank - led.head_embed_gib_per_rank) * 2**30 == pytest.approx(
+        model.embed_params * 2 + model.engram_or_ple_bytes_fp8 + 254_279_680)
+
+
+def test_block_draft_cli_binds_target_layout_and_sidecar(tmp_path):
+    output = tmp_path / "plan.json"
+    args = ["solve", "--model", "qwen4-35b-a3b", "--door", "rtx4090-24g", "--rounds", "1",
+            "--dflash2", "mixed", "-o", str(output)]
+    with pytest.raises(SystemExit):
+        cli_main(args)
+    assert not output.exists()
+    assert cli_main(args + ["--verify-tokens", "4"]) == 0
+    plan = json.loads(output.read_text())
+    assert plan["verify_tokens"] == 4 and plan["recipe"]["include_drafter"]
+    assert plan["recipe"]["block_draft"]["device_weight_bytes"] == 359_306_240
+    assert "drafter" not in plan["exl3_moe_plan"]
+    assert plan["ledger"]["host_pinned_gib"] * 2**30 == 508_559_360 * 4 + 254_279_680
+    assert plan["ledger"]["nvme_mmap_gib"] * 2**30 == 20_800_491_544
+    assert plan["ledger"]["dense_gib_per_rank"] * 2**30 == (40 * 48_000_000 + 32_000_000) * 2
+
+
+def test_block_draft_shared_head_is_read_once_per_round():
+    model = qwen4_dflash2()
+    door = DOORS["rtx4090-24g"]
+    rec = replace(seed_candidates_for_door(door, model)[-1], include_drafter=True)
+    def shared_cost(width):
+        d = replace(door, verify_tokens=width)
+        return (evaluate_recipe(rec, d, model).est_verify_step_ms
+                - evaluate_recipe(rec, d, replace(model, drafter_shares_head=False)).est_verify_step_ms)
+    assert shared_cost(2) > 0
+    assert shared_cost(8) == pytest.approx(shared_cost(2))
 
 
 def test_pixelml_3bpw_pruned_on_2x_spark_1m():
