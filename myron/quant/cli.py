@@ -35,13 +35,13 @@ def cmd_solve(args: argparse.Namespace) -> int:
     )
     res = solver.solve(max_rounds=args.rounds)
 
-    print("=== drinkme Recursive Quantization Solver ===")
+    print("=== drinkme planning estimates (not measured inference results) ===")
     print(f"Model : {model.name}")
     print(f"Door  : {door.name} (ceiling {door.max_resident_model_gib_per_rank:.2f} GiB/rank, KL <= {door.max_kl_nats})")
     for rd in res.rounds:
         print(
             f"  [Round {rd.round_idx}] evaluated={rd.evaluated:3d} | feasible={rd.feasible:3d} "
-            f"| pareto={rd.pareto_count:2d} | min_KL={rd.best_kl or -1:.5f} | max_tok/s={rd.best_tok_s or 0:.1f}"
+            f"| pareto={rd.pareto_count:2d} | min_KL_proxy={rd.best_kl if rd.best_kl is not None else -1:.5f}"
         )
 
     print("\n--- Control Baselines ---")
@@ -49,16 +49,16 @@ def cmd_solve(args: argparse.Namespace) -> int:
         status = "PASS" if led.feasible else "PRUNED (" + "; ".join(led.prune_reasons) + ")"
         print(
             f"  {rec.name:32s} | {led.total_resident_gib_per_rank:6.2f} GiB/rank "
-            f"| KL={led.est_kl_proxy:.5f} | {led.est_tok_s_with_spec:5.1f} tok/s | {status}"
+            f"| KL_proxy={led.est_kl_proxy:.5f} | {status}"
         )
 
-    print("\n--- Surviving Speed x Fidelity Pareto Frontier ---")
+    print("\n--- Feasible plans on the estimated Pareto frontier ---")
     for rec, led in res.pareto_frontier:
         star = " <-- RECOMMENDED" if (res.recommended and rec.name == res.recommended[0].name) else ""
         print(
             f"  {rec.name:44s} | {led.total_resident_gib_per_rank:6.2f} GiB/rank (free {led.headroom_gib_per_rank:4.2f}G) "
             f"| bpw={led.effective_routed_bpw:.3f} (use {led.usage_weighted_bpw:.3f}) "
-            f"| KL={led.est_kl_proxy:.5f} | {led.est_tok_s_with_spec:5.1f} tok/s ({led.est_verify_step_ms:4.1f} ms){star}"
+            f"| KL_proxy={led.est_kl_proxy:.5f}{star}"
         )
 
     if args.out and res.recommended:

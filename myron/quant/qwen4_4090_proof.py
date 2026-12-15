@@ -1,24 +1,6 @@
 from __future__ import annotations
 
-"""End-to-End Generality & Dogfooding Proof of `drinkme` on `(Hardware = RTX 4090 24 GB SM89, Model = Qwen4-35B-A3B MoE)`.
-
-1. Builds strictly SHA-256-disjoint multi-domain calibration (`96 x 2048 = 196,608` clean tokens: 48 non-random
-   multi-domain text rows + 48 packed Qwen4 conversations) and a zero-leakage 120-conversation 5-domain evaluation panel
-   (`software`, `agentic`, `structured`, `prose`, `multilingual`, scoring assistant-turn positions via `Qwen4ChatEncoder`).
-2. Computes Native BF16 `Qwen/Qwen4-35B-A3B` top-128 reference logprobs + NLL across all assistant positions and
-   loads/measures the 40-layer output-KL sensitivity `alpha_l`.
-3. Solves `drinkme` for `rtx4090-24g` (`expert_granularity="per_layer_2d"`) using the empirically measured Layer-12
-   2D SwiGLU distortion curve `QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE` (where `(3.5, 5.0)` beats `(4.0, 4.0)` at 4.000 bpw)
-   at `routed_target_bpw = 3.9667` (`< 4.0000` of both `Mia-AiLab` and `turboderp 4.17`) with `K=8` GDN/QSA attention,
-   `K=8` `shared_experts`, `4.06-bit` CPU-resident PLE (`0` GPU VRAM), and `K=6` sequentially quantized `lm_head`.
-4. Streams all 96 calibration sequences through modules `0..43` with full `prepare_inputs` + `hc_flush` + routed &
-   `shared_experts` fused `MultiLinear`/`BC_BlockSparseMLP` rebuild (`overlay_exl3_moe_layer`), quantizes all `10,240`
-   routed experts + `40` `shared_experts` + `K=6` `lm_head` sequentially, and writes a standalone stock-ExLlamaV3
-   checkpoint with `MANIFEST.sha256`.
-5. Runs a 5-way `24.0 GB`-capped stock-ExLlamaV3 shootout (`turboderp 3.65`, `Mia-AiLab v2 24GB 4.00`, `turboderp 4.17`,
-   `drinkme v1 3.92 pre-dogfooding`, and `drinkme v2 24GB post-dogfooding`) reporting overall & per-domain KLD, p99 KLD,
-   Top-1 Agreement, Assistant Perplexity, GPU VRAM, fused-path verification, decode throughput, and live tasks.
-"""
+"""Build Qwen4 EXL3 checkpoints and compare their assistant-token fidelity under a CUDA allocator cap."""
 
 import argparse
 import concurrent.futures
@@ -83,7 +65,7 @@ def compute_bf16_chat_eval_ref_and_alpha(
             ref_out_pt,
         )
         print(
-            f"[qwen4_4090] Saved BF16 ZERO-LEAKAGE EVAL reference ({tot_scored:,} assistant positions across {len(eval_seqs)} convs, "
+            f"[qwen4] Saved BF16 reference ({tot_scored:,} assistant positions across {len(eval_seqs)} convs, "
             f"BF16 NLL={mean_nll:.5f}, PPL={math.exp(mean_nll):.4f}) in {time.time() - t0:.1f}s",
             flush=True,
         )
@@ -242,7 +224,7 @@ def build_drinkme_qwen4_4090(
     mspec = MODELS["qwen4-35b-a3b"]
     synth_stats = synthetic_calibration_stats(mspec, seed=4090)
     rec = CandidateRecipe(
-        name=f"drinkme_qwen4_35b_a3b_4090_{target_routed_bpw:.4f}bpw_d8h6",
+        name=f"drinkme_qwen4_35b_a3b_{target_routed_bpw:.4f}bpw_d8h{head_k:g}",
         scheme="exl3",
         routed_target_bpw=target_routed_bpw,
         decode_bpw_cap=target_routed_bpw + 0.15,
@@ -268,7 +250,7 @@ def build_drinkme_qwen4_4090(
     layer_plan = {l: (k_gu_map[l][0], k_d_map[l][0]) for l in range(40)}
     actual_routed_bpw = sum(pair_bpw(gu, kd) for gu, kd in layer_plan.values()) / 40.0
     print(
-        f"[qwen4_4090] Solved Empirically-Calibrated 2D-Staircase Plan (avg_routed_bpw={actual_routed_bpw:.4f} < 4.0000, "
+        f"[qwen4] Allocation (avg_routed_bpw={actual_routed_bpw:.4f}, target={target_routed_bpw:.4f}, "
         f"dense_k=8.0, shared_expert_k={shared_expert_k}, head_k={head_k}):",
         flush=True,
     )
@@ -510,9 +492,11 @@ def build_drinkme_qwen4_4090(
     finally:
         pool.shutdown(wait=True)
 
-    print("[qwen4_4090] Assembling standalone stock-ExLlamaV3 RTX 4090 checkpoint...", flush=True)
+    print("[qwen4] Assembling ExLlamaV3 checkpoint...", flush=True)
     base_idx_files = set(json.load(open(os.path.join(non_moe_base_dir, "model.safetensors.index.json")))["weight_map"].values())
     for fn in os.listdir(non_moe_base_dir):
+        if fn.startswith(("cal_trace.", "qbench_prompts.")) or fn in ("README.md", "DONE_MARKER.json", "MANIFEST.sha256"):
+            continue
         if fn in base_idx_files or fn in ("model.safetensors.index.json", "config.json", "quantization_config.json") or fn.startswith("."):
             continue
         s_p = os.path.join(non_moe_base_dir, fn)
@@ -570,7 +554,10 @@ def build_drinkme_qwen4_4090(
         json.dump({"metadata": {"format": "pt"}, "weight_map": dict(sorted(new_wmap.items()))}, f, indent=2)
 
     cfg_out = json.load(open(os.path.join(non_moe_base_dir, "config.json")))
-    cfg_out.setdefault("quantization_config", {})["avg_bits"] = round(actual_routed_bpw + 0.16, 3)
+    quant = cfg_out.setdefault("quantization_config", {})
+    quant.pop("avg_bits", None)
+    quant.pop("calibration", None)
+    quant.update(bits=round(actual_routed_bpw, 4), head_bits=head_k, drinkme_calibration_tokens=cal_ids.numel())
     cfg_out["quantization_config"]["drinkme_2d_staircase_plan"] = {str(l): list(layer_plan[l]) for l in range(40)}
     with open(os.path.join(out_ckpt_dir, "config.json"), "w") as f:
         json.dump(cfg_out, f, indent=2)
@@ -593,7 +580,7 @@ def build_drinkme_qwen4_4090(
         "dense_k": 8.0,
         "shared_expert_k": shared_expert_k,
         "head_k": head_k,
-        "ple_bpw_cpu": 4.0625,
+        "ple_file_bytes": os.path.getsize(os.path.join(out_ckpt_dir, "ngram_embedding.safetensors")),
         "layer_plan": {str(l): list(layer_plan[l]) for l in range(40)},
     }
     with open(os.path.join(out_ckpt_dir, "DONE_MARKER.json"), "w") as f:
@@ -633,27 +620,16 @@ def evaluate_on_4090_cap(
     load_s = time.time() - t0
     vram_with_kv_gib = torch.cuda.memory_allocated(dev) / (1024 ** 3)
 
-    # Measure KV cache tensor footprint across all cache layers accurately
-    kv_bytes = 0
-    seen_ptrs = set()
-    for cl in getattr(cache, "layers", []):
-        for aname in dir(cl):
-            if aname.startswith("_"):
-                continue
-            try:
-                attr = getattr(cl, aname)
-            except Exception:
-                continue
-            tensors = attr if isinstance(attr, (list, tuple)) else [attr]
-            for t in tensors:
-                if isinstance(t, torch.Tensor) and t.is_cuda and t.data_ptr() not in seen_ptrs:
-                    seen_ptrs.add(t.data_ptr())
-                    kv_bytes += t.numel() * t.element_size()
-    kv_gib = kv_bytes / (1024 ** 3)
-    weights_gib = max(0.0, vram_with_kv_gib - kv_gib)
+    # ExLlamaV3 exposes attention cache tensors separately from recurrent state.
+    storage = {}
+    for tensor in cache.get_all_tensors():
+        if isinstance(tensor, torch.Tensor) and tensor.device == dev:
+            buf = tensor.untyped_storage()
+            storage[buf.data_ptr()] = buf.nbytes()
+    kv_bytes = sum(storage.values())
 
     blocks = [m for m in model.modules if m.key.startswith("model.language_model.layers.") and ".ple" not in m.key]
-    all_fused = all(bool(getattr(b.modules[-1], "support_fused", False)) for b in blocks)
+    all_fused = len(blocks) == 40 and all(bool(getattr(b.modules[-1], "support_fused", False)) for b in blocks)
 
     ref = torch.load(ref_pt, map_location="cpu")
     ref_top_ids = ref["top_ids"]
@@ -733,29 +709,33 @@ def evaluate_on_4090_cap(
             "top1_agreement": round(h_d / max(1, n_d), 6),
         }
 
-    gen = Generator(model=model, cache=cache, tokenizer=tok)
-    prompt_bench = "<|im_start|>user\nWrite a clean Python implementation of Tarjan's strongly connected components algorithm with brief docstrings.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
-    ids_b = tok.encode(prompt_bench, add_bos=False)
-    _ = gen.generate(prompt=prompt_bench, max_new_tokens=16, add_bos=False)
-    torch.cuda.synchronize(dev)
-    t_g0 = time.perf_counter()
-    out_bench = gen.generate(prompt=prompt_bench, max_new_tokens=192, add_bos=False)
-    torch.cuda.synchronize(dev)
-    dt_g = time.perf_counter() - t_g0
-    gen_toks = max(1, tok.encode(out_bench, add_bos=False).numel() - ids_b.numel())
-    decode_tok_s = gen_toks / dt_g
-
     live_outputs = {}
     if run_live_tasks:
-        for tname, uprompt in [
-            ("math", "<|im_start|>user\nFind the exact sum of all positive integers n <= 100 such that n^2 + 1 is divisible by 5. State the final integer clearly.<|im_end|>\n<|im_start|>assistant\n<think>\n"),
-            ("code", "<|im_start|>user\nWrite a short self-contained Python function `merge_intervals(intervals)` and assert `merge_intervals([[1,3],[2,6],[8,10]]) == [[1,6],[8,10]]`.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
-            ("hebrew", "<|im_start|>user\nהסבר בקצרה בעברית (3 משפטים) מדוע הקצאת ביטים אסימטרית בשכבות SwiGLU משפרת דיוק בכרטיס RTX 4090 של 24GB.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
-        ]:
-            im_end_ids = [int(x) for x in (cfg.eos_token_id if isinstance(cfg.eos_token_id, list) else [cfg.eos_token_id]) if x is not None]
-            live_outputs[tname] = gen.generate(prompt=uprompt, max_new_tokens=420, add_bos=False, stop_conditions=im_end_ids)[len(uprompt):]
+        from exllamav3.generator.sampler import GreedySampler
+        from .exl3_stream import _load_qwen4_chat_encoder
 
-    del gen, cache
+        gen = Generator(model=model, cache=cache, tokenizer=tok)
+        encoder = _load_qwen4_chat_encoder(ckpt_dir, tok)
+        with open(os.path.join(ckpt_dir, "generation_config.json")) as f:
+            eos = json.load(f)["eos_token_id"]
+        stops = set(eos if isinstance(eos, list) else [eos])
+        stops.add(tok.encode("<|im_end|>", add_bos=False, encode_special_tokens=True).item())
+        tasks = {
+            "math": "Sum all positive integers n <= 100 such that n^2 + 1 is divisible by 5. Reply with the integer only.",
+            "code": "Write a Python merge_intervals function and assert merge_intervals([[1,3],[2,6],[8,10]]) == [[1,6],[8,10]].",
+            "hebrew": "הסבר בעברית בשלושה משפטים מהו זיכרון מטמון.",
+        }
+        for name, text in tasks.items():
+            prompt = encoder.render_string([{"role": "user", "content": text}], reasoning_effort="off", add_generation_prompt=True)
+            answer, info = gen.generate(
+                prompt=prompt, max_new_tokens=420, add_bos=False, encode_special_tokens=True,
+                stop_conditions=sorted(stops), completion_only=True, return_last_results=True, sampler=GreedySampler(),
+            )
+            live_outputs[name] = {"text": answer, "stop_reason": info.get("eos_reason"), "new_tokens": info["new_tokens"]}
+        live_outputs["math"]["exact_match"] = live_outputs["math"]["text"].strip() == "2000"
+        del gen
+
+    del cache
     model.unload()
     torch.cuda.empty_cache()
     torch.cuda.set_per_process_memory_fraction(1.0, dev)
@@ -763,11 +743,12 @@ def evaluate_on_4090_cap(
     res = {
         "label": label,
         "ckpt_dir": ckpt_dir,
-        "fits_24gb_rtx4090": True,
+        "gpu": torch.cuda.get_device_name(dev),
+        "allocator_cap_gib": round(frac_4090 * tot_vram_bytes / 2**30, 3),
+        "cache_capacity_tokens": kv_tokens,
         "exl3_bc_support_fused_all40": all_fused,
-        "gpu_weights_gib": round(weights_gib, 3),
-        "kv_16k_gib": round(kv_gib, 3),
-        "gpu_weights_plus_16k_kv_gib": round(vram_with_kv_gib, 3),
+        "attention_cache_storage_gib": round(kv_bytes / 2**30, 3) if kv_bytes else None,
+        "cuda_allocated_after_load_gib": round(vram_with_kv_gib, 3),
         "peak_eval_vram_gib": round(peak_eval_gib, 3),
         "load_seconds": round(load_s, 2),
         "scored_positions": total_pos,
@@ -778,21 +759,20 @@ def evaluate_on_4090_cap(
         "nll_quant": round(nll_q, 5),
         "ppl_bf16": round(math.exp(ref_nll_mean), 4),
         "ppl_quant": round(math.exp(nll_q), 4),
-        "decode_tok_s_1gpu_no_mtp": round(decode_tok_s, 1),
         "per_domain": per_domain,
         "live_samples": live_outputs,
     }
     print(
         f"  [{label:38s}] VRAM(+{kv_tokens//1024}K KV)={vram_with_kv_gib:5.2f} GiB (cap {vram_cap_gib:.1f} GiB) "
         f"| fused={all_fused} | KLD={kld_mean:.6f} (p99={kld_p99:.4f}) | Top-1={100*top1_acc:.2f}% "
-        f"| PPL={math.exp(nll_q):.4f} (BF16 {math.exp(ref_nll_mean):.4f}) | {decode_tok_s:.1f} tok/s",
+        f"| PPL={math.exp(nll_q):.4f} (BF16 {math.exp(ref_nll_mean):.4f})",
         flush=True,
     )
     return res
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Build and benchmark Qwen4-35B-A3B EXL3 for 24 GB RTX 4090")
+    ap = argparse.ArgumentParser(description="Build Qwen4-35B-A3B EXL3 and compare fidelity under a PyTorch memory limit")
     ap.add_argument("--bf16", default=os.environ.get("DRINKME_QWEN4_BF16", ""), required=not bool(os.environ.get("DRINKME_QWEN4_BF16")))
     ap.add_argument("--comp-dir", default=os.environ.get("DRINKME_QWEN4_COMP_DIR", ""), required=not bool(os.environ.get("DRINKME_QWEN4_COMP_DIR")))
     ap.add_argument("--work-dir", default=os.environ.get("DRINKME_QWEN4_WORK_DIR", "./runs/qwen4_4090"))
@@ -806,10 +786,10 @@ def main(argv=None) -> int:
     ap.add_argument("--non-moe-base", default="")
     ap.add_argument("--vram-cap-gib", type=float, default=23.6)
     ap.add_argument("--kv-tokens", type=int, default=16384)
-    ap.add_argument("--door-label", default="NVIDIA RTX 4090 (24 GB Ada SM89 · Hard 24 GB CUDA Memory Cap Enforced)")
+    ap.add_argument("--door-label", default="", help="Intended deployment target, independent of the evaluation GPU")
     ap.add_argument("--build-label", default="")
     ap.add_argument("--competitor-specs", default="", help="Comma-separated label=path pairs overriding default 24GB lineup")
-    ap.add_argument("--report-name", default="qwen4_4090_zero_leak_shootout.json")
+    ap.add_argument("--report-name", default="qwen4_fidelity.json")
     ap.add_argument("--v2-ablation-ckpt", default=os.environ.get("DRINKME_QWEN4_V2_CKPT", ""))
     args = ap.parse_args(argv)
 
@@ -864,7 +844,7 @@ def main(argv=None) -> int:
             worker_gpus=local_gpus,
         )
 
-        print(f"\n================ {args.door_label} ZERO-LEAKAGE STOCK EXLLAMAV3 SHOOTOUT ================", flush=True)
+        print(f"\nQwen4 fidelity comparison: {args.vram_cap_gib:g} GiB cap, {args.kv_tokens} cache tokens", flush=True)
         if args.competitor_specs:
             lineup = []
             for item in args.competitor_specs.split(","):
@@ -901,8 +881,7 @@ def main(argv=None) -> int:
                 "conversations": len(eval_seqs),
                 "scored_assistant_positions": sum(int(m.sum().item()) for m in eval_masks),
                 "domain_counts": cache_data["eval_domain_counts"],
-                "zero_overlap_with_standard_cal_data": True,
-                "zero_sha256_overlap_with_drinkme_cal": True,
+                "chat_calibration_filter": "SHA-256 of first user message",
             },
             "alpha_qwen4": alpha,
             "drinkme_plan": plan_info,
@@ -911,7 +890,7 @@ def main(argv=None) -> int:
         rep_path = os.path.join(args.work_dir, args.report_name)
         with open(rep_path, "w") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
-        print(f"\nSaved full zero-leakage shootout report to {rep_path}", flush=True)
+        print(f"\nSaved fidelity report to {rep_path}", flush=True)
     return 0
 
 

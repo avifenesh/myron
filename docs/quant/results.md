@@ -1,0 +1,52 @@
+# Checkpoint comparisons
+
+I measured how closely each checkpoint follows the original model's next-token probabilities. **Lower KL divergence is better.** Top-1 agreement counts how often the two models pick the same next token. Neither metric tells you whether the answer is correct.
+
+I used the reference model's 128 most likely tokens and grouped the remaining probability into one bucket. The tables report mean forward KL in nats per scored token. Compare rows within a model, since the two models use different evaluation sets.
+
+## Qwen4-35B-A3B
+
+I scored 49,749 assistant positions from 120 conversations, 24 per domain. I excluded exact first-user-message matches from chat calibration. I also used these scores to revise the allocation, so this is a development comparison.
+
+I loaded each checkpoint in ExLlamaV3 on an RTX PRO 6000 Blackwell. **Loaded** includes the cache. **Peak** is the highest PyTorch allocation during scoring. Both figures exclude the 20.8 GB CPU embedding table and the optional speculative model. The cache column gives reserved capacity. The scoring sequences were at most 2,048 tokens.
+
+| Build | Cache | Loaded (GiB) | Peak (GiB) | Mean KL | Top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Mia v2 24 GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB) | 16K | 18.970 | 20.541 | 0.040412 | 95.14% |
+| [turboderp 4.17](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3/tree/4.17bpw_h5_ng8) | 16K | 19.411 | 20.982 | 0.035726 | 95.30% |
+| drinkme 24 GB | 16K | 19.345 | 20.916 | 0.035037 | 95.54% |
+| drinkme 24 GB | 64K | 20.394 | 21.965 | 0.035037 | 95.54% |
+| [turboderp 5.13](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3/tree/5.13bpw_h6_ng8) | 64K | 24.269 | 25.840 | 0.021933 | 96.41% |
+| drinkme 32 GB | 64K | 26.013 | 27.584 | 0.018351 | 96.81% |
+| [turboderp 6.08](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3/tree/6.08bpw_h6_ng8) | 64K | 28.019 | 29.590 | 0.017301 | 96.85% |
+| drinkme 6.0 bpw | 64K | 28.013 | 29.584 | 0.016675 | 96.87% |
+
+### Where the ranking changes
+
+On multilingual text, turboderp 4.17 had lower KL than my 24 GB build. At 64K, my 32 GB build used 2 GiB less than my 6.0 bpw build, with the largest KL difference on multilingual text.
+
+| Mean KL | Software | Agentic | Prose | Structured | Multilingual |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| turboderp 4.17 | 0.01923 | 0.03076 | 0.05067 | 0.03053 | 0.05512 |
+| drinkme 24 GB | 0.01774 | 0.02727 | 0.04640 | 0.03057 | 0.06296 |
+| turboderp 5.13 | 0.01199 | 0.01855 | 0.02734 | 0.01912 | 0.03792 |
+| drinkme 32 GB | 0.01034 | 0.01481 | 0.02236 | 0.01674 | 0.03221 |
+| turboderp 6.08 | 0.00888 | 0.01552 | 0.02048 | 0.01720 | 0.02894 |
+| drinkme 6.0 bpw | 0.00871 | 0.01434 | 0.01983 | 0.01629 | 0.02867 |
+
+### What changed between builds
+
+My first 24 GB attempt measured 0.05378 mean KL. The next build improved to 0.03864 but still assigned 3 bits to gate and up in some late layers. Raising the minimum to 3.5 and redistributing bits brought KL to 0.03504 at the same measured allocation. The [allocator](../src/drinkme/allocator.py) now limits how far a layer can fall below the target.
+
+On one 128 GB DGX Spark, I loaded the 6.0 bpw build with a 1,048,576-token cache and generated short replies. CUDA allocated 49.56 GiB and Linux reported 63.89 GiB available. I haven't tested a million-token prompt.
+
+## DeepSeek-V4.1-Flash-1214
+
+I compared both quantizations with the native 1214 model on 254,846 positions from 199 conversations. Code accounts for 165,450 positions, so I also report the average with equal weight for each of the eight domains.
+
+| Build | Core weights | Mean KL | Equal-domain KL | Top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| [Mia v3 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) | 199.00 GiB | 0.02145 | 0.03201 | 95.53% |
+| [drinkme 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | 189.67 GiB | 0.01462 | 0.02460 | 96.43% |
+
+Core weight sizes exclude the two upstream Engram files. I ran tensor parallelism across two 128 GB Sparks and verified exact retrieval from a 50,270-token prompt. The server allowed 1,048,576 tokens per sequence.

@@ -110,7 +110,7 @@ DOORS: Dict[str, DoorSpec] = {
         max_kl_nats=0.020,
         allowed_schemes=("exl3", "nvfp4_w4a16", "nvfp4_f8f4"),
         expert_granularity="per_layer_2d",
-        notes="Desktop RTX 5090 (31.84 GiB physical GDDR7): ~25.5 GiB model+64K KV leaves >6 GiB for 128K context, MTP drafter, and OS display compositor while CPU-resident ng8 PLE uses 0 GPU VRAM.",
+        notes="Desktop target. The 32 GB Qwen4 checkpoint allocated 26.01 GiB with a 64K cache on a capped RTX PRO 6000. Validate the larger planned cache on the deployment GPU.",
     ),
     "1x-spark-128g": DoorSpec(
         id="1x-spark-128g",
@@ -226,7 +226,7 @@ MODELS: Dict[str, ModelSpec] = {
         embed_params=508_559_360,
         head_params=508_559_360,
         norm_gate_params=32_000_000,
-        engram_or_ple_bytes_fp8=20_480_000_000,
+        engram_or_ple_bytes_fp8=20_800_491_544,  # ng8 ngram_embedding.safetensors
         vision_bytes_bf16=893_000_000,
         drafter_layers=1,
         drafter_dense_params=859_000_000,

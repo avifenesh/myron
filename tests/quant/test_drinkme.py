@@ -238,17 +238,17 @@ def test_high_bitrate_cliff_guard_prevents_k3_tail_starvation():
 
 def test_qwen4_rtx5090_32g_and_1x_spark_128g_uma_ple_accounting():
     model = MODELS["qwen4-35b-a3b"]
-    # 1) RTX 5090 (32 GB discrete GDDR7 + 64 GB host RAM): 20.48 GB PLE goes to host_pinned_gib, NOT GPU VRAM!
+    # Discrete GPU: budget the complete ng8 file on the host.
     s_5090 = RecursiveQuantSolver(DOORS["rtx5090-32g"], model, eps_2d=QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE)
     r_5090 = s_5090.solve(max_rounds=2)
     assert r_5090.recommended is not None
     rec_5, led_5 = r_5090.recommended
     assert led_5.feasible
-    assert led_5.host_pinned_gib > 18.0
+    assert led_5.host_pinned_gib >= 20_800_491_544 / 2**30
     assert 5.05 <= rec_5.routed_target_bpw <= 5.85
     assert rec_5.dense_k == 8.0 and rec_5.head_k >= 6.0
 
-    # 2) 1x DGX Spark (128 GB UMA, host_ram_offload_gib=0): 20.48 GB PLE MUST count in total_resident_gib_per_rank!
+    # On Spark the CPU embedding table shares the GPU's memory pool.
     s_spk = RecursiveQuantSolver(DOORS["1x-spark-128g"], model, eps_2d=QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE)
     r_spk = s_spk.solve(max_rounds=2)
     assert r_spk.recommended is not None
