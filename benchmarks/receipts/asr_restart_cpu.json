@@ -1,0 +1,35 @@
+{
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "objective": {
+    "beam": 5,
+    "forbidden_gradient_nonzero": 0,
+    "loss_error": 1.2871435095540562e-07,
+    "max_gradient_error": 1.2039321178446832e-09,
+    "rows": 128,
+    "seconds_per_forward_backward": {
+      "expected_word_edit_loss": 5.9661671984940766e-05,
+      "finite_fp32_control": 3.4582079388201235e-05
+    }
+  },
+  "process_peak_rss_bytes": 309624832,
+  "python": "3.12.16",
+  "runner": {
+    "baseline_match": 1.0,
+    "bitwise_resume": true,
+    "changed_order_rejected": true,
+    "elapsed_s": 0.015848125098273158,
+    "final_loss": 0.2584766745567322,
+    "fingerprint_seconds_per_four_batches": 5.695414729416371e-05,
+    "logprob_error": 4.457326907569836e-08,
+    "partial_loss": 0.4271072745323181,
+    "rows_s_including_eval_and_saves": 516906.57091624144,
+    "split_step": 19,
+    "steps": 64,
+    "train_peak_allocated_bytes": 0,
+    "updates_s": 4038.3325852831363
+  },
+  "torch": "2.15.0",
+  "workload": "synthetic ASR N-best"
+}

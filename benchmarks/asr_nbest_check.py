@@ -120,6 +120,14 @@ def exercise_runner(device: str, root: Path) -> dict:
     synchronize(device)
     elapsed = time.perf_counter() - start
     partial = CudaEngineRunner(replace(interrupted, stop_at_step=19)).run(recipe)
+    shuffled = AsrNBestRecipe(train[::-1], {"primary": train[:1]}, temperature=1.3)
+    try:
+        CudaEngineRunner(interrupted).run(shuffled)
+    except ValueError as exc:
+        if "Cannot resume" not in str(exc):
+            raise
+    else:
+        raise RuntimeError("accepted an incompatible training cursor")
     resumed = CudaEngineRunner(interrupted).run(recipe)
 
     def load(run):
@@ -132,6 +140,7 @@ def exercise_runner(device: str, root: Path) -> dict:
         torch.testing.assert_close(a[field], b[field], atol=0, rtol=0)
     if (
         a["gate"] != b["gate"]
+        or a["resume_identity"] != b["resume_identity"]
         or a["batches_consumed"] != b["batches_consumed"]
         or a["batches_consumed"] != cfg.total_steps
         or full.final_loss != resumed.final_loss
@@ -139,10 +148,18 @@ def exercise_runner(device: str, root: Path) -> dict:
         or full.best_primary != 1.0
     ):
         raise RuntimeError("runner accuracy, gate or cursor mismatch")
+    synchronize(device)
+    start = time.perf_counter()
+    for _ in range(20):
+        recipe.resume_identity()
+    synchronize(device)
+    fingerprint_seconds = (time.perf_counter() - start) / 20
     return {
         "steps": full.completed_steps,
         "split_step": partial.completed_steps,
         "bitwise_resume": True,
+        "changed_order_rejected": True,
+        "fingerprint_seconds_per_four_batches": fingerprint_seconds,
         "baseline_match": parity.greedy_match_rate,
         "logprob_error": parity.max_top5_logprob_err,
         "final_loss": full.final_loss,

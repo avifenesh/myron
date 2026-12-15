@@ -7,6 +7,8 @@ a decoder, pass its differentiable sequence scores directly to the loss.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -251,6 +253,24 @@ class AsrNBestRecipe:
                     )
                 ):
                     raise ValueError("invalid N-best batch or missing fallback")
+
+    def resume_identity(self) -> str:
+        """Hash the ordered, prepacked streams before consuming the saved cursor."""
+        digest = hashlib.sha256()
+
+        def header(*fields: object) -> None:
+            digest.update(json.dumps(fields, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+
+        header("asr-nbest", 1, self.temperature)
+        for name, batches in ((None, self.train), *sorted(self.validation.items())):
+            header(name, len(batches))
+            for batch in batches:
+                x = batch.inputs
+                for tensor in (x.features, x.scores, x.valid, batch.edits, batch.words):
+                    array = tensor.detach().contiguous().cpu().numpy()
+                    header(array.dtype.str, array.shape, array.nbytes)
+                    digest.update(memoryview(array).cast("B"))
+        return digest.hexdigest()
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         if not cfg.higher_is_better:
