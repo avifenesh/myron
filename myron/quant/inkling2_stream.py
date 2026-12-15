@@ -1,9 +1,11 @@
 """Resumable single-GPU text teacher pass. Run with Myron on PYTHONPATH.
 
-Set INKLING_WORK to local scratch (including the lock), INKLING_DRIVE to
-durable storage for states and packed experts, and INKLING_DATA to the
+Set INKLING_WORK to local scratch (including the lock and KD states),
+INKLING_DRIVE to durable storage for packed experts, and INKLING_DATA to the
 Myron input directory. For an external mount set INKLING_MOUNT to its
-mount point to refuse running when it is offline.
+mount point to refuse running when it is offline. INKLING_STATES can select
+a dedicated fast directory instead of INKLING_WORK/states. Keep it through
+handoff. A restart reuses the bound directory, including legacy drive slots.
 """
 
 import hashlib
@@ -23,11 +25,13 @@ from experiments.qwen_machine_code import pack_myron_shards_from_hidden as bridg
 from .artifacts import sha
 from .doors import MODELS
 from .inkling2 import Inkling2SmallConfig
+from .replay_storage import replay_directory
 
 SPEC = MODELS["inkling2-small"]
 ROOT = Path(os.environ.get("INKLING_WORK", "inkling2-work")).expanduser().resolve()
 DRIVE = Path(os.environ.get("INKLING_DRIVE", ROOT / "retained")).expanduser().resolve()
 KD_TAG = "kd-exl3"
+STATES: Path | None = None
 RAW = ROOT / "raw"
 DATA = Path(os.environ.get("INKLING_DATA", "inkling2_mc_data")).expanduser().resolve()
 TRAIN = DATA / "teacher_kd_train.jsonl"
@@ -135,12 +139,14 @@ def ensure_layer(layer):
 
 
 def bootstrap():
+    global STATES
     if mount := os.getenv("INKLING_MOUNT"):
         base = Path(mount).expanduser().resolve()
         if not base.is_mount() or not DRIVE.is_relative_to(base):
             raise RuntimeError(f"Persistent drive {DRIVE} is not on the required mount {base}")
     DRIVE.mkdir(mode=0o700, exist_ok=True)
-    (DRIVE / "states").mkdir(exist_ok=True)
+    STATES = replay_directory(ROOT, DRIVE, os.getenv("INKLING_STATES"))
+    log("KD replay storage", STATES, "free GiB", shutil.disk_usage(STATES).free >> 30)
     (DRIVE / "packed").mkdir(exist_ok=True)
     RAW.mkdir(parents=True, exist_ok=True)
     for name in ("config.json", "model.safetensors.index.json"):
@@ -207,7 +213,9 @@ def load_model(layer):
 
 
 def slot_path(tag, idx, slot):
-    root = DRIVE / "states" if tag == KD_TAG else ROOT
+    root = STATES if tag == KD_TAG else ROOT
+    if root is None:
+        raise RuntimeError("Bootstrap KD replay storage before accessing slots")
     return root / f"{tag}-{idx:04d}-{slot}.safetensors"
 
 
