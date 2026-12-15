@@ -104,7 +104,7 @@ def test_recursive_solver_converges_on_spark_and_rtx4090():
         DOORS["rtx4090-24g"], MODELS["qwen4-35b-a3b"], dense_k=8.0, wo_a_k=8.0, head_k=6.0,
         include_drafter=False, offload_embed_host=True,
     )
-    assert 3.80 <= cliff_4090 <= 4.15
+    assert 3.80 <= cliff_4090 <= 4.20
 
     s_4090 = RecursiveQuantSolver(
         DOORS["rtx4090-24g"], MODELS["qwen4-35b-a3b"], eps_2d=QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE
@@ -131,7 +131,7 @@ def test_empirical_2d_eps_normalization_and_convex_hull():
     assert (3.5, 5.0) in hull_raw
     assert (4.0, 4.0) not in hull_raw
     assert (3.5, 3.5) not in hull_raw
-    assert hull_raw == [(3.0, 3.0), (3.0, 4.0), (3.5, 4.0), (3.5, 5.0), (4.0, 5.0), (5.0, 5.0)]
+    assert hull_raw == [(3.0, 3.0), (3.0, 4.0), (3.5, 4.0), (3.5, 5.0), (4.0, 5.0), (5.0, 5.0), (5.0, 6.0), (6.0, 6.0), (6.0, 7.0), (7.0, 7.0), (7.0, 8.0), (8.0, 8.0)]
 
 
 def test_killtest_gates():
@@ -234,3 +234,27 @@ def test_high_bitrate_cliff_guard_prevents_k3_tail_starvation():
     for l in range(model.num_layers):
         assert k_gu[l][0] >= 3.5, f"Layer {l} dropped below K_gu=3.5 cliff!"
         assert k_d[l][0] >= 4.0
+
+
+def test_qwen4_rtx5090_32g_and_1x_spark_128g_uma_ple_accounting():
+    model = MODELS["qwen4-35b-a3b"]
+    # 1) RTX 5090 (32 GB discrete GDDR7 + 64 GB host RAM): 20.48 GB PLE goes to host_pinned_gib, NOT GPU VRAM!
+    s_5090 = RecursiveQuantSolver(DOORS["rtx5090-32g"], model, eps_2d=QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE)
+    r_5090 = s_5090.solve(max_rounds=2)
+    assert r_5090.recommended is not None
+    rec_5, led_5 = r_5090.recommended
+    assert led_5.feasible
+    assert led_5.host_pinned_gib > 18.0
+    assert 5.05 <= rec_5.routed_target_bpw <= 5.85
+    assert rec_5.dense_k == 8.0 and rec_5.head_k >= 6.0
+
+    # 2) 1x DGX Spark (128 GB UMA, host_ram_offload_gib=0): 20.48 GB PLE MUST count in total_resident_gib_per_rank!
+    s_spk = RecursiveQuantSolver(DOORS["1x-spark-128g"], model, eps_2d=QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE)
+    r_spk = s_spk.solve(max_rounds=2)
+    assert r_spk.recommended is not None
+    rec_k, led_k = r_spk.recommended
+    assert led_k.feasible
+    assert led_k.host_pinned_gib == 0.0
+    assert led_k.head_embed_gib_per_rank > 19.0  # PLE + embed + head all accounted inside UMA!
+    assert led_k.total_resident_gib_per_rank <= DOORS["1x-spark-128g"].max_resident_model_gib_per_rank
+    assert rec_k.routed_target_bpw >= 5.80

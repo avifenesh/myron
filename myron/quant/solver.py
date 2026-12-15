@@ -35,9 +35,9 @@ def mark_pareto(pairs: List[Tuple[CandidateRecipe, ByteAndSpeedLedger]]) -> List
     dedup: Dict[Tuple[float, float], Tuple[CandidateRecipe, ByteAndSpeedLedger]] = {}
     for rec, led in feas:
         led.pareto_optimal = False
-        k_tie = (round(led.est_kl_proxy, 7), round(led.est_tok_s_with_spec, 3))
+        k_tie = (round(led.est_kl_proxy, 9), round(led.est_tok_s_with_spec, 3))
         prev = dedup.get(k_tie)
-        if prev is None or (led.total_resident_gib_per_rank, rec.name) < (prev[1].total_resident_gib_per_rank, prev[0].name):
+        if prev is None or (0 if rec.encoder_sauce != 'stock' else 1, led.total_resident_gib_per_rank, rec.name) < (0 if prev[0].encoder_sauce != 'stock' else 1, prev[1].total_resident_gib_per_rank, prev[0].name):
             dedup[k_tie] = (rec, led)
     uniq = list(dedup.values())
 
@@ -87,7 +87,10 @@ def estimate_cliff_routed_bpw(
 
     embed_bytes = 0.0 if (offload_embed_host and door.host_ram_offload_gib > 0) else (model.embed_params * 2.0)
     if model.engram_or_ple_bytes_fp8 > 0:
-        if offload_engram_nvme and door.nvme_mmap_allowed:
+        if getattr(model, "lookup_table_mode", "nvme_mmap") == "cpu_ram":
+            if door.host_ram_offload_gib * GIB < model.engram_or_ple_bytes_fp8:
+                embed_bytes += model.engram_or_ple_bytes_fp8
+        elif offload_engram_nvme and door.nvme_mmap_allowed:
             embed_bytes += 96 * 1024 * 1024
         elif door.host_ram_offload_gib * GIB < model.engram_or_ple_bytes_fp8:
             embed_bytes += model.engram_or_ple_bytes_fp8
@@ -113,7 +116,7 @@ def estimate_cliff_routed_bpw(
     if avail_routed_bytes_total <= 0:
         return 1.5
     raw_bpw = (avail_routed_bytes_total * 8.0 / float(model.total_routed_params)) - ov_bpw
-    return max(1.5, min(6.0, raw_bpw))
+    return max(1.5, min(6.5, raw_bpw))
 
 
 def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[CandidateRecipe]:
@@ -221,10 +224,18 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
     if door.expert_granularity == "per_layer_2d":
         asym_hull = (
             (2.0, 2.0), (2.0, 3.0), (3.0, 3.0), (3.0, 4.0),
-            (3.5, 3.5), (3.5, 4.0), (3.5, 5.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0),
+            (3.5, 3.5), (3.5, 4.0), (3.5, 5.0), (4.0, 4.0), (4.0, 5.0),
+            (5.0, 5.0), (5.0, 6.0), (6.0, 6.0), (6.0, 7.0), (7.0, 7.0), (7.0, 8.0),
         )
-        int_grid = (3.0, 4.0, 5.0) if ref_cliff >= 3.35 else (2.0, 3.0, 4.0, 5.0)
-        half_grid = (3.0, 3.5, 4.0, 5.0) if ref_cliff >= 3.35 else (2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
+        if ref_cliff >= 4.80:
+            int_grid = (4.0, 5.0, 6.0, 7.0)
+            half_grid = (4.0, 5.0, 6.0, 7.0)
+        elif ref_cliff >= 3.35:
+            int_grid = (3.0, 4.0, 5.0)
+            half_grid = (3.0, 3.5, 4.0, 5.0)
+        else:
+            int_grid = (2.0, 3.0, 4.0, 5.0)
+            half_grid = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
         super_share = 0.0
     else:
         asym_hull = ((2.0, 2.0), (2.0, 3.0), (3.0, 3.0), (3.0, 4.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0))
@@ -240,7 +251,7 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
             include_drafter=inc_drafter, offload_embed_host=off_embed,
         )
         bpw_offsets = (-0.24, -0.14, -0.07, -0.03, -0.005, 0.03)
-        bpw_points = sorted({round(max(2.05, min(5.00, cliff_b + off)), 3) for off in bpw_offsets})
+        bpw_points = sorted({round(max(2.05, min(6.40, cliff_b + off)), 3) for off in bpw_offsets})
         for bpw in bpw_points:
             for rtaq_frac in (0.0, 0.02):
                 for grid_tag, grid, pairs2d, sauce in (
@@ -371,7 +382,7 @@ class RecursiveQuantSolver:
             for p_rec, _ in parents:
                 for delta_b in (-step_bpw, step_bpw, 2 * step_bpw):
                     nb = round(p_rec.routed_target_bpw + delta_b, 4)
-                    if nb < 2.00 or nb > 5.50:
+                    if nb < 2.00 or nb > 6.50:
                         continue
                     for d_cap_off in (-0.04, 0.02, 0.08):
                         for rtaq_f in (p_rec.rtaq_top_fraction, 0.025):
@@ -407,13 +418,14 @@ class RecursiveQuantSolver:
             return None
         if len(pareto) == 1:
             return pareto[0]
-        kls = [x[1].est_kl_proxy for x in pareto]
+        import math
+        log_kls = [math.log(max(x[1].est_kl_proxy, 1e-9)) for x in pareto]
         spds = [x[1].est_tok_s_with_spec for x in pareto]
-        kl_lo, kl_span = min(kls), max(1e-9, max(kls) - min(kls))
+        lkl_lo, lkl_span = min(log_kls), max(1e-9, max(log_kls) - min(log_kls))
         sp_hi, sp_span = max(spds), max(1e-9, max(spds) - min(spds))
 
         def score(item: Tuple[CandidateRecipe, ByteAndSpeedLedger]) -> float:
-            norm_kl = (item[1].est_kl_proxy - kl_lo) / kl_span
+            norm_kl = (math.log(max(item[1].est_kl_proxy, 1e-9)) - lkl_lo) / lkl_span
             norm_sp_loss = (sp_hi - item[1].est_tok_s_with_spec) / sp_span
             return 0.78 * norm_kl + 0.22 * norm_sp_loss
 

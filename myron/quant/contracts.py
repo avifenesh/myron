@@ -68,6 +68,7 @@ class ModelSpec:
     drafter_expert_params_each: int
     drafter_reads_layers: Tuple[int, ...]
     kv_bytes_per_token_fp8: int
+    lookup_table_mode: str = "nvme_mmap"  # "nvme_mmap" (DeepSeek Engram) or "cpu_ram" (Qwen4 PLE: 0 GPU VRAM on discrete PCIe, full bytes on UMA!)
 
     @property
     def single_expert_params(self) -> int:

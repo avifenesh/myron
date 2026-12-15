@@ -72,7 +72,9 @@ def evaluate_recipe(
             if n_grp > 8:
                 prune_reasons.append(f"layer {l} has {n_grp} (k_gu, k_d) groups > MAX_K_GROUPS=8")
             distinct_sum += n_grp
-            alpha_l = (alpha_per_layer or {}).get(l, 4.71 * (0.87 ** l))
+            raw_a = (alpha_per_layer or {}).get(l, 4.71 * (0.87 ** l))
+            gam = recipe.alpha_temper_gamma if recipe.alpha_temper_gamma is not None else (0.22 if (door.expert_granularity == "per_layer_2d" and recipe.routed_target_bpw >= 3.55) else 1.0)
+            alpha_l = max(raw_a, 1e-12) ** gam
             st = (stats or {}).get(l)
             for e, (gu, kd) in enumerate(pairs_l):
                 if not (float(gu).is_integer() and float(kd).is_integer() and 2 <= gu <= 6 and 2 <= kd <= 6):
@@ -125,7 +127,14 @@ def evaluate_recipe(
 
     nvme_mmap_bytes = 0.0
     if model.engram_or_ple_bytes_fp8 > 0:
-        if recipe.offload_engram_nvme and door.nvme_mmap_allowed:
+        if getattr(model, "lookup_table_mode", "nvme_mmap") == "cpu_ram":
+            # CPU-resident lookup table (e.g. Qwen4 PLE): 0 GPU VRAM on discrete PCIe GPUs with host RAM,
+            # full co-resident bytes on unified-memory doors (DGX Spark / Apple Silicon where host_ram_offload_gib == 0)!
+            if door.host_ram_offload_gib * GIB >= model.engram_or_ple_bytes_fp8:
+                host_pinned_bytes += model.engram_or_ple_bytes_fp8
+            else:
+                resident_embed_bytes += model.engram_or_ple_bytes_fp8
+        elif recipe.offload_engram_nvme and door.nvme_mmap_allowed:
             nvme_mmap_bytes += model.engram_or_ple_bytes_fp8
             resident_embed_bytes += 96 * 1024 * 1024
         elif door.host_ram_offload_gib * GIB >= model.engram_or_ple_bytes_fp8:

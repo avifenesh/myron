@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .contracts import CandidateRecipe, ExpertLayerStats, ModelSpec, pair_bpw
 
-KCHAR = {1.5: "a", 2.0: "2", 2.5: "b", 3.0: "3", 3.5: "c", 4.0: "4", 5.0: "5", 6.0: "6"}
+KCHAR = {1.5: "a", 2.0: "2", 2.5: "b", 3.0: "3", 3.5: "c", 4.0: "4", 5.0: "5", 6.0: "6", 7.0: "7", 8.0: "8"}
 
 DEFAULT_2D_EPS_STOCK: Dict[Tuple[float, float], float] = {
     (2.0, 2.0): 0.02600,
@@ -21,8 +21,13 @@ DEFAULT_2D_EPS_STOCK: Dict[Tuple[float, float], float] = {
     (4.0, 3.0): 0.00375,
     (4.0, 4.0): 0.00058,
     (4.0, 5.0): 0.00036,
-    (5.0, 5.0): 0.000096,
-    (6.0, 6.0): 0.000024,
+    (5.0, 5.0): 0.000160,
+    (5.0, 6.0): 0.000092,
+    (6.0, 6.0): 0.000039,
+    (6.0, 7.0): 0.000023,
+    (7.0, 7.0): 0.000011,
+    (7.0, 8.0): 0.0000063,
+    (8.0, 8.0): 0.0000030,
 }
 
 DEFAULT_2D_EPS_SAUCE: Dict[Tuple[float, float], float] = {
@@ -36,8 +41,15 @@ DEFAULT_2D_EPS_SAUCE: Dict[Tuple[float, float], float] = {
     (3.5, 5.0): 0.000505,
     (4.0, 4.0): 0.000529,
     (4.0, 5.0): 0.000319,
-    (5.0, 5.0): 0.000088,
-    (6.0, 6.0): 0.000022,
+    (5.0, 5.0): 0.0001453,
+    (5.0, 6.0): 0.0000831,
+    (5.0, 7.0): 0.0000682,
+    (6.0, 6.0): 0.0000355,
+    (6.0, 7.0): 0.0000207,
+    (6.0, 8.0): 0.0000166,
+    (7.0, 7.0): 0.0000097,
+    (7.0, 8.0): 0.0000056,
+    (8.0, 8.0): 0.0000027,
 }
 
 # Empirically measured held-out SwiGLU relative MSE on Qwen4-35B-A3B Layer 12 (hidden=2048, interm=512, mul1):
@@ -51,7 +63,16 @@ QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE: Dict[Tuple[float, float], float] = {
     (3.5, 5.0): 0.007395,
     (4.0, 4.0): 0.007881,
     (4.0, 5.0): 0.004395,
-    (5.0, 5.0): 0.002160,
+    (4.0, 6.0): 0.003773,
+    (5.0, 5.0): 0.002222,
+    (5.0, 6.0): 0.001270,
+    (5.0, 7.0): 0.001043,
+    (6.0, 6.0): 0.000543,
+    (6.0, 7.0): 0.000316,
+    (6.0, 8.0): 0.000254,
+    (7.0, 7.0): 0.000149,
+    (7.0, 8.0): 0.0000864,
+    (8.0, 8.0): 0.0000408,
 }
 
 
@@ -499,7 +520,8 @@ def allocate_routed_layers_2d(
     raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
     max_drop = recipe.max_layer_bpw_drop
     if max_drop is None and recipe.routed_target_bpw >= 3.55:
-        max_drop = 0.50
+        # Above 4.5 bpw EXL3 has integer-only steps (0.333 / 0.667 bpw), so allow one full asymmetric step (0.68 bpw) below target
+        max_drop = 0.68 if recipe.routed_target_bpw >= 4.50 else 0.50
     if max_drop is not None and len(raw_pairs) > 1:
         min_allowed = recipe.routed_target_bpw - max_drop
         guarded = [p for p in raw_pairs if pair_bpw(p[0], p[1]) >= min_allowed - 1e-6]

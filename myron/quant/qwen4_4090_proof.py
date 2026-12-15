@@ -246,8 +246,8 @@ def build_drinkme_qwen4_4090(
         scheme="exl3",
         routed_target_bpw=target_routed_bpw,
         decode_bpw_cap=target_routed_bpw + 0.15,
-        allowed_k_grid=(3.0, 3.5, 4.0, 5.0),
-        allowed_2d_pairs=((3.0, 4.0), (3.5, 4.0), (3.5, 5.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0)),
+        allowed_k_grid=(3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0),
+        allowed_2d_pairs=((3.0, 4.0), (3.5, 4.0), (3.5, 5.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0), (5.0, 6.0), (6.0, 6.0), (6.0, 7.0), (7.0, 7.0), (7.0, 8.0), (8.0, 8.0)),
         encoder_sauce="swiglu_2hess_gptaq",
         dense_k=8.0,
         wo_a_k=8.0,
@@ -610,6 +610,8 @@ def evaluate_on_4090_cap(
     ref_pt: str,
     gpu_idx: int = 0,
     run_live_tasks: bool = False,
+    vram_cap_gib: float = 23.6,
+    kv_tokens: int = 16384,
 ) -> dict:
     import torch
     from exllamav3 import Cache, Config, Generator, Model, Tokenizer
@@ -619,14 +621,14 @@ def evaluate_on_4090_cap(
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(dev)
     tot_vram_bytes = torch.cuda.get_device_properties(dev).total_memory
-    frac_4090 = min(1.0, (23.6 * (1024 ** 3)) / float(tot_vram_bytes))
+    frac_4090 = min(1.0, (vram_cap_gib * (1024 ** 3)) / float(tot_vram_bytes))
     torch.cuda.set_per_process_memory_fraction(frac_4090, dev)
 
     t0 = time.time()
     cfg = Config.from_directory(ckpt_dir)
     model = Model.from_config(cfg)
     tok = Tokenizer.from_config(cfg)
-    cache = Cache(model, max_num_tokens=16384)
+    cache = Cache(model, max_num_tokens=kv_tokens)
     model.load(device=dev, progressbar=False)
     load_s = time.time() - t0
     vram_with_kv_gib = torch.cuda.memory_allocated(dev) / (1024 ** 3)
@@ -750,7 +752,8 @@ def evaluate_on_4090_cap(
             ("code", "<|im_start|>user\nWrite a short self-contained Python function `merge_intervals(intervals)` and assert `merge_intervals([[1,3],[2,6],[8,10]]) == [[1,6],[8,10]]`.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
             ("hebrew", "<|im_start|>user\nהסבר בקצרה בעברית (3 משפטים) מדוע הקצאת ביטים אסימטרית בשכבות SwiGLU משפרת דיוק בכרטיס RTX 4090 של 24GB.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"),
         ]:
-            live_outputs[tname] = gen.generate(prompt=uprompt, max_new_tokens=420, add_bos=False)[len(uprompt):]
+            im_end_ids = [int(x) for x in (cfg.eos_token_id if isinstance(cfg.eos_token_id, list) else [cfg.eos_token_id]) if x is not None]
+            live_outputs[tname] = gen.generate(prompt=uprompt, max_new_tokens=420, add_bos=False, stop_conditions=im_end_ids)[len(uprompt):]
 
     del gen, cache
     model.unload()
@@ -780,7 +783,7 @@ def evaluate_on_4090_cap(
         "live_samples": live_outputs,
     }
     print(
-        f"  [{label:34s}] W={weights_gib:5.2f} GiB (+16K KV={vram_with_kv_gib:5.2f} GiB <= 24GB) "
+        f"  [{label:38s}] VRAM(+{kv_tokens//1024}K KV)={vram_with_kv_gib:5.2f} GiB (cap {vram_cap_gib:.1f} GiB) "
         f"| fused={all_fused} | KLD={kld_mean:.6f} (p99={kld_p99:.4f}) | Top-1={100*top1_acc:.2f}% "
         f"| PPL={math.exp(nll_q):.4f} (BF16 {math.exp(ref_nll_mean):.4f}) | {decode_tok_s:.1f} tok/s",
         flush=True,
@@ -799,6 +802,14 @@ def main(argv=None) -> int:
     ap.add_argument("--v1-ablation-ckpt", default=os.environ.get("DRINKME_QWEN4_V1_CKPT", ""))
     ap.add_argument("--gpus", default="0,1,2,3")
     ap.add_argument("--bpw", type=float, default=3.9834)
+    ap.add_argument("--head-k", type=float, default=6.0)
+    ap.add_argument("--non-moe-base", default="")
+    ap.add_argument("--vram-cap-gib", type=float, default=23.6)
+    ap.add_argument("--kv-tokens", type=int, default=16384)
+    ap.add_argument("--door-label", default="NVIDIA RTX 4090 (24 GB Ada SM89 · Hard 24 GB CUDA Memory Cap Enforced)")
+    ap.add_argument("--build-label", default="")
+    ap.add_argument("--competitor-specs", default="", help="Comma-separated label=path pairs overriding default 24GB lineup")
+    ap.add_argument("--report-name", default="qwen4_4090_zero_leak_shootout.json")
     ap.add_argument("--v2-ablation-ckpt", default=os.environ.get("DRINKME_QWEN4_V2_CKPT", ""))
     args = ap.parse_args(argv)
 
@@ -842,41 +853,50 @@ def main(argv=None) -> int:
 
         plan_info = build_drinkme_qwen4_4090(
             bf16_dir=args.bf16,
-            non_moe_base_dir=td_417,
+            non_moe_base_dir=(args.non_moe_base or td_417),
             out_ckpt_dir=args.out_ckpt,
             cal_ids=cal_ids,
             dec_ids=dec_ids,
             alpha=alpha,
             target_routed_bpw=args.bpw,
             shared_expert_k=8.0,
-            head_k=6.0,
+            head_k=args.head_k,
             worker_gpus=local_gpus,
         )
 
-        print("\n================ RTX 4090 (24 GB CAP) ZERO-LEAKAGE STOCK EXLLAMAV3 SHOOTOUT ================", flush=True)
-        lineup = [
-            ("turboderp_3.65bpw_h5_ng8", td_365, False),
-            ("Mia-AiLab_EXL3_v2_24GB_4.00bpw", mia_dir, False),
-            ("turboderp_4.17bpw_h5_ng8", td_417, False),
-        ]
-        if args.v1_ablation_ckpt and os.path.exists(os.path.join(args.v1_ablation_ckpt, "config.json")):
-            lineup.append(("drinkme_v1_3.92bpw_d5_pre_dogfood", args.v1_ablation_ckpt, False))
-        if args.v2_ablation_ckpt and os.path.exists(os.path.join(args.v2_ablation_ckpt, "config.json")):
-            lineup.append(("drinkme_v2_3.97bpw_d8h6_with_K3tail", args.v2_ablation_ckpt, False))
-        lineup.append(("drinkme_v3_24GB_3.98bpw_d8h6_CliffGuarded", args.out_ckpt, True))
+        print(f"\n================ {args.door_label} ZERO-LEAKAGE STOCK EXLLAMAV3 SHOOTOUT ================", flush=True)
+        if args.competitor_specs:
+            lineup = []
+            for item in args.competitor_specs.split(","):
+                if "=" in item:
+                    lb, cp = item.split("=", 1)
+                    lineup.append((lb.strip(), cp.strip(), False))
+        else:
+            lineup = [
+                ("turboderp_3.65bpw_h5_ng8", td_365, False),
+                ("Mia-AiLab_EXL3_v2_24GB_4.00bpw", mia_dir, False),
+                ("turboderp_4.17bpw_h5_ng8", td_417, False),
+            ]
+            if args.v1_ablation_ckpt and os.path.exists(os.path.join(args.v1_ablation_ckpt, "config.json")):
+                lineup.append(("drinkme_v1_3.92bpw_d5_pre_dogfood", args.v1_ablation_ckpt, False))
+            if args.v2_ablation_ckpt and os.path.exists(os.path.join(args.v2_ablation_ckpt, "config.json")):
+                lineup.append(("drinkme_v2_3.97bpw_d8h6_with_K3tail", args.v2_ablation_ckpt, False))
+        our_lb = args.build_label or f"drinkme_{args.bpw:.2f}bpw_d8h{int(args.head_k)}_2DSauce"
+        lineup.append((our_lb, args.out_ckpt, True))
 
         results = []
         for label, cdir, do_live in lineup:
             if os.path.exists(os.path.join(cdir, "config.json")):
                 results.append(
                     evaluate_on_4090_cap(
-                        label, cdir, eval_seqs, eval_masks, eval_domains, ref_pt, gpu_idx=0, run_live_tasks=do_live
+                        label, cdir, eval_seqs, eval_masks, eval_domains, ref_pt,
+                        gpu_idx=0, run_live_tasks=do_live, vram_cap_gib=args.vram_cap_gib, kv_tokens=args.kv_tokens,
                     )
                 )
 
         report = {
             "model": "Qwen/Qwen4-35B-A3B",
-            "hardware_target": "NVIDIA RTX 4090 (24 GB Ada SM89 · Hard 24 GB CUDA Memory Cap Enforced)",
+            "hardware_target": args.door_label,
             "eval_panel": {
                 "conversations": len(eval_seqs),
                 "scored_assistant_positions": sum(int(m.sum().item()) for m in eval_masks),
@@ -888,7 +908,7 @@ def main(argv=None) -> int:
             "drinkme_plan": plan_info,
             "results": results,
         }
-        rep_path = os.path.join(args.work_dir, "qwen4_4090_zero_leak_shootout.json")
+        rep_path = os.path.join(args.work_dir, args.report_name)
         with open(rep_path, "w") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
         print(f"\nSaved full zero-leakage shootout report to {rep_path}", flush=True)
