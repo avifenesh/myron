@@ -1,0 +1,33 @@
+{
+  "cuda": "13.0",
+  "device": "cuda",
+  "hardware": "NVIDIA GB10",
+  "objective": {
+    "beam": 5,
+    "forbidden_gradient_nonzero": 0,
+    "loss_error": 9.505061404624371e-09,
+    "max_gradient_error": 1.7860087269793573e-09,
+    "rows": 128,
+    "seconds_per_forward_backward": {
+      "expected_word_edit_loss": 0.0021215461601968855,
+      "finite_fp32_control": 0.0011451745603699237
+    }
+  },
+  "process_peak_rss_bytes": 1810092032,
+  "python": "3.12.16",
+  "runner": {
+    "baseline_match": 1.0,
+    "bitwise_resume": true,
+    "elapsed_s": 0.12386624293867499,
+    "final_loss": 0.25847673416137695,
+    "logprob_error": 4.457326907569836e-08,
+    "partial_loss": 0.4271073341369629,
+    "rows_s_including_eval_and_saves": 66135.8559495163,
+    "split_step": 19,
+    "steps": 64,
+    "train_peak_allocated_bytes": 67184640,
+    "updates_s": 516.6863746055961
+  },
+  "torch": "2.14.1+cu130",
+  "workload": "synthetic ASR N-best"
+}

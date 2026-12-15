@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -20,6 +21,17 @@ _REPEAT_RE = re.compile(r"(.{3,25}?)\1{3,}")
 _HEB_CHAR_RE = re.compile(r"[\u0590-\u05FF]")
 _LAT_CHAR_RE = re.compile(r"[A-Za-z]")
 _BLEED_RE = re.compile(r"[\u0590-\u05FF][A-Za-z\u0400-\u04FF]|[A-Za-z\u0400-\u04FF][\u0590-\u05FF]")
+_SCRIPT_RUN_RE = re.compile(r"[\u0590-\u05FFA-Za-z\u0400-\u04FF]+")
+_HEBREW_PREFIX_LATIN_RE = re.compile(r"[בהוכלמש][A-Za-z]+")
+
+
+def _unexpected_script_joins(text: str) -> Counter[str]:
+    """Count suspicious joins, allowing one Hebrew particle before a Latin term."""
+    return Counter(
+        word.lower()
+        for word in _SCRIPT_RUN_RE.findall(text)
+        if _BLEED_RE.search(word) and not _HEBREW_PREFIX_LATIN_RE.fullmatch(word)
+    )
 
 
 @dataclass(frozen=True)
@@ -190,9 +202,8 @@ class StreamingFastConformerRNNT(nn.Module):
         return hyps
 
 
-def word_error_rate_tokens(ref: Sequence[object], hyp: Sequence[object]) -> float:
-    if len(ref) == 0:
-        return 0.0 if len(hyp) == 0 else 1.5
+def word_edit_count(ref: Sequence[object], hyp: Sequence[object]) -> int:
+    """Uncapped Levenshtein distance, including insertions on silent clips."""
     m, n = len(ref), len(hyp)
     dp = list(range(n + 1))
     for i in range(1, m + 1):
@@ -203,7 +214,13 @@ def word_error_rate_tokens(ref: Sequence[object], hyp: Sequence[object]) -> floa
             cur = dp[j]
             dp[j] = prev if ri == hyp[j - 1] else 1 + min(prev, dp[j], dp[j - 1])
             prev = cur
-    return float(dp[n]) / float(max(1, m))
+    return dp[n]
+
+
+def word_error_rate_tokens(ref: Sequence[object], hyp: Sequence[object]) -> float:
+    if len(ref) == 0:
+        return 0.0 if len(hyp) == 0 else 1.5
+    return word_edit_count(ref, hyp) / len(ref)
 
 
 def compute_verifiable_asr_reward(
@@ -234,8 +251,11 @@ def compute_verifiable_asr_reward(
         elif not hyp_has_en:
             reward -= 0.15
 
-    # Penalize unhyphenated intra-word script bleed & repetition loops
-    if _BLEED_RE.search(hyp_clean):
+    # A join in the reference is evidence for that spelling, once per occurrence.
+    # Spacing differences still contribute to word edit distance above.
+    if _BLEED_RE.search(hyp_clean) and (
+        _unexpected_script_joins(hyp_clean) - _unexpected_script_joins(ref_clean)
+    ):
         reward -= 0.35
     if _REPEAT_RE.search(hyp_clean) or len(hyp_clean) > max(60, int(len(ref_clean) * 2.2)):
         reward -= 0.60
