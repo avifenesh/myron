@@ -1,0 +1,270 @@
+{
+  "cases": [
+    {
+      "active": 10,
+      "alternatives": 34,
+      "beam_limit": 5,
+      "comparisons": {
+        "evidence": {
+          "ignored_gradient_nonzero": 0,
+          "loss_error": 7.152557373046875e-07,
+          "myron_loss": 2.154526710510254,
+          "reference_loss": 2.154527425765991,
+          "relative_gradient_l2_error": 1.6064179817476543e-06,
+          "score_error": 1.52587890625e-05
+        },
+        "relative": {
+          "ignored_gradient_nonzero": 0,
+          "loss_error": 7.152557373046875e-07,
+          "myron_loss": 2.259294033050537,
+          "reference_loss": 2.2592947483062744,
+          "relative_gradient_l2_error": 1.598027893123799e-06,
+          "score_error": 1.52587890625e-05
+        },
+        "risk": {
+          "ignored_gradient_nonzero": 0,
+          "loss_error": 1.3783574104309082e-07,
+          "myron_loss": 0.035425517708063126,
+          "reference_loss": 0.03542565554380417,
+          "relative_gradient_l2_error": 7.4099330049648415e-06,
+          "score_error": 1.52587890625e-05
+        }
+      },
+      "dtype": "torch.float32",
+      "ends": 34,
+      "forward_backward": {
+        "evidence": {
+          "dense_1024": {
+            "max_increment_bytes": null,
+            "median_s": 0.0007189998868852854,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0007189998868852854
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0007512499578297138
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0007084589451551437
+              }
+            ]
+          },
+          "myron_128": {
+            "max_increment_bytes": null,
+            "median_s": 0.0010549589060246944,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.001075084088370204
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0010549589060246944
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0010399168822914362
+              }
+            ]
+          }
+        },
+        "risk": {
+          "dense_1024": {
+            "max_increment_bytes": null,
+            "median_s": 0.0004967078566551208,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0004967078566551208
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0005014168564230204
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0004877080209553242
+              }
+            ]
+          },
+          "myron_128": {
+            "max_increment_bytes": null,
+            "median_s": 0.0007588330190628767,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0007588330190628767
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0007900830823928118
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0007279589772224426
+              }
+            ]
+          }
+        }
+      },
+      "hidden": 64,
+      "ignored": 295,
+      "lexical_vocab": 503,
+      "targets": 385,
+      "time": 20,
+      "utterances": 12,
+      "vocab": 547
+    },
+    {
+      "active": 10,
+      "alternatives": 34,
+      "beam_limit": 5,
+      "comparisons": {
+        "evidence": {
+          "ignored_gradient_nonzero": 0,
+          "loss_error": 2.384185791015625e-06,
+          "myron_loss": 2.1535401344299316,
+          "reference_loss": 2.1535425186157227,
+          "relative_gradient_l2_error": 3.9071834180504084e-05,
+          "score_error": 7.62939453125e-06
+        },
+        "relative": {
+          "ignored_gradient_nonzero": 0,
+          "loss_error": 2.1457672119140625e-06,
+          "myron_loss": 2.2591943740844727,
+          "reference_loss": 2.2591965198516846,
+          "relative_gradient_l2_error": 0.000490477483253926,
+          "score_error": 7.62939453125e-06
+        },
+        "risk": {
+          "ignored_gradient_nonzero": 0,
+          "loss_error": 6.332993507385254e-08,
+          "myron_loss": 0.035731952637434006,
+          "reference_loss": 0.03573201596736908,
+          "relative_gradient_l2_error": 4.707248444901779e-05,
+          "score_error": 7.62939453125e-06
+        }
+      },
+      "dtype": "torch.bfloat16",
+      "ends": 34,
+      "forward_backward": {
+        "evidence": {
+          "dense_1024": {
+            "max_increment_bytes": null,
+            "median_s": 0.004417208023369312,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.004444542108103633
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.004417208023369312
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.004396500065922737
+              }
+            ]
+          },
+          "myron_128": {
+            "max_increment_bytes": null,
+            "median_s": 0.005120374960824847,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.005145207978785038
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.005120374960824847
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.005076417000964284
+              }
+            ]
+          }
+        },
+        "risk": {
+          "dense_1024": {
+            "max_increment_bytes": null,
+            "median_s": 0.0033730838913470507,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0033730838913470507
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0033873748034238815
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.0033430419862270355
+              }
+            ]
+          },
+          "myron_128": {
+            "max_increment_bytes": null,
+            "median_s": 0.004102708073332906,
+            "trials": [
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.00402687513269484
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.004102708073332906
+              },
+              {
+                "increment_bytes": null,
+                "peak_bytes": null,
+                "seconds": 0.004190874984487891
+              }
+            ]
+          }
+        }
+      },
+      "hidden": 64,
+      "ignored": 295,
+      "lexical_vocab": 503,
+      "targets": 385,
+      "time": 20,
+      "utterances": 12,
+      "vocab": 547
+    }
+  ],
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "python": "3.12.16",
+  "torch": "2.15.0",
+  "workload": "synthetic ASR grouped sequence scoring, including reference pass for evidence"
+}
