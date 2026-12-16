@@ -11,7 +11,8 @@ from itertools import pairwise
 from pathlib import Path
 
 from report_trellis_k4 import (
-    GROUPED_WHEEL, PAIRED_SOURCE, PAIRED_WHEEL, TRACE_SOURCE, TRACE_WHEEL, digest, report, require,
+    ANCHOR_SOURCE, ANCHOR_WHEEL, GROUPED_WHEEL, PAIRED_SOURCE, PAIRED_WHEEL, TRACE_SOURCE, TRACE_WHEEL,
+    TRANSPOSE_SOURCE, TRANSPOSE_WHEEL, digest, report, require,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,8 @@ def compare(records, samples, old, new, *, batch, screen=None):
             "staged": "d1b7629a848ec5715f38cbde9320f99aa521f796c40083ffdd2025045e9a6f53",
             "layout": "a0cf6d7df2a10c57023e5352afd9024930b33890eced45f47d4cd7dfb87ce374",
             "unsigned": "e6e4dd5b46caf0c6034052ce2aefb49d0d3f292c6c89d0c6f544ea533a076b0b",
+            "plain": "ed3b96c2798b0c13bb6a502fa7c4d6089141e7f736d5dec3d656f195b0b6f6ed",
+            "swizzle": "45e1fc022434e417aef8ae3cad9b2beb16faf395e8b6b12a711801f0301f2ff5",
         }[screen.name]
     require(cfg["batch"] is batch and cfg["pinned"] is batch and cfg["gpu"] == new[0]["name"]
             and all(cfg[k] == new[0][k] == old[0][k] for k in ("sms", "torch", "triton", "cuda", "upstream"))
@@ -97,20 +100,22 @@ def compare(records, samples, old, new, *, batch, screen=None):
     return out
 
 
-def replay(root, *, trace=False, paired=False, transpose=False):
-    require(sum((trace, paired, transpose)) <= 1, "select one K4 study")
+def replay(root, *, trace=False, paired=False, transpose=False, anchor=False):
+    require(sum((trace, paired, transpose, anchor)) <= 1, "select one K4 study")
     manifest = root / "files.sha256"
-    screen = "unsigned" if transpose else "layout" if paired else "staged" if trace else None
-    folders = ("search", "batch", "wheel") + ((screen,) if screen else ())
+    screens = (("plain", "swizzle") if anchor else ("unsigned",) if transpose else
+               ("layout",) if paired else ("staged",) if trace else ())
+    folders = ("search", "batch", "wheel") + screens
     files = {f"{folder}/{leaf}" for folder in folders
              for leaf in ("raw.jsonl", "gpu.csv", "device.csv", "start.txt", "end.txt", "exit.txt")} | {"nvcc.log"}
-    if screen:
-        files.update({f"{screen}/trellis_k4.cu", f"{screen}/nvcc.log"})
+    if screens:
+        files.update(f"{screen}/{leaf}" for screen in screens for leaf in ("trellis_k4.cu", "nvcc.log"))
         expected = {
+            "plain": "4e8cd3b713323c2f274c5b929fe9cf6ab6f61de3b588a7e44d3da54f2dd4e155",
             "unsigned": "49c608c4ce70ca2843ef548d32dc1ca98f73762fdb54c8ede13833223f5bf280",
             "layout": "6c04b4fd91c28a2127f187d819b23c379591f2401e978169bb6ef38b2723b9e0",
             "staged": "de461526e5c6ae6c9b7f1429f50767be35a71a97dce1cc60f78f45a3e3e969ab",
-        }[screen]
+        }[screens[0]]
         require(digest(manifest) == expected, "different K4 archive")
     for line in manifest.read_text().splitlines():
         h, name = line.split("  ")
@@ -119,15 +124,25 @@ def replay(root, *, trace=False, paired=False, transpose=False):
     require(not files and all((root / tag / "exit.txt").read_text().strip() == "0"
                               for tag in folders), "incomplete receipts")
     baseline = ARCHIVE / "baseline/raw.jsonl"
-    prev = ARCHIVE / ("paired/wheel" if transpose else "trace/wheel" if paired else "grouped/wheel" if trace else "wheel")
+    prev = ARCHIVE / ("transpose/wheel" if anchor else "paired/wheel" if transpose else
+                      "trace/wheel" if paired else "grouped/wheel" if trace else "wheel")
     old = read(prev / "raw.jsonl")
     new = read(root / "wheel/raw.jsonl")
-    previous = report(prev / "raw.jsonl", prev / "gpu.csv", baseline, sample_ms=100 if paired or transpose else 250)
-    wheel = report(root / "wheel/raw.jsonl", root / "wheel/gpu.csv", baseline, sample_ms=100 if screen else 250)
-    if transpose:
+    previous = report(prev / "raw.jsonl", prev / "gpu.csv", baseline, sample_ms=100 if paired or transpose or anchor else 250)
+    wheel = report(root / "wheel/raw.jsonl", root / "wheel/gpu.csv", baseline, sample_ms=100 if screens else 250)
+    if anchor:
+        require(previous["raw_sha256"] == TRANSPOSE_WHEEL and new[0]["pinned"] is True
+                and new[0]["library"] == "1dea2aff7320155ea25fc3000d8d2d4e7b428847d457f7ab82096611c043e5f2"
+                and new[0]["source"]["trellis_k4.cu"] == ANCHOR_SOURCE and wheel["raw_sha256"] == ANCHOR_WHEEL,
+                "different anchor kernel")
+        require("0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in (root / "nvcc.log").read_text()
+                and all("100 bytes spill stores, 180 bytes spill loads" in (root / name / "nvcc.log").read_text()
+                        for name in screens), "unexpected compiler report")
+        result = {"transpose_vs_upstream": previous, "anchor_vs_upstream": wheel}
+    elif transpose:
         require(previous["raw_sha256"] == PAIRED_WHEEL and new[0]["pinned"] is True
                 and new[0]["library"] == "60198c4ec20f7022b496976c084b3956f23a85ab09229290391d85ea0e0dd3b4"
-                and new[0]["source"]["trellis_k4.cu"] == digest(ROOT / "src/drinkme/trellis_k4.cu"),
+                and new[0]["source"]["trellis_k4.cu"] == TRANSPOSE_SOURCE and wheel["raw_sha256"] == TRANSPOSE_WHEEL,
                 "different transpose kernel")
         require("120 bytes spill stores, 192 bytes spill loads" in (root / "nvcc.log").read_text()
                 and "4 bytes spill stores, 4 bytes spill loads" in (root / "unsigned/nvcc.log").read_text(),
@@ -154,14 +169,14 @@ def replay(root, *, trace=False, paired=False, transpose=False):
     else:
         result = {"previous_vs_upstream": previous, "grouped_vs_upstream": wheel}
     for stage in folders:
-        if stage == "wheel" and not screen:
+        if stage == "wheel" and not screens:
             continue
         with (root / stage / "gpu.csv").open() as f:
             samples = [(datetime.strptime(r[0], "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp(),
                         float(r[1])) for r in list(csv.reader(f))[1:]]
         require(len(samples) > 1 and all(0 < b[0] - a[0] < 0.5 for a, b in pairwise(samples))
                 and all(math.isfinite(t) for _, t in samples), "invalid telemetry")
-        if screen:
+        if screens:
             stamps = [datetime.fromisoformat(re.sub(r",(\d{6})\d{3}", r".\1",
                       (root / stage / file).read_text().strip())).timestamp()
                       for file in ("start.txt", "end.txt")]
@@ -172,13 +187,13 @@ def replay(root, *, trace=False, paired=False, transpose=False):
         rows = read(root / stage / "raw.jsonl")
         if stage == "search":
             key = "screen"
-        elif stage == screen:
-            key = f"{screen}_screen"
+        elif stage in screens:
+            key = f"{stage}_screen"
         else:
-            key = ("transpose_vs_paired" if transpose else "paired_vs_trace" if paired else
+            key = ("anchor_vs_transpose" if anchor else "transpose_vs_paired" if transpose else "paired_vs_trace" if paired else
                    "trace_vs_grouped" if trace else "grouped_vs_previous")
         result[key] = compare(rows, samples, old, new, batch=stage == "batch",
-                              screen=root / stage if stage == screen else None)
+                              screen=root / stage if stage in screens else None)
     return result
 
 
@@ -189,8 +204,9 @@ if __name__ == "__main__":
     study.add_argument("--trace", action="store_true", help="Replay the cooperative traceback study")
     study.add_argument("--paired", action="store_true", help="Replay paired steps and the rejected cost layout")
     study.add_argument("--transpose", action="store_true", help="Replay the transposed shared state and unsigned screen")
+    study.add_argument("--anchor", action="store_true", help="Replay direct initialization and both traceback screens")
     args = p.parse_args()
-    root = args.directory or ARCHIVE / ("transpose" if args.transpose else "paired" if args.paired else
+    root = args.directory or ARCHIVE / ("anchor" if args.anchor else "transpose" if args.transpose else "paired" if args.paired else
                                         "trace" if args.trace else "grouped")
-    print(json.dumps(replay(root, trace=args.trace, paired=args.paired, transpose=args.transpose),
+    print(json.dumps(replay(root, trace=args.trace, paired=args.paired, transpose=args.transpose, anchor=args.anchor),
                      indent=2, allow_nan=False))

@@ -71,6 +71,10 @@ The [whole check](../results/expert-shards/paired/raw.jsonl) took 74.778 seconds
 
 I repeated the same check for the [transposed-cost kernel](trellis-k4.md#transposed-costs). The [12 files and reloaded outputs](../results/expert-shards/transpose/raw.jsonl) matched all three earlier kernels. The complete check took 71.728 seconds with [713 temperature samples](../results/expert-shards/transpose/gpu.csv) at 54.12–88.78 °C. Run `python scripts/report_expert_shards.py --transpose` to include this comparison in the replay.
 
+## Direct initialization through reload
+
+The [direct-start kernel](trellis-k4.md#three-steps-with-no-choice) reproduced all 12 packed files from the four earlier builds. The [ordered reload](../results/expert-shards/anchor/raw.jsonl) matched all 48 projection signatures and all 16 FP32 expert outputs under each partition. Retrying two completed batches made zero search calls. The whole check took 72.424 seconds, with [720 temperature samples](../results/expert-shards/anchor/gpu.csv) at 56.34–89.09 °C. Use `python scripts/report_expert_shards.py --anchor` to replay all five builds.
+
 ## Reproduce the checks
 
 For the recorded runs, `python scripts/report_expert_shards.py --paired` checks the [archive hashes](../results/expert-shards/files.sha256), source files, independent B4 control, batch coverage, retries, ordered seals, reconstruction signatures, stage counts and telemetry using only the Python standard library. Omit `--paired` for the original report. The archive contains receipts and digests. To regenerate the packed tensors and perform the actual reload, run on the GPU:
