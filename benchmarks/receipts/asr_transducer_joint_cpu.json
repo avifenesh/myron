@@ -1,0 +1,206 @@
+{
+  "cases": [
+    {
+      "beam_size": 4,
+      "calls": 48,
+      "checked_batch_calls": 48,
+      "dtype": "float16",
+      "early_stop": false,
+      "elapsed_ms": {
+        "checked": [
+          1.398125,
+          1.289959,
+          1.394709,
+          1.249834,
+          1.470166,
+          1.382125
+        ],
+        "manual": [
+          1.01275,
+          1.032958,
+          0.982542,
+          0.966417,
+          0.9925,
+          0.9785
+        ],
+        "scalar": [
+          1.094208,
+          1.586,
+          1.1205,
+          1.120375,
+          1.142125,
+          1.125333
+        ]
+      },
+      "frames": 48,
+      "max_symbols_per_frame": 1,
+      "median_ms": {
+        "checked": 1.388417,
+        "manual": 0.9875210000000001,
+        "scalar": 1.1229165
+      },
+      "negative_control": {
+        "batches": 1,
+        "changed_winners": 0,
+        "rows": 4,
+        "ulp": 1
+      },
+      "scalar_rows": 189,
+      "trace_sha256": "ef4108e6a315542afd6601032ab2e2fea57693cb992fa91145d468c40e5288d6",
+      "vocab": 32
+    },
+    {
+      "beam_size": 4,
+      "calls": 160,
+      "checked_batch_calls": 160,
+      "dtype": "float64",
+      "early_stop": false,
+      "elapsed_ms": {
+        "checked": [
+          5.019083,
+          5.012541,
+          4.925083,
+          4.95225,
+          5.118667,
+          4.848084
+        ],
+        "manual": [
+          4.01975,
+          3.97375,
+          3.978167,
+          3.998375,
+          3.996209,
+          4.401333
+        ],
+        "scalar": [
+          4.439459,
+          4.472792,
+          4.364125,
+          4.39,
+          4.390584,
+          4.431958
+        ]
+      },
+      "frames": 32,
+      "max_symbols_per_frame": 5,
+      "median_ms": {
+        "checked": 4.9823955,
+        "manual": 3.997292,
+        "scalar": 4.411270999999999
+      },
+      "negative_control": {
+        "batches": 1,
+        "changed_winners": 0,
+        "rows": 4,
+        "ulp": 1
+      },
+      "scalar_rows": 637,
+      "trace_sha256": "0ab15b3010a9f4234185fb191aa65b00a2ffb923b9e07efef5677386dab09f4d",
+      "vocab": 256
+    },
+    {
+      "beam_size": 4,
+      "calls": 160,
+      "checked_batch_calls": 160,
+      "dtype": "float32",
+      "early_stop": false,
+      "elapsed_ms": {
+        "checked": [
+          55.536583,
+          55.5525,
+          56.435084,
+          56.674042,
+          55.549917,
+          56.005375
+        ],
+        "manual": [
+          52.1805,
+          51.858875,
+          53.381875,
+          52.750167,
+          52.693959,
+          52.392917
+        ],
+        "scalar": [
+          53.271833,
+          56.48,
+          56.703125,
+          54.696667,
+          52.7865,
+          53.535375
+        ]
+      },
+      "frames": 16,
+      "max_symbols_per_frame": 10,
+      "median_ms": {
+        "checked": 55.7789375,
+        "manual": 52.543437999999995,
+        "scalar": 54.116021
+      },
+      "negative_control": {
+        "batches": 1,
+        "changed_winners": 0,
+        "rows": 4,
+        "ulp": 1
+      },
+      "scalar_rows": 637,
+      "trace_sha256": "e4851544876f8a8f071d13ea084e43c32380cc9952b9bf7e18f9b30326057026",
+      "vocab": 13088
+    },
+    {
+      "beam_size": 4,
+      "calls": 33,
+      "checked_batch_calls": 33,
+      "dtype": "float32",
+      "early_stop": true,
+      "elapsed_ms": {
+        "checked": [
+          11.481584,
+          11.17475,
+          11.353334,
+          11.259,
+          11.190583,
+          11.286208
+        ],
+        "manual": [
+          10.654,
+          10.934458,
+          10.871333,
+          10.58675,
+          10.521458,
+          10.685875
+        ],
+        "scalar": [
+          10.705208,
+          10.759709,
+          10.828583,
+          10.750209,
+          10.741166,
+          11.030875
+        ]
+      },
+      "frames": 16,
+      "max_symbols_per_frame": 10,
+      "median_ms": {
+        "checked": 11.272604000000001,
+        "manual": 10.6699375,
+        "scalar": 10.754959
+      },
+      "negative_control": {
+        "batches": 1,
+        "changed_winners": 0,
+        "rows": 4,
+        "ulp": 1
+      },
+      "scalar_rows": 129,
+      "trace_sha256": "45c6428cb4cc041ed6a7e85bc814cef0cde9316641233462ec6d839f7e8c3171",
+      "vocab": 13088
+    }
+  ],
+  "device": "cpu",
+  "hardware": "arm64",
+  "inputs": "generated table",
+  "numpy": "2.5.5",
+  "order": "all six permutations",
+  "python": "3.12.16"
+}
