@@ -70,6 +70,20 @@ def test_attention_crosses_reduction_thresholds_like_one_query(prefix, masked):
     assert equal(mx.concatenate(serial, axis=2), decode_attention(q, k, v, mask=mask, scale=1/16))
 
 
+@pytest.mark.parametrize("ratio,dim,prefix", [
+    (1, 256, 1024), (2, 256, 1017), (4, 256, 1024), (8, 64, 8190),
+    (8, 128, 8192), (12, 128, 8190), (16, 128, 8193),
+])
+def test_query_count_dependent_geometry(ratio, dim, prefix):
+    mx.random.seed(2026)
+    n = 11
+    q, k, v = [mx.random.normal(shape).astype(mx.bfloat16) for shape in
+               ((1, 2 * ratio, n, dim), (1, 2, prefix + n, dim), (1, 2, prefix + n, dim))]
+    ref = mx.concatenate([mx.fast.scaled_dot_product_attention(
+        q[:, :, i:i+1], k[:, :, :prefix+i+1], v[:, :, :prefix+i+1], scale=dim**-.5) for i in range(n)], axis=2)
+    assert equal(ref, decode_attention(q, k, v, scale=dim**-.5))
+
+
 def small_args(q4, kind, ple=False):
     return q4.TextArgs(
         hidden_size=256, num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=1,
@@ -188,6 +202,27 @@ def test_reject_sparse_or_unprimed_cache_before_advancing_recurrence():
     cache[1][1].offset -= 1
     with pytest.raises(ValueError, match="offsets"):
         scorer(mx.ones((1, 7), mx.int32), cache)
+    assert all(x is y for x, y in zip(snapshot, cache[0].cache, strict=True))
+
+
+@pytest.mark.parametrize("fault", ["reused", "capacity", "index", "values"])
+def test_sparse_cache_preflight_before_recurrent_update(fault):
+    model = small_model(True)
+    scorer = DecodeScorer(model, sparse=True)
+    cache = model.make_cache()
+    mx.eval(model.model(mx.ones((1, 132), mx.int32), cache=cache))
+    kv, index = cache[1].caches
+    snapshot = tuple(cache[0].cache)
+    if fault == "reused":
+        cache[1].caches = (kv, kv)
+    elif fault == "capacity":
+        index.offset = kv.offset = kv.keys.shape[2] + 1
+    elif fault == "index":
+        index.keys, index.values = kv.keys, kv.values
+    else:
+        kv.values = kv.values[:, :, :-1]
+    with pytest.raises(ValueError, match="KV caches"):
+        scorer(mx.ones((1, 3), mx.int32), cache)
     assert all(x is y for x, y in zip(snapshot, cache[0].cache, strict=True))
 
 

@@ -71,6 +71,8 @@ Fixed groups changed 1,256 of 20,480 expert sets. In each of the four affected w
 
 With split groups, [all 127,139,840 logits](../results/qwen4-oq4e-sparse.json), 20,480 ordered expert selections, 5,120 mask rows, 816 cache arrays and 1,986,560 follow-up logits matched serial execution bit-for-bit. On the 8,163-token prefix, scoring 64 known inputs including the head took **452.16 ms vs 1,574.56 ms**, or **3.48×** (3.29–3.52× across five alternating pairs after warmup). The timer excludes prefill, cache copying, instrumentation and hashing. This is one timed window on one device. It measures teacher forcing, not generation.
 
+The [measured revision](https://github.com/avifenesh/drinkme/blob/c6a5b5d3e6b094144057a72d9d82ae7086565e7b/src/drinkme/mlx_decode.py) used 256-dimensional heads. In separate [synthetic checks](../tests/test_mlx_decode.py), groups of one, two or four heads per KV head could change the reduction with query count alone. MLX also has a [single-query kernel](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/scaled_dot_product_attention.cpp#L815-L824) for some unmasked 64- and 128-dimensional heads at 8K. The helper uses single queries for those cases.
+
 ## What matched
 
 On an Apple M5 Pro with MLX 0.32.5, I compared 16 disjoint WikiText-2 windows to [the archived serial run](../results/qwen4-bf16-phase.json). The [measurement](../scripts/check_qwen4_decode.py) streamed the same 33 source shards and checked all 1,102 text tensors. It required:

@@ -79,6 +79,7 @@ def test_reject_wrong_experiment(fault):
 def test_fresh_timing_keeps_all_numerical_controls(tmp_path):
     run, parent = inputs()
     recorded, _ = inputs()
+    run["identity"]["module"] = audit.sha(ROOT / "src/drinkme/mlx_decode.py")
     run["peak_bytes"] += 4096
     times = run["windows"][3]["timings"]
     times[3][2] += 1
@@ -90,7 +91,7 @@ def test_fresh_timing_keeps_all_numerical_controls(tmp_path):
         (tmp_path / "progress.json").write_text(json.dumps({k: run[k] for k in ("identity", "windows")}))
 
     save()
-    audit.validate(run, parent)
+    audit.validate(run, parent, archived=False)
     audit.check_run(tmp_path, run, recorded)
     times[5][2] += 1
     with pytest.raises(ValueError, match="journals"):

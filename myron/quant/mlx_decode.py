@@ -61,6 +61,7 @@ def decode_attention(q, k, v, *, scale, mask=None):
     sees exactly its own prefix plus the new chunk; masking is bottom-right.
     Stay at or below 32 query rows per KV head to avoid split attention.
     A boolean visibility mask can further restrict the causal prefix.
+    Use individual queries when their kernel depends on the query count.
     """
     if (q.ndim != 4 or k.ndim != 4 or not q.size or not k.size or k.shape != v.shape
             or q.shape[0] != 1 or k.shape[0] != 1 or q.shape[-1] != k.shape[-1]
@@ -70,8 +71,17 @@ def decode_attention(q, k, v, *, scale, mask=None):
     if mask is not None and (mask.shape != (1, 1, q.shape[2], k.shape[2]) or mask.dtype != mx.bool_):
         raise ValueError("expected a boolean [1, 1, queries, keys] attention mask")
     offset = k.shape[2] - q.shape[2]
+    gqa = q.shape[1] // k.shape[1]
+    # In MLX 0.32.5 small groups can change the number of partial
+    # reductions with the query count even at a fixed key length. The
+    # unmasked 8K kernel also specializes certain single-query shapes.
+    special = (gqa == 8 and q.shape[-1] == 64) or (gqa in (8, 12, 16) and q.shape[-1] == 128)
+    if (gqa < 6 and k.shape[2] >= 1024) or (special and mask is None and k.shape[2] >= 8192):
+        groups = ((i, i + 1) for i in range(q.shape[2]))
+    else:
+        groups = _query_groups(offset, q.shape[2], gqa)
     parts = []
-    for i, j in _query_groups(offset, q.shape[2], q.shape[1] // k.shape[1]):
+    for i, j in groups:
         active = "causal" if j - i > 1 else None
         if mask is not None:
             active = mask[:, :, i:j, :offset + j]
@@ -145,6 +155,10 @@ class DecodeLayer:
         if self.full:
             self.attn = _projected(layer.self_attn, "q_proj", "k_proj", "v_proj", "o_proj")
             self.attn.indexer = _projected(layer.self_attn.indexer, "index_qk_proj")
+            if (self.attn.n_kv_heads <= 0 or self.attn.n_heads % self.attn.n_kv_heads
+                    or not 1 <= self.attn.n_heads // self.attn.n_kv_heads <= 32):
+                raise ValueError("unsupported query to KV head ratio")
+            self.cache_geometry = ((self.attn.n_kv_heads, self.attn.head_dim), (1, self.attn.indexer.head_dim))
         else:
             self.attn = _projected(layer.linear_attn, "in_proj_qkv", "in_proj_z", "in_proj_a",
                                    "in_proj_b", "out_proj")
@@ -211,6 +225,8 @@ class DecodeScorer:
 
     Prime `cache = model.make_cache()` by running the prefix with the
     original model first. Calling this view then advances the same cache.
+    Set sparse=True to permit the indexer's own block selection above
+    its token budget. The default rejects that case before advancing.
     Recreate the view after changing model weights or dispatch settings.
     """
 
@@ -234,21 +250,29 @@ class DecodeScorer:
         # Check all offsets and sparse boundaries before the first recurrent
         # layer can mutate its state. Require a common nonempty prefix.
         offset = None
+        seen = set()
         for layer, c in zip(self.layers, cache, strict=True):
             if layer.full:
-                if (not isinstance(c, q4.CacheList) or len(c.caches) != 2
-                        or any(type(v) is not q4.KVCache or v.offset <= 0 or v.keys is None
-                               or v.values is None or v.keys.shape[0] != 1 or v.values.shape[0] != 1 for v in c.caches)):
+                if not isinstance(c, q4.CacheList) or len(c.caches) != 2:
                     raise ValueError("expected two primed, unpadded KV caches")
+                for v, (heads, dim) in zip(c.caches, layer.cache_geometry, strict=True):
+                    if (type(v) is not q4.KVCache or id(v) in seen or v.offset <= 0 or v.keys is None
+                            or v.values is None or v.keys.shape != v.values.shape or v.keys.dtype != v.values.dtype
+                            or v.keys.ndim != 4 or v.keys.shape[:2] != (1, heads) or v.keys.shape[3] != dim
+                            or v.offset > v.keys.shape[2]):
+                        raise ValueError("expected two independent primed KV caches with matching geometry")
+                    seen.add(id(v))
                 if offset is None:
                     offset = c[0].offset
                 if (c[0].offset != offset or c[1].offset != offset or
                         (not layer.sparse and offset + ids.shape[1] > layer.attn.indexer.token_budget)):
                     raise ValueError("inconsistent cache offsets or sparse attention required")
-            elif (type(c) is not q4.ArraysCache or c.left_padding is not None or c.lengths is not None
+            elif (type(c) is not q4.ArraysCache or id(c) in seen or c.left_padding is not None or c.lengths is not None
                   or len(c.cache) != (4 if layer.ple is not None else 2)
                   or any(v is None or v.shape[0] != 1 for v in c.cache)):
                 raise ValueError("expected primed, unpadded recurrent state")
+            else:
+                seen.add(id(c))
         if offset is None:
             raise ValueError("expected at least one full-attention layer")
         h = mx.tile(self.embedding(ids), (1, 1, self.hc))

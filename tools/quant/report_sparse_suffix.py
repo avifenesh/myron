@@ -12,6 +12,7 @@ from report_qwen4_decode import ROOT, sha, valid
 
 PARENT = "c54e0491a3618aa094f921acc600e8150c00e9ae86abd1631d181bc6f2b0c331"
 ARCHIVE = "b5cc6015997245d5906ee62c098ef51b26cd43c63299717424719fecdb99dec5"
+ORIGINAL_MODULE = "337e5d4bd51c9afeaef3766bb2cd37b575b24fc119ecbbe988ef0b5fb2bdf253"
 PREFIXES = (1001, 2017, 4089, 8163, 1019, 2047, 4096, 8190)
 ROWS = (
     "5052ee57c10b4104a8622069a29b1f8221299342d81004a93c6e84959c64f6dd",
@@ -95,7 +96,7 @@ def timing(row):
                 paired_range=[min(ratios), max(ratios)], batched_wins=sum(r > 1 for r in ratios))
 
 
-def validate(run, parent):
+def validate(run, parent, *, archived=True):
     pins = parent["identity"]
     inputs = dict(split="test", source_sha256=pins["inputs"]["source_sha256"],
                   offsets=[0, 41276, 82553, 123829, 165106, 206382, 247659, 288936],
@@ -103,7 +104,8 @@ def validate(run, parent):
     require(run["identity"] == dict(parent=PARENT, model=pins["source_sha256"], device=pins["device"],
             mlx=pins["mlx"], text_bytes=pins["text_bytes"], inputs=inputs, prefixes=list(PREFIXES),
             suffix=64, prefill_chunk=512, vocab=248320, arms=list(ARMS),
-            script=sha(ROOT / "scripts/check_sparse_suffix.py"), module=sha(ROOT / "src/drinkme/mlx_decode.py")),
+            script=sha(ROOT / "scripts/check_sparse_suffix.py"),
+            module=ORIGINAL_MODULE if archived else sha(ROOT / "src/drinkme/mlx_decode.py")),
             "unexpected execution or input identity")
     rows = run["windows"]
     require(len(rows) == 8 and len({r["base"] for r in rows}) == len({r["serial"]["logits"] for r in rows}) == 8
@@ -144,7 +146,7 @@ def main():
     path = args.run / "results.json" if args.run else archive
     require(sha(source) == PARENT and sha(archive) == ARCHIVE, "different archived input")
     run = read(path)
-    report = validate(run, read(source))
+    report = validate(run, read(source), archived=sha(path) == ARCHIVE)
     if args.run:
         check_run(args.run, run, read(archive))
     print(json.dumps(dict(receipt_sha256=sha(path), **report), indent=2, allow_nan=False))
