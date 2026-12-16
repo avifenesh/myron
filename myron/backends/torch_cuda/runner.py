@@ -23,7 +23,7 @@ from torch import nn
 from myron.backends.torch_cuda.dist import DistContext
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
-from myron.weight_ops.ema_swa import CpuEmaTracker
+from myron.weight_ops.ema_swa import CpuEmaTracker, DeviceEmaTracker
 
 
 def _atomic_torch_save(value: Any, path: Path) -> None:
@@ -45,14 +45,31 @@ def _resume_signature(
     recipe: TaskRecipe[Any, Any], cfg: RunConfig, gate: ValDeltaGate, world_size: int
 ) -> str | None:
     """Opt-in recipe.resume_identity() binds the exact stream to a training trajectory."""
+    if type(cfg.torch_cosine_at_step_end) is not bool:
+        raise ValueError("torch_cosine_at_step_end must be a bool")
+    if cfg.torch_device_ema_floor is not None:
+        DeviceEmaTracker.validate_floor(cfg.torch_device_ema_floor)
+        if cfg.ema_decay != 0:
+            raise ValueError("CPU and device EMA are mutually exclusive")
     hook = getattr(recipe, "resume_identity", None)
     if hook is None:
-        return None
-    stream = hook() if callable(hook) else None
-    if not isinstance(stream, str) or not stream.strip():
-        raise ValueError("resume_identity() must return a nonempty string")
+        if not cfg.torch_cosine_at_step_end and cfg.torch_device_ema_floor is None:
+            return None
+        # Bind an explicit update policy even for recipes without a stream fingerprint.
+        stream = None
+    else:
+        stream = hook() if callable(hook) else None
+        if not isinstance(stream, str) or not stream.strip():
+            raise ValueError("resume_identity() must return a nonempty string")
     # Moving a run or changing when it checkpoints or pauses must remain possible.
     settings = asdict(cfg)
+    # Keep existing signed checkpoints readable without re-signing or migrating them.
+    if not cfg.torch_cosine_at_step_end:
+        settings.pop("torch_cosine_at_step_end")
+    if cfg.torch_device_ema_floor is None:
+        settings.pop("torch_device_ema_floor")
+    else:
+        settings["torch_device_ema_floor"] = float(cfg.torch_device_ema_floor) or 0.0
     for key in ("run_dir", "stop_at_step", "deadline_minutes", "ckpt_every"):
         settings.pop(key)
     contract = {
@@ -88,6 +105,15 @@ def _export_cpu_state_dict(model: nn.Module, trainable_only: bool) -> tuple[dict
 
 
 def cosine_lr(step: int, cfg: RunConfig) -> float:
+    """Return the LR for the next update after completing step optimizer steps."""
+    if cfg.torch_cosine_at_step_end:
+        update = step + 1
+        warm = cfg.warmup_steps
+        if update <= warm:
+            return cfg.lr * (update / warm)
+        horizon = max(1, cfg.total_steps - warm)
+        phase = math.pi * min(update - warm, horizon) / horizon
+        return cfg.lr * (cfg.min_lr_ratio + 0.5 * (1.0 - cfg.min_lr_ratio) * (1.0 + math.cos(phase)))
     if cfg.warmup_steps > 0 and step < cfg.warmup_steps:
         return cfg.lr * float(step + 1) / float(cfg.warmup_steps)
     denom = max(1, cfg.total_steps - cfg.warmup_steps)
@@ -125,7 +151,7 @@ class CudaEngineRunner:
         batches_consumed: int,
         model: nn.Module,
         optimizer: torch.optim.Optimizer,
-        ema: CpuEmaTracker | None,
+        ema: CpuEmaTracker | DeviceEmaTracker | None,
     ) -> None:
         mut_sd, is_partial = _export_cpu_state_dict(model, self.cfg.save_trainable_only)
         payload: dict[str, Any] = {
@@ -155,7 +181,7 @@ class CudaEngineRunner:
         ckpt_dir: Path,
         model: nn.Module,
         optimizer: torch.optim.Optimizer,
-        ema: CpuEmaTracker | None,
+        ema: CpuEmaTracker | DeviceEmaTracker | None,
     ) -> tuple[int, int]:
         pt_file = ckpt_dir / "trainer_state.pt"
         if not pt_file.exists():
@@ -172,6 +198,12 @@ class CudaEngineRunner:
                 or cursor != step * self.cfg.grad_accum
             ):
                 raise ValueError("Cannot resume: invalid checkpoint step or batch cursor")
+        if isinstance(ema, DeviceEmaTracker):
+            ema.load_state_dict(payload.get("ema"), expected_updates=payload["step"])
+        elif self.cfg.torch_device_ema_floor is not None:
+            # Only the main rank retains the shadow. Every rank must detect corruption.
+            params = {name: p for name, p in model.named_parameters() if p.requires_grad}
+            DeviceEmaTracker.validated(payload.get("ema"), params, self.cfg.torch_device_ema_floor, payload["step"])
         model.load_state_dict(payload["model"], strict=not bool(payload.get("is_partial", False)))
         optimizer.load_state_dict(payload["optimizer"])
         random.setstate(payload["py_rng"])
@@ -185,7 +217,7 @@ class CudaEngineRunner:
         self.gate.best_primary = g["best_primary"]
         self.gate.best_raw_primary = g["best_raw_primary"]
         self.gate.best_step = int(g.get("best_step", 0))
-        if ema is not None and payload.get("ema") is not None:
+        if isinstance(ema, CpuEmaTracker) and payload.get("ema") is not None:
             ema.load_state_dict(payload["ema"])
         return int(payload["step"]), int(payload["batches_consumed"])
 
@@ -196,7 +228,7 @@ class CudaEngineRunner:
         state: TorchTrainState,
         eval_streams: Mapping[str, Iterable[Any]],
         log_f,
-        ema: CpuEmaTracker | None = None,
+        ema: CpuEmaTracker | DeviceEmaTracker | None = None,
     ) -> None:
         if not eval_streams:
             return
@@ -274,11 +306,9 @@ class CudaEngineRunner:
             )
             state.optimizer = optimizer
 
-            ema = (
-                CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
-                if (self.cfg.ema_decay > 0.0 and dctx.is_main)
-                else None
-            )
+            ema: CpuEmaTracker | DeviceEmaTracker | None = None
+            if self.cfg.ema_decay > 0.0 and self.cfg.torch_device_ema_floor is None and dctx.is_main:
+                ema = CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
 
             train_stream, eval_streams = recipe.build_data(self.cfg)
             # All ranks enter the same collectives, even if only one hook is missing or fails.
@@ -297,6 +327,8 @@ class CudaEngineRunner:
                     raise ValueError(
                         "Cannot resume: ranks failed to verify the same unsharded input stream"
                     ) from identity_error
+            if self.cfg.torch_device_ema_floor is not None and dctx.is_main:
+                ema = DeviceEmaTracker(state.model, update_floor=self.cfg.torch_device_ema_floor)
             latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
             step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema)
             dctx.broadcast_trainable_params(trainable)

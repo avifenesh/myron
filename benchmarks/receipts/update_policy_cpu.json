@@ -1,0 +1,131 @@
+{
+  "calibration": {
+    "averages": "2c892b3f6fd4970916683b36312597ebe075447134056cf90b57da42842da4a7",
+    "clipped": 102,
+    "exact": true,
+    "first_lr": 1.5714285714285714e-07,
+    "floor": 0.014,
+    "last_lr": 1.65e-07,
+    "moments": "a4cf2a9f479a24780fbf77a1c1720cbf1435018b210ef58a6162e1ef3454c7c1",
+    "params": 2112,
+    "rate": 1.1e-06,
+    "raw": "75aef8f39100b9b3b36529126542237fe2a141c8aebebf16f59f2d8a86d0b8d1",
+    "resume": true,
+    "steps": 160,
+    "stop": 73,
+    "temporary_removed": true,
+    "zero": 6
+  },
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "measurement": {
+    "exact": true,
+    "methods": {
+      "device": {
+        "median_s": 1.1347253651668629e-05,
+        "trials": [
+          {
+            "base": 0,
+            "fingerprint": "59e666c92ac375ab31708b8c449cfc727a7f5ecd34fb3f38d7f4ceab179158e6",
+            "init_s": 5.683302879333496e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 1.0190997272729874e-05
+          },
+          {
+            "base": 0,
+            "fingerprint": "59e666c92ac375ab31708b8c449cfc727a7f5ecd34fb3f38d7f4ceab179158e6",
+            "init_s": 4.80839516967535e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 1.1347253651668629e-05
+          },
+          {
+            "base": 0,
+            "fingerprint": "59e666c92ac375ab31708b8c449cfc727a7f5ecd34fb3f38d7f4ceab179158e6",
+            "init_s": 4.941713996231556e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 1.2111093383282423e-05
+          }
+        ]
+      },
+      "explicit": {
+        "median_s": 3.5034026950597763e-06,
+        "trials": [
+          {
+            "base": 0,
+            "fingerprint": "59e666c92ac375ab31708b8c449cfc727a7f5ecd34fb3f38d7f4ceab179158e6",
+            "init_s": 4.933401942253113e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 3.4374922203520932e-06
+          },
+          {
+            "base": 0,
+            "fingerprint": "59e666c92ac375ab31708b8c449cfc727a7f5ecd34fb3f38d7f4ceab179158e6",
+            "init_s": 4.5625027269124985e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 3.5034026950597763e-06
+          },
+          {
+            "base": 0,
+            "fingerprint": "59e666c92ac375ab31708b8c449cfc727a7f5ecd34fb3f38d7f4ceab179158e6",
+            "init_s": 4.4082989916205406e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 3.5034997078279653e-06
+          }
+        ]
+      },
+      "host": {
+        "median_s": 1.7895828932523727e-05,
+        "trials": [
+          {
+            "base": 0,
+            "fingerprint": "5ebe4346bf642b2d38ae9b022e38128646fc26d9e14767ee210f3e0802c71340",
+            "init_s": 5.929195322096348e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 1.7895828932523727e-05
+          },
+          {
+            "base": 0,
+            "fingerprint": "5ebe4346bf642b2d38ae9b022e38128646fc26d9e14767ee210f3e0802c71340",
+            "init_s": 5.891593173146248e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 1.8183995659152668e-05
+          },
+          {
+            "base": 0,
+            "fingerprint": "5ebe4346bf642b2d38ae9b022e38128646fc26d9e14767ee210f3e0802c71340",
+            "init_s": 6.829109042882919e-05,
+            "peak": 0,
+            "resident": 0,
+            "shadow_bytes": 66816,
+            "step_s": 1.759025811528166e-05
+          }
+        ]
+      }
+    },
+    "params": 16704,
+    "source": "ae6a7e70615318ab78f5486edb3831d222ce4f7e75149f731807ca7f8a94d86d",
+    "steps": 12,
+    "warmup": 4,
+    "width": 64
+  },
+  "runner_peak": 0,
+  "seed": 151621,
+  "torch": "2.15.0"
+}

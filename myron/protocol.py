@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Generic, Iterable, Mapping, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 StateT = TypeVar("StateT")
 BatchT = TypeVar("BatchT")
@@ -29,6 +30,11 @@ class RunConfig:
     seed: int = 42
     primary_metric: str = "primary"
     higher_is_better: bool = True
+    # PyTorch only. End timing evaluates cosine at the update being applied (1..total_steps).
+    torch_cosine_at_step_end: bool = False
+    # Keep FP32 EMA on the training device. Use max(floor, 2 / (1 + update)) as the new weight.
+    # None preserves the host EMA path controlled by ema_decay.
+    torch_device_ema_floor: float | None = None
 
 
 @dataclass(frozen=True)

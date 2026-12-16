@@ -1,16 +1,139 @@
-"""Async CPU fp32 EMA shadow weights and uniform SWA checkpoint soup."""
+"""Host and device FP32 moving averages and uniform SWA checkpoint soup."""
 
 from __future__ import annotations
 
 import contextlib
-from typing import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 import torch
-import torch.nn as nn
-from torch import Tensor
+from torch import Tensor, nn
 
 
-class CpuEmaTracker:
+class _EmaSwap:
+    shadow: dict[str, Tensor]
+    num_updates: int
+
+    @contextlib.contextmanager
+    def swapped_into(self, module: nn.Module) -> Iterator[None]:
+        """Temporarily swap EMA shadow weights into trainable parameters on-device and restore bit-exact."""
+        if self.num_updates <= 0 or not self.shadow:
+            yield
+            return
+        saved: list[tuple[nn.Parameter, Tensor]] = []
+        try:
+            with torch.no_grad():
+                for name, param in module.named_parameters():
+                    if name in self.shadow:
+                        saved.append((param, param.detach().clone()))
+                        param.copy_(self.shadow[name])
+            yield
+        finally:
+            with torch.no_grad():
+                for param, orig in saved:
+                    param.copy_(orig)
+
+
+class DeviceEmaTracker(_EmaSwap):
+    """Dense FP32 EMA on the training device, using a one-based, decaying update weight.
+
+    The first update copies the first optimized weights. The coefficient drops as
+    2 / (step + 1) until it reaches update_floor. Only trainable parameters have
+    shadows. They cost four bytes per scalar, plus a temporary copy during validation.
+    """
+
+    def __init__(self, module: nn.Module, *, update_floor: float) -> None:
+        self.validate_floor(update_floor)
+        self.update_floor = float(update_floor)
+        self.num_updates = 0
+        self.shadow = {
+            name: p.detach().to(dtype=torch.float32, copy=True)
+            for name, p in module.named_parameters()
+            if p.requires_grad
+        }
+        if not self.shadow:
+            raise ValueError("Device EMA needs trainable parameters")
+
+    @staticmethod
+    def validate_floor(floor: float) -> None:
+        if type(floor) not in (int, float) or not 0.0 <= floor <= 1.0:
+            raise ValueError("Device EMA update floor must be a number in [0, 1]")
+
+    @torch.no_grad()
+    def update(self, module: nn.Module) -> None:
+        current = {name: p for name, p in module.named_parameters() if p.requires_grad}
+        if current.keys() != self.shadow.keys() or any(
+            current[name].shape != value.shape or current[name].device != value.device
+            for name, value in self.shadow.items()
+        ):
+            raise ValueError("Trainable parameters changed during device EMA")
+        step = self.num_updates + 1
+        torch._foreach_lerp_(
+            list(self.shadow.values()),
+            [current[name].float() for name in self.shadow],
+            max(self.update_floor, 2.0 / (step + 1)),
+        )
+        self.num_updates = step
+
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "kind": "device_lerp_v1",
+            "update_floor": self.update_floor,
+            "num_updates": self.num_updates,
+            "shadow": {
+                name: v.to(device="cpu", copy=True) for name, v in self.shadow.items()
+            },
+        }
+
+    @staticmethod
+    def validated(
+        state: object,
+        reference: Mapping[str, Tensor],
+        floor: float,
+        expected_updates: int | None = None,
+    ) -> tuple[int, dict[str, Tensor]]:
+        """Validate on every worker before the runner mutates any model or optimizer."""
+        if not isinstance(state, dict) or state.get("kind") != "device_lerp_v1":
+            raise ValueError("Missing or incompatible device EMA checkpoint")
+        if (
+            type(state.get("update_floor")) is not float
+            or state["update_floor"] != floor
+        ):
+            raise ValueError("Device EMA update floor changed")
+        count = state.get("num_updates")
+        if (
+            type(count) is not int
+            or count < 0
+            or (expected_updates is not None and count != expected_updates)
+        ):
+            raise ValueError("Device EMA count must match completed optimizer steps")
+        values = state.get("shadow")
+        if not isinstance(values, dict) or values.keys() != reference.keys():
+            raise ValueError("Device EMA parameters differ from the model")
+        for name, param in reference.items():
+            value = values[name]
+            if (
+                not isinstance(value, Tensor)
+                or value.shape != param.shape
+                or value.dtype != torch.float32
+                or value.layout != torch.strided
+                or not torch.isfinite(value).all()
+            ):
+                raise ValueError(f"Invalid device EMA tensor for {name}")
+        return count, values
+
+    @torch.no_grad()
+    def load_state_dict(
+        self, state: object, *, expected_updates: int | None = None
+    ) -> None:
+        count, values = self.validated(
+            state, self.shadow, self.update_floor, expected_updates
+        )
+        for name, dest in self.shadow.items():
+            dest.copy_(values[name])
+        self.num_updates = count
+
+
+class CpuEmaTracker(_EmaSwap):
     """Maintains fp32 EMA shadow weights on host RAM with zero GPU memory overhead."""
 
     def __init__(self, module: nn.Module, decay: float = 0.999) -> None:
@@ -36,7 +159,11 @@ class CpuEmaTracker:
                 self.shadow[name].mul_(eff_decay).add_(cpu_p, alpha=one_minus)
 
     def state_dict(self) -> dict[str, object]:
-        return {"decay": self.decay, "num_updates": self.num_updates, "shadow": self.shadow}
+        return {
+            "decay": self.decay,
+            "num_updates": self.num_updates,
+            "shadow": self.shadow,
+        }
 
     def load_state_dict(self, state: Mapping[str, object]) -> None:
         self.decay = float(state["decay"])  # type: ignore[arg-type]
@@ -56,25 +183,6 @@ class CpuEmaTracker:
             else:
                 out[k] = v.detach().cpu().clone()
         return out
-
-    @contextlib.contextmanager
-    def swapped_into(self, module: nn.Module) -> Iterator[None]:
-        """Temporarily swap EMA shadow weights into trainable parameters on-device and restore bit-exact."""
-        if self.num_updates <= 0 or not self.shadow:
-            yield
-            return
-        saved: list[tuple[nn.Parameter, Tensor]] = []
-        with torch.no_grad():
-            for name, param in module.named_parameters():
-                if name in self.shadow:
-                    saved.append((param, param.data.detach().clone()))
-                    param.data.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
-        try:
-            yield
-        finally:
-            with torch.no_grad():
-                for param, orig in saved:
-                    param.data.copy_(orig)
 
 
 @torch.no_grad()
