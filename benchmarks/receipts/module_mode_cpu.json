@@ -1,0 +1,62 @@
+{
+  "calibration": [
+    {
+      "active": 0,
+      "different_from_default": 18,
+      "exact": true,
+      "restart_step": 2,
+      "steps": 4,
+      "trainable": 18
+    },
+    {
+      "active": 8,
+      "different_from_default": 594,
+      "exact": true,
+      "restart_step": 2,
+      "steps": 4,
+      "trainable": 594
+    },
+    {
+      "active": 24,
+      "different_from_default": 0,
+      "exact": true,
+      "restart_step": 2,
+      "steps": 4,
+      "trainable": 1746
+    }
+  ],
+  "calibration_peak_bytes": null,
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "measurement": {
+    "active": 8,
+    "batch": 8,
+    "depth": 24,
+    "iterations": 8,
+    "median_ms": {
+      "explicit": 0.31230211607180536,
+      "preserved": 0.3523644991219044
+    },
+    "peak_extra_bytes": {
+      "explicit": null,
+      "preserved": null
+    },
+    "samples_ms": {
+      "explicit": [
+        0.31230211607180536,
+        0.33430199255235493,
+        0.31183339888229966
+      ],
+      "preserved": [
+        0.3523644991219044,
+        0.3673490136861801,
+        0.34367700573056936
+      ]
+    },
+    "warmup_pairs": 1,
+    "width": 8
+  },
+  "temporary_removed": true,
+  "torch": "2.15.0"
+}

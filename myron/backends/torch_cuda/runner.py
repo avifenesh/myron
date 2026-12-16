@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from myron.backends.torch_cuda.dist import DistContext
+from myron.backends.torch_cuda.module_modes import ModuleModes
 from myron.backends.torch_cuda.optimizer_identity import (
     optimizer_identity,
     verify_optimizer_state,
@@ -51,8 +52,13 @@ def _resume_signature(
     gate: ValDeltaGate,
     world_size: int,
     optimizer_key: str | None = None,
+    mode_key: str | None = None,
 ) -> str | None:
     """Opt-in recipe.resume_identity() binds the exact stream to a training trajectory."""
+    if type(cfg.torch_preserve_module_modes) is not bool:
+        raise ValueError("torch_preserve_module_modes must be a bool")
+    if cfg.torch_preserve_module_modes and not mode_key:
+        raise ValueError("Preserving module modes requires a mode identity")
     if type(cfg.torch_strict_optimizer_resume) is not bool:
         raise ValueError("torch_strict_optimizer_resume must be a bool")
     if cfg.torch_strict_optimizer_resume and not optimizer_key:
@@ -72,6 +78,7 @@ def _resume_signature(
             not cfg.torch_cosine_at_step_end
             and cfg.torch_device_ema_floor is None
             and not cfg.torch_strict_optimizer_resume
+            and not cfg.torch_preserve_module_modes
         ):
             return None
         # Bind an explicit update policy even for recipes without a stream fingerprint.
@@ -85,6 +92,10 @@ def _resume_signature(
     # Keep existing signed checkpoints readable without re-signing or migrating them.
     if cfg.torch_device_ema_warmup == "linear":
         settings.pop("torch_device_ema_warmup")
+    if cfg.torch_preserve_module_modes:
+        settings["module_modes"] = mode_key
+    else:
+        settings.pop("torch_preserve_module_modes")
     if not cfg.torch_strict_optimizer_resume:
         settings.pop("torch_strict_optimizer_resume")
     else:
@@ -268,6 +279,10 @@ class CudaEngineRunner:
             return
         was_training = state.model.training
         state.model.eval()
+        if self.cfg.torch_preserve_module_modes and any(
+            m.training is not False for m in state.model.modules()
+        ):
+            raise ValueError("A module did not enter evaluation mode")
         slice_results: dict[str, SliceMetric] = {}
         ema_ctx = (
             ema.swapped_into(state.model)
@@ -297,7 +312,7 @@ class CudaEngineRunner:
             raw_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
             _atomic_torch_save(raw_sd, self.cfg.run_dir / "best_raw" / "weights.pt")
 
-        if was_training:
+        if was_training and not self.cfg.torch_preserve_module_modes:
             state.model.train()
 
         rec = {
@@ -324,38 +339,47 @@ class CudaEngineRunner:
             self._seed_all(self.cfg.seed)
 
             state = recipe.build_state(self.cfg)
-            parity = recipe.parity_gate(state)
-            if not parity.passed:
-                raise RuntimeError(f"Pre-step-1 serving ParityGate failed: {parity.detail}")
-
-            trainable = [p for p in state.model.parameters() if p.requires_grad]
-            if not trainable:
-                raise ValueError("Model has 0 trainable parameters")
-
-            optimizer = state.optimizer or torch.optim.AdamW(
-                trainable,
-                lr=self.cfg.lr,
-                weight_decay=self.cfg.weight_decay,
-                betas=(0.9, 0.95),
-            )
-            state.optimizer = optimizer
-
-            ema: CpuEmaTracker | DeviceEmaTracker | None = None
-            if self.cfg.ema_decay > 0.0 and self.cfg.torch_device_ema_floor is None and dctx.is_main:
-                ema = CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
-
-            train_stream, eval_streams = recipe.build_data(self.cfg)
             # All ranks enter the same collectives, even if only one hook is missing or fails.
             identity_error = None
             try:
+                modes = ModuleModes(state.model) if self.cfg.torch_preserve_module_modes is True else None
+                with modes.preserved(state.model) if modes is not None else contextlib.nullcontext():
+                    parity = recipe.parity_gate(state)
+                if not parity.passed:
+                    raise RuntimeError(f"Pre-step-1 serving ParityGate failed: {parity.detail}")
+
+                trainable = [p for p in state.model.parameters() if p.requires_grad]
+                if not trainable:
+                    raise ValueError("Model has 0 trainable parameters")
+
+                optimizer = state.optimizer or torch.optim.AdamW(
+                    trainable,
+                    lr=self.cfg.lr,
+                    weight_decay=self.cfg.weight_decay,
+                    betas=(0.9, 0.95),
+                )
+                state.optimizer = optimizer
+
+                ema: CpuEmaTracker | DeviceEmaTracker | None = None
+                if self.cfg.ema_decay > 0.0 and self.cfg.torch_device_ema_floor is None and dctx.is_main:
+                    ema = CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
+
+                train_stream, eval_streams = recipe.build_data(self.cfg)
                 self._optimizer_key = (
                     optimizer_identity(state.model, optimizer)
                     if self.cfg.torch_strict_optimizer_resume is True
                     else None
                 )
                 self._resume_identity = _resume_signature(
-                    recipe, self.cfg, self.gate, dctx.world_size, self._optimizer_key
+                    recipe,
+                    self.cfg,
+                    self.gate,
+                    dctx.world_size,
+                    self._optimizer_key,
+                    mode_key=modes.identity if modes is not None else None,
                 )
+                if modes is not None:
+                    modes.verify(state.model)
             except Exception as exc:
                 if not dctx.is_distributed:
                     raise
@@ -364,7 +388,7 @@ class CudaEngineRunner:
             if dctx.is_distributed:
                 expected = dctx.broadcast_object(self._resume_identity)
                 mismatch = float(identity_error is not None or expected != self._resume_identity)
-                if dctx.all_reduce_scalar(mismatch, trainable[0].device):
+                if dctx.all_reduce_scalar(mismatch, dctx.device):
                     raise ValueError(
                         "Cannot resume: ranks failed to verify the same unsharded input stream"
                     ) from identity_error
@@ -406,16 +430,25 @@ class CudaEngineRunner:
 
             def _save_latest() -> None:
                 # Check for rank-local drift before the main rank publishes a checkpoint.
-                strict_dist = self._optimizer_key is not None and dctx.is_distributed
+                guarded = self._optimizer_key is not None or modes is not None
+                strict_dist = guarded and dctx.is_distributed
                 error = None
-                if strict_dist:
+                if strict_dist or modes is not None:
                     try:
-                        if optimizer_identity(state.model, optimizer) != self._optimizer_key:
+                        if modes is not None:
+                            modes.verify(state.model)
+                        if (
+                            strict_dist
+                            and self._optimizer_key is not None
+                            and optimizer_identity(state.model, optimizer) != self._optimizer_key
+                        ):
                             raise ValueError("Optimizer identity changed during training")
-                    except (ValueError, TypeError, RuntimeError, LookupError, ArithmeticError) as exc:
+                    except Exception as exc:
+                        if not strict_dist:
+                            raise
                         error = exc
-                    if dctx.all_reduce_scalar(float(error is not None), trainable[0].device):
-                        raise ValueError("Strict optimizer identity changed on a rank") from error
+                    if strict_dist and dctx.all_reduce_scalar(float(error is not None), trainable[0].device):
+                        raise ValueError("Strict optimizer identity or module modes changed on a rank") from error
                 if dctx.is_main:
                     try:
                         self._atomic_save_ckpt(latest_ckpt, step, batches_consumed, state.model, optimizer, ema)
@@ -433,12 +466,20 @@ class CudaEngineRunner:
                     torch.cuda.synchronize()
                     train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
                 t_ev0 = time.perf_counter()
+                failure = None
                 if dctx.is_main:
-                    self._run_validation(cur_step, recipe, state, eval_streams, log_handle, ema=ema)
+                    try:
+                        with modes.preserved(state.model) if modes is not None else contextlib.nullcontext():
+                            self._run_validation(cur_step, recipe, state, eval_streams, log_handle, ema=ema)
+                    except Exception as exc:
+                        if modes is None or not dctx.is_distributed:
+                            raise
+                        failure = exc
                 if dctx.is_distributed:
-                    synced = dctx.broadcast_object(
-                        (self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step)
-                    )
+                    metrics = (self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step)
+                    synced = dctx.broadcast_object(metrics if failure is None else None)
+                    if synced is None:
+                        raise RuntimeError("Module mode validation failed on the main rank") from failure
                     self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step = synced
                     dctx.barrier()
                 if torch.cuda.is_available():
@@ -452,7 +493,8 @@ class CudaEngineRunner:
                 if step == 0 and eval_streams:
                     _run_isolated_eval(0, log_f)
 
-                state.model.train()
+                if modes is None:
+                    state.model.train()
                 while step < target_step:
                     hit_deadline = (
                         self.cfg.deadline_minutes > 0.0

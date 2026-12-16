@@ -41,6 +41,9 @@ class RunConfig:
     # Early device EMA weights on iterates are linear (2/(t+1)) or uniform (1/t).
     # Both schedules stop decreasing at torch_device_ema_floor.
     torch_device_ema_warmup: str = "linear"
+    # Honor the static train/eval flags returned by build_state, even for nested modules.
+    # Never infer these from requires_grad. Changing the policy invalidates a restart.
+    torch_preserve_module_modes: bool = False
 
 
 @dataclass(frozen=True)

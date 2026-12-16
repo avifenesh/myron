@@ -1,0 +1,62 @@
+{
+  "calibration": [
+    {
+      "active": 0,
+      "different_from_default": 18,
+      "exact": true,
+      "restart_step": 2,
+      "steps": 4,
+      "trainable": 18
+    },
+    {
+      "active": 8,
+      "different_from_default": 594,
+      "exact": true,
+      "restart_step": 2,
+      "steps": 4,
+      "trainable": 594
+    },
+    {
+      "active": 24,
+      "different_from_default": 0,
+      "exact": true,
+      "restart_step": 2,
+      "steps": 4,
+      "trainable": 1746
+    }
+  ],
+  "calibration_peak_bytes": 67598336,
+  "cuda": "13.0",
+  "device": "cuda",
+  "hardware": "NVIDIA GB10",
+  "measurement": {
+    "active": 8,
+    "batch": 8,
+    "depth": 24,
+    "iterations": 8,
+    "median_ms": {
+      "explicit": 0.7369888771791011,
+      "preserved": 0.7774609985062853
+    },
+    "peak_extra_bytes": {
+      "explicit": 1536,
+      "preserved": 1536
+    },
+    "samples_ms": {
+      "explicit": [
+        0.7392068655462936,
+        0.7369888771791011,
+        0.7274147501448169
+      ],
+      "preserved": [
+        0.7878930045990273,
+        0.7769410003675148,
+        0.7774609985062853
+      ]
+    },
+    "warmup_pairs": 1,
+    "width": 8
+  },
+  "temporary_removed": true,
+  "torch": "2.14.1+cu130"
+}
