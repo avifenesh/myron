@@ -34,6 +34,10 @@ from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, Ta
 from myron.weight_ops.ema_swa import CpuEmaTracker, DeviceEmaTracker
 
 
+class _StreamExhaustedError(RuntimeError):
+    """Raised internally when a pass over train_stream yields zero batches."""
+
+
 def _atomic_torch_save(value: Any, path: Path) -> None:
     """Publish one complete file without removing the previous checkpoint."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -540,7 +544,14 @@ class CudaEngineRunner:
 
             def infinite_batches() -> Iterable[Any]:
                 while True:
-                    yield from train_stream
+                    yielded = False
+                    for item in train_stream:
+                        yielded = True
+                        yield item
+                    if not yielded:
+                        raise _StreamExhaustedError(
+                            "Training stream yielded no batches (empty iterable or exhausted one-shot iterator)"
+                        )
 
             global_iter = iter(infinite_batches())
             batch_iter = (
@@ -550,8 +561,20 @@ class CudaEngineRunner:
             )
             if batches_consumed > 0:
                 # Fast-forward deterministic data stream cursor to exact pre-kill batch index
-                for _ in itertools.islice(batch_iter, batches_consumed):
-                    pass
+                seek_error: Exception | None = None
+                try:
+                    for _ in itertools.islice(batch_iter, batches_consumed):
+                        pass
+                except _StreamExhaustedError as exc:
+                    if not dctx.is_distributed:
+                        raise ValueError(str(exc)) from None
+                    seek_error = exc
+                if dctx.is_distributed and dctx.all_reduce_scalar(
+                    float(seek_error is not None), dctx.device
+                ):
+                    raise ValueError(
+                        "Training stream yielded no batches (empty iterable or exhausted one-shot iterator)"
+                    ) from seek_error
 
             if rng is not None:
                 # Seeking a deterministic stream can consume default generator draws.
@@ -679,17 +702,30 @@ class CudaEngineRunner:
                     step_loss = 0.0
                     agg_metrics: dict[str, float] = {}
 
-                    for _ in range(self.cfg.grad_accum):
-                        batch = next(batch_iter)
-                        batches_consumed += 1
-                        loss, met = recipe.forward_and_loss(state, batch)
-                        scaled_loss = loss / float(self.cfg.grad_accum)
-                        scaled_loss.backward()
-                        step_loss += float(loss.detach().item()) / float(self.cfg.grad_accum)
-                        for k, v in met.items():
-                            agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) / float(
-                                self.cfg.grad_accum
-                            )
+                    stream_error: Exception | None = None
+                    try:
+                        for _ in range(self.cfg.grad_accum):
+                            batch = next(batch_iter)
+                            batches_consumed += 1
+                            loss, met = recipe.forward_and_loss(state, batch)
+                            scaled_loss = loss / float(self.cfg.grad_accum)
+                            scaled_loss.backward()
+                            step_loss += float(loss.detach().item()) / float(self.cfg.grad_accum)
+                            for k, v in met.items():
+                                agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) / float(
+                                    self.cfg.grad_accum
+                                )
+                    except _StreamExhaustedError as exc:
+                        if not dctx.is_distributed:
+                            raise ValueError(str(exc)) from None
+                        stream_error = exc
+
+                    if dctx.is_distributed and dctx.all_reduce_scalar(
+                        float(stream_error is not None), trainable[0].device
+                    ):
+                        raise ValueError(
+                            "Training stream yielded no batches (empty iterable or exhausted one-shot iterator)"
+                        ) from stream_error
 
                     dctx.all_reduce_trainable_grads(trainable)
                     if dctx.is_distributed:
