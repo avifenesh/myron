@@ -33,7 +33,7 @@ For Qwen4, [plan a Memra request](docs/execution.md) with a specific cache capac
 | [Qwen4 · 24 GB](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-24GB) | Smallest Qwen4 build | 19.35 GiB at 16K |
 | [Qwen4 · 32 GB](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-32GB) | Save 2 GiB over the 6-bit build | 26.01 GiB at 64K |
 | [Qwen4 · 6.0 bpw](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-6.0bpw) | Closest to BF16 on my Qwen4 panel | 28.01 GiB at 64K |
-| [DeepSeek V4.1 Flash 1214 · 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | Two DGX Sparks with a custom vLLM loader | 189.67 GiB of core weights, plus Engram on disk |
+| [DeepSeek V4.1 Flash 1214 · 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | [Run on two DGX Sparks](recipes/deepseek-1214-spark/) | 189.67 GiB of core weights, plus Engram on disk |
 
 I measured the Qwen4 figures on an RTX PRO 6000 Blackwell with the model and cache loaded. I used allocator limits for the 24 GB and 32 GB targets. I also [ran the 24 GB build on an RTX 4090](docs/results.md#rtx-4090-fit-check) with a 16K cache. The 32 GB build still needs a physical 5090 test.
 

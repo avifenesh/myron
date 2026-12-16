@@ -1,0 +1,48 @@
+# Measurements on two 128 GB DGX Sparks
+
+I used the [1214 2.8 bpw weights](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/a3b1cfea181a49f459b0a7874b98cb1a94837472) with TP2, disk-backed Engram and confidence-based DSpark up to five drafts. The [launch recipe](README.md) includes the settings and model checks. All requests here used temperature 0 with thinking off, except the tokenization fixtures that explicitly request thinking.
+
+## Original short-prompt run
+
+I used local overlays on the pinned image for the original run. [Full client results](measurements/original/decode_set_b.json) from December 15, 2026: one stream, three warmed repetitions per prompt, 384 output tokens maximum. All three texts matched within each prompt. Decode excludes time to first token (TTFT) and uses `(completion tokens − 1) / (last content chunk time − first content chunk time)`.
+
+| Set B prompt | Input | Output | Median TTFT | Median decode | Range, tok/s |
+|---|---:|---:|---:|---:|---:|
+| Python LRU cache | 43 | 384 | 150 ms | 94.86 tok/s | 94.85–94.90 |
+| Printing press essay | 23 | 376 | 140 ms | 51.53 tok/s | 45.89–53.49 |
+| Counting, one number per line | 23 | 384 | 146 ms | 135.67 tok/s | 135.10–135.90 |
+
+Counting is particularly easy to predict. The essay varied the most. The [original multi-stream client](measurements/original/concurrent_2_4_8.json) recorded 133.46 and 126.92 tok/s **aggregate** across eight streams, including prefill, 256 tokens per stream. That file does not record which prompt set was used.
+
+To reproduce the single-stream workload, run this on the head after `up`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bertholomus/TensorFold/fe6f9f7b373db76422ddfa121577238474c0a1b7/tools/dsv41/kit_bench.py -o kit_bench.py
+echo '83a4fbeb987032f906cf00d3f6c9dd2fad47dd675e75dd498c4c4188d63a6c0d  kit_bench.py' | sha256sum -c -
+python3 kit_bench.py --base http://127.0.0.1:8000 --model dsv41 decode --set b --tokens 384 --reps 3
+```
+
+## Cold retrieval and cached follow-up
+
+On December 16 I started from the pinned public image and empty extension caches. I loaded 96.73 GiB per rank in the text profile. vLLM reported 1,065,762 shared KV tokens, a per-request ceiling of 1,048,576 and a maximum concurrency of 1.02× at that length. I enabled `--tune` for policy telemetry with the original cost table.
+
+Each row is **one** new synthetic journal with a random code in the middle half, a unique cache salt, zero cached input tokens and an exact answer. I then kept the conversation and requested 256 tokens of counting. The final column measures that follow-up only. The seven-token code arrives in bursts; its raw streaming rate is too short to interpret.
+
+| Input tokens | Cold TTFT | Reused tokens | Follow-up TTFT | Counting decode |
+|---|---:|---:|---:|---:|
+| [8,192](measurements/text/8192.jsonl) | 8.54 s | 8,192 | 0.91 s | 118.15 tok/s |
+| [65,536](measurements/text/65536.jsonl) | 50.61 s | 65,536 | 0.53 s | 126.41 tok/s |
+| [262,144](measurements/text/262144.jsonl) | 118.79 s | 262,144 | 0.93 s | 124.99 tok/s |
+| [1,000,000](measurements/text/1000000.jsonl) | 606.41 s | 999,936 | 2.76 s | 131.58 tok/s |
+
+The cold timings include tokenization, remaining first-use compilation and prefill. They show that a single long request fits, not that every question at that depth is answered correctly. The million-token run left as little as 1.76 GiB and 3.22 GiB available on the two hosts, sampled every 500 ms. About 74 minutes after the last request, the idle head fell below the 1.5 GiB guard and stopped. I added a peer heartbeat so that losing one node also shuts down the other.
+
+```bash
+python3 ~/.cache/drinkme-1214/recipe/probe.py long --length 1000000 --followup
+```
+
+## Chat and images
+
+[Text](measurements/text/smoke.jsonl) and [vision](measurements/vision/smoke.jsonl) both matched all seven reference token sequences through `/tokenize` and answered the arithmetic request correctly. The [two-turn tool test](measurements/vision/tools.jsonl) returned the requested JSON arguments and then the correct shelf number with literal control strings in the tool result.
+
+The original text profile [rejects images](measurements/text/text-only.jsonl). In the separate vision profile I loaded 97.03 GiB per rank, with 238,480 shared KV tokens and a 131,072-token per-request limit. On [four 640×640 PNGs](measurements/vision/vision.jsonl) the same question produced the correct color and shape in all four combinations. A [cold 130,336-token prompt](measurements/vision/vision-long.jsonl) with a picture at the beginning and a code at record 2,551 of 7,221 returned both correctly in 53.54 seconds to first token. These are basic image checks, not an OCR or visual reasoning evaluation.
