@@ -120,3 +120,66 @@ def test_real_scrump_detects_nested_archive_and_record_batches_without_leaking_v
     assert any(h.startswith("02_leaked.env:scrump:github") for h in batch_hits)
     assert not any(h.startswith("01_has_rs.txt") or h.startswith("03_clean.jsonl") for h in batch_hits)
     assert all(pat not in h for h in batch_hits)
+
+
+@pytest.mark.skipif(
+    resolve_scrump_binary() is None,
+    reason="scrump binary not installed on this host",
+)
+def test_protocolsio_sha256_preimage_witness_passes_while_real_credential_stays_blocked(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+
+    from myron.contracts.data_governance import verify_asset
+
+    pkg = tmp_path / "study_eval_pkg"
+    (pkg / "protocols").mkdir(parents=True)
+    plan_bytes = b"# Synthetic study analysis plan\n"
+    (pkg / "protocols" / "Analysis-plan.md").write_bytes(plan_bytes)
+    plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+
+    (pkg / "records").mkdir(parents=True)
+    reanalysis = pkg / "records" / "reanalysis.json"
+    reanalysis.write_text(
+        json.dumps({"protocols": {"Analysis-plan.md": plan_sha}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (pkg / "eval.jsonl").write_text('{"id": "1", "prompt": "q", "response": "a"}\n', encoding="utf-8")
+
+    # 1. In-package file preimage witness proves the 64-hex digest is a SHA-256 checksum, not a key.
+    assert scan_for_secrets(pkg, use_scrump=True) == (True, [])
+    mark_asset(pkg, asset_id="syn_study_eval", kind="evals")
+    ver = verify_asset(pkg, check_secrets=True)
+    assert ver.passed and ver.secret_findings == []
+
+    # 2. A 64-hex token without a preimage file on disk still triggers protocolsio__keypat!
+    unbacked_token = hashlib.sha256(b"not-a-file-in-this-asset-credential").hexdigest()
+    leaked_pkg = tmp_path / "leaked_protocolsio_pkg"
+    (leaked_pkg / "records").mkdir(parents=True)
+    (leaked_pkg / "records" / "reanalysis.json").write_text(
+        json.dumps({"protocols": {"Analysis-plan.md": unbacked_token}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    ok_unbacked, unbacked_hits = scan_for_secrets(leaked_pkg, use_scrump=True)
+    assert not ok_unbacked
+    assert "records/reanalysis.json:scrump:protocolsio__keypat" in unbacked_hits
+    assert all(unbacked_token not in h for h in unbacked_hits)
+
+    # 3. Co-locating a real/unbacked protocols.io credential with a witnessed SHA-256 fails closed!
+    reanalysis.write_text(
+        json.dumps(
+            {
+                "protocols": {"Analysis-plan.md": plan_sha},
+                "protocols_io_token": unbacked_token,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_mixed, mixed_hits = scan_for_secrets(pkg, use_scrump=True)
+    assert not ok_mixed
+    assert "records/reanalysis.json:scrump:protocolsio__keypat" in mixed_hits
+    assert all(unbacked_token not in h for h in mixed_hits)

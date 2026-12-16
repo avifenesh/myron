@@ -9,10 +9,12 @@ secret values are never emitted (`--samples` is never passed).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 ROW_SUFFIXES: frozenset[str] = frozenset({".jsonl", ".rows", ".ndjson"})
@@ -49,7 +51,9 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SCRUMP_RULE_RE = re.compile(r"\brule=([A-Za-z0-9_.\-]+)")
+_SCRUMP_SPAN_RE = re.compile(r":0x([0-9a-fA-F]+)\+(\d+)\s+rule=([A-Za-z0-9_.\-]+)")
 _SCRUMP_RECORD_RE = re.compile(r'origin=Section\("record (\d+)"\)')
+_HEX64_BYTES_RE = re.compile(rb"[0-9a-fA-F]{64}")
 _RECORD_BATCH_MAX_BYTES = 32 * 1024 * 1024
 
 
@@ -113,7 +117,48 @@ def _exec_scrump(
         return proc.returncode, out, err
 
 
-def _run_scrump_file(scrump_exe: str, file_path: Path, rel: str) -> list[str]:
+def _collect_asset_file_sha256s(root: Path, max_bytes_per_file: int) -> set[str]:
+    """Compute SHA-256 digests of regular files in `root` as cryptographic preimage witnesses."""
+    digests: set[str] = set()
+    for base, _, names in os.walk(root):
+        for name in sorted(names):
+            p = Path(base) / name
+            if not p.is_file() or p.is_symlink():
+                continue
+            try:
+                if p.stat().st_size > max_bytes_per_file:
+                    continue
+                h = hashlib.sha256()
+                with p.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        h.update(chunk)
+                digests.add(h.hexdigest())
+            except OSError:
+                continue
+    return digests
+
+
+def _is_sha256_file_witness(
+    buf: bytes,
+    offset: int,
+    length: int,
+    get_witness_hashes: Callable[[], set[str]] | None,
+) -> bool:
+    if length != 64 or get_witness_hashes is None or offset < 0 or offset + 64 > len(buf):
+        return False
+    cand = buf[offset : offset + 64]
+    if not _HEX64_BYTES_RE.fullmatch(cand):
+        return False
+    return cand.decode("ascii").lower() in get_witness_hashes()
+
+
+def _run_scrump_file(
+    scrump_exe: str,
+    file_path: Path,
+    rel: str,
+    *,
+    get_witness_hashes: Callable[[], set[str]] | None = None,
+) -> list[str]:
     """Run format-aware `scrump scan --fail-on-hit` on a single file without `--samples`."""
     try:
         rc, out_b, err_b = _exec_scrump([scrump_exe, "scan", "--fail-on-hit", str(file_path)])
@@ -128,14 +173,30 @@ def _run_scrump_file(scrump_exe: str, file_path: Path, rel: str) -> list[str]:
     text_out = (out_b + b"\n" + err_b).decode("utf-8", errors="replace")
     hits: list[str] = []
     seen_rules: set[str] = set()
+    saw_rule_line = False
+    raw_cache: bytes | None = None
     for line in text_out.splitlines():
         m = _SCRUMP_RULE_RE.search(line)
-        if m:
-            rule = m.group(1)
-            if rule not in seen_rules:
-                seen_rules.add(rule)
-                hits.append(f"{rel}:scrump:{rule}")
-    if not hits:
+        if not m:
+            continue
+        saw_rule_line = True
+        rule = m.group(1)
+        span_m = _SCRUMP_SPAN_RE.search(line)
+        if span_m is not None and "origin=Raw" in line and get_witness_hashes is not None:
+            off = int(span_m.group(1), 16)
+            ln = int(span_m.group(2))
+            if ln == 64:
+                if raw_cache is None:
+                    try:
+                        raw_cache = file_path.read_bytes()
+                    except OSError:
+                        raw_cache = b""
+                if _is_sha256_file_witness(raw_cache, off, ln, get_witness_hashes):
+                    continue
+        if rule not in seen_rules:
+            seen_rules.add(rule)
+            hits.append(f"{rel}:scrump:{rule}")
+    if not saw_rule_line:
         hits.append(f"{rel}:scrump:secret_hit")
     return hits
 
@@ -143,6 +204,8 @@ def _run_scrump_file(scrump_exe: str, file_path: Path, rel: str) -> list[str]:
 def _run_scrump_record_batch(
     scrump_exe: str,
     batch: list[tuple[str, bytes]],
+    *,
+    get_witness_hashes: Callable[[], set[str]] | None = None,
 ) -> list[str]:
     """Scan multiple text files in one `scrump --records scan --fail-on-hit -` pass."""
     if not batch:
@@ -164,19 +227,27 @@ def _run_scrump_record_batch(
     text_out = (out_b + b"\n" + err_b).decode("utf-8", errors="replace")
     hits: list[str] = []
     seen: set[tuple[str, str]] = set()
+    saw_rule_line = False
     for line in text_out.splitlines():
         rule_m = _SCRUMP_RULE_RE.search(line)
         if not rule_m:
             continue
+        saw_rule_line = True
         rule = rule_m.group(1)
         rec_m = _SCRUMP_RECORD_RE.search(line)
+        span_m = _SCRUMP_SPAN_RE.search(line)
+        if rec_m is not None and span_m is not None and get_witness_hashes is not None:
+            off = int(span_m.group(1), 16)
+            ln = int(span_m.group(2))
+            if _is_sha256_file_witness(payload, off, ln, get_witness_hashes):
+                continue
         idx = int(rec_m.group(1)) if rec_m else 0
         rel = batch[idx][0] if 0 <= idx < len(batch) else batch[0][0]
         key = (rel, rule)
         if key not in seen:
             seen.add(key)
             hits.append(f"{rel}:scrump:{rule}")
-    if not hits:
+    if not saw_rule_line:
         hits.append(f"{batch[0][0]}:scrump:secret_hit")
     return hits
 
@@ -254,6 +325,14 @@ def scan_for_secrets(
                 capture_paths.append((p, rel))
 
     if scrump_exe is not None:
+        witness_cache: set[str] | None = None
+
+        def _witness_hashes() -> set[str]:
+            nonlocal witness_cache
+            if witness_cache is None:
+                witness_cache = _collect_asset_file_sha256s(target, max_bytes_per_file)
+            return witness_cache
+
         batch: list[tuple[str, bytes]] = []
         batch_bytes = 0
         for p, rel in text_paths:
@@ -263,16 +342,20 @@ def scan_for_secrets(
                 findings.append(f"{rel}:0:read_error:{exc}")
                 continue
             if batch and batch_bytes + len(raw) > _RECORD_BATCH_MAX_BYTES:
-                findings.extend(_run_scrump_record_batch(scrump_exe, batch))
+                findings.extend(
+                    _run_scrump_record_batch(scrump_exe, batch, get_witness_hashes=_witness_hashes)
+                )
                 batch = []
                 batch_bytes = 0
             batch.append((rel, raw))
             batch_bytes += len(raw)
         if batch:
-            findings.extend(_run_scrump_record_batch(scrump_exe, batch))
+            findings.extend(
+                _run_scrump_record_batch(scrump_exe, batch, get_witness_hashes=_witness_hashes)
+            )
 
         for p, rel in capture_paths:
-            findings.extend(_run_scrump_file(scrump_exe, p, rel))
+            findings.extend(_run_scrump_file(scrump_exe, p, rel, get_witness_hashes=_witness_hashes))
 
     findings.extend(_scan_text_regex_fallback(text_paths))
     deduped = list(dict.fromkeys(findings))
