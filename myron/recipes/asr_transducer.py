@@ -26,6 +26,39 @@ def _positive(name: str, value: float) -> float:
     return float(value)
 
 
+def _ordered(frames: np.ndarray, tokens: np.ndarray):
+    widths = tokens + 1
+    sizes = frames * widths
+    ends = sizes.cumsum()
+    owner = np.repeat(np.arange(len(sizes)), sizes)
+    raster = np.arange(ends[-1])
+    t, u = np.divmod(raster - (ends - sizes)[owner], widths[owner])
+    order = np.argsort(t + u, kind="stable")
+    return owner, t, u, order, ends
+
+
+def _wavefront_positions(frames: np.ndarray, tokens: np.ndarray, device: torch.device):
+    """Match the portable projection order, mapping each valid row back to its edge."""
+    if (
+        frames.max() > 4096
+        or tokens.max() >= 512
+        or int(frames @ (tokens + 1)) >= 2**31
+    ):
+        raise ValueError(
+            "Triton alignment supports up to 4,096 frames, 512 prefixes and fewer than 2**31 valid positions"
+        )
+    owner, t, u, order, ends = _ordered(frames, tokens)
+    inverse = np.empty_like(order)
+    inverse[order] = np.arange(order.size)
+    meta = np.stack((ends - frames * (tokens + 1), frames, tokens + 1), axis=1)
+    indices = np.stack((owner, t, u))[:, order]
+    return (
+        torch.as_tensor(np.ascontiguousarray(indices), device=device),
+        torch.as_tensor(inverse, device=device),
+        torch.as_tensor(meta, device=device),
+    )
+
+
 def _positions(frames: np.ndarray, tokens: np.ndarray, device: torch.device):
     """Number all valid (time, prefix) states in diagonal order.
 
@@ -33,17 +66,11 @@ def _positions(frames: np.ndarray, tokens: np.ndarray, device: torch.device):
     blank and emission edges. Its final slot is a sentinel for a missing edge.
     No padded rectangles are built, even for highly unequal lengths.
     """
-    widths = tokens + 1
-    sizes = frames * widths
-    ends = sizes.cumsum()
-    starts = ends - sizes
-    owner = np.repeat(np.arange(len(sizes)), sizes)
-    row_width = widths[owner]
+    owner, t, u, order, ends = _ordered(frames, tokens)
+    row_width = (tokens + 1)[owner]
     raster = np.arange(ends[-1])
-    t, u = np.divmod(raster - starts[owner], row_width)
     diagonal = t + u
     count = np.bincount(diagonal)
-    order = np.argsort(diagonal, kind="stable")
     # Map row-major state numbers to a local offset within their diagonal.
     offsets = count.cumsum() - count
     local = np.empty_like(order)
@@ -133,6 +160,7 @@ def asr_transducer_loss(
     checkpoint: bool = True,
     accumulate_feature_grads_fp32: bool = False,
     edge_backend: Literal["torch", "triton"] = "torch",
+    alignment_backend: Literal["torch", "triton"] = "torch",
 ) -> Tensor:
     """Evaluate a full transducer lattice without a dense [B,T,U+1,V] tensor.
 
@@ -161,6 +189,12 @@ def asr_transducer_loss(
     logits. The joint and the full double-precision path sum are unchanged.
     The default PyTorch path requires no Triton installation.
 
+    alignment_backend="triton" selects an independent first-order CUDA
+    path sum in FP64. It preserves the projection order, including when
+    combined with Triton edges. It supports up to 4,096 frames and 512
+    prefixes (511 targets) per example, with fewer than 2**31 valid
+    positions in total. The default uses PyTorch autograd.
+
     "none" returns unweighted per-utterance negative log likelihoods. "mean"
     averages them. "token" weights empty transcripts by nonspeech_weight and
     divides the resulting sum by the number of emitted targets plus weighted
@@ -185,6 +219,8 @@ def asr_transducer_loss(
         raise ValueError("Expected a boolean accumulate_feature_grads_fp32 flag")
     if edge_backend not in ("torch", "triton"):
         raise ValueError("Expected edge_backend to be torch or triton")
+    if alignment_backend not in ("torch", "triton"):
+        raise ValueError("Expected alignment_backend to be torch or triton")
     weight = _positive("nonspeech_weight", nonspeech_weight)
     scale = _positive("nonspeech_frames_per_token", nonspeech_frames_per_token)
     frames, lengths = _sizes(encoder, predictor, targets, logit_lengths, target_lengths)
@@ -202,6 +238,15 @@ def asr_transducer_loss(
         except ImportError as exc:
             raise ImportError("The Triton edge backend requires Triton") from exc
         fused = transitions
+    wavefront = None
+    if alignment_backend == "triton":
+        if device.type != "cuda" or torch.version.hip is not None:
+            raise ValueError("Triton alignment requires CUDA")
+        try:
+            from .asr_transducer_triton import _Wavefront
+        except ImportError as exc:
+            raise ImportError("The Triton alignment backend requires Triton") from exc
+        wavefront = _Wavefront.apply
     # Replace all padding, including the unused emission at each final prefix.
     active = (
         torch.arange(targets.shape[1], device=device)
@@ -215,7 +260,10 @@ def asr_transducer_loss(
     ids = torch.nn.functional.pad(
         targets.long().masked_fill(~active, blank_id), (0, 1), value=blank_id
     )
-    pos, counts, last = _positions(frames, lengths, device)
+    if wavefront is not None:
+        pos, inverse, metadata = _wavefront_positions(frames, lengths, device)
+    else:
+        pos, counts, last = _positions(frames, lengths, device)
 
     def source(x: Tensor) -> Tensor:
         # Cast once outside all checkpoint regions. The expanded gradient
@@ -255,7 +303,13 @@ def asr_transducer_loss(
             parts.append(recompute(project, left, right, tile, use_reentrant=False))
         else:
             parts.append(project(left, right, tile))
-    losses = _paths(torch.cat(parts), pos[3:], counts, last)
+    edges = torch.cat(parts)
+    if wavefront is not None:
+        losses = wavefront(
+            edges.contiguous(), inverse, metadata, int(lengths.max()) + 1
+        )
+    else:
+        losses = _paths(edges, pos[3:], counts, last)
     if reduction == "none":
         value = losses
     elif reduction == "mean":

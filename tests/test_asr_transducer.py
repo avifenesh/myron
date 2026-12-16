@@ -513,3 +513,162 @@ def test_fused_path_all_gradients_and_invalid_inputs(checkpoint):
         objective(args, edge_backend="triton", vocab_size=16_385, max_logits=16_385)
     with pytest.raises(TypeError, match="logits"):
         objective((lambda a, b: model(a, b).double(), *args[1:]), edge_backend="triton")
+
+
+@pytest.mark.parametrize("invalid", [None, True, "auto", "cuda"])
+def test_invalid_alignment_backend(invalid):
+    args = fixture([(1, 1)])
+    with pytest.raises(ValueError, match="alignment_backend"):
+        objective(args, alignment_backend=invalid)
+    assert not args[0].calls
+
+
+def test_triton_alignment_rejects_cpu_before_projection():
+    args = fixture([(1, 0)])
+    with pytest.raises(ValueError, match="CUDA"):
+        objective(args, alignment_backend="triton")
+    assert not args[0].calls
+
+
+def test_wavefront_layout_preserves_projection_order_and_raster_permutation():
+    from myron.recipes.asr_transducer import _positions, _wavefront_positions
+
+    frames = torch.tensor([4096, 3, 1, 5, 10]).numpy()
+    labels = torch.tensor([0, 2, 511, 8, 17]).numpy()
+    cpu = torch.device("cpu")
+    positions, rank, meta = _wavefront_positions(frames, labels, cpu)
+    portable, _, _ = _positions(frames, labels, cpu)
+    assert torch.equal(positions, portable[:3])
+    assert positions.is_contiguous() and rank.is_contiguous() and meta.is_contiguous()
+    assert rank.dtype == meta.dtype == torch.long
+    offset = 0
+    for i, (start, t, w) in enumerate(meta.tolist()):
+        assert (start, t, w) == (offset, frames[i], labels[i] + 1)
+        b, frame, prefix = positions[:, rank[start : start + t * w]]
+        assert (b == i).all()
+        assert torch.equal(frame * w + prefix, torch.arange(t * w))
+        offset += t * w
+    assert offset == len(rank)
+
+
+@pytest.mark.parametrize(
+    "batch,frames,targets", [(1, 4097, 0), (1, 1, 512), (1024, 4096, 511)]
+)
+def test_wavefront_layout_rejects_limits_before_allocation(batch, frames, targets):
+    from myron.recipes.asr_transducer import _wavefront_positions
+
+    with pytest.raises(ValueError, match="4,096"):
+        _wavefront_positions(
+            torch.full((batch,), frames, dtype=torch.long).numpy(),
+            torch.full((batch,), targets, dtype=torch.long).numpy(),
+            torch.device("cpu"),
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Triton transducer checks require CUDA",
+)
+@pytest.mark.parametrize("sizes", [[(1, 0), (4, 0)], [(2, 4), (5, 2), (3, 0), (1, 3)]])
+def test_cuda_alignment_against_enumerated_paths_and_signed_gradients(sizes):
+    pytest.importorskip("triton")
+    blank = 2
+    cpu = fixture(sizes, blank=blank)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        model = cpu[0].cuda()
+        args = (
+            model,
+            *(x.detach().cuda().requires_grad_() for x in cpu[1:3]),
+            *(x.cuda() for x in cpu[3:]),
+        )
+        params = (*args[1:3], *model.parameters())
+        weight = torch.linspace(
+            -1.25, 2.25, len(sizes) * 2, device="cuda", dtype=torch.float64
+        )[::2]
+        expected = reference(args, sizes, blank)
+        reference_grad = torch.autograd.grad(expected, params, weight)
+        model.calls.clear()
+        loss = objective(
+            args,
+            checkpoint=False,
+            blank_id=blank,
+            reduction="none",
+            alignment_backend="triton",
+        )
+        grad = torch.autograd.grad(loss, params, weight)
+    stream.synchronize()
+    assert sum(model.calls) == sum(t * (u + 1) for t, u in sizes)
+    assert max(model.calls) <= 3
+    torch.testing.assert_close(loss, expected, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(grad, reference_grad, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Triton transducer checks require CUDA",
+)
+@pytest.mark.parametrize("length", [0, 32, 64, 316, 511])
+def test_cuda_alignment_packed_extremes_and_lane_boundaries(length):
+    pytest.importorskip("triton")
+    from myron.recipes.asr_transducer import _paths, _positions, _wavefront_positions
+    from myron.recipes.asr_transducer_triton import _Wavefront
+
+    frames = torch.tensor([1, 9, 2, 13]).numpy()
+    labels = torch.tensor([length, length, 0, min(length, 2)]).numpy()
+    device = torch.device("cuda")
+    pos, counts, last = _positions(frames, labels, device)
+    _, rank, meta = _wavefront_positions(frames, labels, device)
+    torch.manual_seed(1712)
+    edges = (500 * torch.randn(len(rank), 2, device=device)).requires_grad_()
+    v = edges.new_tensor([1.0, -2.0, 0.0, 0.5])
+    ref = _paths(edges, pos[3:], counts, last)
+    actual = _Wavefront.apply(edges, rank, meta, length + 1)
+    want = torch.autograd.grad(ref, edges, v)[0]
+    grad = torch.autograd.grad(actual, edges, v)[0]
+    torch.testing.assert_close(actual, ref, rtol=2e-6, atol=2e-6)
+    torch.testing.assert_close(grad, want, rtol=2e-6, atol=2e-6)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Triton transducer checks require CUDA",
+)
+@pytest.mark.parametrize("edges", ["torch", "triton"])
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_cuda_alignment_mixed_padding_and_checkpoint_replay(edges, checkpoint):
+    pytest.importorskip("triton")
+    sizes = [(9, 4), (6, 0), (1, 7), (3, 1)]
+    cpu = fixture(sizes, dropout=0.2)
+    model = cpu[0].float().cuda()
+    args = (
+        model,
+        *(x.detach().float().cuda().requires_grad_() for x in cpu[1:3]),
+        *(x.cuda() for x in cpu[3:]),
+    )
+    params = (*args[1:3], *model.parameters())
+    state = torch.cuda.get_rng_state()
+
+    def compare(backend):
+        torch.cuda.set_rng_state(state)
+        model.calls.clear()
+        value = objective(
+            args,
+            checkpoint=checkpoint,
+            edge_backend=edges,
+            alignment_backend=backend,
+            max_logits=77,
+        )
+        grad = torch.autograd.grad(value, params)
+        for i, (t, u) in enumerate(sizes):
+            assert not grad[0][i, t:].count_nonzero()
+            assert not grad[1][i, u + 1 :].count_nonzero()
+        return value, grad, torch.cuda.get_rng_state(), model.calls[:]
+
+    loss, grad, rng, calls = compare("torch")
+    new, actual, after, invocations = compare("triton")
+    torch.testing.assert_close(new, loss, rtol=2e-6, atol=2e-6)
+    torch.testing.assert_close(actual, grad, rtol=2e-6, atol=2e-6)
+    assert calls == invocations and torch.equal(rng, after)
+    assert sum(calls) == sum(t * (u + 1) for t, u in sizes) * (1 + int(checkpoint))

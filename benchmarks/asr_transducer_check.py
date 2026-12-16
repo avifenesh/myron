@@ -274,7 +274,33 @@ def feature_reuse(device):
     return result
 
 
-def joint_projection(vocab):
+def packed_layout():
+    """Verify position order and terminal coordinates without a vocabulary tensor."""
+    from myron.recipes.asr_transducer import _positions, _wavefront_positions
+
+    t = torch.tensor([256, 11, 1, 9, 4096]).numpy()
+    u = torch.tensor([316, 1, 511, 3, 0]).numpy()
+    device = torch.device("cpu")
+    prior, _, last = _positions(t, u, device)
+    positions, rank, metadata = _wavefront_positions(t, u, device)
+    starts, frames, prefixes = metadata.unbind(1)
+    if not torch.equal(prior[:3], positions) or not torch.equal(
+        last, rank[starts + frames * prefixes - 1]
+    ):
+        raise AssertionError("Alignment permutation changed")
+    b, row, col = positions
+    if not torch.equal(
+        rank[starts[b] + row * prefixes[b] + col], torch.arange(len(rank))
+    ):
+        raise AssertionError("Inverse permutation changed")
+    return {
+        "sizes": torch.stack((frames, prefixes - 1), dim=1).tolist(),
+        "positions": len(rank),
+        "terminal_rows": last.tolist(),
+    }
+
+
+def joint_projection(vocab, *, alignment=False):
     """Compare the same BF16 projected frames and FP32 prediction features."""
     import triton
 
@@ -296,6 +322,13 @@ def joint_projection(vocab):
         "fused": (1024, "triton", True),
         "fused_wide": (8192, "triton", True),
     }
+    if alignment:
+        cases = {
+            "fused": cases["fused"],
+            "wavefront": cases["fused"],
+            "fused_wide": cases["fused_wide"],
+            "wavefront_wide": cases["fused_wide"],
+        }
 
     def trial(name, snapshot=False):
         cap, backend, precise = cases[name]
@@ -319,6 +352,7 @@ def joint_projection(vocab):
                 max_logits=cap * vocab,
                 accumulate_feature_grads_fp32=precise,
                 edge_backend=backend,
+                alignment_backend="triton" if name.startswith("wavefront") else "torch",
             )
             forward_calls = len(calls)
             loss.backward()
@@ -351,14 +385,41 @@ def joint_projection(vocab):
             param.grad = None
         return out
 
-    baseline = trial("native", snapshot=True)
-    errors = {}
-    for name in ("precise", "fused", "fused_wide"):
-        errors[name] = parity(baseline, trial(name, snapshot=True), True)
-    if errors["precise"]["abs_loss_error"] != 0:
-        raise AssertionError("FP32 accumulation changed the loss")
-    ref_loss = baseline["nll"]
-    del baseline
+    if alignment:
+        errors = {}
+        for control, treatment in (
+            ("fused", "wavefront"),
+            ("fused_wide", "wavefront_wide"),
+        ):
+            reference = trial(control, snapshot=True)
+            test = trial(treatment, snapshot=True)
+            comparison = parity(reference, test, True)
+            if (
+                comparison["abs_loss_error"] > 2.0e-6
+                or comparison["gradient_relative_l2"] > 2.0e-6
+            ):
+                raise AssertionError("Alignment changed the projection result")
+            errors[treatment] = {
+                "control": control,
+                "abs_loss_error": comparison["abs_loss_error"],
+                "gradient_relative_l2": comparison["gradient_relative_l2"],
+                "gradient_cosine": comparison["gradient_cosine"],
+                "max_abs_by_parameter": {
+                    k: v["max_abs_delta"]
+                    for k, v in comparison["gradient_norms"].items()
+                },
+            }
+            ref_loss = reference["nll"]
+            del reference, test
+    else:
+        baseline = trial("native", snapshot=True)
+        errors = {}
+        for name in ("precise", "fused", "fused_wide"):
+            errors[name] = parity(baseline, trial(name, snapshot=True), True)
+        if errors["precise"]["abs_loss_error"] != 0:
+            raise AssertionError("FP32 accumulation changed the loss")
+        ref_loss = baseline["nll"]
+        del baseline
     for name in cases:
         trial(name)
     order = list(cases)
@@ -376,7 +437,7 @@ def joint_projection(vocab):
         "width": width,
         "active_rows": count,
         "tile_rows": {k: v[0] for k, v in cases.items()},
-        "errors_vs_native": errors,
+        ("errors_vs_same_width" if alignment else "errors_vs_native"): errors,
         "measurements": runs,
         "median": {
             k: {
@@ -394,7 +455,7 @@ def main():
     parser.add_argument(
         "--include-triton",
         action="store_true",
-        help="Add fused CUDA edge and BF16 projection comparisons at two bounded widths.",
+        help="Compare CUDA edges and path sums on BF16 projections at two bounded widths.",
     )
     options = parser.parse_args()
     device = options.device
@@ -419,8 +480,10 @@ def main():
     ]
     report["uniform"] = uniform(device, report["vocab_size"])
     report["feature_reuse"] = feature_reuse(device)
+    report["packed_layout"] = packed_layout()
     if options.include_triton:
         report["joint_projection"] = joint_projection(report["vocab_size"])
+        report["alignment"] = joint_projection(report["vocab_size"], alignment=True)
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
 
 
