@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from heapq import heappop, heappush
 from math import fsum, isfinite
 import os
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -242,6 +243,31 @@ def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, Exp
     return out
 
 
+def _slot_counts(weights: List[int], tokens: int, top_k: int) -> List[int]:
+    """Apportion all router slots, at most once per expert per token."""
+    if not 1 <= top_k <= len(weights):
+        raise ValueError("top_k_experts must be between 1 and the expert count")
+    slots = tokens * top_k
+    counts = [0] * len(weights)
+    remaining = list(range(len(weights)))
+    while remaining:
+        total = sum(weights[i] for i in remaining)
+        full = {i for i in remaining if slots * weights[i] >= tokens * total}
+        if not full:
+            # Use integer remainders so platform math cannot break a tie.
+            for i in remaining:
+                counts[i] = slots * weights[i] // total
+            order = sorted(remaining, key=lambda i: slots * weights[i] % total, reverse=True)
+            for i in order[:slots - sum(counts[j] for j in remaining)]:
+                counts[i] += 1
+            break
+        for i in full:
+            counts[i] = tokens
+        slots -= tokens * len(full)
+        remaining = [i for i in remaining if i not in full]
+    return counts
+
+
 def synthetic_calibration_stats(model: ModelSpec, seed: int = 42) -> Dict[int, ExpertLayerStats]:
     """Deterministic realistic pass-0 distribution (with 1 super-expert/layer + ~2% RTAQ termination experts)
     used for Tier-0 dry-run planning and unit testing before real pass-0 calibration finishes."""
@@ -277,7 +303,7 @@ def synthetic_calibration_stats(model: ModelSpec, seed: int = 42) -> Dict[int, E
         out[l] = ExpertLayerStats(
             layer=l,
             tokens=total_tokens,
-            counts=counts,
+            counts=_slot_counts(counts, total_tokens, model.top_k_experts),
             out_energy=energies,
             tshare=tshares_norm,
             decision_share=dshares,
@@ -440,7 +466,7 @@ def allocate_routed_experts_2d(
         return idx_map, usage_bpw
 
     idx_sol, u_bpw = solve_for_penalty(0.0)
-    if recipe.decode_bpw_cap > 0 and u_bpw > recipe.decode_bpw_cap + 1e-4:
+    if recipe.decode_bpw_cap > 0 and u_bpw > recipe.decode_bpw_cap + 1e-12:
         lo, hi = 0.0, 32.0
         for _ in range(12):
             mid = 0.5 * (lo + hi)
@@ -462,6 +488,33 @@ def allocate_routed_experts_2d(
                     if all(meta[(l, e)][2] <= i - 1 for e in es):
                         for e in es:
                             row[e] = i - 1
+
+    # Some discrete grids never cross the cap in the penalty search. Pay
+    # the smallest marginal distortion per unit of hot traffic removed,
+    # preserving the per-expert floors. Infeasible floors are caught by
+    # the ledger and exporter using the final integer projection counts.
+    if recipe.decode_bpw_cap > 0:
+        costs = [projection_units(*p) for p in hull]
+        used = sum(stats[l].counts[e] * costs[i] for l, row in idx_sol.items() for e, i in enumerate(row))
+        denominator = 6 * max(1, total_counts)
+        if used / denominator > recipe.decode_bpw_cap:
+            moves = []
+
+            def offer(l, e):
+                i = idx_sol[l][e]
+                importance, _, floor = meta[l, e]
+                count = stats[l].counts[e]
+                if i > floor and count:
+                    saved = count * (costs[i] - costs[i - 1])
+                    heappush(moves, (importance * (epss[i - 1] - epss[i]) / saved, l, e, saved))
+
+            for l, e in meta:
+                offer(l, e)
+            while moves and used / denominator > recipe.decode_bpw_cap:
+                _, l, e, saved = heappop(moves)
+                idx_sol[l][e] -= 1
+                used -= saved
+                offer(l, e)
 
     k_gu_out = {l: [hull[i][0] for i in idx_sol[l]] for l in range(model.num_layers)}
     k_d_out = {l: [hull[i][1] for i in idx_sol[l]] for l in range(model.num_layers)}
@@ -515,6 +568,16 @@ def exl3_banks(recipe: CandidateRecipe, model: ModelSpec, door: Optional[DoorSpe
 def projection_units(gu: float, down: float) -> int:
     """Sixths of a bit per routed weight. Rates already passed k_to_char."""
     return int(4 * gu + 2 * down)
+
+
+def decode_limit_error(recipe: CandidateRecipe, code_bpw: float) -> str | None:
+    """The decode cap applies to the unrounded usage-weighted code payload."""
+    cap = recipe.decode_bpw_cap
+    if isinstance(cap, bool) or not isfinite(cap) or cap < 0:
+        raise ValueError("decode_bpw_cap must be finite and nonnegative")
+    if cap and code_bpw > cap:
+        return f"decode code rate {code_bpw:.8g} bpw exceeds cap {cap:.8g} bpw"
+    return None
 
 
 def export_exl3_moe_plan(
@@ -571,6 +634,8 @@ def export_exl3_moe_plan(
 
     avg_bpw = units / (6 * max(1, total_exp))
     dec_bpw = usage_num / (6 * max(1, usage_den))
+    if reason := decode_limit_error(recipe, dec_bpw):
+        raise ValueError(reason)
     params_one = model.single_expert_params
     # vllm_exl3_moe: per-rank intermediate slices, replicated hidden vectors.
     ov_bits_one = 3 * (2 * model.hidden_size + model.moe_interm_size) * 16
@@ -656,6 +721,10 @@ def allocate_routed_layers_2d(
     picks = {l: fl for l, _, fl in layer_imp}
     target_sum = recipe.routed_target_bpw * model.num_layers
     cur_sum = fsum(bpws[picks[l]] for l in range(model.num_layers))
+    counts = [sum(stats[l].counts) for l in range(model.num_layers)]
+    costs = [projection_units(*p) for p in hull]
+    used = sum(counts[l] * costs[i] for l, i in picks.items())
+    denominator = 6 * max(1, sum(counts))
 
     while cur_sum < target_sum - 1e-6:
         best_gain = -1.0
@@ -667,6 +736,9 @@ def allocate_routed_layers_2d(
             db = bpws[i + 1] - bpws[i]
             if cur_sum + db > target_sum + 1e-6:
                 continue
+            next_used = used + counts[l] * (costs[i + 1] - costs[i])
+            if recipe.decode_bpw_cap > 0 and next_used / denominator > recipe.decode_bpw_cap:
+                continue
             slope = imp * (epss[i] - epss[i + 1]) / max(db, 1e-12)
             if slope > best_gain:
                 best_gain = slope
@@ -674,6 +746,7 @@ def allocate_routed_layers_2d(
         if best_l is None:
             break
         db = bpws[picks[best_l] + 1] - bpws[picks[best_l]]
+        used += counts[best_l] * (costs[picks[best_l] + 1] - costs[picks[best_l]])
         picks[best_l] += 1
         cur_sum += db
 

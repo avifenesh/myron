@@ -27,6 +27,8 @@ The compact EXL3 plan encodes integer rates K1 through K8 and half steps K1.5, K
 
 The grouped expert path accepts up to eight different rate pairs per layer. The specialized kernel needs aligned integer K2 through K6 projections. Other pairs use grouped launches. Channel tensor parallelism replicates hidden-axis signs and needs a local intermediate width divisible by 128. For DeepSeek V4.1 Flash 1214, two ranks pass this check; four would leave 576 channels per rank.
 
+Before allocation, a memory estimate cannot establish feasibility. After allocation, `decode_bpw_cap` limits the average code bits per weight across actual expert selections. Zero disables the cap. The ledger adds metadata to `usage_weighted_bpw` after that check. Use the same routing statistics when scoring and exporting a plan. A layer with `N` tokens and top-eight routing must have exactly `8 × N` assignments, with at most `N` for any expert. Synthetic counts follow the same rule.
+
 Use `--eps2d-json` for measured gate/up and down distortion, `--alpha-json` for sensitivity by layer and `--stats-dir` for pass-0 expert measurements. For example, `{"eps_2d":{"4/4":0.007881,"3.5/5":0.007395}}` compares two equal-cost allocations. The planner rescales relative MSE at a measured diagonal anchor when needed. `--eps 4:0.00055` overrides the K4 diagonal in proxy units after that step. Allocation and scoring use the same table. Supply all layer indices for sensitivity and one `layer_XX.json` per layer for routing. The estimates extrapolate missing measurements. Verify a proposed plan with the target encoder and engine before relying on its quality or timing.
 
 ## Inspect an existing MLX checkpoint

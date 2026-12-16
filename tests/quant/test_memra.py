@@ -29,6 +29,7 @@ def allocation(door, model, candidate=False):
         gu = [4] * 16 + [3.5] * 24
         down = [5 if i < 21 or i == 24 else 4 for i in range(40)]
     return replace(seed_candidates_for_door(door, model)[0], head_k=8 if candidate else 6,
+                   routed_target_bpw=133/30 if candidate else 239/60, decode_bpw_cap=0,
                    per_layer_k={i: [k] * 256 for i, k in enumerate(gu)},
                    per_layer_k_down={i: [k] * 256 for i, k in enumerate(down)})
 

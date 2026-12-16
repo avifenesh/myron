@@ -3,8 +3,9 @@ from dataclasses import replace
 
 import pytest
 
-from drinkme.allocator import export_exl3_moe_plan, k_to_char
+from drinkme.allocator import export_exl3_moe_plan, k_to_char, synthetic_calibration_stats
 from drinkme.cli import main
+from drinkme.contracts import ExpertLayerStats
 from drinkme.doors import DOORS, MODELS
 from drinkme.ledger import evaluate_recipe, routed_overhead_bpw
 from drinkme.pass1_sauce import check_trellis, expert_rates
@@ -13,6 +14,71 @@ from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw, seed
 
 QWEN = MODELS["qwen4-35b-a3b"]
 SPARK = DOORS["1x-spark-128g"]
+
+
+def test_unallocated_memra_rate_is_an_estimate_not_a_feasible_plan():
+    door = replace(DOORS["rtx5090-32g"], executor="memra")
+    seed = seed_candidates_for_door(door, QWEN)[0]
+    for pairs, grid in ((None, (8,)), (((8, 8),), (4, 8))):
+        rec = replace(seed, routed_target_bpw=4, decode_bpw_cap=0,
+                      allowed_k_grid=grid, allowed_2d_pairs=pairs)
+        est = evaluate_recipe(rec, door, QWEN)
+        _, actual = RecursiveQuantSolver(door, QWEN)._eval_one(rec)
+        assert not est.feasible and not est.execution_layout["allocated"]
+        assert any("unallocated" in reason for reason in est.prune_reasons)
+        assert est.routed_gib_per_rank == actual.routed_gib_per_rank
+        assert not actual.feasible and actual.total_resident_gib_per_rank > door.max_resident_model_gib_per_rank
+
+
+def test_decode_cap_counts_hot_experts_and_excludes_metadata():
+    model = replace(QWEN, num_layers=1, num_routed_experts=16, drafter_reads_layers=())
+    door = replace(DOORS["2x-spark-1m"], verify_tokens=1)
+    hot = [1] * 8 + [0] * 8
+    stats = {0: ExpertLayerStats(0, 1, hot, hot, hot, hot)}
+    solver = RecursiveQuantSolver(door, model, stats)
+    rec = replace(seed_candidates_for_door(door, model)[-1], allowed_k_grid=(4, 8), allowed_2d_pairs=None,
+                  super_expert_energy_share=0, rtaq_top_fraction=0, k_bucket_penalty=0,
+                  routed_target_bpw=8, decode_bpw_cap=7.94)
+    plan, ledger = solver._eval_one(rec)
+    assert ledger.feasible and 7 <= ledger.usage_weighted_bpw - routed_overhead_bpw(door, model) <= 7.94
+    assert export_exl3_moe_plan(plan, model, stats)["summary"]["decode_bpw"] <= 7.94
+    forced = replace(rec, per_layer_k={0: [8] * 8 + [4] * 8})
+    violation = evaluate_recipe(forced, door, model, stats)
+    assert not violation.feasible and any("decode" in reason for reason in violation.prune_reasons)
+    with pytest.raises(ValueError, match="decode"):
+        export_exl3_moe_plan(forced, model, stats)
+    assert evaluate_recipe(replace(forced, decode_bpw_cap=8), door, model, stats).feasible
+    assert evaluate_recipe(replace(forced, decode_bpw_cap=0), door, model, stats).feasible
+    for d in (door, replace(door, expert_granularity="per_layer_2d")):
+        _, impossible = RecursiveQuantSolver(d, model, stats)._eval_one(replace(rec, allowed_k_grid=(8,)))
+        assert not impossible.feasible
+
+
+def test_assignment_totals_match_the_router_even_on_small_synthetic_banks():
+    for n in (8, 9, 16, 256):
+        model = replace(QWEN, num_layers=1, num_routed_experts=n)
+        stats = synthetic_calibration_stats(model)
+        row = stats[0]
+        assert sum(row.counts) == row.tokens * 8 and max(row.counts) <= row.tokens
+        RecursiveQuantSolver(SPARK, model, stats)
+        for hits in (1, 7, min(9, n)):
+            measured = replace(row, tokens=1, counts=[int(i < hits) for i in range(n)])
+            if hits == 8:
+                RecursiveQuantSolver(SPARK, model, {0: measured})
+            else:
+                with pytest.raises(ValueError, match="statistics"):
+                    RecursiveQuantSolver(SPARK, model, {0: measured})
+
+
+def test_equal_allocations_do_not_get_credit_for_unused_routing_flags():
+    door = replace(SPARK, executor="memra", max_concurrent_seqs=1)
+    solver = RecursiveQuantSolver(door, QWEN)
+    seed = replace(seed_candidates_for_door(door, QWEN)[0], allowed_k_grid=(8,),
+                   routed_target_bpw=8, decode_bpw_cap=8)
+    a, first = solver._eval_one(seed)
+    b, second = solver._eval_one(replace(seed, rtaq_top_fraction=0.02, super_expert_energy_share=0.2))
+    assert (a.per_layer_k, a.per_layer_k_down) == (b.per_layer_k, b.per_layer_k_down)
+    assert first.est_kl_proxy == second.est_kl_proxy
 
 
 def test_k8_and_bandwidth_anchors_survive_the_memory_cliff():

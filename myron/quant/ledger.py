@@ -169,7 +169,7 @@ def evaluate_recipe(
     if recipe.scheme == "exl3" and (reason := exl3_bank_error(door, model)):
         prune_reasons.append(reason)
 
-    from .allocator import MAX_K_GROUPS, distortion_table, exl3_banks, projection_units
+    from .allocator import MAX_K_GROUPS, decode_limit_error, distortion_table, exl3_banks, projection_units
     from .contracts import pair_bpw
 
     eps = eps_table or {
@@ -178,7 +178,6 @@ def evaluate_recipe(
     }
     smoe_shape = model.hidden_size % 256 == 0 and model.moe_interm_size % (128 * door.tp_ranks) == 0
     extra_launches = 0
-    unique_model_pairs = set()
     if model.is_moe and (recipe.per_layer_k is not None or recipe.per_layer_k_down is not None):
         if recipe.scheme == "exl3":
             gu_map, kd_map = exl3_banks(recipe, model, door)
@@ -199,7 +198,6 @@ def evaluate_recipe(
             kds = kd_map[l]
             pairs_l = list(zip(ks, kds, strict=True))
             unique_pairs = set(pairs_l)
-            unique_model_pairs.update(unique_pairs)
             total_n += len(pairs_l)
             n_grp = len(unique_pairs)
             if n_grp > MAX_K_GROUPS:
@@ -228,10 +226,15 @@ def evaluate_recipe(
             layer_errors.append(fsum(errors))
         routed_kl = fsum(layer_errors)
         mean_k = units / (6 * max(1, total_n))
-        usage_bpw = (usage_num / (6 * max(1, usage_den))) + ov_bpw
+        decode_rate = usage_num / (6 * max(1, usage_den))
+        if reason := decode_limit_error(recipe, decode_rate):
+            prune_reasons.append(reason)
+        usage_bpw = decode_rate + ov_bpw
         mean_distinct_k = distinct_sum / float(max(1, len(recipe.per_layer_k)))
     else:
         mean_k = recipe.routed_target_bpw
+        if model.is_moe and recipe.scheme == "exl3":
+            prune_reasons.append("unallocated routed estimate; allocate expert banks before checking feasibility")
         if native:
             grid = set(recipe.allowed_k_grid)
             grid.update(k for pair in recipe.allowed_2d_pairs or () for k in pair)
@@ -240,11 +243,14 @@ def evaluate_recipe(
             from .allocator import k_to_char
             for k in grid:
                 k_to_char(k)
+            pairs = recipe.allowed_2d_pairs or [(k, k) for k in recipe.allowed_k_grid]
+            rates = [pair_bpw(*pair) for pair in pairs]
+            mean_k = max(min(rates), min(mean_k, max(rates)))
         usage_bpw = (recipe.decode_bpw_cap if recipe.decode_bpw_cap > 0 else mean_k) + ov_bpw
-        mean_distinct_k = 1.0 if len(recipe.allowed_k_grid) == 1 else 3.2
+        if native:
+            usage_bpw = max(min(rates), min(usage_bpw - ov_bpw, max(rates))) + ov_bpw
+        mean_distinct_k = 1.0 if native or len(recipe.allowed_k_grid) == 1 else 3.2
         routed_kl = 40.0 * 0.65 * eps.get(round(mean_k * 2) / 2, 0.0286 * (4.0 ** (-(mean_k - 2.0))))
-        if len(recipe.allowed_k_grid) == 1:
-            unique_model_pairs.add((recipe.allowed_k_grid[0], recipe.allowed_k_grid[0]))
 
     eff_routed_bpw = mean_k + ov_bpw
     if recipe.scheme == "exl3" and recipe.per_layer_k:
@@ -301,15 +307,9 @@ def evaluate_recipe(
     # Apply the same uncalibrated slope through K8. The former K8 floor
     # penalized it more than K7, even for an otherwise identical allocation.
     head_kl = 0.0 if recipe.head_k == 16 else 0.0014 * 4.0 ** (4.0 - recipe.head_k)
-    is_uncalibrated_uniform = (
-        recipe.encoder_sauce == "stock"
-        and recipe.super_expert_energy_share <= 0
-        and recipe.rtaq_top_fraction <= 0
-        and len(unique_model_pairs) <= 1
-        and mean_distinct_k <= 1.01
-    )
-    calib_penalty = 1.24 if is_uncalibrated_uniform else 1.0
-    est_kl = (routed_kl + dense_kl + head_kl) * calib_penalty
+    # Routing-aware floors affect the assigned projection rates, not the
+    # quality of otherwise identical banks, dense weights or heads.
+    est_kl = routed_kl + dense_kl + head_kl
 
     if est_kl > door.max_kl_nats:
         prune_reasons.append(f"est KL {est_kl:.4f} > max {door.max_kl_nats:.4f}")

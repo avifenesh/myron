@@ -293,13 +293,14 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
                     drafter_expert_k=model.default_drafter_expert_k, offload_embed_host=off_embed,
                 ))
         for bpw in bpw_points:
-            for rtaq_frac in (0.0, 0.02):
+            for rtaq_frac in ((0.0,) if door.expert_granularity == "per_layer_2d" else (0.0, 0.02)):
                 for grid_tag, grid, pairs2d, sauce in (
                     ("int1D", int_grid, None, "stock"),
                     ("asym2D_sauce", half_grid if door.expert_granularity == "per_layer_2d" else int_grid, asym_hull, "swiglu_2hess_gptaq"),
                     ("halfK", half_grid, None, "stock"),
                 ):
-                    if grid_tag == "halfK" and rtaq_frac == 0.0:
+                    if grid_tag == "halfK" and (half_grid == int_grid or
+                            (rtaq_frac == 0.0 and door.expert_granularity != "per_layer_2d")):
                         continue
                     seeds.append(
                         CandidateRecipe(
@@ -364,6 +365,7 @@ class RecursiveQuantSolver:
             if (row.layer != layer or type(row.tokens) is not int or row.tokens <= 0
                     or any(len(v) != self.model.num_routed_experts or not all(map(valid, v)) for v in vectors)
                     or any(type(n) is not int or n > row.tokens for n in row.counts)
+                    or sum(row.counts) != row.tokens * self.model.top_k_experts
                     or not any(row.counts) or not any(row.tshare)):
                 raise ValueError(f"invalid expert statistics for layer {layer}")
         for table, width in ((self.eps_table, 1), (self.eps_2d, 2)):
@@ -460,13 +462,14 @@ class RecursiveQuantSolver:
                     nb = round(p_rec.routed_target_bpw + delta_b, 4)
                     if nb < (3.0 if self.door.executor == "memra" else 2.0) or nb > MAX_EXL3_K:
                         continue
+                    layerwise = self.door.expert_granularity == "per_layer_2d"
                     for d_cap_off in (-0.04, 0.02, 0.08):
-                        for rtaq_f in (p_rec.rtaq_top_fraction, 0.025):
+                        for rtaq_f in ((0.0,) if layerwise else (p_rec.rtaq_top_fraction, 0.025)):
                             tag = "asym2D" if p_rec.allowed_2d_pairs else ("halfK" if 2.5 in p_rec.allowed_k_grid or 3.5 in p_rec.allowed_k_grid else "int1D")
                             next_queue.append(
                                 replace(
                                     p_rec,
-                                    name=f"r{r_idx+1}_{nb:.3f}b_cap{nb+d_cap_off:.2f}_d{int(p_rec.dense_k)}h{int(p_rec.head_k)}_rtaq{int(rtaq_f*1000)}pm_{tag}",
+                                    name=f"r{r_idx+1}_{nb:.4f}b_cap{nb+d_cap_off+0.12:.4f}_d{int(p_rec.dense_k)}h{int(p_rec.head_k)}_rtaq{int(rtaq_f*1000)}pm_{tag}",
                                     routed_target_bpw=nb,
                                     decode_bpw_cap=round(nb + d_cap_off + 0.12, 4),
                                     rtaq_top_fraction=rtaq_f,
