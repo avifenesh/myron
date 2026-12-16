@@ -1,6 +1,6 @@
 include docs/*.md docs/*.json
 include scripts/*.py scripts/*.sh
-recursive-include recipes/qwen-style *.py *.md *.ipynb
+recursive-include results/qwen-style *.json
 include results/*.json
 recursive-include results/trellis-k4 *.jsonl *.csv *.txt *.log *.sha256
 include results/trellis-k4/trace/staged/trellis_k4.cu

@@ -14,9 +14,9 @@ dependencies = []
 
 [project.optional-dependencies]
 gpu = ["torch", "safetensors", "numpy"]
-training = [
+affine = [
     "torch>=2.14,<2.16", "triton>=3.8,<3.10", "transformers==5.27.1",
-    "peft==0.22.0", "accelerate==1.16.0", "fla-core==0.6.1", "safetensors==0.8.0",
+    "accelerate==1.16.0", "fla-core==0.6.1", "safetensors==0.8.0",
     "tokenizers==0.23.3", "numpy", "einops",
 ]
 mlx = ["mlx>=0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64'"]

@@ -7,7 +7,7 @@ pytest.importorskip("triton")
 if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
     pytest.skip("BF16 CUDA device required", allow_module_level=True)
 
-from drinkme.training.weights import Packed, Routed
+from drinkme.affine.weights import Packed, Routed
 
 
 def reference(module):
@@ -37,7 +37,7 @@ def test_frozen_dense_gradient_and_grid(bits, group):
     y.backward(dy)
     assert torch.equal(y, torch.nn.functional.linear(x, ref))
     assert torch.equal(x.grad, dy @ ref)
-    assert not list(layer.parameters())
+    assert not any(t.requires_grad for t in layer.parameters())
 
 
 @pytest.mark.parametrize("bits,group", [(4, 128), (8, 64)])
@@ -54,17 +54,22 @@ def test_expert_forward_backward_and_score_gradient(bits, group, tokens):
     z[:, [0, 4, 11]] = -torch.inf
     scores, ids = z.float().softmax(-1).topk(8)
     scores = scores.bfloat16().requires_grad_()
-    x = rand(tokens, 256).requires_grad_()
+    x = rand(tokens, 256)
+    if tokens == 513:
+        x = x.float() + .0001
+    x.requires_grad_()
     y = Routed(up, down)(x, ids, scores)
     dy = rand(*y.shape)
     dx, ds = torch.autograd.grad(y, (x, scores), dy)
     gu, d = reference(up), reference(down)
-    outs = torch.empty((tokens, 8, 256), device=x.device, dtype=x.dtype)
+    outs = torch.empty((tokens, 8, 256), device=x.device, dtype=torch.bfloat16)
+    inputs = x.bfloat16()
     for i in range(12):
         rows, choices = torch.where(ids == i)
-        gate, value = torch.nn.functional.linear(x[rows], gu[i]).chunk(2, -1)
+        gate, value = torch.nn.functional.linear(inputs[rows], gu[i]).chunk(2, -1)
         outs[rows, choices] = torch.nn.functional.linear(torch.nn.functional.silu(gate) * value, d[i])
-    expected = (outs * scores.unsqueeze(-1)).sum(1)
+    expected = (outs * scores.unsqueeze(-1)).sum(1).to(x.dtype)
+    assert y.dtype == expected.dtype
     ex, es = torch.autograd.grad(expected, (x, scores), dy)
     for actual, want in [(y, expected), (dx, ex), (ds, es)]:
         assert actual.isfinite().all() and want.norm() > 0

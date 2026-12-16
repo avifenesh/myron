@@ -1,4 +1,4 @@
-"""Portable safetensors for a frozen text backbone with activation gradients."""
+"""Export and validate a text-only group-affine safetensors checkpoint."""
 
 import argparse
 import json

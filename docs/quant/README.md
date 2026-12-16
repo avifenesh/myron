@@ -2,9 +2,9 @@
 
 `drinkme` plans how to quantize a mixture-of-experts model for a fixed memory budget. Give it a model and a hardware profile. It estimates what fits after reserving space for the cache, then picks a precision for each expert or layer.
 
-## Train a Qwen text classifier
+## Quantize a Qwen text backbone
 
-For [Qwen3.8-27B or Qwen4-35B-A3B classification](recipes/qwen-style/README.md), use the training recipe. It keeps the quantized base frozen and backpropagates through it to rank-16 PEFT adapters and an 18-class head. The training packs use group-affine safetensors. The EXL3 downloads below are for inference.
+For Qwen3.8-27B or Qwen4-35B-A3B, [export group-affine safetensors](docs/qwen-affine.md). `drinkme` packs the frozen weights. [Myron](https://github.com/avifenesh/myron/tree/main/experiments/qwen_style) trains the LoRA adapters and classifier.
 
 ## Run DeepSeek V4.1 Flash 1214 on two DGX Sparks
 

@@ -39,8 +39,10 @@ class Packed(nn.Module):
         self.bits, self.group = bits, group
         self.in_features = grid.shape[-2] * group
         self.out_features = w.shape[-2]
-        self.register_buffer("codes", w)
-        self.register_buffer("grid", grid)
+        # Frozen parameters, not mutable buffers. Adapter-only state saves must
+        # never include tens of GiB of static codes and coefficients.
+        self.codes = nn.Parameter(w, requires_grad=False)
+        self.grid = nn.Parameter(grid, requires_grad=False)
 
     @classmethod
     def pack(cls, x, bits, group, refit=2):
@@ -67,8 +69,14 @@ class Routed(nn.Module):
         if (x.ndim != 2 or ids.ndim != 2 or ids.shape != scores.shape or x.shape[0] != ids.shape[0]
                 or ids.dtype != torch.long or x.device != ids.device or scores.device != x.device):
             raise ValueError("Expected one set of expert indices and router scores per hidden row")
+        # Transformers grouped_mm casts the input to the expert weight dtype
+        # and casts the weighted result back to the residual stream dtype.
+        # Under autocast Qwen4 can deliver FP32 hyper-connection reductions.
+        dtype = x.dtype
+        if dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("Expected FP32 or BF16 residuals")
         order, schedule = dispatch(ids, self.num_experts)
-        x = x.index_select(0, order // ids.shape[1])
+        x = x.bfloat16().index_select(0, order // ids.shape[1])
         gate, up = self.gate_up_proj(x, schedule).chunk(2, dim=-1)
         y = self.down_proj(F.silu(gate) * up, schedule)
         # Restore route order before the reduction. Summing sorted-by-expert
@@ -76,4 +84,4 @@ class Routed(nn.Module):
         inv = torch.empty_like(order)
         inv.scatter_(0, order, torch.arange(order.numel(), device=order.device))
         original = y.index_select(0, inv).view(*ids.shape, -1)
-        return (original * scores[..., None]).sum(1)
+        return (original * scores[..., None]).sum(1).to(dtype)

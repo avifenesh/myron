@@ -1,4 +1,4 @@
-"""Text-only Qwen training backbones. No generation head, vision, MTP or KV cache."""
+"""Frozen text-only Qwen backbones, tensor census and group-affine placement."""
 
 from dataclasses import dataclass
 import hashlib
@@ -43,7 +43,6 @@ SOURCES = {
 }
 TEXT = "model.language_model."
 TABLE = "layers.1.ple.ple_embedding.ngram_embedding"
-TARGETS = ("q_proj", "v_proj", "out_proj")
 
 
 def sha256(path):
@@ -221,8 +220,8 @@ def install(layer, packed, keep):
         if not isinstance(layer.get_submodule(module), nn.Linear):
             raise ValueError(f"Unknown projection {module}")
         layer.set_submodule(module, weight)
-    # Include exactly the installed packed buffers in strict loading.
-    keep.update({k: t for k, t in layer.named_buffers() if k.endswith((".codes", ".grid"))})
+    # Load the exported frozen codes and grids without casting their storage.
+    keep.update({k: t for k, t in layer.named_parameters() if k.endswith((".codes", ".grid"))})
     layer.load_state_dict(keep, strict=True, assign=True)
     return layer.requires_grad_(False)
 
@@ -236,35 +235,3 @@ def load_base(src, profile, device="cuda"):
     if any(t.is_meta for t in (*base.parameters(), *base.buffers())):
         raise ValueError("Unloaded backbone tensor")
     return base
-
-
-class Classifier(nn.Module):
-    def __init__(self, base, *, rank=16, labels=18, checkpoint=True, last_layers=None):
-        super().__init__()
-        from peft import LoraConfig, get_peft_model
-        n = len(base.layers)
-        depth = n if last_layers is None else last_layers
-        if not 0 < depth <= n or rank < 1 or labels < 2:
-            raise ValueError("Invalid layer count, LoRA rank or label count")
-        if checkpoint:
-            base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
-        lora = LoraConfig(
-            r=rank, lora_alpha=2 * rank, lora_dropout=0., bias="none",
-            target_modules=list(TARGETS), layers_to_transform=list(range(n - depth, n)),
-            layers_pattern="layers",
-        )
-        self.backbone = get_peft_model(base, lora)
-        self.head = nn.Linear(base.config.hidden_size, labels, device=next(base.parameters()).device,
-                              dtype=torch.float32)
-
-    def forward(self, input_ids, attention_mask, labels=None):
-        # No language-model logits or token-level training loss. Keep the
-        # punctuation and exact casing; pool only non-padding states.
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            hidden = self.backbone(input_ids=input_ids, attention_mask=attention_mask,
-                                   use_cache=False).last_hidden_state
-        mask = attention_mask.unsqueeze(-1)
-        pooled = (hidden.float() * mask).sum(1) / mask.sum(1).clamp_min(1)
-        logits = self.head(pooled)
-        loss = F.cross_entropy(logits, labels) if labels is not None else None
-        return {"loss": loss, "logits": logits}

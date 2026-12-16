@@ -1,4 +1,4 @@
-"""CUDA kernels for frozen weights. Only activations require a backward pass."""
+"""Group-affine quantization, unpack and transposable CUDA products."""
 
 import torch
 import triton
