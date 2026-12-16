@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from math import isfinite
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -43,6 +44,7 @@ class DoorSpec:
     # "generic" keeps the hardware-only layout for hypothetical placements.
     executor: str = "auto"
     mtp_prefix_rollback: bool = False
+    resident_limit_gib_per_rank: Optional[float] = None
 
     def __post_init__(self):
         if self.executor not in ("auto", "generic", "memra"):
@@ -58,10 +60,49 @@ class DoorSpec:
             raise ValueError("mapped CPU lookup requested but mmap is disabled")
         if self.unified_memory and self.host_ram_offload_gib:
             raise ValueError("unified memory cannot provide a separate host RAM budget")
+        if self.resident_limit_gib_per_rank is not None and (
+                isinstance(self.resident_limit_gib_per_rank, bool)
+                or not isfinite(self.resident_limit_gib_per_rank) or self.resident_limit_gib_per_rank <= 0):
+            raise ValueError("invalid resident memory limit")
 
     @property
     def max_resident_model_gib_per_rank(self) -> float:
-        return self.usable_vram_gib_per_rank - self.safety_headroom_gib_per_rank
+        ceiling = self.usable_vram_gib_per_rank - self.safety_headroom_gib_per_rank
+        return min(ceiling, self.resident_limit_gib_per_rank) if self.resident_limit_gib_per_rank is not None else ceiling
+
+
+@dataclass(frozen=True)
+class Constraints:
+    """A request can tighten a hardware profile without changing the shared preset."""
+
+    max_resident_gib: Optional[float] = None  # per rank, including cache and scratch
+    max_host_gib: Optional[float] = None  # shared across ranks, excluding mapped files
+    max_routed_bpw: Optional[float] = None  # code bits, before overhead
+    max_decode_bpw: Optional[float] = None  # code bits weighted by expert selections
+    max_kl_proxy: Optional[float] = None
+    min_est_tok_s: Optional[float] = None
+    objective: str = "balanced"
+
+    def __post_init__(self):
+        if self.objective not in ("balanced", "quality", "speed"):
+            raise ValueError("objective must be balanced, quality or speed")
+        for key, value in vars(self).items():
+            if key == "objective" or value is None:
+                continue
+            if (type(value) not in (float, int) or not isfinite(value) or value < 0
+                    or (not value and key not in {"max_host_gib", "max_kl_proxy"})
+                    or (key.endswith("_bpw") and value > 8)):
+                raise ValueError(f"invalid {key}: {value!r}")
+
+    def bind(self, door: DoorSpec) -> DoorSpec:
+        changes = {}
+        if self.max_resident_gib is not None:
+            changes["resident_limit_gib_per_rank"] = min(self.max_resident_gib, door.max_resident_model_gib_per_rank)
+        if self.max_host_gib is not None:
+            changes["host_ram_offload_gib"] = min(self.max_host_gib, door.host_ram_offload_gib)
+        if self.max_kl_proxy is not None:
+            changes["max_kl_nats"] = min(self.max_kl_proxy, door.max_kl_nats)
+        return replace(door, **changes) if changes else door
 
 
 @dataclass(frozen=True)
@@ -283,6 +324,9 @@ class ByteAndSpeedLedger:
     pareto_optimal: bool = False
     est_tokens_per_round: float = 1.0
     execution_layout: Optional[dict] = None
+    budget_remaining_gib_per_rank: float = 0.0
+    routed_code_bpw: Optional[float] = None
+    decode_code_bpw: Optional[float] = None
 
 
 @dataclass

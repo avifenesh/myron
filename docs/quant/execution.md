@@ -12,6 +12,60 @@ drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
 
 The first command budgets plain decoding. The second budgets MTP with up to three proposals. `--tether` and `--dflash2` select the Memra layout automatically and replace MTP. Both use the target's packed vocabulary head. A verification width includes the known token. Tether accepts widths 2 through 9, DFlash2 accepts 2 through 8.
 
+## Set your own limits
+
+I found an accounting problem when planning a Tether run. The 4090 profile starts with 22.10 GiB of usable memory and reserves 1.70 GiB. A 20.373 GiB plan left 1.727 GiB of physical headroom, but only **0.027 GiB below the planning ceiling**. The CLI used to label the larger number “free.” It now shows the smaller one.
+
+You can tighten the preset for one request. These examples run on CPU from the repository root. The first asks for the lowest KL proxy among the candidates that meet all six limits:
+
+```bash
+drinkme solve --model qwen4-35b-a3b --door rtx4090-24g \
+  --tether --prefix-rollback --verify-tokens 5 \
+  --acceptance-json docs/tether-4090.json --alpha-json results/qwen4-layer-alpha.json \
+  --max-resident-gib 20 --max-host-gib 3 --max-routed-bpw 3.2 --max-decode-bpw 3.12 \
+  --max-kl-proxy .005 --min-est-tok-s 185 --objective quality -o tether.json
+```
+
+I get these **model estimates** for two 65,536-row sequences when I change only `--objective`. The [Tether profile](tether-4090.json) supplies yield from 1,318 rounds on a different, published allocation. The [layer sensitivities](../results/qwen4-layer-alpha.json) are measured. Routing is synthetic. The estimates do not establish that any of these proposed checkpoints meet a measured speed or quality target.
+
+| Objective | Head | Routed code bpw | Resident GiB | GiB below 20 | KL proxy | Estimated tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| `quality` | K8 | 3.1167 | 19.972 | .028 | .002557 | 185.43 |
+| `balanced` | K6 | 3.1167 | 19.854 | .146 | .002639 | 190.69 |
+| `speed` | K4 | 3.0208 | 19.376 | .624 | .004922 | 197.41 |
+
+The second example allows more traffic than storage. A frequently chosen expert can use more bits than a rarely chosen one.
+
+```bash
+drinkme solve --model dsv41-flash-1214 --door 2x-spark-1m --rounds 1 \
+  --max-routed-bpw 2.79 --max-decode-bpw 2.86 --objective quality -o spark.json
+```
+
+Here I get 2.789952 stored and 2.859717 usage-weighted code bits per weight. The same rates with sign metadata are 2.806966 and 2.876731. These are synthetic planning inputs. To serve the existing 2.8 bpw release, use the [launcher](https://github.com/avifenesh/drinkme/tree/serve/deepseek-1214-spark/recipes/deepseek-1214-spark#quick-start) directly.
+
+### Reading the constraints
+
+* `constraints` records the request. `budget` shows the effective ceilings. The stricter of your limit and the preset wins. The resident ceiling includes weights, cache and scratch on **each** rank. The host limit is shared and excludes memory-mapped files. On unified memory there is no second host pool.
+* `ledger.headroom_gib_per_rank` is usable memory minus estimated residency. `ledger.budget_remaining_gib_per_rank` subtracts residency from the effective ceiling. The latter already accounts for the safety reserve.
+* `ledger.routed_code_bpw` averages over all stored experts. `ledger.decode_code_bpw` weights them by selection count. The solver applies the limits before rounding and before adding metadata. The [allocator, ledger and exporter](../tests/test_constraints.py) reject a bank that exceeds its stored target even if it fits in memory.
+* `quality` minimizes the KL proxy. `speed` maximizes the modeled token rate. `balanced` weights normalized log distortion by .78 and normalized speed loss by .22. A speed objective or throughput floor adds cheaper candidates away from the memory ceiling. Search covers a sampled set of recipes, so a failure means the solver found no feasible candidate in that set.
+* `--max-kl-proxy` and `--min-est-tok-s` gate **estimates**. Confirm them with held-out logits and measured execution on the target hardware. `--mlx-checkpoint` accepts the resident cap for capacity inspection only.
+
+The same limits work in Python:
+
+```python
+from drinkme.contracts import Constraints
+from drinkme.doors import DOORS, MODELS
+from drinkme.solver import RecursiveQuantSolver
+
+limits = Constraints(max_resident_gib=20, max_decode_bpw=3.5, objective="quality")
+solver = RecursiveQuantSolver(DOORS["rtx4090-24g"], MODELS["qwen4-35b-a3b"], constraints=limits)
+result = solver.solve()
+if result.recommended:
+    recipe, ledger = result.recommended
+    print(recipe.name, ledger.budget_remaining_gib_per_rank)
+```
+
 ## Read `ledger.execution_layout`
 
 * `target_load_bytes` counts live device allocations before requests, including the cuBLASLt workspace. `total_load_bytes` adds one drafter. The [allocation tests](../tests/test_memra.py) reproduce 20,291,052,168 target bytes for the published 24 GB allocation on Ada. MTP adds 723,920,896 bytes, Tether adds 787,128,960 and DFlash2 Q4 adds 151,131,136. The solver can choose a different allocation.

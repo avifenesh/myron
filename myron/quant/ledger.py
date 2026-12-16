@@ -170,7 +170,7 @@ def evaluate_recipe(
         prune_reasons.append(reason)
 
     from .allocator import (MAX_K_GROUPS, decode_limit_error, default_v41_alpha, distortion_table, exl3_banks,
-                            layer_importance, projection_units, validate_routing_counts)
+                            layer_importance, projection_units, storage_limit_error, validate_routing_counts)
     from .contracts import pair_bpw
 
     if model.is_moe and stats is not None:
@@ -241,6 +241,8 @@ def evaluate_recipe(
         routed_kl = fsum(layer_errors)
         mean_k = units / (6 * max(1, total_n))
         decode_rate = usage_num / (6 * max(1, usage_den))
+        if recipe.scheme == "exl3" and (reason := storage_limit_error(recipe, mean_k)):
+            prune_reasons.append(reason)
         if reason := decode_limit_error(recipe, decode_rate):
             prune_reasons.append(reason)
         usage_bpw = decode_rate + ov_bpw
@@ -396,6 +398,9 @@ def evaluate_recipe(
         runtime_scratch_gib_per_rank=runtime_scratch_gib_rank,
         total_resident_gib_per_rank=total_resident_gib_rank,
         headroom_gib_per_rank=headroom_gib_rank,
+        budget_remaining_gib_per_rank=door.max_resident_model_gib_per_rank - total_resident_gib_rank,
+        routed_code_bpw=mean_k if recipe.per_layer_k else None,
+        decode_code_bpw=decode_rate if recipe.per_layer_k else None,
         nvme_mmap_gib=nvme_mmap_bytes / GIB,
         host_pinned_gib=host_pinned_bytes / GIB,
         effective_routed_bpw=eff_routed_bpw,
