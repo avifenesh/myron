@@ -2,6 +2,10 @@
 
 `drinkme` plans how to quantize a mixture-of-experts model for a fixed memory budget. Give it a model and a hardware profile. It estimates what fits after reserving space for the cache, then picks a precision for each expert or layer.
 
+## Train a Qwen text classifier
+
+For [Qwen3.8-27B or Qwen4-35B-A3B classification](recipes/qwen-style/README.md), use the training recipe. It keeps the quantized base frozen and backpropagates through it to rank-16 PEFT adapters and an 18-class head. The training packs use group-affine safetensors. The EXL3 downloads below are for inference.
+
 ## Run DeepSeek V4.1 Flash 1214 on two DGX Sparks
 
 For [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw), use the [two-Spark launcher](recipes/deepseek-1214-spark/README.md#quick-start). It installs the rank-block loader in a pinned vLLM container on each Spark. You can skip the planner.
