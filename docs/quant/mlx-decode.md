@@ -40,6 +40,39 @@ The two original execution shapes looked close against dense: ordinary minus ser
 
 The [measurement](../scripts/check_packed_suffix.py) warmed each arm once, then alternated forward and reverse order across five triples on window zero. The ratio of medians was **3.26×** (3.25–3.33× across pairs). The timer included synchronization, assembling serial outputs and evaluating the final cache. Loading, prefill, hashing, the extra step and scoring were outside it. The [recorded results](../results/qwen4-oq4e-decode.json) cover MLX 0.32.5 on an M5 Pro. Both the work and the timing boundaries differ from the streamed BF16 study below.
 
+### Sparse attention and kernel boundaries
+
+I found a case where a correct causal mask still gave different answers. With 8,190 tokens in the cache, grouping four queries changed **all 64** subsequent logit rows and four top predictions on the packed model. The first query sees 8,191 keys. MLX chose a reduction for 8,194 keys because that was the length of the entire group.
+
+On the M5 Pro, MLX 0.32.5 [switches to two passes at 1,024 keys](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/scaled_dot_product_attention.cpp#L1927-L1939). With Qwen4's eight query heads per KV head, the [partial softmax count](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/scaled_dot_product_attention.cpp#L833-L875) goes from 64 to 128 at 1,025 keys and to 256 at 8,193. I split query groups before the reduction changes. Beyond the 2,048-token budget I use the model's own indexer to select up to 512 complete four-token blocks plus each query's partial block.
+
+Use `DecodeScorer(model, sparse=True)` or `DecodeLayer(layer, sparse=True)` to opt in. The default rejects a suffix that exceeds the indexer's budget. For example, with 8,255 input tokens:
+
+```python
+score = DecodeScorer(model, sparse=True)
+cache = model.make_cache()
+prefix = 8190
+for start in range(0, prefix, 512):
+    mx.eval(model.model(tokens[:, start:min(start + 512, prefix)], cache=cache))
+logits = score(tokens[:, prefix:prefix + 64], cache)
+mx.eval(logits)
+```
+
+I used eight disjoint WikiText-2 windows. Each comparison started with independent copies of the same prefill cache. The [fixed-width control](../scripts/check_sparse_suffix.py) changes only the grouping rule. Every arm computed its own routes and masks. Here are the differences from 64 serial calls:
+
+| Prefix lengths | Fixed groups: changed logit rows | Fixed groups: changed top predictions | Split groups: changed logit rows |
+|---|---:|---:|---:|
+| 1,001 and 1,019 | 44 + 60 | 1 + 2 | 0 |
+| 2,017 and 2,047 | 0 + 0 | 0 + 0 | 0 |
+| 4,089 and 4,096 | 0 + 0 | 0 + 0 | 0 |
+| 8,163 and 8,190 | 36 + 64 | 1 + 4 | 0 |
+
+Fixed groups changed 1,256 of 20,480 expert sets. In each of the four affected windows, 80 of 102 cache arrays differed and an extra ordinary call on the same token returned different logits. The first attention layer selected the same keys in every arm. At both 8K prefixes the other nine attention layers diverged in their selections.
+
+With split groups, [all 127,139,840 logits](../results/qwen4-oq4e-sparse.json), 20,480 ordered expert selections, 5,120 mask rows, 816 cache arrays and 1,986,560 follow-up logits matched serial execution bit-for-bit. On the 8,163-token prefix, scoring 64 known inputs including the head took **452.16 ms vs 1,574.56 ms**, or **3.48×** (3.29–3.52× across five alternating pairs after warmup). The timer excludes prefill, cache copying, instrumentation and hashing. This is one timed window on one device. It measures teacher forcing, not generation.
+
+The [measured revision](https://github.com/avifenesh/drinkme/blob/c6a5b5d3e6b094144057a72d9d82ae7086565e7b/src/drinkme/mlx_decode.py) used 256-dimensional heads. In separate [synthetic checks](../tests/test_mlx_decode.py), groups of one, two or four heads per KV head could change the reduction with query count alone. MLX also has a [single-query kernel](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/scaled_dot_product_attention.cpp#L815-L824) for some unmasked 64- and 128-dimensional heads at 8K. The helper uses single queries for those cases.
+
 ## What matched
 
 On an Apple M5 Pro with MLX 0.32.5, I compared 16 disjoint WikiText-2 windows to [the archived serial run](../results/qwen4-bf16-phase.json). The [measurement](../scripts/check_qwen4_decode.py) streamed the same 33 source shards and checked all 1,102 text tensors. It required:
@@ -64,7 +97,7 @@ I summed layer durations at each repetition index and took the median of the fiv
 
 * **Projections.** MLX can [fold contiguous rows into a single matrix multiply](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/matmul.cpp#L1606-L1616). Four padding elements between adjacent inputs let the batch retain a `1 × K` matrix per row while sharing one view of the weights. No padding enters the dot product.
 * **Routed experts.** The evaluator gathers in the router's own order. It avoids the [sort at 64 IDs](https://github.com/avifenesh/mlx-lm/blob/88df6e796caeaf59eb98af3f4564c8b119fac177/mlx_lm/models/switch_layers.py#L198-L220) that takes a different matrix path. A single step uses eight IDs.
-* **Attention.** Four queries at a time with eight query heads per KV head keep the product at 32. Each group sees its own KV prefix with a causal mask aligned to the end. This [avoids the split path](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/scaled_dot_product_attention.cpp#L43-L63). The index cache advances normally. The view rejects a sequence that would need sparse selection beyond the 2,048-token budget.
+* **Attention.** At most four queries with eight query heads per KV head keep the product at or below 32. Each group sees its own KV prefix with a causal mask aligned to the end. This [avoids the split path](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/scaled_dot_product_attention.cpp#L43-L63). The index cache advances even for short prefixes.
 * **GDN.** The original convolution and recurrent scan take all 64 projected rows together. With matched inputs they preserved serial state. No speculative acceptance or rewind is involved.
 
 ## Use and replay
@@ -87,6 +120,7 @@ From the repo root or unpacked source distribution, replay the [receipts](../scr
 ```bash
 python scripts/report_qwen4_decode.py results
 python scripts/report_packed_suffix.py results  # requires NumPy
+python scripts/report_sparse_suffix.py results
 ```
 
 To repeat on the original device, use the [pinned BF16 checkpoint, tokenizer, MLX, mlx-lm and WikiText setup](w8.md#reproduce-the-analysis). Use a new output directory. Add `--resume` to the measurement command to continue from a committed layer after interruption.
@@ -101,3 +135,14 @@ python scripts/report_packed_suffix.py results --run "$R/packed"
 ```
 
 `$PREFIX` is the directory containing the pinned oQ4e shards, config and index. The [packed report](../scripts/report_packed_suffix.py) checks the timing and progress journals with `--run`. The BF16 report also checks the local state file, tensor geometry and history. Fresh timings change the history hash. The packed check accepts a new BF16 run only when the layer, cache, logit and label controls match the archive.
+
+The sparse comparison needs only the packed weights, tokenizer, test data and archived receipts. Run it independently of the two short studies:
+
+```bash
+export PYTHONPATH="$PWD/src:$MLX_LM"
+R=$(mktemp -d)
+python scripts/check_sparse_suffix.py "$PREFIX" "$TOK" "$DATA" results "$R/sparse"
+python scripts/report_sparse_suffix.py results --run "$R/sparse"
+```
+
+The [sparse replay](../scripts/report_sparse_suffix.py) checks each window journal and the alternating timing order. It accepts new timings and peak allocation only when the numerical results, including the fixed-width control, reproduce the archive.
