@@ -207,20 +207,26 @@ def telemetry(folder):
             "run_seconds": (times[-1] - times[0]).total_seconds()}
 
 
-def grouped_workers(folder, original, control):
+def upgraded_workers(folder, original, control, *, paired=False):
     """The library changes the plan ID. The actual files and output hashes must match."""
     files = {"device.csv", "raw.jsonl", "start.txt", "end.txt", "gpu.csv", "exit.txt"}
-    for line in (folder / "files.sha256").read_text().splitlines():
+    manifest = folder / "files.sha256"
+    expected = ("08913b61d4ad27ce77d7e3e9a52084b6140461067a52000cbc49dc52d825dcfb" if paired else
+                "6605a12c5a4aa8ceb571be7af71190d19915ed7a4b0eb11f0d991d2dc8cd26d9")
+    require(digest(manifest) == expected, "different worker archive")
+    for line in manifest.read_text().splitlines():
         h, name = line.split("  ")
-        require(name in files and digest(folder / name) == h, "changed grouped worker receipt")
+        require(name in files and digest(folder / name) == h, "changed worker receipt")
         files.remove(name)
-    require(not files and (folder / "exit.txt").read_text().strip() == "0", "partial grouped run")
+    require(not files and (folder / "exit.txt").read_text().strip() == "0", "partial worker run")
     rows = [json.loads(s) for s in (folder / "raw.jsonl").read_text().splitlines()]
-    require(rows[-1] == original[-1] == {"kind": "complete"}, "incomplete grouped run")
-    current = ROOT / "results/trellis-k4/grouped/wheel/raw.jsonl"
+    require(rows[-1] == original[-1] == {"kind": "complete"}, "incomplete worker run")
+    current = ROOT / "results/trellis-k4" / ("paired" if paired else "grouped") / "wheel/raw.jsonl"
     wheel = json.loads(current.read_text().splitlines()[0])
-    require(digest(current) == GROUPED_WHEEL and wheel["source"]["trellis_k4.cu"] == GROUPED_SOURCE
-            and wheel["library"] != original[0]["sources"]["library"], "wrong grouped source")
+    wheel_hash = "47fed1ee893b1ce5045adfb559099944379203d3106adb470da3af645452933e" if paired else GROUPED_WHEEL
+    kernel = "222e8679bea3bb04baa97c553c21ae5c0b01864f60f8da0bc002dfd205be7e29" if paired else GROUPED_SOURCE
+    require(digest(current) == wheel_hash and wheel["source"]["trellis_k4.cu"] == kernel
+            and wheel["library"] != original[0]["sources"]["library"], "wrong worker kernel")
     source = {**original[0]["sources"], "library": wheel["library"]}
     plan = {**original[0]["plan"], "encoder_sha256": fingerprint(source)}
     require(rows[0] == {**original[0], "plan": plan, "sources": source}, "different worker fixture")
@@ -228,13 +234,13 @@ def grouped_workers(folder, original, control):
     for old, new in zip(original, rows, strict=True):
         if old["kind"] == "reload":
             require(all(old[k] == new[k] for k in ("signature", "reconstructed", "workers")),
-                    "grouped projection or decoded output changed")
+                    "projection or decoded output changed")
             for a, b in zip(old["seal"]["batches"], new["seal"]["batches"], strict=True):
-                require({**a, "layer_sha256": b["layer_sha256"]} == b, "grouped packed file changed")
+                require({**a, "layer_sha256": b["layer_sha256"]} == b, "packed file changed")
     return summary
 
 
-def report(root):
+def report(root, *, paired=False):
     files = {f"{name}/{leaf}" for name in CASES for leaf in
              ("raw.jsonl", "start.txt", "end.txt", "gpu.csv", "device.csv", "exit.txt")}
     for text in (root / "files.sha256").read_text().splitlines():
@@ -295,12 +301,17 @@ def report(root):
             else:
                 full = rows
     summaries["restart"] = restart(processes, small)
-    summaries["grouped"] = grouped_workers(root / "grouped", full, baseline[0])
+    summaries["grouped"] = upgraded_workers(root / "grouped", full, baseline[0])
     samples["grouped"] = telemetry(root / "grouped")
+    if paired:
+        summaries["paired"] = upgraded_workers(root / "paired", full, baseline[0], paired=True)
+        samples["paired"] = telemetry(root / "paired")
     return dict(telemetry=samples, **summaries)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, nargs="?", default=ROOT / "results/expert-shards")
-    print(json.dumps(report(parser.parse_args().archive), indent=2, allow_nan=False))
+    parser.add_argument("--paired", action="store_true", help="also check the paired-step wheel and decoded outputs")
+    args = parser.parse_args()
+    print(json.dumps(report(args.archive, paired=args.paired), indent=2, allow_nan=False))

@@ -63,9 +63,15 @@ I repeated the 16-expert check with the [grouped K4 kernel](trellis-k4.md#sharin
 
 In three [separate CUDA profiles](../results/expert-shards/profile/raw.jsonl) of a resident four-expert batch, the K4 searches took 80.40–80.54% of elapsed device time, including scale selection. The two refits together took 11.99–12.08% and the three factor builds 1.45–1.46%. Packing took under 0.58 ms. Nested solves are included in their parent stages. All three profiles and the intervening uninstrumented controls reproduced the original packed digest.
 
+## Paired steps through reload
+
+I ran the [paired-step K4 wheel](trellis-k4.md#two-steps-per-loop) on the same four batches of four synthetic experts. With one, two and four logical workers, all **12 packed files** matched both earlier kernels byte for byte. ExLlamaV3 reloaded all 48 projections in order and reproduced all 16 FP32 expert output hashes in each partition. Retrying the completed half of the four-worker job reused both files with zero search calls. The encoder fingerprint changed, so each run used a new store.
+
+The [whole check](../results/expert-shards/paired/raw.jsonl) took 74.778 seconds on one RTX 5090 Laptop, including all three partitions, retries, reloads and file checks. [Temperature samples](../results/expert-shards/paired/gpu.csv) ranged from 47.56 to 86.09 °C. This verifies integration on a single GPU. For speed comparisons use the interleaved encoder measurements above.
+
 ## Reproduce the checks
 
-For the recorded runs, `python scripts/report_expert_shards.py` checks the [archive hashes](../results/expert-shards/files.sha256), source files, independent B4 control, batch coverage, retries, ordered seals, reconstruction signatures, stage counts and telemetry using only the Python standard library. The archive contains receipts and digests. To regenerate the packed tensors and perform the actual reload, run on the GPU:
+For the recorded runs, `python scripts/report_expert_shards.py --paired` checks the [archive hashes](../results/expert-shards/files.sha256), source files, independent B4 control, batch coverage, retries, ordered seals, reconstruction signatures, stage counts and telemetry using only the Python standard library. Omit `--paired` for the original report. The archive contains receipts and digests. To regenerate the packed tensors and perform the actual reload, run on the GPU:
 
 ```bash
 out=$(mktemp -d)
