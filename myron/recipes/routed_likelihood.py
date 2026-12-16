@@ -170,7 +170,10 @@ class RoutedAuthorCausalLM(nn.Module):
             )
             hidden = out.last_hidden_state  # [B, P + T, H]
         finally:
-            self._set_routes(None)
+            # Keep _active_routes alive when autograd graph is active so gradient checkpointing
+            # recomputes the exact same routed LoRA branch during backward()!
+            if not torch.is_grad_enabled():
+                self._set_routes(None)
 
         # Position P-1 predicts text token 0; position P+T-2 predicts text token T-1
         pred_hidden = hidden[:, P - 1 : P + T - 1, :]  # [B, T, H]

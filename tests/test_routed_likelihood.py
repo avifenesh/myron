@@ -34,7 +34,13 @@ class _TinyTrunk(nn.Module):
         return self.embed_tokens
 
     def forward(self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor, **kwargs) -> _CausalTrunkOut:
-        h = inputs_embeds + torch.tanh(self.down_proj(self.q_proj(inputs_embeds)))
+        def _blk(x: torch.Tensor) -> torch.Tensor:
+            return x + torch.tanh(self.down_proj(self.q_proj(x)))
+
+        if self.training and inputs_embeds.requires_grad:
+            h = torch.utils.checkpoint.checkpoint(_blk, inputs_embeds, use_reentrant=False)
+        else:
+            h = _blk(inputs_embeds)
         return _CausalTrunkOut(last_hidden_state=h)
 
 
