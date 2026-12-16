@@ -4,12 +4,12 @@
 
 ## Run DeepSeek V4.1 Flash 1214 on two DGX Sparks
 
-For [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw), use the [serving branch](https://github.com/avifenesh/drinkme/tree/serve/deepseek-1214-spark/recipes/deepseek-1214-spark#quick-start). Its launcher installs the rank-block loader in a pinned vLLM container on each Spark. You can skip the planner.
+For [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw), use the [two-Spark launcher](recipes/deepseek-1214-spark/README.md#quick-start). It installs the rank-block loader in a pinned vLLM container on each Spark. You can skip the planner.
 
 Run this once from a machine with Git, Python 3.10+, `rsync` and SSH access to both 128 GB Sparks. Replace `spark-a` and `spark-b` with your SSH names. Both Sparks need NVIDIA Docker, `rsync` and a working RoCE link.
 
 ```bash
-git clone -b serve/deepseek-1214-spark --single-branch https://github.com/avifenesh/drinkme.git drinkme-1214
+git clone --depth 1 https://github.com/avifenesh/drinkme.git drinkme-1214
 cd drinkme-1214/recipes/deepseek-1214-spark
 python3 pair.py launch --head spark-a --worker spark-b
 ```
@@ -22,7 +22,7 @@ After `Ready`, ask a question from the same terminal:
 python3 pair.py ask --head spark-a --prompt "Why is the sky blue? Answer in one sentence."
 ```
 
-Stop both ranks with `python3 pair.py down --head spark-a --worker spark-b`. The [full recipe](https://github.com/avifenesh/drinkme/tree/serve/deepseek-1214-spark/recipes/deepseek-1214-spark#choose-text-or-vision) covers vision, the OpenAI-compatible API and troubleshooting.
+Stop both ranks with `python3 pair.py down --head spark-a --worker spark-b`. The [full recipe](recipes/deepseek-1214-spark/README.md#choose-text-or-vision) covers vision, the OpenAI-compatible API and troubleshooting.
 
 ## Try the planner
 
@@ -31,7 +31,7 @@ I built the planner because two checkpoints can use the same amount of memory an
 Python 3.10 or newer is enough. This example runs on CPU without downloading weights.
 
 ```bash
-git clone -b research/quantization-1216 https://github.com/avifenesh/drinkme.git
+git clone https://github.com/avifenesh/drinkme.git
 cd drinkme
 python -m venv .venv
 source .venv/bin/activate

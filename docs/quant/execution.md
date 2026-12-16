@@ -43,7 +43,7 @@ drinkme solve --model dsv41-flash-1214 --door 2x-spark-1m --rounds 1 \
   --max-routed-bpw 2.79 --max-decode-bpw 2.86 --objective quality -o spark.json
 ```
 
-Here I get 2.789952 stored and 2.859717 usage-weighted code bits per weight. The same rates with sign metadata are 2.806966 and 2.876731. These are synthetic planning inputs. To serve the existing 2.8 bpw release, use the [launcher](https://github.com/avifenesh/drinkme/tree/serve/deepseek-1214-spark/recipes/deepseek-1214-spark#quick-start) directly.
+Here I get 2.789952 stored and 2.859717 usage-weighted code bits per weight. The same rates with sign metadata are 2.806966 and 2.876731. These are synthetic planning inputs. To serve the existing 2.8 bpw release, use the [launcher](../recipes/deepseek-1214-spark/README.md#quick-start) directly.
 
 ### Reading the constraints
 
