@@ -7,11 +7,12 @@ from typing import Dict, List, Optional, Tuple
 from .adapters import memra
 from .allocator import (LayerBudgetError, allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha,
                         k_to_char, synthetic_calibration_stats, validate_routing_counts)
-from .contracts import ByteAndSpeedLedger, CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec
+from .contracts import ByteAndSpeedLedger, CandidateRecipe, Constraints, DoorSpec, ExpertLayerStats, ModelSpec
 from .ledger import (GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_bank_error, head_resident_bytes,
                      kv_resident_gib, lookup_placement, routed_overhead_bpw, runtime_scratch_gib)
 
 MAX_EXL3_K = 8.0
+DEFAULT_CONSTRAINTS = Constraints()
 
 
 @dataclass
@@ -36,30 +37,19 @@ class SolverResult:
 
 
 def mark_pareto(pairs: List[Tuple[CandidateRecipe, ByteAndSpeedLedger]]) -> List[Tuple[CandidateRecipe, ByteAndSpeedLedger]]:
-    feas = [(rec, led) for rec, led in pairs if led.feasible]
-    # Deduplicate exact (KL, tok/s) ties by keeping the lowest-VRAM (then lexicographically first) recipe
-    dedup: Dict[Tuple[float, float], Tuple[CandidateRecipe, ByteAndSpeedLedger]] = {}
-    for rec, led in feas:
-        led.pareto_optimal = False
-        k_tie = (round(led.est_kl_proxy, 9), round(led.est_tok_s_with_spec, 3))
-        prev = dedup.get(k_tie)
-        if prev is None or (0 if rec.encoder_sauce != 'stock' else 1, led.total_resident_gib_per_rank, rec.name) < (0 if prev[0].encoder_sauce != 'stock' else 1, prev[1].total_resident_gib_per_rank, prev[0].name):
-            dedup[k_tie] = (rec, led)
-    uniq = list(dedup.values())
+    """Sweep in increasing distortion order. Round for display only."""
+    def order(item):
+        rec, led = item
+        return (led.est_kl_proxy, -led.est_tok_s_with_spec, led.total_resident_gib_per_rank,
+                rec.encoder_sauce == "stock", rec.name)
 
-    pareto: List[Tuple[CandidateRecipe, ByteAndSpeedLedger]] = []
-    for rec, led in uniq:
-        dominated = any(
-            o_led is not led
-            and o_led.est_kl_proxy <= led.est_kl_proxy + 1e-9
-            and o_led.est_tok_s_with_spec >= led.est_tok_s_with_spec - 1e-9
-            and (o_led.est_kl_proxy < led.est_kl_proxy - 1e-9 or o_led.est_tok_s_with_spec > led.est_tok_s_with_spec + 1e-9)
-            for _, o_led in uniq
-        )
-        led.pareto_optimal = not dominated
-        if not dominated:
+    for _, led in pairs:
+        led.pareto_optimal = False
+    pareto = []
+    for rec, led in sorted((item for item in pairs if item[1].feasible), key=order):
+        if not pareto or led.est_tok_s_with_spec > pareto[-1][1].est_tok_s_with_spec:
+            led.pareto_optimal = True
             pareto.append((rec, led))
-    pareto.sort(key=lambda x: x[1].est_kl_proxy)
     return pareto
 
 
@@ -117,9 +107,10 @@ def estimate_cliff_routed_bpw(
     return max(floor, min(MAX_EXL3_K, raw_bpw))
 
 
-def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[CandidateRecipe]:
+def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
+                             constraints: Constraints = DEFAULT_CONSTRAINTS) -> List[CandidateRecipe]:
     """Generate hardware- and model-general Round-0 candidates centered around the analytical VRAM cliff."""
-    door = memra.resolve(door, model)
+    door = memra.resolve(constraints.bind(door), model)
     native = door.executor == "memra"
     if "exl3" not in door.allowed_schemes:
         raise ValueError(f"No EXL3 rate search for {door.id}; use a checkpoint capacity plan")
@@ -131,6 +122,11 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
         door, model, scheme=scheme, dense_k=5.0, wo_a_k=5.0, head_k=6.0,
         include_drafter=inc_drafter, offload_embed_host=off_embed,
     )
+    # A low traffic cap can require a cheaper grid even on a roomy card.
+    # Leave room to give cold experts more bits than the hot ones.
+    rate_limit = min(constraints.max_routed_bpw or MAX_EXL3_K, constraints.max_decode_bpw or MAX_EXL3_K)
+    speed_search = constraints.objective == "speed" or constraints.min_est_tok_s is not None
+    grid_cliff = min(ref_cliff, rate_limit)
 
     # First 2 entries are always control baselines for clean CLI audit comparison
     if native:
@@ -241,9 +237,9 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
             (3.5, 3.5), (3.5, 4.0), (3.5, 5.0), (4.0, 4.0), (4.0, 5.0),
             (5.0, 5.0), (5.0, 6.0), (6.0, 6.0), (6.0, 7.0), (7.0, 7.0), (7.0, 8.0), (8.0, 8.0),
         )
-        if ref_cliff >= 4.80:
+        if grid_cliff >= 4.80:
             int_grid = half_grid = (4.0, 5.0, 6.0, 7.0, 8.0)
-        elif ref_cliff >= 3.35:
+        elif grid_cliff >= 3.35:
             int_grid = (3.0, 4.0, 5.0)
             half_grid = (3.0, 3.5, 4.0, 5.0)
         else:
@@ -259,7 +255,7 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
         asym_hull = ((2.0, 2.0), (2.0, 3.0), (3.0, 3.0), (3.0, 4.0), (4.0, 4.0), (4.0, 5.0), (5.0, 5.0))
         int_grid = (2.0, 3.0, 4.0, 5.0)
         half_grid = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
-        if ref_cliff >= 4.8:
+        if grid_cliff >= 4.8:
             int_grid = half_grid = (4.0, 5.0, 6.0, 7.0, 8.0)
             # Eight grouped launches is the plugin limit; keep all five
             # symmetric rates and three asymmetric steps on the high grid.
@@ -270,6 +266,13 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
     # Reconstructed dense projections cost the same in BF16 at every rate.
     dh_tiers = (tuple((8.0, float(k)) for k in range(3, 9)) if native else
                 ((4.0, 5.0), (5.0, 6.0), (8.0, 6.0), (8.0, 8.0)))
+    lower = 3.0 if native else 2.0
+    if speed_search:
+        if door.expert_granularity == "per_layer_2d":
+            int_grid = tuple(sorted(set(int_grid) | {lower, 3.0}))
+            half_grid = tuple(sorted(set(half_grid) | set(int_grid) | {3.5}))
+        elif grid_cliff >= 4.8:
+            int_grid = half_grid = (2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
     for dense_k, head_k in dh_tiers:
         wo_a_k = max(5.0, dense_k) if model.wo_a_params_per_layer > 0 else dense_k
         cliff_b = estimate_cliff_routed_bpw(
@@ -277,8 +280,14 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
             include_drafter=inc_drafter, offload_embed_host=off_embed,
         )
         bpw_offsets = (-0.24, -0.14, -0.07, -0.03, -0.005, 0.03)
-        bpw_points = sorted({round(max(3.0 if native else 2.05, min(MAX_EXL3_K, cliff_b + off)), 3)
-                             for off in bpw_offsets})
+        ceiling = min(cliff_b, constraints.max_routed_bpw or MAX_EXL3_K)
+        bpw_points = {round(max(3.0 if native else 2.05, min(MAX_EXL3_K, ceiling + off)), 3)
+                      for off in bpw_offsets}
+        if rate_limit < cliff_b:
+            bpw_points.add(max(lower, rate_limit))
+        if speed_search:
+            # The memory cliff alone systematically misses faster, smaller plans.
+            bpw_points.update(k / 2 for k in range(int(lower * 2), 10) if k / 2 <= ceiling)
         # When memory ceases to bind, retain the lower-rate bandwidth choices.
         # Each anchor uses the same dense/head policy as its higher-rate peers.
         if cliff_b > 5:
@@ -292,7 +301,7 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
                     dense_k=dense_k, wo_a_k=wo_a_k, head_k=head_k, drafter_dense_k=8.0 if native else 5.0,
                     drafter_expert_k=model.default_drafter_expert_k, offload_embed_host=off_embed,
                 ))
-        for bpw in bpw_points:
+        for bpw in sorted(bpw_points):
             for rtaq_frac in ((0.0,) if door.expert_granularity == "per_layer_2d" else (0.0, 0.02)):
                 for grid_tag, grid, pairs2d, sauce in (
                     ("int1D", int_grid, None, "stock"),
@@ -319,8 +328,8 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
                             super_expert_energy_share=super_share,
                             super_expert_min_k=5.0 if super_share > 0 else 4.0,
                             rtaq_top_fraction=rtaq_frac,
-                            rtaq_min_k=3.66 if ref_cliff >= 3.5 else 3.33,
-                            drafter_Tap_min_k=3.5 if ref_cliff >= 3.5 else 3.0,
+                            rtaq_min_k=3.66 if grid_cliff >= 3.5 else 3.33,
+                            drafter_Tap_min_k=3.5 if grid_cliff >= 3.5 else 3.0,
                             k_bucket_penalty=1.0,
                             offload_embed_host=off_embed,
                             drop_vision_tower=True,
@@ -341,8 +350,11 @@ class RecursiveQuantSolver:
         alpha_per_layer: Optional[Dict[int, float]] = None,
         eps_table: Optional[Dict[float, float]] = None,
         eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+        *,
+        constraints: Constraints = DEFAULT_CONSTRAINTS,
     ):
-        self.door = memra.resolve(door, model)
+        self.constraints = constraints
+        self.door = memra.resolve(constraints.bind(door), model)
         self.model = model
         self.stats = synthetic_calibration_stats(model) if stats is None else stats
         self.alpha = default_v41_alpha(model.num_layers) if alpha_per_layer is None else alpha_per_layer
@@ -378,7 +390,19 @@ class RecursiveQuantSolver:
                 for rate in pair:
                     k_to_char(rate)
 
+    def _bounded(self, rec: CandidateRecipe) -> CandidateRecipe:
+        """Constrain the allocator itself, including offspring of a Pareto point."""
+        stored, hot = rec.routed_target_bpw, rec.decode_bpw_cap
+        if self.constraints.max_routed_bpw is not None:
+            stored = min(stored, self.constraints.max_routed_bpw)
+        if self.constraints.max_decode_bpw is not None:
+            hot = min(hot or MAX_EXL3_K, self.constraints.max_decode_bpw)
+        if (stored, hot) == (rec.routed_target_bpw, rec.decode_bpw_cap):
+            return rec
+        return replace(rec, routed_target_bpw=stored, decode_bpw_cap=hot)
+
     def _eval_one(self, rec: CandidateRecipe) -> Tuple[CandidateRecipe, ByteAndSpeedLedger]:
+        rec = self._bounded(rec)
         if self.model.is_moe and rec.per_layer_k is None:
             alloc_fn = allocate_routed_layers_2d if self.door.expert_granularity == "per_layer_2d" else allocate_routed_experts_2d
             try:
@@ -386,12 +410,19 @@ class RecursiveQuantSolver:
             except LayerBudgetError as exc:
                 # Keep rejected seeds in the audit without inventing an
                 # executable assignment or aborting unrelated candidates.
-                led = evaluate_recipe(rec, self.door, self.model, self.stats, self.alpha, self.eps_table, self.eps_2d)
+                estimate = rec
+                if self.door.executor == "memra" and rec.routed_target_bpw < 3:
+                    estimate = replace(rec, routed_target_bpw=3.0)
+                led = evaluate_recipe(estimate, self.door, self.model, self.stats, self.alpha, self.eps_table, self.eps_2d)
                 led.feasible = False
                 led.prune_reasons.append(str(exc))
                 return rec, led
             rec = replace(rec, per_layer_k=k_gu, per_layer_k_down=k_d)
         led = evaluate_recipe(rec, self.door, self.model, self.stats, self.alpha, self.eps_table, self.eps_2d)
+        floor = self.constraints.min_est_tok_s
+        if floor is not None and led.est_tok_s_with_spec < floor:
+            led.feasible = False
+            led.prune_reasons.append(f"estimated {led.est_tok_s_with_spec:.6g} tok/s below minimum {floor:g}")
         return rec, led
 
     def solve(self, max_rounds: int = 3) -> SolverResult:
@@ -406,29 +437,36 @@ class RecursiveQuantSolver:
         def sig(r: CandidateRecipe) -> Tuple:
             return (
                 r.scheme,
-                round(r.routed_target_bpw, 4),
-                round(r.decode_bpw_cap, 4),
+                r.routed_target_bpw,
+                r.decode_bpw_cap,
                 r.allowed_k_grid,
                 r.allowed_2d_pairs,
                 r.encoder_sauce,
                 r.dense_k,
                 r.wo_a_k,
                 r.head_k,
-                round(r.rtaq_top_fraction, 4),
+                r.rtaq_top_fraction,
+                r.rtaq_min_k,
+                r.super_expert_energy_share,
+                r.super_expert_min_k,
                 r.k_bucket_penalty,
                 r.offload_embed_host,
+                r.offload_engram_nvme,
                 r.drop_vision_tower,
                 r.include_drafter,
                 r.drafter_dense_k,
                 r.drafter_expert_k,
                 r.drafter_Tap_min_k,
+                r.alpha_temper_gamma,
+                r.max_layer_bpw_drop,
             )
 
-        queue = seed_candidates_for_door(self.door, self.model)
+        queue = seed_candidates_for_door(self.door, self.model, constraints=self.constraints)
 
         for r_idx in range(max_rounds):
             round_eval = 0
             for cand in queue:
+                cand = self._bounded(cand)
                 key = sig(cand)
                 if key in seen_keys:
                     continue
@@ -487,8 +525,11 @@ class RecursiveQuantSolver:
             if not queue:
                 break
 
-        final_pareto = mark_pareto(evaluated)
-        recommended = self._pick_balanced(final_pareto)
+        final_pareto = pareto
+        if final_pareto and self.constraints.objective in ("quality", "speed"):
+            recommended = final_pareto[0 if self.constraints.objective == "quality" else -1]
+        else:
+            recommended = self._pick_balanced(final_pareto)
         return SolverResult(
             door=self.door,
             model=self.model,

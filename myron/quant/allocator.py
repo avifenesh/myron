@@ -215,9 +215,9 @@ def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, Exp
             raise ValueError(f"statistics for the wrong layer: {p}")
         E = len(d["count"])
 
-        def vector(values):
-            if not isinstance(values, list) or len(values) != E:
-                raise ValueError(f"expected {E} expert measurements in {p}")
+        def vector(values, size=E, path=p):
+            if not isinstance(values, list) or len(values) != size:
+                raise ValueError(f"expected {size} expert measurements in {path}")
             return [_nonnegative(x) for x in values]
 
         tokens = _nonnegative(d["tokens"])
@@ -375,7 +375,7 @@ def allocate_routed_experts_2d(
 
     def snap_floor_by_eps_or_bpw(min_k: float) -> int:
         ref_eps = tbl.get((min_k, min_k), 0.026 * (4.0 ** (-(min_k - 2.0))))
-        for idx, (b, e) in enumerate(zip(bpws, epss)):
+        for idx, (b, e) in enumerate(zip(bpws, epss, strict=True)):
             if e <= ref_eps * 1.02 or b >= min_k - 1e-6:
                 return idx
         return len(hull) - 1
@@ -414,7 +414,11 @@ def allocate_routed_experts_2d(
             meta[(l, e)] = (imp, usage, idx_floor)
 
     total_experts = model.total_routed_experts
-    target_bpw_sum = recipe.routed_target_bpw * total_experts
+    costs = [projection_units(*pair) for pair in hull]
+    target_units = _units_at_most(_nonnegative(recipe.routed_target_bpw), 6 * total_experts,
+                                  costs[-1] * total_experts)
+    if sum(costs[floor] for _, _, floor in meta.values()) > target_units:
+        raise LayerBudgetError("minimum expert allocation exceeds routed target")
 
     H_len = len(hull)
     flat_meta = [
@@ -437,21 +441,21 @@ def allocate_routed_experts_2d(
         for _ in range(22):
             mu = 0.5 * (lo_mu + hi_mu)
             cuts = [mu / t for t in taus]
-            tot_b = 0.0
+            total = 0
             for idx_f, (_, _, _, _, fl) in enumerate(flat_meta):
                 ei = eff_imps[idx_f]
                 pick = fl
                 while pick < H_len - 1 and ei >= cuts[pick]:
                     pick += 1
-                tot_b += bpws[pick]
-            if tot_b > target_bpw_sum:
+                total += costs[pick]
+            if total > target_units:
                 lo_mu = mu
             else:
                 hi_mu = mu
 
         cuts = [hi_mu / t for t in taus]
         picks = [0] * len(flat_meta)
-        cur_sum = 0.0
+        cur_sum = 0
         cands = []
         for idx_f, (_, _, _, _, fl) in enumerate(flat_meta):
             ei = eff_imps[idx_f]
@@ -459,19 +463,19 @@ def allocate_routed_experts_2d(
             while pick < H_len - 1 and ei >= cuts[pick]:
                 pick += 1
             picks[idx_f] = pick
-            cur_sum += bpws[pick]
+            cur_sum += costs[pick]
             if pick < H_len - 1:
                 cands.append((ei * taus[pick], idx_f))
 
-        if cur_sum < target_bpw_sum - 1e-4 and cands:
+        if cur_sum < target_units and cands:
             cands.sort(reverse=True)
             for _, idx_f in cands:
                 p_cur = picks[idx_f]
-                db = bpws[p_cur + 1] - bpws[p_cur]
-                if cur_sum + db <= target_bpw_sum + 1e-6:
+                db = costs[p_cur + 1] - costs[p_cur]
+                if cur_sum + db <= target_units:
                     picks[idx_f] = p_cur + 1
                     cur_sum += db
-                if cur_sum >= target_bpw_sum - 1e-4:
+                if cur_sum >= target_units:
                     break
 
         idx_map: Dict[int, List[int]] = {l: [0] * model.num_routed_experts for l in range(model.num_layers)}
@@ -511,7 +515,6 @@ def allocate_routed_experts_2d(
     # preserving the per-expert floors. Infeasible floors are caught by
     # the ledger and exporter using the final integer projection counts.
     if recipe.decode_bpw_cap > 0:
-        costs = [projection_units(*p) for p in hull]
         used = sum(stats[l].counts[e] * costs[i] for l, row in idx_sol.items() for e, i in enumerate(row))
         denominator = 6 * max(1, total_counts)
         if used / denominator > recipe.decode_bpw_cap:
@@ -587,13 +590,21 @@ def projection_units(gu: float, down: float) -> int:
     return int(4 * gu + 2 * down)
 
 
+def storage_limit_error(recipe: CandidateRecipe, code_bpw: float) -> str | None:
+    """Reject an over-budget packed bank even if the device has spare memory."""
+    target = _nonnegative(recipe.routed_target_bpw)
+    if code_bpw > target:
+        return f"stored code rate {code_bpw!r} bpw exceeds routed target {target!r} bpw"
+    return None
+
+
 def decode_limit_error(recipe: CandidateRecipe, code_bpw: float) -> str | None:
     """The decode cap applies to the unrounded usage-weighted code payload."""
     cap = recipe.decode_bpw_cap
     if isinstance(cap, bool) or not isfinite(cap) or cap < 0:
         raise ValueError("decode_bpw_cap must be finite and nonnegative")
     if cap and code_bpw > cap:
-        return f"decode code rate {code_bpw:.8g} bpw exceeds cap {cap:.8g} bpw"
+        return f"decode code rate {code_bpw!r} bpw exceeds cap {cap!r} bpw"
     return None
 
 
@@ -630,7 +641,7 @@ def export_exl3_moe_plan(
         kd_row = k_d_map[l]
         k_str = "".join(map(KCHAR.__getitem__, gu_row))
         kd_str = "".join(map(KCHAR.__getitem__, kd_row))
-        groups = len(set(zip(k_str, kd_str)))
+        groups = len(set(zip(k_str, kd_str, strict=True)))
         if groups > MAX_K_GROUPS:
             raise ValueError(f"EXL3 layer {l} exceeds MAX_K_GROUPS={MAX_K_GROUPS}")
         if door and door.expert_granularity == "per_layer_2d" and groups != 1:
@@ -641,7 +652,7 @@ def export_exl3_moe_plan(
         layers_dict[str(l)] = entry
 
         st = (stats or {}).get(l)
-        for e, (gu, kd) in enumerate(zip(gu_row, kd_row)):
+        for e, (gu, kd) in enumerate(zip(gu_row, kd_row, strict=True)):
             b = projection_units(gu, kd)
             units += b
             total_exp += 1
@@ -653,6 +664,8 @@ def export_exl3_moe_plan(
 
     avg_bpw = units / (6 * max(1, total_exp))
     dec_bpw = usage_num / (6 * max(1, usage_den))
+    if reason := storage_limit_error(recipe, avg_bpw):
+        raise ValueError(reason)
     if reason := decode_limit_error(recipe, dec_bpw):
         raise ValueError(reason)
     params_one = model.single_expert_params
@@ -693,7 +706,7 @@ def export_exl3_moe_plan(
 
 
 class LayerBudgetError(ValueError):
-    """No combination of the allowed pairs meets the requested layer budgets."""
+    """The available projection rates and floors cannot satisfy this budget."""
 
 
 def _units_at_most(limit, denominator, maximum):

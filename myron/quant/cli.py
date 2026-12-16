@@ -5,13 +5,14 @@ import json
 import os
 import sys
 import tempfile
-from dataclasses import asdict, replace
+from collections import Counter
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
 from .adapters import memra
 from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats, parse_eps
-from .contracts import BlockAcceptance
+from .contracts import BlockAcceptance, Constraints
 from .doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from .ledger import exl3_bank_error
 from .solver import RecursiveQuantSolver
@@ -60,13 +61,14 @@ def _save_plan(path, payload):
 def cmd_solve(args: argparse.Namespace) -> int:
     door = DOORS[args.door]
     model = MODELS[args.model]
+    limits = args.constraints
     door = replace(door, verify_tokens=args.verify_tokens or door.verify_tokens,
                    context_tokens=args.context_tokens or door.context_tokens,
                    max_concurrent_seqs=args.sequences or door.max_concurrent_seqs)
     if args.mlx_checkpoint:
         from .adapters.mlx import checkpoint_capacity
         try:
-            payload = checkpoint_capacity(args.mlx_checkpoint, door, model)
+            payload = checkpoint_capacity(args.mlx_checkpoint, limits.bind(door), model)
         except (KeyError, OSError, TypeError, ValueError, IndexError) as exc:
             print(f"Cannot inspect MLX checkpoint: {exc}", file=sys.stderr)
             return 2
@@ -97,10 +99,12 @@ def cmd_solve(args: argparse.Namespace) -> int:
             alpha_per_layer=load_alpha_json(args.alpha_json) if args.alpha_json else None,
             eps_table=parse_eps(args.eps) if args.eps is not None else None,
             eps_2d=load_eps_2d_json(args.eps2d_json) if args.eps2d_json else None,
+            constraints=limits,
         )
     except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
         print(f"Cannot load calibration: {exc}", file=sys.stderr)
         return 2
+    door = solver.door
     res = solver.solve(max_rounds=args.rounds)
 
     print("=== drinkme planning estimates (not measured inference results) ===")
@@ -116,7 +120,12 @@ def cmd_solve(args: argparse.Namespace) -> int:
                   f"(target manifest {a.target_manifest_sha256[:12]})")
         else:
             print("Yield : assuming half the proposals are accepted")
-    print(f"Door  : {door.name} (ceiling {door.max_resident_model_gib_per_rank:.2f} GiB/rank, KL <= {door.max_kl_nats})")
+    print(f"Door  : {door.name} (ceiling {door.max_resident_model_gib_per_rank:.3f} GiB/rank, "
+          f"KL proxy <= {door.max_kl_nats:g})")
+    print(f"Goal  : {limits.objective} | host <= {door.host_ram_offload_gib:g} GiB"
+          + (f" | stored <= {limits.max_routed_bpw:g} bpw" if limits.max_routed_bpw else "")
+          + (f" | decode <= {limits.max_decode_bpw:g} bpw" if limits.max_decode_bpw else "")
+          + (f" | estimated >= {limits.min_est_tok_s:g} tok/s" if limits.min_est_tok_s else ""))
     for rd in res.rounds:
         best_kl = "n/a" if rd.best_kl is None else f"{rd.best_kl:.5f}"
         print(
@@ -135,15 +144,29 @@ def cmd_solve(args: argparse.Namespace) -> int:
     if res.recommended is None:
         if reason := exl3_bank_error(door, model):
             print(reason, file=sys.stderr)
-        print(f"No feasible plan for {model.id} on {door.id}. No output written.", file=sys.stderr)
+        else:
+            allocated = [led for rec, led in res.all_evaluated if rec.per_layer_k]
+            if allocated:
+                print("Separate extrema across allocated candidates: "
+                      f"minimum resident {min(x.total_resident_gib_per_rank for x in allocated):.3f} GiB/rank, "
+                      f"minimum host {min(x.host_pinned_gib for x in allocated):.3f} GiB, "
+                      f"minimum KL proxy {min(x.est_kl_proxy for x in allocated):.6g}, "
+                      f"maximum estimated {max(x.est_tok_s_with_spec for x in allocated):.3f} tok/s.",
+                      file=sys.stderr)
+            else:
+                reasons = dict.fromkeys(led.prune_reasons[-1] for _, led in res.all_evaluated if led.prune_reasons)
+                print("; ".join(list(reasons)[:3]), file=sys.stderr)
+        print(f"No feasible plan found for {model.id} on {door.id}. No output written.", file=sys.stderr)
         return 1
     print("\n--- Feasible plans on the estimated Pareto frontier ---")
     for rec, led in res.pareto_frontier:
-        star = " <-- RECOMMENDED" if (res.recommended and rec.name == res.recommended[0].name) else ""
+        star = " <-- RECOMMENDED" if rec is res.recommended[0] else ""
         print(
-            f"  {rec.name:44s} | {led.total_resident_gib_per_rank:6.2f} GiB/rank (free {led.headroom_gib_per_rank:4.2f}G) "
-            f"| bpw={led.effective_routed_bpw:.3f} (use {led.usage_weighted_bpw:.3f}) "
-            f"| KL_proxy={led.est_kl_proxy:.5f}{star}"
+            f"  {rec.name:44s} | {led.total_resident_gib_per_rank:6.3f} GiB/rank "
+            f"({led.budget_remaining_gib_per_rank:.3f} GiB below ceiling) "
+            f"| code bpw={led.routed_code_bpw:.4f} (decode {led.decode_code_bpw:.4f}) "
+            f"| with metadata bpw={led.effective_routed_bpw:.3f} "
+            f"| KL_proxy={led.est_kl_proxy:.6g} | est {led.est_tok_s_with_spec:.2f} tok/s{star}"
         )
 
     if args.out and res.recommended:
@@ -158,6 +181,22 @@ def cmd_solve(args: argparse.Namespace) -> int:
             "verify_tokens": door.verify_tokens,
             "model": model.id,
             "revision": model.revision,
+            "constraints": asdict(limits),
+            "budget": {
+                "ceiling_gib_per_rank": door.max_resident_model_gib_per_rank,
+                "usable_gib_per_rank": door.usable_vram_gib_per_rank,
+                "reserved_gib_per_rank": door.safety_headroom_gib_per_rank,
+                "host_gib": door.host_ram_offload_gib,
+                "max_kl_proxy": door.max_kl_nats,
+            },
+            "estimates": {
+                "routing": "pass0" if args.stats_dir else "synthetic",
+                "sensitivity": "provided" if args.alpha_json else "default",
+                "distortion_1d_override": args.eps is not None,
+                "distortion_2d_override": bool(args.eps2d_json),
+                "throughput": "modeled",
+                "yield": "profile" if model.block_acceptance else "assumed" if rec.include_drafter else "plain",
+            },
             "recipe": {
                 "name": rec.name,
                 "scheme": rec.scheme,
@@ -184,8 +223,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
                     "k": ks,
                     "k_down": kd_map.get(l, ks),
                     "pairs_hist": {
-                        f"{gu}/{kd}": sum(1 for a, b in zip(ks, kd_map.get(l, ks)) if (a, b) == (gu, kd))
-                        for gu, kd in sorted(set(zip(ks, kd_map.get(l, ks))))
+                        f"{gu}/{kd}": n
+                        for (gu, kd), n in sorted(Counter(zip(ks, kd_map.get(l, ks), strict=True)).items())
                     },
                 }
                 for l, ks in (rec.per_layer_k or {}).items()
@@ -271,6 +310,15 @@ def main(argv=None) -> int:
     p_solve.add_argument("--door", default="2x-spark-1m", choices=sorted(DOORS.keys()))
     p_solve.add_argument("--model", default="dsv41-flash-1214", choices=sorted(MODELS.keys()))
     p_solve.add_argument("--rounds", type=int, default=3)
+    goal = p_solve.add_argument_group("planning constraints")
+    goal.add_argument("--objective", choices=("balanced", "quality", "speed"), default="balanced",
+                      help="Choose a tradeoff, lowest KL proxy or highest estimated decode rate")
+    goal.add_argument("--max-resident-gib", type=float, help="Per-rank ceiling including cache and scratch")
+    goal.add_argument("--max-host-gib", type=float, help="Host offload ceiling, excluding file mappings")
+    goal.add_argument("--max-routed-bpw", type=float, help="Maximum mean stored expert code bits per weight")
+    goal.add_argument("--max-decode-bpw", type=float, help="Maximum routed code bits weighted by selections")
+    goal.add_argument("--max-kl-proxy", type=float, help="Upper bound on the distortion proxy")
+    goal.add_argument("--min-est-tok-s", type=float, help="Lower bound on modeled decode tokens per second")
     p_solve.add_argument("--mlx-checkpoint", help="Check an existing Qwen4 MLX affine checkpoint for UMA capacity")
     p_solve.add_argument("--memra", action="store_true",
                          help="Use native Qwen4 EXL3 residency for plain or MTP (automatic for Tether/DFlash2)")
@@ -315,6 +363,10 @@ def main(argv=None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "solve":
+        try:
+            args.constraints = Constraints(**{f.name: getattr(args, f.name) for f in fields(Constraints)})
+        except ValueError as exc:
+            ap.error(str(exc))
         if args.rounds < 1:
             ap.error("--rounds must be positive")
         if any(n is not None and n < 1 for n in (args.context_tokens, args.sequences)):
@@ -323,8 +375,9 @@ def main(argv=None) -> int:
                 args.memra or args.dflash2 or args.tether or args.mlx_checkpoint):
             ap.error("context and sequence overrides require a Memra or MLX cache layout")
         if args.mlx_checkpoint:
-            if any((args.dflash2, args.tether, args.memra, args.prefix_rollback, args.acceptance_json,
-                    args.eps is not None, args.eps2d_json, args.alpha_json, args.stats_dir)):
+            if (args.constraints != Constraints(max_resident_gib=args.max_resident_gib)
+                    or any((args.dflash2, args.tether, args.memra, args.prefix_rollback, args.acceptance_json,
+                            args.eps is not None, args.eps2d_json, args.alpha_json, args.stats_dir))):
                 ap.error("--mlx-checkpoint is a capacity check and cannot use EXL3 search or draft options")
         elif "exl3" not in DOORS[args.door].allowed_schemes:
             ap.error("this door cannot export EXL3; use --mlx-checkpoint DIR for a Qwen4 memory check")

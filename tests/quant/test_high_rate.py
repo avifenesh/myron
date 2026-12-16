@@ -130,6 +130,9 @@ def test_mixed_expert_k8_is_grouped_only_where_needed():
 def test_plan_requires_exact_layer_expert_and_draft_coverage():
     model = replace(QWEN, num_layers=1, num_routed_experts=2)
     r = replace(seed_candidates_for_door(SPARK, model)[0], per_layer_k={0: [3.5, 8]})
+    with pytest.raises(ValueError, match="stored code rate 5.75"):
+        export_exl3_moe_plan(r, model)
+    r = replace(r, routed_target_bpw=5.75)
     assert export_exl3_moe_plan(r, model)["layers"]["0"]["k"] == "c8"
     for changes in (dict(scheme="oq4e"), dict(per_layer_k={1: [2, 2]}),
                     dict(per_layer_k_down={}), dict(per_layer_k_down={0: [3]}),
