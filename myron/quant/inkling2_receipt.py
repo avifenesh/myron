@@ -10,8 +10,9 @@ import torch
 from myron.contracts.shard_format import load_topk_shard, unpack_topk_logits
 from myron.data import load_offline_topk_batches
 
-from .artifacts import verify_files
+from .artifacts import FileIdentities, VerificationWindow, verify_files
 from .inkling2 import Inkling2SmallConfig
+from .inkling2_records import packed_layer
 from .inkling2_stream import (
     DEVICE,
     DRIVE,
@@ -98,7 +99,7 @@ def evaluate(model, ev):
     )
 
 
-def evidence(metrics):
+def evidence(metrics, window: VerificationWindow | None = None):
     plan_bytes = (ROOT / "plan.json").read_bytes()
     plan_sha = hashlib.sha256(plan_bytes).hexdigest()
     plan = json.loads(plan_bytes)
@@ -110,27 +111,13 @@ def evidence(metrics):
     for i in range(SPEC.num_layers):
         nat = json.loads((ROOT / f"natural-{i}.json").read_text())
         q = json.loads((ROOT / f"quant-{i}.json").read_text())
-        check(nat["layer"] == q["layer"] == i and nat["inputs"] == plan["input_sha256"], f"Layer binding {i}")
-        check(
-            q["kd_teacher"] == nat["prefix"] == KD_TAG
-            and q["kd_batches"] == 313
-            and q["kd_tokens"] == inputs["kd_tokens"]
-            and q["calibration_sha256"] == nat["calibration_sha256"],
-            f"Wrong KD provenance {i}",
+        packed.extend(
+            packed_layer(
+                DRIVE / "packed", i, q, nat, experts=SPEC.num_routed_experts, batches=313,
+                tokens=inputs["kd_tokens"], teacher=KD_TAG,
+                plan_sha=plan_sha, inputs_sha=plan["input_sha256"],
+            )
         )
-        j = 0
-        for r in q["batches"]:
-            check(
-                r["first"] == j < r["end"] and r["plan"] == plan_sha,
-                f"Expert coverage {i}:{j}",
-            )
-            check(
-                r["prefix"] == KD_TAG and r["calibration_sha256"] == q["calibration_sha256"],
-                f"Wrong calibration {i}:{j}",
-            )
-            packed.append((DRIVE / "packed" / f"exl-{i}-{j}.safetensors", r))
-            j = r["end"]
-        check(j == q["experts"] == SPEC.num_routed_experts, f"Incomplete layer {i}")
         q["natural_s"] = nat["seconds"]
         q["source_files"] = sorted(files_for(i))
         q["ordered_batch_digest_sha256"] = hashlib.sha256(
@@ -142,13 +129,17 @@ def evidence(metrics):
         )
         layers.append(q)
     start = time.monotonic()
-    proofs = verify_files(packed)
+    proofs = window.finish(packed) if window is not None else verify_files(packed)
     for (_, batch), proof in zip(packed, proofs, strict=True):
         batch.update(proof)
     check(sha(ROOT / "plan.json") == plan_sha, "Plan changed during verification")
     check(sha(ROOT / "inputs.json") == plan["input_sha256"], "Inputs changed during verification")
-    log("packed SHA-256", len(proofs), "files", sum(p["file_bytes"] for p in proofs),
+    log("packed SHA-256 final wait" if window is not None else "packed SHA-256",
+        len(proofs), "files", sum(p["file_bytes"] for p in proofs),
         "bytes", round(time.monotonic() - start, 3), "seconds")
+    if window is not None:
+        log("packed SHA-256 producer wait", round(window.backpressure_s, 3),
+            "seconds, peak pending", window.peak_pending)
     fixed = sum(l["fixed_parameters"] for l in layers)
     routed_bytes = sum(l["nbytes"] for l in layers)
     seconds = sum(l["encode_s"] for l in layers)
@@ -247,7 +238,8 @@ def pack(model, kd):
     )
 
 
-def verify(kd, manifest):
+def verify(kd, manifest, outputs):
+    outputs.pin(manifest)
     receipt = json.loads(RECEIPT.read_text())
     m = json.loads(manifest.read_text())
     check(
@@ -285,9 +277,12 @@ def verify(kd, manifest):
             and [r["batch_size"], r["seq_len"]] == list(b.input_ids.shape),
             f"Batch {idx}",
         )
-        expected = json.loads((ROOT / f"packed-{idx}.json").read_text())
+        record = ROOT / f"packed-{idx}.json"
+        outputs.pin(record)
+        expected = json.loads(record.read_text())
         check(expected["receipt_sha256"] == m["teacher_metadata"]["receipt_sha256"], f"Teacher {idx}")
         for k in ("file", "meta_file"):
+            outputs.pin(OUT / r[k])
             check(r[k] == expected[k] and sha(OUT / r[k]) == expected["hashes"][r[k]], f"Digest {idx}")
         with np.load(OUT / r["meta_file"]) as meta:
             for key in ("input_ids", "labels", "is_replay"):
@@ -329,12 +324,17 @@ def verify(kd, manifest):
 
 
 @torch.inference_mode()
-def finish(kd, ev):
+def finish(kd, ev, window: VerificationWindow | None = None):
     model = load_tail()
     metrics = evaluate(model, ev)
     log("evaluation", metrics)
-    atomic(RECEIPT, evidence(metrics))
+    atomic(RECEIPT, evidence(metrics, window))
+    outputs = FileIdentities()
+    outputs.pin(RECEIPT)
     manifest = pack(model, kd)
-    verified = verify(kd, manifest)
+    verified = verify(kd, manifest, outputs)
+    if window is not None:
+        window.check_unchanged()
+    outputs.check_unchanged()
     atomic(OUT / "DONE.json", verified)
     log("verified", verified)

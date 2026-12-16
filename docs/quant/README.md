@@ -81,6 +81,10 @@ A profile supplies only the yield estimate; timing is still modeled. The planner
 
 To rebuild either profile, run `python scripts/memra_acceptance.py SWEEP SPEED_JSONL --tether` (or `--dflash2 q4`). `SWEEP` is the `speed/` directory linked in the profile, with `program.sha256` in its parent. Use the [same input IDs](https://github.com/avifenesh/memra/blob/873e144fc2b434a87288fd5a76092c457caf83e8/research/modelplan-onboarding-qwen4-exl3-20261215/tether/speed.jsonl) for both. The importer checks every continuation against plain decoding and reconstructs proposal counts from round boundaries. It excludes warmups, first tokens and plain tail steps.
 
+## Streaming teacher export
+
+The [layer-at-a-time exporter](src/drinkme/inkling2_quant.py) keeps packed experts in durable storage and replay states on the working disk. Each retired layer enters a [bounded verification queue](docs/streaming-integrity.md). Publication still requires an ordered hash manifest and successful readback through Myron.
+
 ## Development
 
 ```bash

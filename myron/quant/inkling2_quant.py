@@ -11,7 +11,9 @@ from dataclasses import asdict, replace
 import torch
 from safetensors.torch import load_file
 
+from .artifacts import VerificationWindow
 from .doors import DOORS
+from .inkling2_records import packed_layer
 from .inkling2_stream import (
     DEVICE,
     DRIVE,
@@ -313,19 +315,23 @@ def quantized(layer, kd, ev, size):
     log("quant complete", layer, record["encode_s"], "seconds")
 
 
-def retire(layer, kd, ev):
-    q = json.loads((ROOT / f"quant-{layer}.json").read_text())
-    if q.get("kd_teacher") != KD_TAG or q["kd_batches"] != len(kd):
-        raise RuntimeError("Non-EXL3 KD state")
-    retire_states("quant", ev, layer)
-    retire_states(KD_TAG, kd, layer)
-    for r in q["batches"]:
-        p = ROOT / f"exl-{layer}-{r['first']}.safetensors"
-        dst = DRIVE / "packed" / p.name
+def retire(layer, kd, ev, window):
+    q = json.loads(window.bind(ROOT / f"quant-{layer}.json"))
+    nat = json.loads(window.bind(ROOT / f"natural-{layer}.json"))
+    files = packed_layer(
+        DRIVE / "packed", layer, q, nat, experts=SPEC.num_routed_experts, batches=len(kd),
+        tokens=sum(b.input_ids[:, :-1].numel() for b in kd), teacher=KD_TAG,
+        plan_sha=sha(ROOT / "plan.json"), inputs_sha=sha(ROOT / "inputs.json"),
+    )
+    for dst, r in files:
+        p = ROOT / dst.name
         if p.exists():
             transfer(p, dst, r["sha256"])
         elif not dst.exists():
             raise RuntimeError(f"Missing packed file {dst}")
+    window.submit(files)
+    retire_states("quant", ev, layer)
+    retire_states(KD_TAG, kd, layer)
     (ROOT / f"cal-{layer}.safetensors").unlink(missing_ok=True)
     close_layer(layer)
 
@@ -347,10 +353,12 @@ def run(size):
         gc.collect()
         torch.cuda.empty_cache()
     log("plan", recipe["executed"])
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with VerificationWindow() as window, ThreadPoolExecutor(max_workers=1) as pool:
+        for name in ("inputs.json", "plan.json", "benchmark.json", "raw/config.json", "raw/model.safetensors.index.json"):
+            window.bind(ROOT / name)
         for layer in range(SPEC.num_layers):
             if (ROOT / f"quant-{layer}.json").exists():
-                retire(layer, kd, ev)
+                retire(layer, kd, ev, window)
                 continue
             if not (ROOT / f"natural-{layer}.json").exists():
                 natural(layer, kd, ev)
@@ -362,12 +370,12 @@ def run(size):
             if upcoming and not (DRIVE / upcoming[0]).exists() and shutil.disk_usage(ROOT).free > 42 * 2**30:
                 future = pool.submit(fetch, upcoming[0])
             quantized(layer, kd, ev, size)
-            retire(layer, kd, ev)
+            retire(layer, kd, ev, window)
             gc.collect()
             torch.cuda.empty_cache()
             if future:
                 future.result()
-    finish(kd, ev)
+        finish(kd, ev, window)
 
 
 if __name__ == "__main__":
