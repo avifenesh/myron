@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from myron.backends.torch_cuda.kernels.chunked_head import chunked_token_logprobs
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.routed_likelihood import RoutedLoRALinear
@@ -230,6 +231,8 @@ class RoutedAuthorMTP(nn.Module):
         self.n_authors = int(n_authors)
         self.horizons = int(horizons)
         self.vocab_tile_tokens = int(vocab_tile_tokens)
+        if self.vocab_tile_tokens <= 0:
+            raise ValueError("vocab_tile_tokens must be positive")
 
         # Freeze 100% of base CausalLM trunk & LM head!
         for p in causal_lm.parameters():
@@ -312,12 +315,29 @@ class RoutedAuthorMTP(nn.Module):
         hidden: torch.Tensor,  # [N, L, H]
         targets: torch.Tensor,  # [N, L]
         need_accept_stats: bool = False,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         N, L, H = hidden.shape
         flat_h = hidden.reshape(N * L, H)
         flat_t = targets.reshape(N * L)
         w = self.lm_head.weight
         b = self.lm_head.bias
+
+        if b is None and not need_accept_stats:
+            # A Python loop over logits still saves every [tile, V] for backward.
+            # Recompute those tiles in backward and avoid projecting padding.
+            if valid_mask is None:
+                lp = chunked_token_logprobs(hidden, w, targets, chunk_size=self.vocab_tile_tokens)
+            else:
+                keep = valid_mask.reshape(-1).nonzero(as_tuple=True)[0]
+                selected = chunked_token_logprobs(
+                    flat_h.index_select(0, keep),
+                    w,
+                    flat_t.index_select(0, keep),
+                    chunk_size=self.vocab_tile_tokens,
+                )
+                lp = selected.new_zeros(N * L).index_copy_(0, keep, selected).view(N, L)
+            return lp, None, None
 
         lps: list[torch.Tensor] = []
         top1s: list[torch.Tensor] = []
@@ -388,7 +408,9 @@ class RoutedAuthorMTP(nn.Module):
                 author_routes=routes,
                 horizon_idx=k - 1,
             )
-            lp, t1, pr = self._tiled_token_stats(z_cur, targets, need_accept_stats=need_accept_stats)
+            lp, t1, pr = self._tiled_token_stats(
+                z_cur, targets, need_accept_stats=need_accept_stats, valid_mask=v_mask
+            )
             horizon_lps.append((lp * v_mask).view(B, M, L_k))
             horizon_masks.append(v_mask.view(B, M, L_k))
             if need_accept_stats and t1 is not None and pr is not None:

@@ -138,3 +138,52 @@ def test_routed_mtp_no_future_leakage_and_grad_flow(tmp_path) -> None:
     fused = cluster_mtp_confidence_logprobs(base_lp, mtp_lp, ["g0", "g0", "g1", "g1", "g2", "g3"])
     assert fused.shape == (6, 6)
     assert np.allclose(np.exp(fused).sum(axis=1), 1.0, atol=1e-6)
+
+
+def test_mtp_chunked_logps_match_dense_gradients_without_saving_logits() -> None:
+    torch.manual_seed(32)
+    model = RoutedAuthorMTP(_TinyFrozenCausalLM(97, 32), n_heads=4, vocab_tile_tokens=5)
+    targets = torch.randint(0, 97, (4, 11))[:, 2:]
+    mask = torch.tensor([9, 4, 0, 5])[:, None] > torch.arange(9)
+    upstream = torch.randn(4, 9)
+    for valid in (None, mask, torch.zeros_like(mask)):
+        h = torch.randn(4, 11, 32)[:, 2:].requires_grad_()
+        expected = model.lm_head(h).log_softmax(-1).gather(2, targets[..., None]).squeeze(2)
+        if valid is not None:
+            expected = expected * valid
+        grad_ref = torch.autograd.grad(expected, h, upstream)[0]
+        saved = []
+
+        def pack(t: torch.Tensor) -> torch.Tensor:
+            saved.append(t.shape)
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            lp, top, prob = model._tiled_token_stats(h, targets, valid_mask=valid)
+        assert top is None and prob is None
+        assert all(len(shape) == 0 or shape[-1] != 97 for shape in saved)
+        torch.testing.assert_close(lp, expected)
+        torch.testing.assert_close(torch.autograd.grad(lp, h, upstream)[0], grad_ref)
+    assert model.lm_head.weight.grad is None
+
+
+def test_mtp_biased_head_and_acceptance_match_dense() -> None:
+    torch.manual_seed(91)
+    for bias in (False, True):
+        base = _TinyFrozenCausalLM(97, 32)
+        if bias:
+            base.lm_head = nn.Linear(32, 97, bias=True)
+        model = RoutedAuthorMTP(base, n_heads=4, vocab_tile_tokens=5)
+        h = torch.randn(2, 7, 32, requires_grad=True)
+        targets = torch.randint(0, 97, (2, 7))
+        scores = model.lm_head(h)
+        expected = scores.log_softmax(-1).gather(2, targets[..., None]).squeeze(2)
+        lp, top, prob = model._tiled_token_stats(h, targets, need_accept_stats=True)
+        torch.testing.assert_close(lp, expected)
+        torch.testing.assert_close(top, (scores.argmax(-1) == targets).float())
+        torch.testing.assert_close(prob, expected.exp())
+        train_lp = model._tiled_token_stats(h, targets)[0]
+        torch.testing.assert_close(train_lp, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(train_lp.sum(), h)[0], torch.autograd.grad(expected.sum(), h)[0]
+        )
