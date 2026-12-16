@@ -33,10 +33,13 @@ def inspect(receipt, folder):
     progress = json.loads((folder / "progress.json").read_bytes(), object_pairs_hook=unique)
     require(progress == {k: run[k] for k in ("identity", "layers", "state_sha256")}, "stale progress")
     ident = run["identity"]
+    windows = len(ident["inputs"]["offsets"])
+    cached = ident["cached_windows"]
+    require(type(cached) is int and 0 <= cached <= windows and windows > 0, "bad window count")
     shapes = {f"{name}.{mode}": count for name in ident["arms"]
-              for mode, count in (("prefill", 16), ("decode", 8))}
+              for mode, count in (("prefill", windows), ("decode", cached)) if count}
     if ident.get("calibration"):
-        shapes["calibration"] = 8
+        shapes["calibration"] = len(ident["calibration"]["offsets"])
     path = folder / "state-40.safetensors"
     full = sha256()
     tensors = {}
@@ -72,9 +75,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("results", "stream_dir", "routes_dir"):
         p.add_argument(name, type=Path)
+    p.add_argument("--refit-dir", type=Path)
     args = p.parse_args()
     data = {name: inspect(args.results / f"qwen4-w8-{name}.json", folder)
             for name, folder in (("stream", args.stream_dir), ("routes", args.routes_dir))}
+    if args.refit_dir:
+        data["refit"] = inspect(args.results / "qwen4-w8-refit.json", args.refit_dir)
     print(json.dumps(data, indent=2, sort_keys=True))
 
 

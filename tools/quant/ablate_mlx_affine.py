@@ -66,17 +66,19 @@ def moments(dense, train):
             group[key] = hook.module
     diag = {name: t.total / t.total.mean() for name, (_, _, t) in taps.items()}
     mx.eval(diag)
-    if len(diag) != 28 * 7 + 1 or not all(mx.all(mx.isfinite(v)).item() for v in diag.values()):
+    if len(diag) != len(dense.model.layers) * 7 + 1 or not all(mx.all(mx.isfinite(v)).item() for v in diag.values()):
         raise ValueError("invalid dense input moments")
     return diag
 
 
 def experiment_pack(w, importance, method):
+    if method == "stock64":
+        return mx.quantize(w, 64, 8)
     if method == "oqfit":
         from omlx.oq import _weighted_affine_quantize
         return _weighted_affine_quantize(w, 64, 8, importance)
-    if method == "moment":
-        return quantize_affine8(w, 64, search=True, importance=importance)
+    if method in ("moment", "refit"):
+        return quantize_affine8(w, 64, search=True, importance=importance, refit=method == "refit")
     # Control: position an integer code at zero before rounding the bias.
     if method != "zero":
         raise ValueError(method)
@@ -102,7 +104,7 @@ def experiment_pack(w, importance, method):
             s.astype(dtype).reshape(s0.shape), b.astype(dtype).reshape(b0.shape))
 
 
-def make_control(src, dense, diag, method, path):
+def make_control(src, dense, diag, method, path, *, expected_bytes=633_364_480):
     cfg = json.loads((src / "config.json").read_bytes())
     cfg["quantization"] = dict(bits=8, group_size=64, mode="affine")
     arrays = {}
@@ -133,7 +135,7 @@ def make_control(src, dense, diag, method, path):
     ):
         raise ValueError("reload mismatch")
     size = sum(w.nbytes for w in arrays.values())
-    if size != 633364480:
+    if size != expected_bytes:
         raise ValueError("unexpected bytes")
     return model, dict(payload_bytes=size, weights_sha256=digest(pack), encode_s=elapsed)
 

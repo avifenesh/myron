@@ -17,6 +17,16 @@ RESAMPLES = 20_000
 Q4_REV = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
 Q4_TOKENIZER = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
 OQ = "8b71f607aa7d4ff52aad0220260c7368b8d3aec3598d9d126271c37c29201c3a"
+# The archived 10-arm run predates stored refitting. Keep the complete
+# receipt bound to its original sources (drinkme 17808ae), including in
+# source distributions without Git. Fresh runs must match the local files.
+STREAM_SHA = "63dc0974ae8f9d2716d94f15270331fb572be8dc01a86c8e402cd0dda92f2ba4"
+STREAM_CODE = {
+    "bench_qwen4_stream.py": "189f5e7ffb46a7a0a8ad5f7e1adb4b849203ba038ce1b9e3650ea0e3318b1c60",
+    "bench_qwen4_experts.py": "83f3adad5561fdd31d4f4f6cb22243f369edf50ec96336e09023d105422f3ccc",
+    "capture_qwen4_mlx.py": "f73222d4e590aaff9beaf0c2d6ef67bf86f8def41f56e13a527536b0d3adabed",
+    "mlx_affine.py": "2b6ece5beeb787564c0c211dc2182f06bb9e9802e01b4f2d165113de52f3ed3f",
+}
 SPLITS = {
     "train": "e83889baabc497075506f91975be5fac0d45c5290b6b20582c8cd1e853d0c9f7",
     "validation": "204929b7ff9d6184953f867dedb860e40aa69c078fc1e54b3baaa8fb28511c4c",
@@ -212,7 +222,7 @@ def stack(run, expected, ple_rows):
             "incomplete PLE probe")
 
 
-def stream(run):
+def stream(run, receipt_sha=None):
     stack(run, STREAM, 81291)
     identity = run["identity"]
     layers, arms = run["layers"], identity["arms"]
@@ -227,7 +237,8 @@ def stream(run):
     here = Path(__file__).resolve().parent
     for f in (here / "bench_qwen4_stream.py", here / "bench_qwen4_experts.py", here / "capture_qwen4_mlx.py",
               here.parent / "src/drinkme/mlx_affine.py"):
-        require(sha(f) == files[f.name], f"changed experiment source: {f.name}")
+        expected = STREAM_CODE[f.name] if receipt_sha == STREAM_SHA else sha(f)
+        require(expected == files[f.name], f"changed experiment source: {f.name}")
     window_source(identity["calibration"], "train", 8, 256)
     require(identity["calibration"]["tokens_sha256"] != identity["inputs"]["tokens_sha256"],
             "reused calibration")
@@ -375,7 +386,7 @@ def main():
     summary["qwen4_frozen"] = frozen(captured, cpu)
     if args.stream:
         parent = read(args.stream)
-        summary["qwen4_stream"] = stream(parent)
+        summary["qwen4_stream"] = stream(parent, summary["source_sha256"][args.stream.name])
         train = captured["routes"]["windows"][0]
         require(all(train[k] == v for k, v in parent["identity"]["calibration"].items()), "train mismatch")
         if args.routes:

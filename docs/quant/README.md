@@ -48,6 +48,8 @@ The EXL3 search covers rates through K8. The fastest estimated plan can use fewe
 
 For Qwen4, [plan a Memra request](docs/execution.md) with a specific cache capacity and sequence count, or inspect an existing MLX checkpoint on Apple Silicon. For eight-bit MLX weights, [compare the encoders](docs/w8.md) before choosing one. The result changes with the model, precision and execution phase.
 
+In the [W8 follow-up](docs/w8-refit.md), I traced almost all of a Qwen3 prefill improvement to the first prediction in each window. On 2,393 chat questions, every change in the chosen letter involved a tie. The [replay](docs/w8-refit.md#replay-the-results) needs only Python and NumPy.
+
 ## Download a checkpoint
 
 | Model | When to use it | Memory I measured |
