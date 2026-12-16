@@ -483,11 +483,92 @@ def readout(run, parent, audit):
     return {"phases": summaries, "paired_kl_delta": differences, "diagnostic_window": index, "detail": detail}
 
 
+def reference_cross(run, readouts, readout_hash):
+    """Hold the head fixed; compare dense-reference and candidate trajectory changes in both orders."""
+    phases = ("prefill", "decode")
+    arms = ["bf16", "stock64", "grid64", "moment64", "oqfit64", "refit64"]
+    rows = run["windows"]
+    require(run["readout_sha256"] == readout_hash and run["audit"] == readouts["audit"]
+            and run["inputs"] == readouts["inputs"] and run["columns"] == readouts["columns"] == COLUMNS
+            and run["code_sha256"] == sha(ROOT / "scripts/cross_w8_reference.py") and run["readout"] == "single"
+            and run["arms"] == arms and run["phases"] == list(phases), "reference provenance")
+    directions = {"prefill.decode", "decode.prefill"}
+    require(len(rows) == len(readouts["windows"]) == 16 and all(
+        set(w) == {"cross", "within"} and set(w["cross"]) == set(arms) and set(w["within"]) == set(arms[1:])
+        and all(set(pair) == directions for group in w.values() for pair in group.values()) for w in rows),
+        "incomplete reference cross")
+
+    def validated(values):
+        z = np.asarray(values)
+        require(z.shape == (16, 64, 3) and z.dtype.kind in "iuf" and np.isfinite(z).all() and (z >= 0).all()
+                and np.isin(z[..., 1], (0, 1)).all(), "reference score")
+        return z
+
+    aligned = {(k, a): validated([w[f"{a}.single"][k] for w in readouts["windows"]])
+               for k in arms for a in phases}
+    cross, within = {}, {}
+    for k in arms:
+        for a, b in (phases, phases[::-1]):
+            direction = f"{a}.{b}"
+            cross[k, a, b] = validated([w["cross"][k][direction] for w in rows])
+            within[k, a, b] = (cross[k, a, b] if k == "bf16" else
+                                validated([w["within"][k][direction] for w in rows]))
+            # NLL uses only the candidate and label. Exactly two agreements
+            # in a triangle of three argmaxes would violate transitivity.
+            for z in (cross[k, a, b], within[k, a, b]):
+                require(np.array_equal(z[..., 2], aligned[k, b][..., 2]), "changed candidate NLL")
+            for x, y in ((aligned[k, b], within["bf16", a, b]), (aligned[k, a], within[k, a, b])):
+                require(not np.any(cross[k, a, b][..., 1] + x[..., 1] + y[..., 1] == 2),
+                        "impossible argmax agreement")
+        require(np.array_equal(within[k, "prefill", "decode"][..., 1], within[k, "decode", "prefill"][..., 1]),
+                "asymmetric argmax agreement")
+
+    def stats(z):
+        return dict(mean_kl=float(z[..., 0].mean()), top1=int(z[..., 1].sum()), nll=float(z[..., 2].mean()))
+
+    cells = {}
+    gaps = {}
+    for a in phases:
+        for b in phases:
+            values = {k: aligned[k, a] if a == b else cross[k, a, b] for k in arms}
+            key = f"{a}.{b}"
+            cells[key] = {k: stats(z) for k, z in values.items()}
+            gaps[key] = values["refit64"] - values["oqfit64"]
+    pp, pd, dp, dd = [v[..., 0] for v in gaps.values()]
+    changes = dict(total=dd - pp, candidate_first=pd - pp, candidate_last=dd - dp,
+                   reference_first=dp - pp, reference_last=dd - pd, interaction=dd - dp - pd + pp,
+                   candidate_midpoint=((pd - pp) + (dd - dp)) / 2,
+                   reference_midpoint=((dp - pp) + (dd - pd)) / 2)
+    require(np.allclose(changes["total"], changes["candidate_midpoint"] + changes["reference_midpoint"],
+                        rtol=0, atol=1e-12), "non-additive midpoint decomposition")
+    # Reuse the parent diagnostic selected by the largest net window gap,
+    # then the largest offending token inside that window.
+    i = int(dd.sum(axis=1).argmax())
+    j = int(dd[i].argmax())
+    delta = changes["total"]
+    influence = {"window": i, "offset": run["inputs"]["offsets"][i], "input_position": j + 192,
+                 "gap": {key: z[i, j].tolist() for key, z in gaps.items()},
+                 "change": {key: float(z[i, j]) for key, z in changes.items()},
+                 "fraction_of_total_shift": float(delta[i, j] / delta.sum()) if delta.sum() else None,
+                 "without_position": {k: float((z.sum() - z[i, j]) / (z.size - 1)) for k, z in changes.items()}}
+    shifts = {}
+    for k in arms:
+        shifts[k] = {}
+        for a, b in (phases, phases[::-1]):
+            z = within[k, a, b]
+            shifts[k][f"{a}.{b}"] = dict(**stats(z), peak_position=z[i, j].tolist(),
+                                         ci95_kl=mean_intervals(z.mean(axis=1)[:, :1], ["kl"])["kl"]["ci95"])
+    return dict(cells=cells, positions=dd.size, shifted=shifts, diagnostic=influence,
+                refit_minus_oqfit={k: mean_intervals(v.mean(axis=1), COLUMNS) for k, v in gaps.items()},
+                gap_change=mean_intervals(np.stack([x.mean(axis=1) for x in changes.values()], axis=1), changes))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("results", type=Path)
     p.add_argument("--qwen4", action="store_true", help="include the 40-layer reloaded routed comparison")
     p.add_argument("--readout", action="store_true", help="also check the frozen Qwen4 residual/readout cross")
+    p.add_argument("--reference", action="store_true", help="cross both dense and quantized Qwen4 trajectories")
     p.add_argument("--transfer", action="store_true", help="include the SmolLM2 and Qwen2.5 transfer panel")
     p.add_argument("--choices", action="store_true", help="include the two Qwen3 FP16 chat-template choice tasks")
     p.add_argument("--manifest", type=Path, help="require exact archived receipt hashes, including timing fields")
@@ -526,7 +607,7 @@ def main():
             require(all(runs["fp16"][k] == runs["bf16"][k] for k in ("train", "validation"))
                     and runs["fp16"]["moments_sha256"] != runs["bf16"]["moments_sha256"], "unpaired transfer")
             out["transfer"][model] = {k: transfer(v, pin, refs[k]) for k, v in runs.items()}
-    if args.qwen4 or args.readout:
+    if args.qwen4 or args.readout or args.reference:
         parent = read("qwen4-w8-stream.json")
         require(hashes["qwen4-w8-stream.json"] == STREAM_SHA, "different parent run")
         stream(parent, STREAM_SHA)
@@ -536,8 +617,12 @@ def main():
         prior = state_hashes(parent, args.results / "qwen4-w8-stream.json", old_audit)
         state = state_hashes(current, args.results / "qwen4-w8-refit.json", audit)
         out["qwen4"] = routed(current, parent, state, prior)
-        if args.readout:
-            out["readout"] = readout(read("qwen4-w8-readout.json"), current, audit)
+        if args.readout or args.reference:
+            readouts = read("qwen4-w8-readout.json")
+            out["readout"] = readout(readouts, current, audit)
+        if args.reference:
+            out["reference"] = reference_cross(read("qwen4-w8-reference.json"), readouts,
+                                               hashes["qwen4-w8-readout.json"])
     if args.manifest:
         require(hashes == json.loads(args.manifest.read_bytes(), object_pairs_hook=unique), "changed receipt manifest")
     print(json.dumps(out, indent=2, allow_nan=False))

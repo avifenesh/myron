@@ -130,6 +130,23 @@ To isolate the final readout, I [reloaded the four-stream residuals](../scripts/
 
 One of 1,024 predictions accounted for **83.91% of the net cached KL gap** to oMLX. It followed input position 216 in the window starting at token 19,795, both zero-based. At that position the cached gap was 4.644343 nats under either readout. With prefill residuals it fell to .533531 under either readout. The difference was already present at the input to the final mixer. This test cannot identify which earlier layer, route or cache operation caused it. I selected the position after seeing the results, so its size is diagnostic, not an estimate of future error.
 
+### The dense reference moved too
+
+With the same BF16 weights, the two execution paths disagreed on **45 of 1,024** next-token argmaxes. I [used the single-row mixer and head throughout](../scripts/cross_w8_reference.py). Forward KL from the dense prefill distribution to the dense cached distribution averaged .019949 nats [.011345, .033818]. This compares two executions on identical tokens. It measures how far the reference itself can move.
+
+I [crossed the two dense references with both sets of quantized residuals](../results/qwen4-w8-reference.json). Each entry below is KL to refit minus KL to oMLX, in nats. Positive means oMLX was closer to the named reference. All 12 same-phase comparisons reproduced the prior per-token scores exactly.
+
+| Reference | Candidate states | Mean gap across 1,024 predictions | Gap at position 216 in window two |
+|---|---|---:|---:|
+| Prefill | Prefill | .000780 | .533531 |
+| Prefill | Cached | .003715 | 4.056499 |
+| Cached | Prefill | .003218 | 1.542617 |
+| Cached | Cached | .005405 | 4.644343 |
+
+At that position the gap grew by 4.110812 nats. Changing the candidate states first accounted for 3.522968 nats and changing them last accounted for 3.101726. Averaging the two orders splits the change into **3.312347 from the candidate states and .798465 from the reference**. The split shares the interaction equally. It describes this comparison, without attributing the error to a specific kernel.
+
+That same position supplied 86.79% of the net *change* in the gap. Across all windows the change was .004625 [−.003550, .015326]. Averaging the two orders gave .002561 [−.003676, .010372] for the candidate states and .002064 [−.001433, .006018] for the reference. None of those intervals rules out zero. At the selected position both cached packs disagreed with the dense argmax and refit lost 5.226421 nats of label likelihood relative to oMLX. Across all 1,024 cached predictions the refit minus oMLX NLL difference was −.003578 [−.025008, .016550].
+
 ## Replay the results
 
 From the repository root or an unpacked source distribution, use Python 3.10+ and NumPy. The [report](../scripts/report_w8_refit.py) checks the [input hashes](../results/w8-refit-manifest.json), calibration and evaluation splits, frozen model identities, reload records and overlapping controls. It computes the paired differences from the per-window and per-question records. It does not require a GPU or download weights.
@@ -137,6 +154,8 @@ From the repository root or an unpacked source distribution, use Python 3.10+ an
 ```bash
 python scripts/report_w8_refit.py results --transfer --choices --qwen4 --readout \
   --manifest results/w8-refit-manifest.json > refit-report.json
+python scripts/report_w8_refit.py results --transfer --choices --reference \
+  --manifest results/w8-reference-manifest.json > reference-report.json
 ```
 
 I used 20,000 paired bootstrap draws with seed 314159. I sampled whole windows or questions, then computed the ratio of summed KL values or the mean paired difference. The 95% intervals describe variation across these inputs. They exclude training variation and have no multiple-comparison correction. The choice tests use the exact binomial distribution on discordant pairs.
@@ -182,7 +201,9 @@ audit = inspect(r / "qwen4-w8-refit.json", r / "stack")
 PY
 python scripts/inspect_w8_readout.py "$Q4" "$TOK" "$DATA" "$R/stack" \
   "$R/qwen4-w8-refit.json" "$R/qwen4-w8-readout.json"
-python scripts/report_w8_refit.py "$R" --transfer --choices --qwen4 --readout
+python scripts/cross_w8_reference.py "$Q4" "$TOK" "$DATA" "$R/stack" "$R" \
+  "$R/qwen4-w8-reference.json"
+python scripts/report_w8_refit.py "$R" --transfer --choices --reference
 ```
 
 Use Bash for the file lists. The report deliberately checks fresh measurements against the archived controls on the original hardware and software. Elapsed times affect file hashes, so use `--manifest` only for the archived run. For another device, compare against a new matched dense run and record any differences in the controls.

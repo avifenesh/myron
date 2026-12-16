@@ -199,3 +199,40 @@ def test_frozen_readout_checks_every_control_and_crossed_cell(fault):
         rows["decode.single"]["refit64"][24][0] = rows["decode.wide"]["refit64"][24][0]
     with pytest.raises(ValueError):
         audit.readout(run, read("qwen4-w8-refit.json"), read("qwen4-w8-refit-states.json"))
+
+
+@pytest.mark.parametrize("fault", ["parent", "arithmetic", "provenance", "missing", "phase", "truncated",
+                                   "negative", "nll", "within", "asymmetric", "triangle", "nan"])
+def test_reference_cross_checks_conditional_identities(fault):
+    run = read("qwen4-w8-reference.json")
+    prior = read("qwen4-w8-readout.json")
+    sample = run["windows"][1]
+    row = sample["cross"]["refit64"]["prefill.decode"][24]
+    if fault == "parent":
+        run["readout_sha256"] = "0" * 64
+    elif fault == "arithmetic":
+        run["readout"] = "wide"
+    elif fault == "provenance":
+        run["audit"]["residual_sha256"]["refit64.decode"] = "a" * 64
+    elif fault == "missing":
+        del sample["within"]["oqfit64"]
+    elif fault == "phase":
+        del sample["cross"]["bf16"]["decode.prefill"]
+    elif fault == "truncated":
+        sample["within"]["stock64"]["decode.prefill"].pop()
+    elif fault == "negative":
+        row[0] = -1
+    elif fault == "nll":
+        row[2] += .1
+    elif fault == "within":
+        sample["within"]["refit64"]["decode.prefill"][24][2] += .1
+    elif fault == "asymmetric":
+        sample["within"]["oqfit64"]["prefill.decode"][24][1] = 1
+    elif fault == "triangle":
+        # At this position the dense argmax is unchanged, and neither
+        # quantized trajectory agrees with it.
+        row[1] = 1
+    else:
+        row[0] = float("nan")
+    with pytest.raises(ValueError):
+        audit.reference_cross(run, prior, audit.sha(RESULTS / "qwen4-w8-readout.json"))
