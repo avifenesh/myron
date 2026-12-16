@@ -61,12 +61,26 @@ def decode_attention(q, k, v, *, scale):
 
 class _Projection:
     def __init__(self, linear):
-        if type(linear) is not nn.Linear or "bias" in linear:
-            raise ValueError("expected an unquantized bias-free linear projection")
+        if type(linear) not in (nn.Linear, nn.QuantizedLinear) or "bias" in linear:
+            raise ValueError("expected a bias-free linear projection")
         self.weight = linear.weight
+        self.packed = type(linear) is nn.QuantizedLinear
+        if self.packed:
+            if (linear.mode != "affine" or linear.bits not in (4, 6, 8) or linear.group_size not in (64, 128)
+                    or self.weight.ndim != 2 or linear.get("biases") is None):
+                raise ValueError("expected an affine W4, W6 or W8 projection with group size 64 or 128")
+            self.scales, self.biases = linear.scales, linear.biases
+            self.bits, self.group_size = linear.bits, linear.group_size
 
     def __call__(self, x):
-        return decode_linear(x, self.weight)
+        if not self.packed:
+            return decode_linear(x, self.weight)
+        # Unlike dense matmul, MLX QMM checks the rank of the packed
+        # weight itself before combining rows. A singleton batch suffices.
+        y = mx.quantized_matmul(
+            x.reshape(-1, 1, x.shape[-1]), self.weight[None], self.scales[None], self.biases[None],
+            transpose=True, group_size=self.group_size, bits=self.bits, mode="affine")
+        return y.reshape(*x.shape[:-1], self.weight.shape[0])
 
 
 def _projected(module, *names):
@@ -167,3 +181,53 @@ class DecodeLayer:
         out = (values.squeeze(-2) * weights[..., None]).sum(axis=-2).astype(x.dtype)
         out = out + mx.sigmoid(self.shared_gate(x)) * self.shared(x)
         return q4._inject(h, out, inject), idx
+
+
+class DecodeScorer:
+    """Teacher-force one unpadded Qwen4 suffix with the target's own live routes.
+
+    Prime `cache = model.make_cache()` by running the prefix with the
+    original model first. Calling this view then advances the same cache.
+    Recreate the view after changing model weights or dispatch settings.
+    """
+
+    def __init__(self, model):
+        from mlx_lm.models import qwen4_exp as q4
+
+        if not isinstance(model, q4.Model) or model.training or model.args.text.tie_word_embeddings:
+            raise ValueError("expected an evaluation-mode Qwen4 text model with a separate head")
+        self.embedding = model.model.embed_tokens
+        self.hc = model.model.hc
+        self.layers = [DecodeLayer(layer) for layer in model.layers]
+        self.mixer = _mixer(model.model.hyper_connection_mixer)
+        self.head = _Projection(model.lm_head)
+
+    def __call__(self, ids, cache):
+        from mlx_lm.models import qwen4_exp as q4
+
+        if (ids.ndim != 2 or ids.shape[0] != 1 or not ids.size or not mx.issubdtype(ids.dtype, mx.integer)
+                or not isinstance(cache, (tuple, list)) or len(cache) != len(self.layers)):
+            raise ValueError("expected a single nonempty token sequence and one cache per layer")
+        # Check all offsets and sparse boundaries before the first recurrent
+        # layer can mutate its state. Require a common nonempty prefix.
+        offset = None
+        for layer, c in zip(self.layers, cache, strict=True):
+            if layer.full:
+                if (not isinstance(c, q4.CacheList) or len(c.caches) != 2
+                        or any(type(v) is not q4.KVCache or v.offset <= 0 or v.keys is None
+                               or v.values is None or v.keys.shape[0] != 1 or v.values.shape[0] != 1 for v in c.caches)):
+                    raise ValueError("expected two primed, unpadded KV caches")
+                if offset is None:
+                    offset = c[0].offset
+                if c[0].offset != offset or c[1].offset != offset or offset + ids.shape[1] > layer.attn.indexer.token_budget:
+                    raise ValueError("inconsistent cache offsets or sparse attention required")
+            elif (type(c) is not q4.ArraysCache or c.left_padding is not None or c.lengths is not None
+                  or len(c.cache) != (4 if layer.ple is not None else 2)
+                  or any(v is None or v.shape[0] != 1 for v in c.cache)):
+                raise ValueError("expected primed, unpadded recurrent state")
+        if offset is None:
+            raise ValueError("expected at least one full-attention layer")
+        h = mx.tile(self.embedding(ids), (1, 1, self.hc))
+        for layer, c in zip(self.layers, cache, strict=True):
+            h, _ = layer(h, ids, c)
+        return self.head(self.mixer(h))

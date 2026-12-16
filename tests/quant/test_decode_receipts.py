@@ -61,3 +61,13 @@ def test_reject_mismatched_decode_controls(parent, fault):
         rows[4]["nll"][2] += 1e-5
     with pytest.raises(ValueError):
         audit.verify(run, parent)
+
+
+def test_fresh_timing_does_not_authorize_a_different_cache(tmp_path):
+    control, measured = read("decode"), read("decode")
+    measured["identity"]["module_sha256"] = audit.sha(ROOT / "src/drinkme/mlx_decode.py")
+    measured["layers"][5]["timing"]["times_ns"][2][2] += 1000
+    measured["layers"][5]["timing"]["matched_sha256"][-1] = "a" * 64
+    (tmp_path / "results.json").write_text(json.dumps(measured))
+    with pytest.raises(ValueError, match="changed dense layer or cache"):
+        audit.state(tmp_path, control)

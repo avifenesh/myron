@@ -50,6 +50,8 @@ For Qwen4, [plan a Memra request](docs/execution.md) with a specific cache capac
 
 In the [W8 follow-up](docs/w8-refit.md), I traced almost all of a Qwen3 prefill improvement to the first prediction in each window. On 2,393 chat questions, every change in the chosen letter involved a tie. The [replay](docs/w8-refit.md#replay-the-results) needs only Python and NumPy.
 
+For a known Qwen4 continuation, [score all 64 tokens with cached decode arithmetic](docs/mlx-decode.md#packed-checkpoint). On the M5 Pro, the packed scorer matched serial logits and cache state in 16 windows. Ordinary batching changed 52 of 1,024 top predictions.
+
 ## Download a checkpoint
 
 | Model | When to use it | Memory I measured |
