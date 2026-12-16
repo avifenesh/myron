@@ -18,6 +18,7 @@ from .inkling2_stream import (
     DEVICE,
     DRIVE,
     KD_TAG,
+    RAW,
     ROOT,
     SPEC,
     advance,
