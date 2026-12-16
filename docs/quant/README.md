@@ -69,6 +69,8 @@ Each SwiGLU expert has three matrices. Adding one bit to the down projection cos
 
 The runtime limits the choices. Qwen4 uses one pair per layer so ExLlamaV3 can run the experts together. The DeepSeek loader accepts a different pair for each expert.
 
+For whole layers, `drinkme` searches [discrete rate pairs](docs/layer-frontier.md) under storage and decode budgets. A fractional mixture can look cheaper on paper even when the runtime cannot use it. The solver reproduced all 40 pairs in the published Qwen4 24 GB plan.
+
 For an existing model, pass measured distortion with `--eps2d-json`, layer sensitivity with `--alpha-json`, and routing statistics with `--stats-dir`. To add a model, start with the [model and hardware contracts](src/drinkme/contracts.py), [memory accounting](src/drinkme/ledger.py) and [allocator](src/drinkme/allocator.py). Encoding requires CUDA, ExLlamaV3 and model-specific code.
 
 ### Planning a parallel drafter
@@ -106,6 +108,8 @@ To rebuild either profile, run `python scripts/memra_acceptance.py SWEEP SPEED_J
 ## Streaming teacher export
 
 To benchmark expert encoding without a checkpoint, [compare the optional SM120 K4 search with ExLlamaV3](docs/trellis-k4.md). The benchmark checks packed projections, scales and circular decoding.
+
+For parallel encoding, [partition whole batches](docs/expert-shards.md). Changing the number of experts in a batch changed all 12 packed projections in a synthetic four-expert test, even with fixed seeds. You can change the worker count on restart while keeping the batches fixed.
 
 The [layer-at-a-time exporter](src/drinkme/inkling2_quant.py) keeps packed experts in durable storage and replay states on the working disk. Each retired layer enters a [bounded verification queue](docs/streaming-integrity.md). Publication still requires an ordered hash manifest and successful readback through Myron.
 

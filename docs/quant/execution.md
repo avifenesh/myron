@@ -31,6 +31,17 @@ Before allocation, a memory estimate cannot establish feasibility. After allocat
 
 Use `--eps2d-json` for measured gate/up and down distortion, `--alpha-json` for sensitivity by layer and `--stats-dir` for pass-0 expert measurements. For example, `{"eps_2d":{"4/4":0.007881,"3.5/5":0.007395}}` compares two equal-cost allocations. The planner rescales relative MSE at a measured diagonal anchor when needed. `--eps 4:0.00055` overrides the K4 diagonal in proxy units after that step. Allocation and scoring use the same table. Supply all layer indices for sensitivity and one `layer_XX.json` per layer for routing. The estimates extrapolate missing measurements. Verify a proposed plan with the target encoder and engine before relying on its quality or timing.
 
+## Whole-layer allocation
+
+For a runtime that requires a single rate pair per layer, `drinkme` now keeps the best **executable** assignments at each budget. A fractional mixture of two rates might have lower error on paper, yet neither rate can replace the best whole layer. The [worked example and CPU replay](layer-frontier.md) use the measured Qwen4 sensitivity and the exact allocation from the 24 GB checkpoint.
+
+```bash
+drinkme solve --model qwen4-35b-a3b --door rtx4090-24g --memra \
+  --alpha-json results/qwen4-layer-alpha.json --rounds 1 -o measured.json
+```
+
+This example supplies measured sensitivity only. It uses synthetic routing and the default distortion table. `scripts/check_layer_frontier.py` also supplies the measured layer-12 distortion table for the comparison.
+
 ## Inspect an existing MLX checkpoint
 
 ```bash

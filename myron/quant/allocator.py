@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from heapq import heappop, heappush
 from math import fsum, isfinite
 import os
@@ -157,8 +158,10 @@ def lower_convex_hull_2d(
     pairs: Sequence[Tuple[float, float]],
     eps_2d: Dict[Tuple[float, float], float],
 ) -> List[Tuple[float, float]]:
-    """Filter (K_gu, K_d) pairs to the strict lower convex hull in (avg_bpw, eps) space.
-    Guarantees strictly decreasing marginal error reduction per bit so greedy Lagrangian upgrades are globally optimal."""
+    """Lower envelope for a fractional mixture of gate/up and down rates.
+
+    A point above this hull can still win when layers are indivisible.
+    """
     pts = []
     for p in pairs:
         b = round(pair_bpw(p[0], p[1]), 6)
@@ -689,6 +692,169 @@ def export_exl3_moe_plan(
     return plan
 
 
+class LayerBudgetError(ValueError):
+    """No combination of the allowed pairs meets the requested layer budgets."""
+
+
+def _units_at_most(limit, denominator, maximum):
+    # Use the same comparison as the ledger (including the last bit of a float
+    # cap). Multiplication followed by floor can round across a boundary.
+    lo, hi = 0, maximum + 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if mid / denominator <= limit:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+@lru_cache(maxsize=32)
+def _layer_frontier(options):
+    """Nondominated indivisible paths in sixth-bit units, cheapest first.
+
+    Common case: every layer sees the same number of selected slots. Dense,
+    head and cap sweeps can reuse this frontier as long as the weighted losses
+    and allowed costs (including any per-layer floors) are identical.
+    """
+    paths = {0: (0, ())}
+    for row in options:
+        candidates = {}
+        for units, (value, previous) in paths.items():
+            for cost, loss in row:
+                size = units + cost
+                trial = value + loss
+                if size not in candidates or trial < candidates[size][0]:
+                    candidates[size] = trial, previous + (cost,)
+        paths = {}
+        best = float("inf")
+        for size, item in sorted(candidates.items()):
+            if item[0] < best:
+                paths[size] = item
+                best = item[0]
+    return tuple((size, loss, path) for size, (loss, path) in paths.items())
+
+
+def _traffic_bounds(rows, capacity, cap, over):
+    """Price a routed slot to bound the exact search, never to choose the plan.
+
+    For any nonnegative price a/b, every feasible path has
+    b*loss >= min(b*loss + a*traffic) - a*cap. Keep the storage constraint in
+    that minimum. For each suffix, tabulate the minimum at each remaining
+    capacity. Intersect the price lines of a feasible path and an over-cap
+    path to tighten the bound. Stopping early only affects pruning speed.
+    """
+    under = sum(row[0][2] for row in rows), 0
+    for _ in range(12):
+        a, b = under[0] - over[0], over[1] - under[1]
+        suffix = [[(0, 0)] * (capacity + 1)]
+        for row in reversed(rows):
+            tail = suffix[-1]
+            priced = [(size, hot, b * loss + a * hot) for size, hot, loss in row]
+            costs = []
+            for budget in range(capacity + 1):
+                best = None
+                for size, hot, price in priced:
+                    if size > budget:
+                        break
+                    rest, used = tail[budget - size]
+                    candidate = price + rest, hot + used
+                    if best is None or candidate < best:
+                        best = candidate
+                costs.append(best)
+            suffix.append(costs)
+        score, hot = suffix[-1][capacity]
+        if score == b * under[0] + a * under[1]:
+            break
+        point = (score - a * hot) // b, hot
+        if hot <= cap:
+            under = point
+        else:
+            over = point
+    return a, b, b * under[0] + a * cap, suffix
+
+
+def _traffic_path(options, counts, capacity, cap, over):
+    """Exact second budget for unequal slot counts when the first optimum is too hot."""
+    floors = [row[0][0] for row in options]
+    capacity -= sum(floors)
+    floor_hot = sum(n * c for n, c in zip(counts, floors, strict=True))
+    cap -= floor_hot
+    rows = [[(c - floor, n * (c - floor), loss) for c, loss in row]
+            for n, floor, row in zip(counts, floors, options, strict=True)]
+    a, b, bound, suffix = _traffic_bounds(rows, capacity, cap, (over[0], over[1] - floor_hot))
+    # All valid EXL3 pairs cost at most 48 units. Store prefixes as bytes
+    # rather than a Python object per layer for each live state.
+    paths = {(0, 0): (0, b"")}
+    for i, row in enumerate(rows):
+        tail = suffix[len(rows) - i - 1]
+        candidates = {}
+        for (units, used), (value, previous) in paths.items():
+            for extra, delta, loss in row:
+                size, hot = units + extra, used + delta
+                if size > capacity or hot > cap:
+                    break
+                trial = value + loss
+                rest, rest_hot = tail[capacity - size]
+                if b * trial + a * hot + rest > bound:
+                    continue
+                # If the priced completion is itself feasible, its loss is
+                # a tighter upper bound. Keep equalities for exact ties.
+                if hot + rest_hot <= cap:
+                    bound = min(bound, b * trial + rest + a * (cap - rest_hot))
+                key = size, hot
+                if key not in candidates or trial < candidates[key][0]:
+                    candidates[key] = trial, previous + bytes([floors[i] + extra])
+        # At equal size retain only strictly better losses as traffic rises.
+        paths = {}
+        best = {}
+        for (size, hot), item in sorted(candidates.items()):
+            if item[0] < best.get(size, float("inf")):
+                paths[size, hot] = item
+                best[size] = item[0]
+    return tuple(min((loss, size, hot, path) for (size, hot), (loss, path) in paths.items())[-1])
+
+
+def _layer_path(options, counts, target, decode):
+    total = sum(counts)
+    capacity = _units_at_most(target, 6 * len(counts), sum(row[-1][0] for row in options))
+    maximum = sum(n * row[-1][0] for n, row in zip(counts, options, strict=True))
+    cap = _units_at_most(decode, 6 * total, maximum) if decode else maximum
+    floor = [row[0][0] for row in options]
+    if sum(floor) > capacity:
+        raise LayerBudgetError("minimum layer allocation exceeds routed target")
+    if sum(n * c for n, c in zip(counts, floor, strict=True)) > cap:
+        raise LayerBudgetError("minimum layer allocation exceeds decode cap")
+    if min(counts) == max(counts):
+        capacity = min(capacity, cap // counts[0])
+    if sum(row[-1][0] for row in options) <= capacity and maximum <= cap:
+        return [row[-1][0] for row in options]
+    # Each input loss is a finite float. A common power-of-two denominator
+    # makes comparisons and dual pruning exact even for near-tied paths.
+    ratios = [[(c, *loss.as_integer_ratio()) for c, loss in row] for row in options]
+    scale = max(d for row in ratios for _, _, d in row)
+    exact = tuple(tuple((c, num * (scale // d)) for c, num, d in row) for row in ratios)
+    frontier = _layer_frontier(exact)
+    _, loss, path = next(point for point in reversed(frontier) if point[0] <= capacity)
+    used = sum(n * c for n, c in zip(counts, path, strict=True))
+    if used <= cap:
+        return path
+    return _traffic_path(exact, counts, capacity, cap, (loss, used))
+
+
+def layer_importance(recipe, alpha, stats):
+    """Shared whole-layer proxy weight for candidate selection and ledger scoring."""
+    gamma = recipe.alpha_temper_gamma
+    if gamma is None:
+        gamma = 0.22 if recipe.routed_target_bpw >= 3.55 else 1.0
+    value = max(alpha, 1e-12) ** _nonnegative(gamma)
+    if stats is not None:
+        mass = fsum(stats.tshare)
+        ratio = fsum(stats.decision_share) / max(mass, 1e-12)
+        value *= (1.0 + 0.15 * min(ratio, 3.0)) * (mass / stats.tokens)
+    return value
+
+
 def allocate_routed_layers_2d(
     recipe: CandidateRecipe,
     model: ModelSpec,
@@ -697,77 +863,54 @@ def allocate_routed_layers_2d(
     eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
     eps_table: Optional[Dict[float, float]] = None,
 ) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
-    """Layer-wise 2D Asymmetric SwiGLU (K_gu(l), K_down(l)) convex-hull allocator for engines like stock ExLlamaV3
-    where MultiLinear requires uniform K_gu across a layer's gates/ups and uniform K_down across a layer's downs.
-    Applies high-bitrate cliff protection (`max_layer_bpw_drop=0.50` when `routed_target_bpw >= 3.55`) so no deep layer
-    crosses the 5.2x K_gu=3.0 SwiGLU product cliff, and tempers single-layer sigma=0.10 sensitivity (`gamma=0.22`)."""
+    """Minimize the routed proxy over one executable gate/up and down pair per layer.
+
+    A complete layer is indivisible. Keep the discrete frontier after applying
+    the layer's floor, with separate storage and observed traffic budgets.
+    """
     validate_routing_counts(stats, model)
     raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
+    if not raw_pairs:
+        raise ValueError("empty layer rate grid")
+    for gu, down in raw_pairs:
+        k_to_char(gu)
+        k_to_char(down)
+    target = _nonnegative(recipe.routed_target_bpw)
+    cap = _nonnegative(recipe.decode_bpw_cap)
     max_drop = recipe.max_layer_bpw_drop
-    if max_drop is None and recipe.routed_target_bpw >= 3.55:
-        # Above 4.5 bpw EXL3 has integer-only steps (0.333 / 0.667 bpw), so allow one full asymmetric step (0.68 bpw) below target
-        max_drop = 0.68 if recipe.routed_target_bpw >= 4.50 else 0.50
-    if max_drop is not None and len(raw_pairs) > 1:
-        min_allowed = recipe.routed_target_bpw - max_drop
-        guarded = [p for p in raw_pairs if pair_bpw(p[0], p[1]) >= min_allowed - 1e-6]
-        if guarded and min(pair_bpw(p[0], p[1]) for p in guarded) <= recipe.routed_target_bpw + 1e-6:
+    if max_drop is None and target >= 3.55:
+        # Keep the high-rate cliff guard when the grid can represent it.
+        max_drop = 0.68 if target >= 4.50 else 0.50
+    if max_drop is not None:
+        minimum = target - _nonnegative(max_drop)
+        guarded = [p for p in raw_pairs if pair_bpw(*p) >= minimum]
+        if recipe.max_layer_bpw_drop is not None or any(pair_bpw(*p) <= target for p in guarded):
             raw_pairs = guarded
-
     tbl = distortion_table(recipe, raw_pairs, eps_2d, eps_table)
-    hull = lower_convex_hull_2d(raw_pairs, tbl)
-    bpws = [pair_bpw(p[0], p[1]) for p in hull]
-    epss = [tbl[p] for p in hull]
+    # Identical code payload also means identical traffic within a layer.
+    # Resolve equal-error ties independently of the input's iteration order.
+    pairs = {}
+    for p in sorted(raw_pairs, key=lambda p: (projection_units(*p), tbl[p], p)):
+        pairs.setdefault(projection_units(*p), p)
     raw_alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
-    gamma = recipe.alpha_temper_gamma
-    if gamma is None:
-        gamma = 0.22 if recipe.routed_target_bpw >= 3.55 else 1.0
-    alpha = {l: (max(v, 1e-12) ** gamma) for l, v in raw_alpha.items()}
-
-    layer_imp = []
+    options, counts = [], []
     for l in range(model.num_layers):
         st = stats[l]
-        d_ratio = fsum(st.decision_share) / max(fsum(st.tshare), 1e-12)
-        fl = 0
-        if recipe.include_drafter and l in model.drafter_reads_layers:
-            for idx, b in enumerate(bpws):
-                if b >= recipe.drafter_Tap_min_k - 1e-6:
-                    fl = idx
-                    break
-        layer_imp.append((l, alpha[l] * (1.0 + 0.15 * min(d_ratio, 3.0)), fl))
-
-    picks = {l: fl for l, _, fl in layer_imp}
-    target_sum = recipe.routed_target_bpw * model.num_layers
-    cur_sum = fsum(bpws[picks[l]] for l in range(model.num_layers))
-    counts = [sum(stats[l].counts) for l in range(model.num_layers)]
-    costs = [projection_units(*p) for p in hull]
-    used = sum(counts[l] * costs[i] for l, i in picks.items())
-    denominator = 6 * max(1, sum(counts))
-
-    while cur_sum < target_sum - 1e-6:
-        best_gain = -1.0
-        best_l = None
-        for l, imp, _ in layer_imp:
-            i = picks[l]
-            if i + 1 >= len(hull):
-                continue
-            db = bpws[i + 1] - bpws[i]
-            if cur_sum + db > target_sum + 1e-6:
-                continue
-            next_used = used + counts[l] * (costs[i + 1] - costs[i])
-            if recipe.decode_bpw_cap > 0 and next_used / denominator > recipe.decode_bpw_cap:
-                continue
-            slope = imp * (epss[i] - epss[i + 1]) / max(db, 1e-12)
-            if slope > best_gain:
-                best_gain = slope
-                best_l = l
-        if best_l is None:
-            break
-        db = bpws[picks[best_l] + 1] - bpws[picks[best_l]]
-        used += counts[best_l] * (costs[picks[best_l] + 1] - costs[picks[best_l]])
-        picks[best_l] += 1
-        cur_sum += db
-
-    E = model.num_routed_experts
-    k_gu_out = {l: [hull[picks[l]][0]] * E for l in range(model.num_layers)}
-    k_d_out = {l: [hull[picks[l]][1]] * E for l in range(model.num_layers)}
+        counts.append(sum(st.counts))
+        importance = layer_importance(recipe, raw_alpha[l], st)
+        tap = recipe.include_drafter and l in model.drafter_reads_layers
+        floor = _nonnegative(recipe.drafter_Tap_min_k) if tap else 0
+        row = []
+        for cost, pair in pairs.items():
+            loss = importance * tbl[pair]
+            if not isfinite(loss) or loss < 0:
+                raise ValueError(f"invalid layer {l} objective")
+            if cost / 6 >= floor and (not row or loss < row[-1][1]):
+                row.append((cost, loss))
+        if not row:
+            raise LayerBudgetError(f"no executable rate meets the floor at layer {l}")
+        options.append(tuple(row))
+    picks = _layer_path(tuple(options), counts, target, cap)
+    k_gu_out = {l: [pairs[c][0]] * model.num_routed_experts for l, c in enumerate(picks)}
+    k_d_out = {l: [pairs[c][1]] * model.num_routed_experts for l, c in enumerate(picks)}
     return k_gu_out, k_d_out
