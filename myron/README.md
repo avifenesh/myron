@@ -11,7 +11,7 @@ Nothing in `myron` requires a workload to subclass `transformers.PreTrainedModel
 | Module | Stratum | Responsibility |
 | :--- | :--- | :--- |
 | [`protocol.py`](protocol.py) | Seam | Typed 5-hook `TaskRecipe` (`build_state`, `build_data`, `parity_gate`, `forward_and_loss`, `evaluate_slice`), `RunConfig`, `SliceMetric`, `StageReceipt`. |
-| [`contracts/leak_guard.py`](contracts/leak_guard.py) | Layer 0 | Pre-flight 12-word semantic shingling, 24-byte `.text` opcode-block shingling, PCM16 MD5 audio hashing, `group_id` split checks, and `NEVER-TRAIN.txt` enforcement. |
+| [`contracts/leak_guard.py`](contracts/leak_guard.py) | Layer 0 | Pre-flight 12-word semantic shingling, 24-byte `.text` opcode-block shingling, lossless integer `pcm16_md5` + exact `1/32768`-grid `pcm16_from_normalized` audio hashing, `group_id` split checks, and `NEVER-TRAIN.txt` enforcement. |
 | [`contracts/jsonl_audit.py`](contracts/jsonl_audit.py) | Layer 0 | Streams training rows against held-out turns and specifications. Rejects empty files and reports each matching row once per criterion. |
 | [`contracts/library_bridge.py`](contracts/library_bridge.py) | Layer 0 | Checks native seals and the library's nested, data-relative SHA-256 manifests. Reads protection flags and markers above shards. |
 | [`contracts/data_governance.py`](contracts/data_governance.py) | Layer 0 | Thinking-trace & temporary-distillation (`EPHEMERAL-DISTILL.txt`) marking, `NEVER-TRAIN.txt` inheritance, secret scanning, `rclone` Drive sealing (`SEALED_ON_DRIVE.txt` + `METADATA.tar.zst`), sibling-staged restore, and disk-ceiling cleanup. |
