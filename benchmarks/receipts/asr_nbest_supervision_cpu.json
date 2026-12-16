@@ -1,0 +1,167 @@
+{
+  "cases": [
+    {
+      "batches": 1,
+      "counts": {
+        "changed_cost_rows": 18,
+        "changed_relative_rows": 8,
+        "choice_rows": 51,
+        "eligible_paths": 217,
+        "first_edits": 267,
+        "improvable_rows": 25,
+        "oracle_edits": 144,
+        "rows": 64,
+        "varying_rows": 34,
+        "words": 659
+      },
+      "elapsed_ms": {
+        "scalar_pair": [
+          0.115959,
+          0.113792,
+          0.114375,
+          0.121459,
+          0.121,
+          0.124334
+        ],
+        "tensor_pair": [
+          0.084875,
+          0.079834,
+          0.08,
+          0.080125,
+          0.086042,
+          0.08425
+        ],
+        "tensor_single": [
+          0.037458,
+          0.037333,
+          0.036583,
+          0.041291,
+          0.040792,
+          0.038541
+        ]
+      },
+      "median_ms": {
+        "scalar_pair": 0.1184795,
+        "tensor_pair": 0.0821875,
+        "tensor_single": 0.0379995
+      },
+      "paths": 5,
+      "rows_per_batch": 64
+    },
+    {
+      "batches": 32,
+      "counts": {
+        "changed_cost_rows": 1170,
+        "changed_relative_rows": 468,
+        "choice_rows": 3276,
+        "eligible_paths": 13924,
+        "first_edits": 17741,
+        "improvable_rows": 1636,
+        "oracle_edits": 9571,
+        "rows": 4096,
+        "varying_rows": 2184,
+        "words": 42976
+      },
+      "elapsed_ms": {
+        "scalar_pair": [
+          6.102625,
+          6.063291,
+          6.140959,
+          6.279041,
+          5.935042,
+          6.118208
+        ],
+        "tensor_pair": [
+          3.091125,
+          3.157709,
+          3.140875,
+          3.04275,
+          3.01225,
+          3.014542
+        ],
+        "tensor_single": [
+          1.297292,
+          1.338875,
+          1.408125,
+          1.391292,
+          1.353167,
+          1.253625
+        ]
+      },
+      "median_ms": {
+        "scalar_pair": 6.1104164999999995,
+        "tensor_pair": 3.0669375,
+        "tensor_single": 1.346021
+      },
+      "paths": 5,
+      "rows_per_batch": 128
+    },
+    {
+      "batches": 32,
+      "counts": {
+        "changed_cost_rows": 1170,
+        "changed_relative_rows": 468,
+        "choice_rows": 3276,
+        "eligible_paths": 80263,
+        "first_edits": 17741,
+        "improvable_rows": 1986,
+        "oracle_edits": 6833,
+        "rows": 4096,
+        "varying_rows": 2184,
+        "words": 42976
+      },
+      "elapsed_ms": {
+        "scalar_pair": [
+          13.63825,
+          13.7055,
+          13.988416,
+          13.65175,
+          14.014833,
+          14.06
+        ],
+        "tensor_pair": [
+          6.387292,
+          6.08025,
+          6.240834,
+          6.281167,
+          6.55575,
+          6.350583
+        ],
+        "tensor_single": [
+          2.014417,
+          2.096375,
+          2.128666,
+          2.016542,
+          2.07975,
+          2.012375
+        ]
+      },
+      "median_ms": {
+        "scalar_pair": 13.846958,
+        "tensor_pair": 6.315875,
+        "tensor_single": 2.048146
+      },
+      "paths": 32,
+      "rows_per_batch": 128
+    }
+  ],
+  "device": "cpu",
+  "exhaustive_gradient_check": {
+    "changed_cost_rows": 2484,
+    "changed_relative_rows": 1800,
+    "choice_rows": 2187,
+    "eligible_paths": 5832,
+    "first_edits": 2916,
+    "improvable_rows": 837,
+    "oracle_edits": 1782,
+    "rows": 2916,
+    "varying_rows": 1620,
+    "words": 32031
+  },
+  "order": "one warm-up followed by all six permutations",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "python": "3.12.16",
+  "task": "generated eligible edit counts on prepacked CPU batches",
+  "threads": 1,
+  "torch": "2.15.0"
+}

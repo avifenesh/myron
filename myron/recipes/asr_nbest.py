@@ -95,6 +95,139 @@ class NBestBatch:
     words: Tensor  # [B], reference lengths
 
 
+def _validate_nbest_batch(batch: NBestBatch, width: int, device: torch.device) -> None:
+    inputs = batch.inputs
+    shape = inputs.valid.shape
+    if (
+        len(shape) != 2
+        or min(shape) == 0
+        or inputs.scores.shape != shape
+        or inputs.features.shape != (*shape, width)
+        or batch.edits.shape != shape
+        or batch.words.shape != shape[:1]
+        or inputs.valid.dtype != torch.bool
+        or inputs.features.dtype != torch.float32
+        or inputs.scores.dtype != torch.float32
+        or inputs.features.requires_grad
+        or inputs.scores.requires_grad
+        or batch.words.dtype not in (torch.int32, torch.int64)
+        or batch.edits.dtype not in (torch.int32, torch.int64)
+        or any(
+            t.device != device
+            for t in (inputs.features, inputs.scores, inputs.valid, batch.edits, batch.words)
+        )
+        or not (
+            inputs.valid[:, 0].all()
+            & (batch.words >= 0).all()
+            & ((batch.edits >= 0) | ~inputs.valid).all()
+            & (torch.isfinite(inputs.features).all(-1) | ~inputs.valid).all()
+            & (torch.isfinite(inputs.scores) | ~inputs.valid).all()
+            & ((inputs.scores <= inputs.scores[:, :1]) | ~inputs.valid).all()
+        )
+    ):
+        raise ValueError("invalid N-best batch or missing fallback")
+
+
+@dataclass(frozen=True)
+class NBestSupervision:
+    """Exact counts on eligible paths, independent of the learned ranking.
+
+    choice_rows counts at least two eligible candidates. varying_rows requires
+    distinct costs among them. improvable_rows needs a strictly cheaper path
+    than the original first choice. The oracle uses the reference labels.
+    """
+
+    rows: int
+    words: int
+    eligible_paths: int
+    choice_rows: int
+    varying_rows: int
+    improvable_rows: int
+    first_edits: int
+    oracle_edits: int
+    changed_cost_rows: int | None
+    changed_relative_rows: int | None
+
+
+def _eligible_costs(batch: NBestBatch, width: int) -> Tensor:
+    inputs = batch.inputs
+    if inputs.valid.device.type != "cpu":
+        raise ValueError("summarize prepared batches on CPU")
+    _validate_nbest_batch(batch, width, torch.device("cpu"))
+    # A padded cell cannot lower the minimum or change the range.
+    return torch.where(inputs.valid, batch.edits, batch.edits[:, :1])
+
+
+def summarize_nbest_supervision(
+    batches: Iterable[NBestBatch], *, compare_to: Iterable[NBestBatch] | None = None
+) -> NBestSupervision:
+    """Stream prepared CPU batches once, retaining only aggregate counts.
+
+    Optional paired batches must have the same rows, candidate order, masks,
+    valid scores and features, and original reference lengths. Callers must
+    guarantee identities where candidates have identical numerical inputs.
+    Both change counts are None without a comparison. Otherwise changed_cost_rows
+    counts any eligible cost difference. changed_relative_rows excludes changes
+    adding a constant to every eligible cost in a row. Such offsets cancel for
+    every posterior in expected_word_edit_loss in exact arithmetic.
+
+    Counts describe available choices. Feature sharing, posterior saturation
+    and floating-point rounding may still leave no useful gradient.
+    """
+    rows = words = paths = choices = varying = improvable = first = oracle = 0
+    changed = relative = 0
+    width = None
+    pairs: Iterable[tuple[NBestBatch, NBestBatch | None]]
+    if compare_to is None:
+        pairs = ((batch, None) for batch in batches)
+    else:
+        pairs = zip(batches, compare_to, strict=True)
+
+    for batch, other in pairs:
+        inputs = batch.inputs
+        if width is None:
+            if inputs.features.ndim != 3 or not inputs.features.shape[-1]:
+                raise ValueError("expected a feature dimension")
+            width = inputs.features.shape[-1]
+        costs = _eligible_costs(batch, width)
+        mask = inputs.valid
+        minimum = costs.amin(1)
+        rows += costs.shape[0]
+        paths += int(mask.sum())
+        choices += int(mask[:, 1:].any(1).sum())
+        varying += int((costs.amax(1) > minimum).sum())
+        improvable += int((costs[:, 0] > minimum).sum())
+        # A corpus sum can exceed int64 even when each cost fits.
+        words += sum(batch.words.tolist())
+        first += sum(costs[:, 0].tolist())
+        oracle += sum(minimum.tolist())
+
+        if compare_to is not None:
+            if not isinstance(other, NBestBatch):
+                raise TypeError("expected a paired NBestBatch")
+            alt = _eligible_costs(other, width)
+            right = other.inputs
+            if (
+                not torch.equal(mask, right.valid)
+                or not torch.equal(batch.words, other.words)
+                or not torch.equal(inputs.scores[mask], right.scores[mask])
+                or not torch.equal(inputs.features[mask], right.features[mask])
+            ):
+                raise ValueError("expected aligned N-best inputs and word counts")
+            changed += int((costs != alt).any(1).sum())
+            a = costs - minimum[:, None]
+            b = alt - alt.amin(1, keepdim=True)
+            relative += int((a != b).any(1).sum())
+
+    if not rows:
+        raise ValueError("empty N-best stream")
+    return NBestSupervision(
+        rows, words, paths, choices, varying, improvable, first, oracle,
+        changed if compare_to is not None else None,
+        relative if compare_to is not None else None,
+    )
+
+
 def _protected(text: str) -> tuple[str, ...]:
     # Keep whole tokens, including attached prefixes, punctuation, casing,
     # version strings, currency, signed amounts and ordered repetitions.
@@ -252,36 +385,7 @@ class AsrNBestRecipe:
         self.device = probe.features.device
         for batches in (self.train, *self.validation.values()):
             for batch in batches:
-                inputs = batch.inputs
-                shape = inputs.valid.shape
-                if (
-                    len(shape) != 2
-                    or min(shape) == 0
-                    or inputs.scores.shape != shape
-                    or inputs.features.shape != (*shape, self.width)
-                    or batch.edits.shape != shape
-                    or batch.words.shape != shape[:1]
-                    or inputs.valid.dtype != torch.bool
-                    or inputs.features.dtype != torch.float32
-                    or inputs.scores.dtype != torch.float32
-                    or inputs.features.requires_grad
-                    or inputs.scores.requires_grad
-                    or batch.words.dtype not in (torch.int32, torch.int64)
-                    or batch.edits.dtype not in (torch.int32, torch.int64)
-                    or any(
-                        t.device != self.device
-                        for t in (inputs.features, inputs.scores, inputs.valid, batch.edits, batch.words)
-                    )
-                    or not (
-                        inputs.valid[:, 0].all()
-                        & (batch.words >= 0).all()
-                        & ((batch.edits >= 0) | ~inputs.valid).all()
-                        & (torch.isfinite(inputs.features).all(-1) | ~inputs.valid).all()
-                        & (torch.isfinite(inputs.scores) | ~inputs.valid).all()
-                        & ((inputs.scores <= inputs.scores[:, :1]) | ~inputs.valid).all()
-                    )
-                ):
-                    raise ValueError("invalid N-best batch or missing fallback")
+                _validate_nbest_batch(batch, self.width, self.device)
 
     def resume_identity(self) -> str:
         """Hash the ordered, prepacked streams before consuming the saved cursor."""
