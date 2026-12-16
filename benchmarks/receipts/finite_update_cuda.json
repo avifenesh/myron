@@ -1,0 +1,115 @@
+{
+  "cuda": "13.0",
+  "device": "cuda",
+  "hardware": "NVIDIA GB10",
+  "results": {
+    "clipped": {
+      "limit": 1.0,
+      "measurement": {
+        "identical_gradients": true,
+        "includes_refill": true,
+        "iterations": 16,
+        "median_delta_ms": 0.008126062500000142,
+        "median_ms": {
+          "default": 1.155905375,
+          "guarded": 1.1622914375
+        },
+        "peak_extra_bytes": {
+          "default": 338944,
+          "guarded": 338944
+        },
+        "samples_ms": {
+          "default": [
+            1.159091375,
+            1.157525375,
+            1.153249375,
+            1.155905375,
+            1.1543354375,
+            1.1557704375,
+            1.157723375
+          ],
+          "guarded": [
+            1.1737054375,
+            1.1663934375,
+            1.1613754375,
+            1.1622914375,
+            1.1627824375,
+            1.1599854375,
+            1.1622814375
+          ]
+        },
+        "scalars": 1341440,
+        "tensors": 655,
+        "warmup_pairs": 2
+      },
+      "recovery": {
+        "cursor": 6,
+        "exact": true,
+        "failed_updates": 0,
+        "prior_checkpoint_unchanged": true,
+        "rejected": [
+          "loss",
+          "derivative",
+          "norm"
+        ],
+        "resumed_from": 1,
+        "steps": 3
+      }
+    },
+    "unclipped": {
+      "limit": 0.0,
+      "measurement": {
+        "identical_gradients": true,
+        "includes_refill": true,
+        "iterations": 16,
+        "median_delta_ms": 0.9632066874999999,
+        "median_ms": {
+          "default": 0.0106280625,
+          "guarded": 0.9738566875
+        },
+        "peak_extra_bytes": {
+          "default": 0,
+          "guarded": 338944
+        },
+        "samples_ms": {
+          "default": [
+            0.0105580625,
+            0.0106600625,
+            0.0105490625,
+            0.0112840625,
+            0.0105080625,
+            0.01065,
+            0.0106280625
+          ],
+          "guarded": [
+            0.98371075,
+            0.97466375,
+            0.9757566875,
+            0.97319975,
+            0.97305375,
+            0.9738566875,
+            0.9732146875
+          ]
+        },
+        "scalars": 1341440,
+        "tensors": 655,
+        "warmup_pairs": 2
+      },
+      "recovery": {
+        "cursor": 6,
+        "exact": true,
+        "failed_updates": 0,
+        "prior_checkpoint_unchanged": true,
+        "rejected": [
+          "loss",
+          "derivative",
+          "norm"
+        ],
+        "resumed_from": 1,
+        "steps": 3
+      }
+    }
+  },
+  "temporary_removed": true,
+  "torch": "2.14.1+cu130"
+}

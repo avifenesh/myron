@@ -44,6 +44,9 @@ class RunConfig:
     # Honor the static train/eval flags returned by build_state, even for nested modules.
     # Never infer these from requires_grad. Changing the policy invalidates a restart.
     torch_preserve_module_modes: bool = False
+    # Require finite accumulated loss and gradient norm after reduction, even without clipping.
+    # Every worker must pass before any optimizer, EMA or checkpoint update.
+    torch_require_finite_update: bool = False
 
 
 @dataclass(frozen=True)

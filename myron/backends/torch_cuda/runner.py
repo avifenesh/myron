@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from myron.backends.torch_cuda.dist import DistContext
+from myron.backends.torch_cuda.finite_update import check_and_clip
 from myron.backends.torch_cuda.module_modes import ModuleModes
 from myron.backends.torch_cuda.optimizer_identity import (
     optimizer_identity,
@@ -55,6 +56,12 @@ def _resume_signature(
     mode_key: str | None = None,
 ) -> str | None:
     """Opt-in recipe.resume_identity() binds the exact stream to a training trajectory."""
+    if type(cfg.torch_require_finite_update) is not bool:
+        raise ValueError("torch_require_finite_update must be a bool")
+    if cfg.torch_require_finite_update and (
+        type(cfg.max_grad_norm) not in (int, float) or not math.isfinite(cfg.max_grad_norm)
+    ):
+        raise ValueError("A finite update requires a finite max_grad_norm")
     if type(cfg.torch_preserve_module_modes) is not bool:
         raise ValueError("torch_preserve_module_modes must be a bool")
     if cfg.torch_preserve_module_modes and not mode_key:
@@ -79,6 +86,7 @@ def _resume_signature(
             and cfg.torch_device_ema_floor is None
             and not cfg.torch_strict_optimizer_resume
             and not cfg.torch_preserve_module_modes
+            and not cfg.torch_require_finite_update
         ):
             return None
         # Bind an explicit update policy even for recipes without a stream fingerprint.
@@ -90,6 +98,8 @@ def _resume_signature(
     # Moving a run or changing when it checkpoints or pauses must remain possible.
     settings = asdict(cfg)
     # Keep existing signed checkpoints readable without re-signing or migrating them.
+    if not cfg.torch_require_finite_update:
+        settings.pop("torch_require_finite_update")
     if cfg.torch_device_ema_warmup == "linear":
         settings.pop("torch_device_ema_warmup")
     if cfg.torch_preserve_module_modes:
@@ -392,6 +402,8 @@ class CudaEngineRunner:
                     raise ValueError(
                         "Cannot resume: ranks failed to verify the same unsharded input stream"
                     ) from identity_error
+            # Keep the checked policy fixed, including across recipe callbacks.
+            finite_limit = self.cfg.max_grad_norm if self.cfg.torch_require_finite_update else None
             if self.cfg.torch_device_ema_floor is not None and dctx.is_main:
                 ema = DeviceEmaTracker(
                     state.model,
@@ -532,7 +544,9 @@ class CudaEngineRunner:
                     if dctx.is_distributed:
                         step_loss = dctx.all_reduce_scalar(step_loss, trainable[0].device)
 
-                    if self.cfg.max_grad_norm > 0.0:
+                    if finite_limit is not None:
+                        check_and_clip(trainable, step_loss, finite_limit, dctx)
+                    elif self.cfg.max_grad_norm > 0.0:
                         torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
 
                     optimizer.step()
