@@ -669,6 +669,20 @@
               <td><code>e01ff751236f29b0…</code></td>
             </tr>
             <tr>
+              <td><a href="#single-gpu-moe-qlora"><code>single_gpu_moe_qlora_l4.json</code></a></td>
+              <td class="col-ours">NVIDIA L4 (SM89)</td>
+              <td><code>22.04 GiB</code></td>
+              <td>18-way QLoRA-16 + <code>packed_varlen</code>: <code>Qwen3-Embedding-4B</code> <strong><code>2.80×–3.05×</code> faster (<code>3.10×</code> BF16 · <code>15.03 → 6.78 GiB</code>)</strong> · <code>OLMoE-1B-7B</code> all <code>64</code> experts in <strong><code>8.01 GiB</code></strong> (HF PEFT OOMs at load) · <strong><code>99.3%</code></strong> swapped BA · <strong><code>0.0</code></strong> restart diff</td>
+              <td><code>0cf65c943a64...</code></td>
+            </tr>
+            <tr>
+              <td><a href="#single-gpu-moe-qlora"><code>single_gpu_moe_qlora_a100.json</code></a></td>
+              <td class="col-ours">A100 SXM4 40 GB (SM80)</td>
+              <td><code>39.49 GiB</code></td>
+              <td>18-way QLoRA-16 + <code>packed_varlen</code>: <code>Qwen3-Embedding-4B</code> <strong><code>1.37×–2.76×</code> faster (<code>2.80×</code> / <code>4,337</code> valid <code>tok/s</code> BF16)</strong> · <code>Qwen3-30B-A3B</code> (<code>128</code>e) trains in <strong><code>26.10 GiB</code></strong> (HF PEFT <code>54G</code> fails) · <strong><code>100.0%</code></strong> swapped BA (<code>OLMoE</code> 4-bit loop <code>0.715×</code> vs FP32 <code>_grouped_mm</code>)</td>
+              <td><code>34b7fe53df71...</code></td>
+            </tr>
+            <tr>
               <td><a href="#qwen-style">Qwen3.8-27B</a></td>
               <td class="col-ours">A100 SXM4 40 GB</td>
               <td>35.04 GiB</td>
@@ -687,6 +701,15 @@
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="single-gpu-moe-qlora">
+          <div class="journal-meta">
+            <span>2026-12-16 · Slice 2 follow-up · Physical NVIDIA L4 (22.04 GiB) &amp; A100-SXM4-40GB: 3-D MoE NF4 QLoRA, Checkpointed packed_varlen &amp; 18-Way Stylistic Head</span>
+            <span>Receipts: <code>0cf65c943a64...</code> (L4) · <code>34b7fe53df71...</code> (A100)</span>
+          </div>
+          <h3>Single-GPU L4 and A100 18-way QLoRA against Transformers 5.27.1 + BitsAndBytes 0.51.0 + PEFT 0.22.0</h3>
+          <p>On sparse MoEs (<code>allenai/OLMoE-1B-7B-0125</code>, <code>Qwen/Qwen3-30B-A3B-Base</code>), <code>Transformers 5.27.1</code> stores routed experts as fused 3-D parameters rather than <code>nn.Linear</code> modules, so <code>BitsAndBytesConfig(load_in_4bit=True)</code> leaves 96% of the weights unquantized and <code>prepare_model_for_kbit_training</code> upcasts them to <code>24.54 GiB</code> FP32 on <code>OLMoE-1B-7B</code> (crashing the <code>22.04 GiB</code> L4 during load) while <code>Qwen3-30B-A3B</code> (<code>54.0 GiB</code> BF16 experts) fails on both cards. <code>load_hf_signature_classifier</code> stream-quantizes 2-D and 3-D expert banks in 4-bit NF4, pairs non-reentrant activation checkpointing with zero-pad causal <code>packed_varlen</code> attention and 6-depth <code>selective_hidden_states</code> + <code>OrthogonalSignatureHead</code>, and hashes <code>bitsandbytes</code> <code>quant_state</code> sidecars under <code>torch_strict_partial_resume=True</code> (<code>0.0</code> CUDA restart parameter drift).</p>
+          <p><strong>Measured synthetic throughput &amp; honest limits (<code>PyTorch 2.15.0+cu132</code>, rank 16):</strong> On dense <code>Qwen/Qwen3-Embedding-4B</code> (<code>B = 8</code>, <code>512 / 1,024 / 2,048</code> tokens), Myron NF4 QLoRA-16 ran <strong><code>2.83× / 2.80× / 3.05×</code> faster on L4</strong> (<code>1,890 / 4,116 / 8,531 ms</code> vs <code>5,348 / 11,518 / 26,058 ms</code>) and <strong><code>1.37× / 2.34× / 2.76×</code> faster on A100</strong> (<code>866 / 1,038 / 1,962 ms</code> vs <code>1,182 / 2,433 / 5,411 ms</code>; <strong><code>2.80×</code> / <code>4,337</code> valid <code>tok/s</code> in <code>11.83 GiB</code> BF16 LoRA-16</strong>) while cutting <code>2,048</code>-token peak VRAM from <strong><code>15.03 → 6.78 GiB</code></strong>. On <code>OLMoE-1B-7B</code> (<code>B = 8</code>), Myron trained all <code>64</code> experts + attention (<code>138.0M</code> FP32-master params) on L4 in <strong><code>8.01 GiB</code> peak VRAM</strong> (<code>17.29 GiB</code> in BF16 LoRA-16), and on A100 it trained <code>30.5B</code> <code>Qwen3-30B-A3B</code> (<code>658.9M</code> all-expert params, <code>B = 4</code>) up to <code>2,048</code> tokens in <strong><code>26.10 GiB</code></strong>. Where per-expert Python NF4 loops lose: on A100 where <code>OLMoE-1B-7B</code>'s unquantized <code>32.77 GiB</code> fits, 4-bit per-expert dequantization (<code>8.10 s</code> vs <code>5.79 s</code>, <code>0.715×</code>; <code>6.02 s</code> in BF16) is slower than HF PEFT's unquantized FP32 <code>_grouped_mm</code> with <code>0</code> expert adapters, and on L4 <code>Qwen3-30B-A3B</code> all-expert rank-16 LoRA + AdamW exceeds <code>22.04 GiB</code> at <code>B = 4</code>. On the 24-step synthetic prompt-shortcut gate (<code>85%</code> confound), <code>MultiDepthSpanReadout</code> + <code>OrthogonalSignatureHead</code> scored <strong><code>100.0%</code></strong> prompt-swapped balanced accuracy on A100 (vs <code>98.61%</code> HF PEFT last-token) and <strong><code>99.31%</code></strong> on L4.</p>
+        </article>
         <article class="journal-entry" id="qwen-style">
           <h3>Which Qwen fits an 18-class training run on one A100?</h3>
           <p>Both fit. At 1,024 tokens per example, I measured <strong>810 training tokens/s for Qwen3.8</strong> and <strong>97 for Qwen4</strong>. These are medians of five and three optimizer steps respectively, after two warmups each. At 2,048 tokens Qwen4 peaked at 38.58 GiB, leaving little room on a 40 GB card.</p>

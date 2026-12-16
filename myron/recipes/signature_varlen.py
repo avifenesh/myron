@@ -1,15 +1,22 @@
-"""Opt-in, training-only variable-length attention for an isolated Qwen3 encoder.
+"""Opt-in, training-only variable-length attention and selective multi-depth capture.
 
-The Hugging Face backbone still owns RoPE, projections, adapter hooks and layer
-outputs. Each row starts at position zero. Only the attention implementation and
-the layout of tokens change during this call. Do not run concurrent forwards on
-the same backbone. Checkpoint recomputation outside this scope is unsupported.
+The Hugging Face backbone still owns RoPE, projections, MoE routers/experts,
+adapter hooks and layer outputs. Each row starts at position zero. Only the
+attention implementation and token layout change during a packed call.
+
+`packed_qwen3_states` preserves the strict legacy Qwen3Model contract (without
+activation checkpointing). `packed_varlen_states` extends zero-pad causal
+variable-length attention across dense and sparse-MoE HF trunks (`Qwen3Model`,
+`Qwen3MoeModel`, `OlmoeModel`, `LlamaModel`, `MistralModel`, `MixtralModel`),
+combining selective forward-hook depth capture with activation checkpointing.
 """
 
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -43,21 +50,194 @@ def _attention(
     module, query, key, value, attention_mask, *, scaling=None, dropout=0.0, sliding_window=None, **kwargs
 ):
     """Consume [1, heads, tokens, dim] and return [1, tokens, heads, dim]."""
-    rows = attention_mask
+    rows = kwargs.get("myron_varlen_rows", attention_mask)
     if (
         not isinstance(rows, _Rows)
-        or not module.is_causal
+        or not getattr(module, "is_causal", False)
         or dropout != 0
         or sliding_window is not None
         or any(t.ndim != 4 or t.shape[0] != 1 for t in (query, key, value))
         or key.shape != value.shape
         or query.shape[-2:] != key.shape[-2:]
     ):
-        raise ValueError("Unsupported packed Qwen3 attention layout")
+        raise ValueError("Unsupported packed varlen attention layout")
     q, k, v = (t.squeeze(0).transpose(0, 1) for t in (query, key, value))
     out = _kernel(q, k, v, rows.offsets, rows.maximum, scaling)
     rows.calls += 1
     return out.unsqueeze(0), None
+
+
+class _EnterVarlen(torch.autograd.Function):
+    """Ensure frozen-embedding trunks carry gradients into checkpointed blocks and tear down varlen after layer 0."""
+
+    @staticmethod
+    def forward(ctx: Any, embeds: Tensor, trigger: Tensor, cleanup: Callable[[], None]) -> Tensor:
+        ctx.cleanup = cleanup
+        return embeds.clone()
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None, None]:
+        ctx.cleanup()
+        return grad_out, None, None
+
+
+class _ExitVarlen(torch.autograd.Function):
+    """Re-install varlen dispatch immediately before activation-checkpointing backward recomputation starts."""
+
+    @staticmethod
+    def forward(ctx: Any, activate: Callable[[], None], *tensors: Tensor) -> tuple[Tensor, ...]:
+        ctx.activate = activate
+        return tuple(t.clone() for t in tensors)
+
+    @staticmethod
+    def backward(ctx: Any, *grads: Tensor) -> tuple[None, ...]:
+        ctx.activate()
+        return (None, *grads)
+
+
+def _unwrap_hf_trunk(backbone: nn.Module) -> nn.Module:
+    trunk = backbone.get_base_model() if hasattr(backbone, "get_base_model") else backbone
+    if not hasattr(trunk, "layers") and not hasattr(trunk, "encoder"):
+        inner = getattr(trunk, "model", None)
+        if isinstance(inner, nn.Module) and (hasattr(inner, "layers") or hasattr(inner, "encoder")):
+            trunk = inner
+    return trunk
+
+
+def _discover_block_list_and_embeddings(trunk: nn.Module) -> tuple[nn.ModuleList | None, nn.Module | None]:
+    layers: nn.ModuleList | None = None
+    if isinstance(getattr(trunk, "layers", None), nn.ModuleList):
+        layers = trunk.layers
+    elif hasattr(trunk, "encoder") and isinstance(getattr(trunk.encoder, "layer", None), nn.ModuleList):
+        layers = trunk.encoder.layer
+
+    emb: nn.Module | None = None
+    if callable(getattr(trunk, "get_input_embeddings", None)):
+        cand = trunk.get_input_embeddings()
+        if isinstance(cand, nn.Module):
+            emb = cand
+    if emb is None and isinstance(getattr(trunk, "embeddings", None), nn.Module):
+        emb = trunk.embeddings
+    if emb is None and isinstance(getattr(trunk, "embed_tokens", None), nn.Module):
+        emb = trunk.embed_tokens
+    return layers, emb
+
+
+def _is_checkpointing_enabled(trunk: nn.Module) -> bool:
+    if hasattr(trunk, "is_activation_checkpointing"):
+        return bool(trunk.is_activation_checkpointing)
+    return bool(getattr(trunk, "is_gradient_checkpointing", False))
+
+
+def selective_trunk_states(
+    backbone: nn.Module,
+    ids: Tensor,
+    mask: Tensor,
+    depths: tuple[int, ...],
+) -> Sequence[Tensor]:
+    """Capture only the requested multi-depth states + final hidden state without `output_hidden_states=True`.
+
+    Falls back cleanly to `output_hidden_states=True` on custom backbones that do
+    not expose a standard HF `.layers` / `.encoder.layer` stack.
+    """
+    stale = getattr(backbone, "_myron_varlen_cleanup", None)
+    if callable(stale):
+        stale()
+
+    trunk = _unwrap_hf_trunk(backbone)
+    stale_t = getattr(trunk, "_myron_varlen_cleanup", None)
+    if callable(stale_t):
+        stale_t()
+
+    layers, emb_mod = _discover_block_list_and_embeddings(trunk)
+    cfg = getattr(trunk, "config", None)
+    num_layers = int(getattr(cfg, "num_hidden_layers", len(layers) if layers is not None else 0))
+    if layers is None or num_layers < 1 or len(layers) < num_layers:
+        return backbone(
+            input_ids=ids,
+            attention_mask=mask,
+            output_hidden_states=True,
+            return_dict=True,
+        ).hidden_states
+
+    needed = {min(max(0, int(d)), num_layers) for d in depths}
+    captured: dict[int, Tensor] = {}
+    handles: list[Any] = []
+
+    if 0 in needed:
+        hook_emb = getattr(trunk, "embeddings", None)
+        if not isinstance(hook_emb, nn.Module):
+            hook_emb = emb_mod
+        if not isinstance(hook_emb, nn.Module):
+            return backbone(
+                input_ids=ids,
+                attention_mask=mask,
+                output_hidden_states=True,
+                return_dict=True,
+            ).hidden_states
+        handles.append(
+            hook_emb.register_forward_hook(
+                lambda _m, _i, out: captured.__setitem__(0, out[0] if isinstance(out, tuple) else out)
+            )
+        )
+
+    for d in sorted(needed):
+        if 1 <= d < num_layers:
+            handles.append(
+                layers[d - 1].register_forward_hook(
+                    lambda _m, _i, out, idx=d: captured.__setitem__(
+                        idx, out[0] if isinstance(out, tuple) else out
+                    )
+                )
+            )
+
+    # Ensure frozen-embedding LoRA/QLoRA trunks propagate gradients under activation checkpointing.
+    need_emb_grad = (
+        torch.is_grad_enabled()
+        and _is_checkpointing_enabled(trunk)
+        and isinstance(emb_mod, nn.Module)
+        and not any(p.requires_grad for p in emb_mod.parameters())
+    )
+    if need_emb_grad and isinstance(emb_mod, nn.Module):
+        handles.append(
+            emb_mod.register_forward_hook(
+                lambda _m, _i, out: out.requires_grad_(True)
+                if isinstance(out, Tensor) and out.is_floating_point() and not out.requires_grad
+                else out
+            )
+        )
+
+    call_kw: dict[str, Any] = {
+        "input_ids": ids,
+        "attention_mask": mask,
+        "output_hidden_states": False,
+        "return_dict": True,
+    }
+    try:
+        try:
+            out = backbone(**call_kw, use_cache=False)
+        except TypeError:
+            out = backbone(**call_kw)
+    finally:
+        for h in handles:
+            h.remove()
+
+    last = getattr(out, "last_hidden_state", None)
+    if not isinstance(last, Tensor):
+        return backbone(
+            input_ids=ids,
+            attention_mask=mask,
+            output_hidden_states=True,
+            return_dict=True,
+        ).hidden_states
+
+    captured[num_layers] = last
+    missing = [d for d in needed if d not in captured]
+    if missing:
+        raise RuntimeError(f"Selective depth capture missed layer indices: {missing}")
+
+    # Fill unused positions with `last` reference (0 extra bytes) so index arithmetic matches len == num_layers + 1.
+    return tuple(captured.get(i, last) for i in range(num_layers + 1))
 
 
 def _packed_forward(backbone: nn.Module, ids: Tensor, positions: Tensor, rows: _Rows):
@@ -70,12 +250,7 @@ def _packed_forward(backbone: nn.Module, ids: Tensor, positions: Tensor, rows: _
     trunk = backbone.get_base_model() if hasattr(backbone, "get_base_model") else backbone
     if not isinstance(trunk, Qwen3Model):
         raise TypeError("Packed training requires Qwen3Model")
-    checkpointing = (
-        trunk.is_activation_checkpointing
-        if hasattr(trunk, "is_activation_checkpointing")
-        else trunk.is_gradient_checkpointing
-    )
-    if checkpointing:
+    if _is_checkpointing_enabled(trunk):
         raise ValueError("Packed training requires Qwen3Model without gradient checkpointing")
     cfg = trunk.config
     if (
@@ -93,9 +268,6 @@ def _packed_forward(backbone: nn.Module, ids: Tensor, positions: Tensor, rows: _
     implementation = f"myron_signature_{id(rows)}"
     if implementation in ALL_ATTENTION_FUNCTIONS:
         raise RuntimeError("Packed attention registration collision")
-    # MutableMapping assignments are local to this interface. Never replace
-    # the user's selected implementation, mutate a shared config or register a
-    # process-wide implementation. Clean up even when a kernel rejects a shape.
     selected = copy.copy(cfg)
     selected._attn_implementation = implementation
     ALL_ATTENTION_FUNCTIONS[implementation] = _attention
@@ -119,6 +291,33 @@ def _packed_forward(backbone: nn.Module, ids: Tensor, positions: Tensor, rows: _
         del ALL_ATTENTION_FUNCTIONS[implementation]
 
 
+def _validate_and_pack_mask(
+    ids: Tensor, mask: Tensor, min_saved_fraction: float, label: str
+) -> tuple[int, int, Tensor, Tensor, Tensor, int] | None:
+    host = mask.detach().cpu()
+    batch, width = host.shape
+    lengths = host.long().sum(1)
+    columns = torch.arange(width, device="cpu").expand(batch, -1)
+    if (
+        not batch
+        or not width
+        or int(lengths.min()) < 1
+        or int(lengths.max()) > width
+        or not torch.equal(host, columns < lengths[:, None])
+    ):
+        raise ValueError(f"{label} requires nonempty, contiguous right-padded rows")
+    total = int(lengths.sum())
+    if total == ids.numel() or total > ids.numel() * (1 - min_saved_fraction):
+        return None
+    if total >= 2**31:
+        raise ValueError(f"{label} cumulative lengths must fit int32")
+    flat = host.flatten().nonzero().flatten()
+    positions = columns.reshape(-1).index_select(0, flat).unsqueeze(0).to(ids.device)
+    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).to(device=ids.device, dtype=torch.int32)
+    index = flat.to(ids.device)
+    return batch, width, index, positions, offsets, int(lengths.max())
+
+
 def packed_qwen3_states(
     backbone: nn.Module,
     ids: Tensor,
@@ -131,29 +330,12 @@ def packed_qwen3_states(
     Returns None for a dense fallback on valid, near-uniform inputs. The
     non-selected tuple entries remain packed and must not be pooled.
     """
-    host = mask.detach().cpu()
-    batch, width = host.shape
-    lengths = host.long().sum(1)
-    columns = torch.arange(width, device="cpu").expand(batch, -1)
-    if (
-        not batch
-        or not width
-        or int(lengths.min()) < 1
-        or int(lengths.max()) > width
-        or not torch.equal(host, columns < lengths[:, None])
-    ):
-        raise ValueError("Packed Qwen3 requires nonempty, contiguous right-padded rows")
-    total = int(lengths.sum())
-    if total == ids.numel() or total > ids.numel() * (1 - min_saved_fraction):
+    packed = _validate_and_pack_mask(ids, mask, min_saved_fraction, "Packed Qwen3")
+    if packed is None:
         return None
-    if total >= 2**31:
-        raise ValueError("Packed Qwen3 cumulative lengths must fit int32")
-    flat = host.flatten().nonzero().flatten()
-    positions = columns.reshape(-1).index_select(0, flat).unsqueeze(0).to(ids.device)
-    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).to(device=ids.device, dtype=torch.int32)
-    index = flat.to(ids.device)
+    batch, width, index, positions, offsets, max_len = packed
     packed_ids = ids.reshape(-1).index_select(0, index).unsqueeze(0)
-    states = _packed_forward(backbone, packed_ids, positions, _Rows(offsets, int(lengths.max())))
+    states = _packed_forward(backbone, packed_ids, positions, _Rows(offsets, max_len))
     last = len(states) - 1
     needed = {min(max(0, i), last) for i in depths} | {last}
     result = list(states)
@@ -162,3 +344,143 @@ def packed_qwen3_states(
         dense = part.new_zeros((batch * width, part.shape[-1])).index_copy_(0, index, part)
         result[i] = dense.view(batch, width, -1)
     return tuple(result)
+
+
+def packed_varlen_states(
+    backbone: nn.Module,
+    ids: Tensor,
+    mask: Tensor,
+    depths: tuple[int, ...],
+    min_saved_fraction: float,
+) -> tuple[Tensor, ...] | None:
+    """Zero-pad causal varlen forward across dense & sparse-MoE HF trunks, supporting activation checkpointing.
+
+    Captures and repads only the requested readout depths (`output_hidden_states=False`),
+    so padded tokens never enter self-attention or MoE routers/experts and unused
+    layer activations are never retained across the trunk.
+    """
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    stale = getattr(backbone, "_myron_varlen_cleanup", None)
+    if callable(stale):
+        stale()
+
+    trunk = _unwrap_hf_trunk(backbone)
+    stale_t = getattr(trunk, "_myron_varlen_cleanup", None)
+    if callable(stale_t):
+        stale_t()
+
+    packed = _validate_and_pack_mask(ids, mask, min_saved_fraction, "Packed varlen")
+    if packed is None:
+        return None
+    batch, width, index, positions, offsets, max_len = packed
+
+    layers, emb_mod = _discover_block_list_and_embeddings(trunk)
+    cfg = getattr(trunk, "config", None)
+    if layers is None or emb_mod is None or cfg is None or len(layers) < 1:
+        raise TypeError("Packed varlen requires an HF decoder trunk exposing .layers, .config, and input embeddings")
+    num_layers = int(getattr(cfg, "num_hidden_layers", len(layers)))
+    active_layers = list(layers[:num_layers])
+    if (
+        not getattr(cfg, "is_causal", True)
+        or getattr(cfg, "attention_dropout", 0.0) != 0
+        or getattr(cfg, "sliding_window", None) is not None
+        or getattr(trunk, "has_sliding_layers", False)
+        or getattr(cfg, "output_attentions", False)
+    ):
+        raise ValueError(
+            "Packed varlen requires full causal attention without sliding windows, dropout, or output_attentions"
+        )
+
+    blocks = [getattr(layer, "self_attn", None) for layer in active_layers]
+    if not blocks or any(
+        block is None or not getattr(block, "is_causal", False) or getattr(block, "config", None) is not cfg
+        for block in blocks
+    ):
+        raise ValueError("Unrecognized causal self_attn layers for packed varlen")
+
+    rows = _Rows(offsets, max_len)
+    implementation = f"myron_varlen_{id(rows)}"
+    if implementation in ALL_ATTENTION_FUNCTIONS:
+        raise RuntimeError("Packed varlen attention registration collision")
+
+    selected = copy.copy(cfg)
+    selected._attn_implementation = implementation
+
+    def activate() -> None:
+        ALL_ATTENTION_FUNCTIONS[implementation] = _attention
+        trunk.config = selected
+        for block in blocks:
+            block.config = selected  # type: ignore[union-attr]
+
+    def cleanup() -> None:
+        trunk.config = cfg
+        for block in blocks:
+            block.config = cfg  # type: ignore[union-attr]
+        ALL_ATTENTION_FUNCTIONS.pop(implementation, None)
+
+    trunk._myron_varlen_cleanup = cleanup  # type: ignore[attr-defined]
+    backbone._myron_varlen_cleanup = cleanup  # type: ignore[attr-defined]
+
+    packed_ids = ids.reshape(-1).index_select(0, index).unsqueeze(0)
+    needed = sorted({min(max(0, int(d)), num_layers) for d in depths} | {num_layers})
+    captured: dict[int, Tensor] = {}
+    handles: list[Any] = []
+    for d in needed:
+        if 1 <= d < num_layers:
+            handles.append(
+                active_layers[d - 1].register_forward_hook(
+                    lambda _m, _i, out, idx=d: captured.__setitem__(
+                        idx, out[0] if isinstance(out, tuple) else out
+                    )
+                )
+            )
+
+    checkpointed = _is_checkpointing_enabled(trunk) and torch.is_grad_enabled()
+    activate()
+    try:
+        raw_embeds = emb_mod(packed_ids)
+        if 0 in needed:
+            captured[0] = raw_embeds
+        if checkpointed:
+            trigger = torch.zeros((), device=ids.device, dtype=raw_embeds.dtype, requires_grad=True)
+            inputs_embeds = _EnterVarlen.apply(raw_embeds, trigger, cleanup)
+        else:
+            inputs_embeds = raw_embeds
+
+        call_kw: dict[str, Any] = {
+            "inputs_embeds": inputs_embeds,
+            "position_ids": positions,
+            "use_cache": False,
+            "output_hidden_states": False,
+            "return_dict": True,
+            "myron_varlen_rows": rows,
+        }
+        # Qwen3Model bypasses create_causal_mask cleanly when attention_mask is a mapping.
+        if type(trunk).__name__ == "Qwen3Model":
+            call_kw["attention_mask"] = {"full_attention": None}
+
+        out = trunk(**call_kw)
+        last = out.last_hidden_state
+        captured[num_layers] = last
+        if rows.calls != num_layers or any(d not in captured for d in needed):
+            raise RuntimeError(
+                f"Packed varlen covered {rows.calls}/{num_layers} layers; captured={sorted(captured)}"
+            )
+    finally:
+        for h in handles:
+            h.remove()
+        cleanup()
+
+    ordered_tensors = [captured[d] for d in needed]
+    if checkpointed:
+        ordered_tensors = list(_ExitVarlen.apply(activate, *ordered_tensors))
+
+    repadded: dict[int, Tensor] = {}
+    for d, tensor in zip(needed, ordered_tensors, strict=True):
+        part = tensor.squeeze(0)
+        dense = part.new_zeros((batch * width, part.shape[-1])).index_copy_(0, index, part)
+        repadded[d] = dense.view(batch, width, -1)
+
+    fallback_ref = repadded[num_layers]
+    return tuple(repadded.get(i, fallback_ref) for i in range(num_layers + 1))

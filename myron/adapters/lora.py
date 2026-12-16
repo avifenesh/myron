@@ -13,6 +13,19 @@ import torch.nn.functional as F
 from torch import Tensor
 
 
+def _materialize_base_weight_fp32(base: nn.Module) -> Tensor:
+    """Return detached [out_features, in_features] FP32 base weights (supporting 4-bit quantized base layers)."""
+    if callable(getattr(base, "dequantize_weight", None)):
+        return base.dequantize_weight().detach().float()  # type: ignore[operator]
+    w = base.weight
+    qs = getattr(w, "quant_state", None)
+    if qs is not None:
+        import bitsandbytes.functional as bnb_F
+
+        return bnb_F.dequantize_4bit(w.detach(), qs).float()
+    return w.detach().float()
+
+
 class LoRALinear(nn.Module):
     """Wraps a frozen nn.Linear with LoRA, RsLoRA (alpha / sqrt(r)), or DoRA magnitude scaling."""
 
@@ -50,7 +63,7 @@ class LoRALinear(nn.Module):
 
         if use_dora:
             with torch.no_grad():
-                col_norm = base.weight.detach().float().norm(p=2, dim=1)
+                col_norm = _materialize_base_weight_fp32(base).norm(p=2, dim=1)
             self.dora_m = nn.Parameter(col_norm.to(device=dev, dtype=torch.float32))
         else:
             self.register_parameter("dora_m", None)
@@ -75,11 +88,11 @@ class LoRALinear(nn.Module):
         # DoRA (Liu et al., ICML 2024 Sec. 4.2 & PEFT DoraLinearLayer): detach ||W_0 + s B A||_2 so
         # [D_out, D_in] is never retained on the autograd tape, preserving LoRA-level VRAM on 7B+ models.
         with torch.no_grad():
-            w_eff = self.base.weight.detach().float() + self.delta_weight(dtype=torch.float32).detach()
+            w_eff = _materialize_base_weight_fp32(self.base) + self.delta_weight(dtype=torch.float32).detach()
             weight_norm = w_eff.norm(p=2, dim=1).clamp(min=1e-8)
         mag_norm_scale = (self.dora_m / weight_norm).to(dtype=base_out.dtype)
         if self.base.bias is not None:
-            base_no_bias = F.linear(x, self.base.weight)
+            base_no_bias = base_out - self.base.bias.to(base_out.dtype)
             return mag_norm_scale * (base_no_bias + delta.to(base_out.dtype)) + self.base.bias.to(base_out.dtype)
         return mag_norm_scale * (base_out + delta.to(base_out.dtype))
 

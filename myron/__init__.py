@@ -33,10 +33,16 @@ try:
     from myron.adapters import (
         DeltaSidecar,
         LoRALinear,
+        MoeExpertsLoRA,
+        QuantizedLinear4bit,
         disable_adapters,
         extract_trainable_state_dict,
         inject_lora,
+        load_hf_signature_classifier,
+        load_signature_pretrained,
         merged_lora,
+        save_signature_pretrained,
+        wrap_hf_signature_backbone,
     )
     from myron.data import (
         EncodedChatExample,
@@ -65,6 +71,8 @@ try:
             "DeltaSidecar",
             "EncodedChatExample",
             "LoRALinear",
+            "MoeExpertsLoRA",
+            "QuantizedLinear4bit",
             "TopKCaptureReceipt",
             "WrappedCausalLM",
             "build_eval_slices",
@@ -76,17 +84,21 @@ try:
             "extract_trainable_state_dict",
             "harvest_on_policy_replay",
             "inject_lora",
+            "load_hf_signature_classifier",
             "load_jsonl_rows",
             "load_offline_topk_batches",
             "load_peft_pretrained",
+            "load_signature_pretrained",
             "merge_and_save_pretrained",
             "merge_peft_wise_ft",
             "merged_lora",
             "run_leak_audit",
             "save_peft_pretrained",
+            "save_signature_pretrained",
             "tokenize_chat_dataset",
             "train_causal_lm",
             "wrap_hf_causal_lm",
+            "wrap_hf_signature_backbone",
         ]
     )
 except ModuleNotFoundError:
