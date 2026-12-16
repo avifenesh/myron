@@ -34,28 +34,52 @@ def decode_linear(x, weight):
     return y.reshape(*x.shape[:-1], weight.shape[0])
 
 
-def decode_attention(q, k, v, *, scale):
+def _query_groups(offset, length, gqa):
+    """Keep the key count seen by every query in its serial reduction regime."""
+    width = min(8, 32 // gqa)
+    if not width:
+        raise ValueError("too many queries per KV head for vector attention")
+    # MLX 0.32.5 Metal changes the kernel or the number of partial
+    # softmax blocks at these architecture-dependent key counts. Keep
+    # the first query of each regime separate from its predecessor.
+    starts = (1024, 1025, 4096, 8192, 8193, 16384, 32769, 65536, 65537)
+    i = 0
+    for start in (*starts, offset + length + 1):
+        stop = min(length, start - offset - 1)
+        while i < stop:
+            j = min(stop, i + width)
+            yield i, j
+            i = j
+        if i == length:
+            break
+
+
+def decode_attention(q, k, v, *, scale, mask=None):
     """Score a causal tail against its prefix using vector attention.
 
     Rows are [one unpadded sequence, heads, time, dimension]. Each call
     sees exactly its own prefix plus the new chunk; masking is bottom-right.
     Stay at or below 32 query rows per KV head to avoid split attention.
+    A boolean visibility mask can further restrict the causal prefix.
     """
     if (q.ndim != 4 or k.ndim != 4 or not q.size or not k.size or k.shape != v.shape
             or q.shape[0] != 1 or k.shape[0] != 1 or q.shape[-1] != k.shape[-1]
             or q.shape[1] % k.shape[1] or q.shape[2] > k.shape[2] or q.dtype != k.dtype
             or k.dtype != v.dtype):
         raise ValueError("expected a single aligned causal query and a matching KV prefix")
-    width = min(8, 32 // (q.shape[1] // k.shape[1]))
-    if not width:
-        raise ValueError("too many queries per KV head for vector attention")
+    if mask is not None and (mask.shape != (1, 1, q.shape[2], k.shape[2]) or mask.dtype != mx.bool_):
+        raise ValueError("expected a boolean [1, 1, queries, keys] attention mask")
     offset = k.shape[2] - q.shape[2]
     parts = []
-    for i in range(0, q.shape[2], width):
-        j = min(i + width, q.shape[2])
+    for i, j in _query_groups(offset, q.shape[2], q.shape[1] // k.shape[1]):
+        active = "causal" if j - i > 1 else None
+        if mask is not None:
+            active = mask[:, :, i:j, :offset + j]
+            if j - i > 1:
+                active = active & (mx.arange(offset + j) <= mx.arange(offset + i, offset + j)[:, None])
         parts.append(mx.fast.scaled_dot_product_attention(
             q[:, :, i:j], k[:, :, :offset + j], v[:, :, :offset + j],
-            scale=scale, mask="causal" if j - i > 1 else None))
+            scale=scale, mask=active))
     return mx.concatenate(parts, axis=2) if len(parts) > 1 else parts[0]
 
 
@@ -108,7 +132,7 @@ class DecodeLayer:
     packed expert bank implementing the same gather protocol as SwitchGLU.
     """
 
-    def __init__(self, layer, *, bank=None):
+    def __init__(self, layer, *, bank=None, sparse=False):
         if layer.training or layer.layer_type not in ("linear_attention", "full_attention"):
             raise ValueError("expected an evaluation-mode Qwen4 text layer")
         self.first = _mixer(layer.attn_hyper_connection)
@@ -117,6 +141,7 @@ class DecodeLayer:
         if layer.ple is not None:
             self.ple = _projected(layer.ple, "key_proj", "value_proj")
         self.full = layer.layer_type == "full_attention"
+        self.sparse = sparse
         if self.full:
             self.attn = _projected(layer.self_attn, "q_proj", "k_proj", "v_proj", "o_proj")
             self.attn.indexer = _projected(layer.self_attn.indexer, "index_qk_proj")
@@ -134,11 +159,9 @@ class DecodeLayer:
 
     def _attention(self, x, cache):
         m = self.attn
-        # Below the sparse indexer's token budget the causal mask alone
-        # is exact. Still maintain its own keys for subsequent decode.
         kv, idx = cache[0], cache[1]
         n, offset = x.shape[1], kv.offset
-        if offset != idx.offset or n + offset > m.indexer.token_budget:
+        if offset != idx.offset or (n + offset > m.indexer.token_budget and not self.sparse):
             raise ValueError("inconsistent cache offsets or sparse attention required")
         q, gate = mx.split(m.q_proj(x).reshape(1, n, m.n_heads, -1), 2, axis=-1)
         q = m.q_norm(q).transpose(0, 2, 1, 3)
@@ -146,9 +169,9 @@ class DecodeLayer:
         v = m.v_proj(x).reshape(1, n, m.n_kv_heads, -1).transpose(0, 2, 1, 3)
         q, k = m.rope(q, offset=offset), m.rope(k, offset=offset)
         k, v = kv.update_and_fetch(k, v)
-        if m.indexer(x, idx) is not None:
-            raise ValueError("unexpected sparse mask")
-        y = decode_attention(q, k, v, scale=m.scale)
+        # Keep the target's own complete-block selection and partial tail.
+        mask = m.indexer(x, idx)
+        y = decode_attention(q, k, v, scale=m.scale, mask=mask)
         return m.o_proj(y.transpose(0, 2, 1, 3).reshape(1, n, -1) * mx.sigmoid(gate.reshape(1, n, -1)))
 
     def __call__(self, h, ids, cache):
@@ -191,14 +214,14 @@ class DecodeScorer:
     Recreate the view after changing model weights or dispatch settings.
     """
 
-    def __init__(self, model):
+    def __init__(self, model, *, sparse=False):
         from mlx_lm.models import qwen4_exp as q4
 
         if not isinstance(model, q4.Model) or model.training or model.args.text.tie_word_embeddings:
             raise ValueError("expected an evaluation-mode Qwen4 text model with a separate head")
         self.embedding = model.model.embed_tokens
         self.hc = model.model.hc
-        self.layers = [DecodeLayer(layer) for layer in model.layers]
+        self.layers = [DecodeLayer(layer, sparse=sparse) for layer in model.layers]
         self.mixer = _mixer(model.model.hyper_connection_mixer)
         self.head = _Projection(model.lm_head)
 
@@ -219,7 +242,8 @@ class DecodeScorer:
                     raise ValueError("expected two primed, unpadded KV caches")
                 if offset is None:
                     offset = c[0].offset
-                if c[0].offset != offset or c[1].offset != offset or offset + ids.shape[1] > layer.attn.indexer.token_budget:
+                if (c[0].offset != offset or c[1].offset != offset or
+                        (not layer.sparse and offset + ids.shape[1] > layer.attn.indexer.token_budget)):
                     raise ValueError("inconsistent cache offsets or sparse attention required")
             elif (type(c) is not q4.ArraysCache or c.left_padding is not None or c.lengths is not None
                   or len(c.cache) != (4 if layer.ple is not None else 2)

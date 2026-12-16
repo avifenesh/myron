@@ -46,6 +46,28 @@ def test_unaligned_shapes_fail_closed():
     for k, v in ((x, x[..., :64]), (x[:, :3], x[:, :3]), (x[:, :, :3], x[:, :, :3])):
         with pytest.raises(ValueError):
             decode_attention(x, k, v, scale=.125)
+    for mask in (mx.ones((1, 1, 4, 4)), mx.ones((1, 4, 4), dtype=mx.bool_)):
+        with pytest.raises(ValueError, match="mask"):
+            decode_attention(x, x, x, mask=mask, scale=.125)
+
+
+@pytest.mark.parametrize("prefix", [1017, 1020, 1023, 4089, 8190])
+@pytest.mark.parametrize("masked", [True, False])
+def test_attention_crosses_reduction_thresholds_like_one_query(prefix, masked):
+    mx.random.seed(9)
+    n = 11
+    q, k, v = [mx.random.normal(shape).astype(mx.bfloat16) for shape in
+               ((1, 16, n, 256), (1, 2, prefix + n, 256), (1, 2, prefix + n, 256))]
+    # Leave some future positions visible in the supplied mask: causality
+    # must be enforced independently of any additional visibility filter.
+    mask = mx.random.uniform(shape=(1, 1, n, prefix + n)) < .82 if masked else None
+    serial = []
+    for j in range(n):
+        end = prefix + j + 1
+        m = mask[:, :, j:j + 1, :end] if masked else None
+        serial.append(mx.fast.scaled_dot_product_attention(
+            q[:, :, j:j + 1], k[:, :, :end], v[:, :, :end], scale=1/16, mask=m))
+    assert equal(mx.concatenate(serial, axis=2), decode_attention(q, k, v, mask=mask, scale=1/16))
 
 
 def small_args(q4, kind, ple=False):
@@ -167,3 +189,19 @@ def test_reject_sparse_or_unprimed_cache_before_advancing_recurrence():
     with pytest.raises(ValueError, match="offsets"):
         scorer(mx.ones((1, 7), mx.int32), cache)
     assert all(x is y for x, y in zip(snapshot, cache[0].cache, strict=True))
+
+
+@pytest.mark.parametrize("prefix", [115, 128, 249, 384])
+def test_live_sparse_indexer_across_partial_blocks_and_page_growth(prefix):
+    model = small_model(True)
+    scorer = DecodeScorer(model, sparse=True)
+    ids = mx.random.randint(0, 31, shape=(1, prefix + 26))
+    serial, batched = model.make_cache(), model.make_cache()
+    mx.eval(model.model(ids[:, :prefix], cache=serial), model.model(ids[:, :prefix], cache=batched))
+    ref = mx.concatenate([model(ids[:, j:j+1], cache=serial) for j in range(prefix, prefix + 25)], axis=1)
+    assert equal(ref, scorer(ids[:, prefix:-1], batched))
+    for a, b in zip(serial[1].caches, batched[1].caches, strict=True):
+        assert a.offset == b.offset == prefix + 25
+        assert all(equal(x, y) for x, y in zip(a.keys_and_values(), b.keys_and_values(), strict=True))
+    assert all(equal(x, y) for x, y in zip(serial[0].cache, batched[0].cache, strict=True))
+    assert equal(model(ids[:, -1:], cache=serial), model(ids[:, -1:], cache=batched))

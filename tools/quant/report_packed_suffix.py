@@ -15,6 +15,7 @@ from report_w8_refit import PINS, mean_intervals
 
 
 ARCHIVE = "c54e0491a3618aa094f921acc600e8150c00e9ae86abd1631d181bc6f2b0c331"
+ORIGINAL_MODULE = "5ab1ddd0c7ec6d821aa961753429db2aefb57ba266dbeebab4f8fb7a973da9d4"
 SOURCE = "7e149bc7621821554ab3e81fa5f916fe21c39fe6cd25349a7c3573e9e2ac62e9"
 ARMS = ("serial", "batched", "ordinary")
 CENSUS = {
@@ -49,11 +50,13 @@ def timing(screen, first):
                 paired_range=[min(ratios), max(ratios)], batched_wins=sum(r > 1 for r in ratios))
 
 
-def validate(run, source, dense):
+def validate(run, source, dense, *, archived=True):
     pins = dense["identity"]
     scripts = [ROOT / "scripts" / name for name in
                ("check_packed_suffix.py", "check_qwen4_decode.py", "inspect_w8_readout.py")]
     program = {p.name: sha(p) for p in [*scripts, ROOT / "src/drinkme/mlx_decode.py"]}
+    if archived:
+        program["mlx_decode.py"] = ORIGINAL_MODULE
     program["utils.py"] = PINS["utils"]
     require(run["identity"] == dict(model=source["repository"], revision=source["revision"],
             source_sha256=SOURCE, dense_sha256=RECORDED, mlx=pins["mlx"], device=pins["device"],
@@ -114,13 +117,14 @@ def main():
     args = p.parse_args()
     packed = args.run / "results.json" if args.run else args.results / "qwen4-oq4e-decode.json"
     source, dense = (args.results / f"qwen4-{key}.json" for key in ("oq4e-source", "bf16-decode"))
-    require(sha(source) == SOURCE and sha(dense) == RECORDED and (args.run or sha(packed) == ARCHIVE),
+    archived = sha(packed) == ARCHIVE
+    require(sha(source) == SOURCE and sha(dense) == RECORDED and (args.run or archived),
             "changed archived inputs")
     run = read(packed)
     if args.run:
         require(read(args.run / "progress.json") == {k: run[k] for k in ("identity", "screen", "windows")}
                 and read(args.run / "timing.json") == run["screen"], "inconsistent run journals")
-    report = validate(run, read(source), read(dense))
+    report = validate(run, read(source), read(dense), archived=archived)
     print(json.dumps(dict(receipt_sha256=sha(packed), **report), indent=2, allow_nan=False))
 
 
