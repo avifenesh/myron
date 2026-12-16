@@ -6,7 +6,7 @@ import heapq
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import islice
+from itertools import islice, pairwise
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -113,6 +113,26 @@ def _weighted(
     return z
 
 
+def _can_stop(active: _Beam, arrivals: _Beam, width: int) -> bool:
+    """Certify that no remaining path on this frame can affect the survivors."""
+    if len(arrivals) < width:
+        return False
+    best = max(active.values())
+    if sum(v > best for v in arrivals.values()) < width:
+        return False
+
+    # A future arrival can be reached only from a prefix of its tokens.
+    # Forbid collisions with *all* arrivals and between live subtrees.
+    # Lexical order puts each prefix immediately before its first extension.
+    # Keep duplicates: a blank may have already delivered a live prefix.
+    for p, q in pairwise(sorted((*active, *arrivals))):
+        if p in active and q[: len(p)] == p:
+            return False
+    # Each remaining destination has just one possible suffix and terminal
+    # blank or forced advance. Its weight cannot exceed its live parent's.
+    return True
+
+
 def asr_transducer_beam_search(
     frames: int,
     logits: Callable[[int, tuple[_Prefix, ...]], ArrayLike],
@@ -120,6 +140,7 @@ def asr_transducer_beam_search(
     blank_id: int,
     beam_size: int,
     max_symbols_per_frame: int,
+    early_stop: bool = False,
 ) -> TransducerBeam:
     """Generate candidates using a time-synchronous, forced-advance beam.
 
@@ -140,6 +161,13 @@ def asr_transducer_beam_search(
     omitted_logprob counts all discarded path mass, including paths
     leading to a retained sequence. It is -inf if nothing was pruned.
     No length normalization or terminal bonus is applied.
+
+    With early_stop=True, skip callback rows only when no remaining
+    path on this frame can enter or alter the top beam_size arrivals.
+    The full mass of each skipped parent counts toward omitted_logprob.
+    Its reduction order may change. Counts reflect actual work. Skipped
+    rows are never queried or validated, so do not rely on callback
+    side effects. The default evaluates the full surviving beam.
     """
     if any(
         type(x) is not int or x < 1 for x in (frames, beam_size, max_symbols_per_frame)
@@ -149,6 +177,8 @@ def asr_transducer_beam_search(
         )
     if type(blank_id) is not int or blank_id < 0:
         raise ValueError("blank_id must be a nonnegative integer")
+    if type(early_stop) is not bool:
+        raise TypeError("early_stop must be a bool")
     if not callable(logits):
         raise TypeError("logits must be callable")
 
@@ -194,6 +224,13 @@ def asr_transducer_beam_search(
             if last:
                 arrivals.update(beam)
             if not beam:
+                break
+            if early_stop and not last and _can_stop(beam, arrivals, beam_size):
+                # Every descendant must advance by the cap. Charge the whole
+                # subtree once, including any otherwise pruned interior arcs.
+                with np.errstate(under="ignore"):
+                    for value in beam.values():
+                        omitted = float(np.logaddexp(omitted, value))
                 break
         ranked = sorted(arrivals.items(), key=lambda pair: (-pair[1], pair[0]))
         beam = dict(ranked[:beam_size])
