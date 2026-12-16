@@ -61,6 +61,23 @@ def _advance(row: list[int], words: _Words, hyp: _Words) -> None:
             diagonal = above
 
 
+def _exact_exits(
+    row: list[int], start: list[int], alternatives: _Choices, hyp: _Words
+) -> None:
+    """Allow a zero-cost jump only for a complete contiguous reading."""
+    for phrase in alternatives:
+        length = len(phrase)
+        for j in range(length, len(hyp) + 1):
+            i = j - length
+            if start[i] < row[j] and hyp[i:j] == phrase:
+                row[j] = start[i]
+
+    # Any landing can be followed by insertions, even at the very end of
+    # the reference. Never use a landing to start a second reading here.
+    for j in range(1, len(row)):
+        row[j] = min(row[j], row[j - 1] + 1)
+
+
 class WordReference:
     """Reusable word network with explicit, sorted, nonoverlapping spans.
 
@@ -90,12 +107,20 @@ class WordReference:
             blocks.append((ref[cursor:],))
         self._blocks = tuple(blocks)
 
-    def edit_count(self, hypothesis: Sequence[str]) -> int:
+    def edit_count(
+        self, hypothesis: Sequence[str], *, exact_alternatives: bool = False
+    ) -> int:
         """Minimum uncapped word edits over whole reference paths.
+
+        By default all readings allow ordinary edits. With exact_alternatives
+        only the original words allow edits. An extra reading must match in
+        full to avoid e.g. discounting silence with a shorter spelling.
 
         O((1 + hypothesis length) * (1 + graph word count)) time, one
         hypothesis-sized working row plus a constant number of scratch rows.
         """
+        if type(exact_alternatives) is not bool:
+            raise TypeError("exact_alternatives must be a bool")
         hyp = _words(hypothesis)
         row = list(range(len(hyp) + 1))
         for choices in self._blocks:
@@ -106,6 +131,9 @@ class WordReference:
             # Rejoin only at the far boundary, never within a phrase.
             start = row.copy()
             _advance(row, choices[0], hyp)
+            if exact_alternatives:
+                _exact_exits(row, start, choices[1:], hyp)
+                continue
             for other in choices[1:]:
                 branch = start.copy()
                 _advance(branch, other, hyp)

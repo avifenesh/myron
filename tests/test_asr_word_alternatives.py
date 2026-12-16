@@ -35,6 +35,8 @@ from myron import asr_word_alternatives as w
 assert Path(w.__file__).resolve() == Path.cwd() / "myron/asr_word_alternatives.py"
 ref = w.WordReference(["a"], [w.WordAlternatives(0, 1, [["b", "c"]])])
 assert ref.edit_count(["b", "c"]) == 0
+assert ref.edit_count(["b", "c"], exact_alternatives=True) == 0
+assert ref.edit_count(["b", "z"], exact_alternatives=True) == 2
 assert "torch" not in sys.modules
 """
     subprocess.run([sys.executable, "-IB", "-c", code], cwd=root, check=True)
@@ -247,3 +249,156 @@ def test_reference_cannot_admit_protected_incomplete_duplicate_or_padded_choices
     expected = torch.autograd.grad(oracle, scores)[0]
     torch.testing.assert_close(actual, expected, rtol=1e-14, atol=1e-15)
     assert actual[~batch.inputs.valid].eq(0).all()
+
+
+def _constrained_oracle(words, spans, hyp):
+    """Enumerate ordered placements. Use strict distance only in between."""
+
+    def visit(start, offset, remaining):
+        best = word_edit_count(words[start:], hyp[offset:])
+        for i, span in enumerate(remaining):
+            for variant in span.variants:
+                for pos in range(offset, len(hyp) - len(variant) + 1):
+                    end = pos + len(variant)
+                    if tuple(hyp[pos:end]) == variant:
+                        cost = word_edit_count(
+                            words[start : span.start], hyp[offset:pos]
+                        )
+                        best = min(
+                            best, cost + visit(span.end, end, remaining[i + 1 :])
+                        )
+        return best
+
+    return visit(0, 0, spans)
+
+
+@pytest.mark.parametrize("bad", [None, 0, 1, "yes", [], 0.0])
+def test_exact_alternatives_is_a_strict_bool(bad):
+    with pytest.raises(TypeError, match="exact_alternatives"):
+        WordReference([]).edit_count([], exact_alternatives=bad)
+    with pytest.raises(TypeError, match="exact_alternatives"):
+        prepare_nbest_batch([_row("א")], ["א"], exact_alternatives=bad)
+
+
+@pytest.mark.parametrize(
+    "text,unrestricted,exact",
+    [
+        ("", 1, 2),
+        ("cheese", 1, 2),
+        ("ice", 1, 1),
+        ("cream", 1, 1),
+        ("icecream", 0, 0),
+        ("ice cream", 0, 0),
+        ("icecream !", 1, 1),
+        ("icecream ! ?", 2, 2),
+        ("! icecream ? ?", 3, 3),
+        ("icecream icecream", 1, 1),
+        ("Icecream", 1, 2),
+    ],
+)
+def test_shorthand_requires_full_match_and_allows_terminal_insertions(
+    text, unrestricted, exact
+):
+    graph = WordReference(
+        ["ice", "cream"], [WordAlternatives(0, 2, [["icecream"], ["gelato"]])]
+    )
+    hyp = text.split()
+    assert (
+        graph.edit_count(hyp)
+        == graph.edit_count(hyp, exact_alternatives=False)
+        == unrestricted
+    )
+    assert graph.edit_count(hyp, exact_alternatives=True) == exact
+
+
+def test_no_partial_credit_or_splicing_inside_a_reading():
+    graph = WordReference(
+        ["cupcake"], [WordAlternatives(0, 1, [["cup", "cake"], ["tea", "time"]])]
+    )
+    for x in ("cup time", "tea cake", "cup plate", "cup x cake"):
+        hyp = x.split()
+        assert graph.edit_count(hyp) == 1
+        assert graph.edit_count(hyp, exact_alternatives=True) == len(hyp)
+    assert (
+        graph.edit_count(["cup", "cake", "tea", "time"], exact_alternatives=True) == 2
+    )
+    assert (
+        graph.edit_count(["cup", "cake", "cup", "cake"], exact_alternatives=True) == 2
+    )
+
+
+def test_exact_against_enumerated_whole_match_placements():
+    words = ("a", "b", "a", "b", "a")
+    spans = [
+        WordAlternatives(0, 2, [["x"], ["b", "b"]]),
+        WordAlternatives(2, 3, [["x", "b"], ["a", "b"]]),
+        WordAlternatives(4, 5, [["b", "x"], ["x"]]),
+    ]
+    graph = WordReference(words, spans)
+    # Exercise canonical edits, adjacent jumps, a fixed gap, repeated tokens,
+    # multiple ways to position the same phrase, and terminal insertions.
+    for size in range(7):
+        for hyp in itertools.product(("a", "b", "x"), repeat=size):
+            expected = _constrained_oracle(words, spans, hyp)
+            exact = graph.edit_count(hyp, exact_alternatives=True)
+            assert graph.edit_count(hyp) <= exact <= word_edit_count(words, hyp)
+            assert exact == expected
+
+
+def test_exact_many_choices_and_empty_controls():
+    words = tuple(str(i) for i in range(96))
+    spans = [
+        WordAlternatives(i, i + 2, [[str(i) + "x"]]) for i in range(0, len(words), 2)
+    ]
+    graph = WordReference(words, spans)
+    compressed = [str(i) + "x" for i in range(0, len(words), 2)]
+    assert graph.edit_count(compressed + ["!"], exact_alternatives=True) == 1
+    assert graph.edit_count([], exact_alternatives=True) == len(words)
+    assert graph.edit_count(["!"] * 48, exact_alternatives=True) == len(words)
+    assert WordReference([]).edit_count(["a"], exact_alternatives=True) == 1
+    assert WordReference(["a"]).edit_count([], exact_alternatives=True) == 1
+    assert (
+        WordReference(["a"], [WordAlternatives(0, 1, [["a"]])]).edit_count(
+            ["a"], exact_alternatives=True
+        )
+        == 0
+    )
+
+
+def test_whole_match_costs_change_gradients_without_changing_input_policy():
+    lists = [_row("ג", "ד", "א ב", "X"), _row("א")]
+    refs = ["א ב", ""]
+    marks = [[WordAlternatives(0, 2, [["ד"], ["X"]])], []]
+    old = prepare_nbest_batch(lists, refs, reference_alternatives=marks)
+    exact = prepare_nbest_batch(
+        lists, refs, reference_alternatives=marks, exact_alternatives=True
+    )
+    plain = prepare_nbest_batch(lists, refs, exact_alternatives=True)
+    assert plain.edits.tolist() == [[2, 2, 0, 2], [1, 0, 0, 0]]
+    assert old.edits.tolist() == [[1, 0, 0, 0], [1, 0, 0, 0]]
+    assert exact.edits.tolist() == [[2, 0, 0, 0], [1, 0, 0, 0]]
+    assert exact.words.tolist() == old.words.tolist() == [2, 0]
+    for attr in ("scores", "features", "valid"):
+        assert torch.equal(getattr(old.inputs, attr), getattr(exact.inputs, attr))
+        assert torch.equal(getattr(plain.inputs, attr), getattr(exact.inputs, attr))
+    assert exact.inputs.valid.tolist() == [
+        [True, True, True, False],
+        [True, False, False, False],
+    ]
+    assert (
+        AsrNBestRecipe([old], {}).resume_identity()
+        != AsrNBestRecipe([exact], {}).resume_identity()
+    )
+    scores = (
+        exact.inputs.scores.double()
+        .masked_fill(~exact.inputs.valid, torch.nan)
+        .requires_grad_()
+    )
+    loss = expected_word_edit_loss(scores, exact.edits, exact.inputs.valid)
+    prob = scores[0, :3].softmax(0)
+    want = torch.zeros_like(scores)
+    want[0, :3] = prob[0] * (scores.new_tensor([1.0, 0.0, 0.0]) - prob)
+    torch.testing.assert_close(loss, prob[0], rtol=1e-14, atol=1e-15)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, scores)[0], want, rtol=1e-14, atol=1e-15
+    )

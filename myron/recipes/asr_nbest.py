@@ -163,6 +163,7 @@ def prepare_nbest_batch(
     *,
     tokenize: Callable[[str], Sequence[str]] = str.split,
     reference_alternatives: Sequence[Sequence[WordAlternatives]] | None = None,
+    exact_alternatives: bool = False,
     device: str | torch.device = "cpu",
 ) -> NBestBatch:
     """Attach word costs using exactly the caller's evaluation tokenization.
@@ -170,7 +171,11 @@ def prepare_nbest_batch(
     Optionally supply one list of spans per tokenized reference, empty for
     literal rows. Variants are already tokenized and affect only edit costs.
     The denominator is always the length of the original tokenized reference.
+    Set exact_alternatives to require contiguous, whole matches for extra
+    readings. Edits against the original reference are always allowed.
     """
+    if type(exact_alternatives) is not bool:
+        raise TypeError("exact_alternatives must be a bool")
     if reference_alternatives is not None:
         if isinstance(
             reference_alternatives, (str, bytes, bytearray)
@@ -192,7 +197,7 @@ def prepare_nbest_batch(
         for j, hyp in enumerate(row):
             tokens = tokenize(hyp.text)
             edits[i, j] = (
-                network.edit_count(tokens)
+                network.edit_count(tokens, exact_alternatives=exact_alternatives)
                 if network is not None
                 else word_edit_count(ref, tokens)
             )
