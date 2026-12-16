@@ -1,0 +1,205 @@
+{
+  "counts": {
+    "all": {
+      "eligible_paths": 26496,
+      "first_edits": 16123,
+      "first_exact": {
+        "groups": 798,
+        "rows": 1302
+      },
+      "first_target_edits": 4225,
+      "min_edits": 4700,
+      "min_target_edits": 882,
+      "population": {
+        "groups": 1024,
+        "rows": 4096
+      },
+      "repairs": {
+        "available": {
+          "groups": 960,
+          "rows": 2094
+        },
+        "better": {
+          "groups": 787,
+          "rows": 1290
+        },
+        "forced": {
+          "groups": 415,
+          "rows": 507
+        },
+        "tied": {
+          "groups": 376,
+          "rows": 431
+        }
+      },
+      "risks": {
+        "available": {
+          "groups": 746,
+          "rows": 1132
+        },
+        "better": {
+          "groups": 584,
+          "rows": 777
+        },
+        "forced": {
+          "groups": 410,
+          "rows": 490
+        },
+        "tied": {
+          "groups": 202,
+          "rows": 223
+        }
+      },
+      "target_contrast": {
+        "groups": 1024,
+        "rows": 3565
+      }
+    },
+    "even": {
+      "eligible_paths": 14296,
+      "first_edits": 16123,
+      "first_exact": {
+        "groups": 798,
+        "rows": 1302
+      },
+      "first_target_edits": 4225,
+      "min_edits": 7721,
+      "min_target_edits": 1657,
+      "population": {
+        "groups": 1024,
+        "rows": 4096
+      },
+      "repairs": {
+        "available": {
+          "groups": 855,
+          "rows": 1502
+        },
+        "better": {
+          "groups": 578,
+          "rows": 789
+        },
+        "forced": {
+          "groups": 380,
+          "rows": 454
+        },
+        "tied": {
+          "groups": 187,
+          "rows": 198
+        }
+      },
+      "risks": {
+        "available": {
+          "groups": 681,
+          "rows": 965
+        },
+        "better": {
+          "groups": 462,
+          "rows": 561
+        },
+        "forced": {
+          "groups": 355,
+          "rows": 414
+        },
+        "tied": {
+          "groups": 122,
+          "rows": 126
+        }
+      },
+      "target_contrast": {
+        "groups": 1022,
+        "rows": 3038
+      }
+    },
+    "subset": {
+      "eligible_paths": 15309,
+      "first_edits": 16123,
+      "first_exact": {
+        "groups": 798,
+        "rows": 1302
+      },
+      "first_target_edits": 4225,
+      "min_edits": 7395,
+      "min_target_edits": 1571,
+      "population": {
+        "groups": 1024,
+        "rows": 4096
+      },
+      "repairs": {
+        "available": {
+          "groups": 871,
+          "rows": 1569
+        },
+        "better": {
+          "groups": 613,
+          "rows": 849
+        },
+        "forced": {
+          "groups": 392,
+          "rows": 468
+        },
+        "tied": {
+          "groups": 211,
+          "rows": 231
+        }
+      },
+      "risks": {
+        "available": {
+          "groups": 687,
+          "rows": 977
+        },
+        "better": {
+          "groups": 478,
+          "rows": 578
+        },
+        "forced": {
+          "groups": 375,
+          "rows": 421
+        },
+        "tied": {
+          "groups": 134,
+          "rows": 142
+        }
+      },
+      "target_contrast": {
+        "groups": 1023,
+        "rows": 3083
+      }
+    }
+  },
+  "environment": {
+    "machine": "arm64",
+    "python": "3.12.16",
+    "system": "Darwin"
+  },
+  "max_width": 12,
+  "median_ms": {
+    "reference": 25.331915000000002,
+    "summary": 15.374085000000001
+  },
+  "method": "Single thread, prevalidated costs, one warmup per method, alternating timed order. Includes result conversion.",
+  "rows": 4096,
+  "samples_ms": {
+    "reference": [
+      26.20358,
+      25.99321,
+      25.49304,
+      25.14929,
+      25.203,
+      25.4605,
+      25.20333,
+      25.14775
+    ],
+    "summary": [
+      15.66075,
+      15.79871,
+      15.51342,
+      15.08446,
+      15.4955,
+      15.20787,
+      15.06246,
+      15.25267
+    ]
+  },
+  "scope": "Synthetic CPU integer list feasibility and distinct group support. No model or WER guarantee.",
+  "seed": 70419
+}
