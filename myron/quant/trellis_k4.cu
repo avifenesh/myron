@@ -47,31 +47,39 @@ template<bool save, bool first>
 __device__ __forceinline__ void advance(
     const half2 (&levels)[2][16], half2 x, const half* prev, half2* next,
     uint8_t* decisions, int start) {
+    // Four adjacent outgoing states share all 16 predecessors. Keep both
+    // half2 minima live so one load supplies the two independent chains.
+    const unsigned group = threadIdx.x >> 2;
+    const half2 inf = __half2half2(__ushort_as_half(0x7c00));
+    half2 best[2] = {inf, inf};
+    unsigned branch[2] = {0, 0};
     #pragma unroll
-    for (int part = 0; part < 2; ++part) {
-        const unsigned pair = threadIdx.x + part * threads;
-        half2 best = __half2half2(__ushort_as_half(0x7c00));
-        unsigned branch = 0;
+    for (unsigned b = 0; b < 16; ++b) {
+        const int from = b * 256 + group;
+        half2 base;
+        if constexpr (!first) base = __half2half2(prev[from]);
         #pragma unroll
-        for (unsigned b = 0; b < 16; ++b) {
-            const int from = b * 256 + (pair >> 3);
+        for (int part = 0; part < 2; ++part) {
             const auto d = __hsub2(levels[part][b], x);
             half2 score;
             if constexpr (first) {
-                score = start < 0 || from == start ? __hmul2(d, d)
-                                                  : __half2half2(__ushort_as_half(0x7c00));
+                score = start < 0 || from == start ? __hmul2(d, d) : inf;
             } else {
-                score = __hfma2(d, d, __half2half2(prev[from]));
+                score = __hfma2(d, d, base);
             }
             if constexpr (save) {
                 // A strict comparison retains the smallest predecessor on ties.
-                const unsigned mask = __hlt2_mask(score, best);
-                branch = (branch & ~mask) | ((b * 0x00010001u) & mask);
+                const unsigned mask = __hlt2_mask(score, best[part]);
+                branch[part] = (branch[part] & ~mask) | ((b * 0x00010001u) & mask);
             }
-            best = __hmin2(score, best);
+            best[part] = __hmin2(score, best[part]);
         }
-        next[pair] = best;
-        if constexpr (save) decisions[pair] = (branch & 15u) | (branch >> 12);
+    }
+    next[2 * threadIdx.x] = best[0];
+    next[2 * threadIdx.x + 1] = best[1];
+    if constexpr (save) {
+        const unsigned lanes = branch[0] | (branch[1] << 8);
+        reinterpret_cast<uint16_t*>(decisions)[threadIdx.x] = (lanes & 0xf0fu) | (lanes >> 12);
     }
     __syncthreads();
 }
@@ -103,7 +111,7 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
     for (int part = 0; part < 2; ++part) {
         #pragma unroll
         for (int b = 0; b < 16; ++b) {
-            const unsigned code = b * states + 2 * (part * threads + threadIdx.x);
+            const unsigned code = b * states + 4 * threadIdx.x + 2 * part;
             levels[part][b] = __halves2half2(value(code), value(code + 1));
         }
     }
