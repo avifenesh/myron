@@ -38,6 +38,38 @@ class _StreamExhaustedError(RuntimeError):
     """Raised internally when a pass over train_stream yields zero batches."""
 
 
+_RESERVED_STEP_LOG_KEYS = frozenset(
+    {"event", "step", "loss", "lr", "world_size", "recipe_metrics"}
+)
+
+
+def _build_step_log_record(
+    *,
+    step: int,
+    loss: float,
+    lr: float,
+    world_size: int,
+    agg_metrics: dict[str, float],
+) -> dict[str, Any]:
+    """Build a step telemetry record without letting recipe keys clobber core fields."""
+    record: dict[str, Any] = {
+        "event": "step",
+        "step": step,
+        "loss": loss,
+        "lr": lr,
+        "world_size": world_size,
+    }
+    collided: dict[str, float] = {}
+    for key, val in agg_metrics.items():
+        if key in _RESERVED_STEP_LOG_KEYS:
+            collided[key] = val
+        else:
+            record[key] = val
+    if collided:
+        record["recipe_metrics"] = collided
+    return record
+
+
 def _atomic_torch_save(value: Any, path: Path) -> None:
     """Publish one complete file without removing the previous checkpoint."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -750,14 +782,13 @@ class CudaEngineRunner:
                     if dctx.is_main and log_f is not None:
                         log_f.write(
                             json.dumps(
-                                {
-                                    "event": "step",
-                                    "step": step,
-                                    "loss": step_loss,
-                                    "lr": lr_now,
-                                    "world_size": dctx.world_size,
-                                    **agg_metrics,
-                                }
+                                _build_step_log_record(
+                                    step=step,
+                                    loss=step_loss,
+                                    lr=lr_now,
+                                    world_size=dctx.world_size,
+                                    agg_metrics=agg_metrics,
+                                )
                             )
                             + "\n"
                         )
