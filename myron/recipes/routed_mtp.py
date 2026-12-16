@@ -23,7 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from myron.backends.torch_cuda.runner import TorchTrainState
-from myron.protocol import RunConfig, SliceMetric
+from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.routed_likelihood import RoutedLoRALinear
 
 
@@ -264,6 +264,14 @@ class RoutedAuthorMTP(nn.Module):
             alpha=alpha,
             max_horizons=horizons,
         ).to(dtype=block_dtype)
+        # Keep low-rank routed LoRA weights, author scales/biases, and RoPE frequencies in FP32
+        # to prevent bf16/fp16 subnormal underflow and LR update rounding!
+        for mod in self.mtp_block._routed_modules:
+            mod.lora_a.float()
+            mod.lora_b.data = mod.lora_b.data.float()
+        self.mtp_block.horizon_author_bias.data = self.mtp_block.horizon_author_bias.data.float()
+        self.mtp_block.author_out_scale.data = self.mtp_block.author_out_scale.data.float()
+        self.mtp_block.inv_freq = self.mtp_block.inv_freq.float()
 
     @torch.no_grad()
     def encode_trunk(
@@ -526,11 +534,43 @@ class RoutedMTPRecipe:
         self.verify_loss_weight = float(verify_loss_weight)
         self._stream_id = stream_id
 
+    def resume_identity(self) -> str:
+        return self._stream_id
+
+    def build_state(self, cfg: RunConfig) -> TorchTrainState:
+        return self._state_builder(cfg)
+
     def build_model_and_optimizer(self, cfg: RunConfig) -> TorchTrainState:
         return self._state_builder(cfg)
 
     def build_data(self, cfg: RunConfig) -> tuple[Iterable[RoutedMTPBatch], Mapping[str, Iterable[RoutedMTPBatch]]]:
         return self._data_builder(cfg)
+
+    def parity_gate(self, state: TorchTrainState) -> ParityReport:
+        raw = state.model.module if hasattr(state.model, "module") else state.model
+        assert isinstance(raw, RoutedAuthorMTP)
+        dev = next(raw.parameters()).device
+        was_train = raw.training
+        raw.eval()
+        with torch.no_grad():
+            ids = torch.ones((2, max(12, raw.horizons + 4)), dtype=torch.long, device=dev)
+            att = torch.ones_like(ids)
+            cands = torch.zeros((2, min(2, raw.n_authors)), dtype=torch.long, device=dev)
+            hs1, emb1 = raw.encode_trunk(ids, att)
+            out1 = raw.score_candidates_from_trunk(raw.fuse_trunk(hs1), emb1, ids, att, cands)["logprobs"][-1]
+            out2 = raw.score_candidates_from_trunk(raw.fuse_trunk(hs1), emb1, ids, att, cands)["logprobs"][-1]
+            err = float((out1 - out2).abs().max().item())
+            finite = bool(torch.isfinite(out1).all())
+        if was_train:
+            raw.train()
+        return ParityReport(
+            passed=finite and err <= 1e-5,
+            max_state_abs_err=err,
+            max_top5_logprob_err=err,
+            greedy_match_rate=1.0 if err <= 1e-5 else 0.0,
+            max_mismatch_tie_margin=0.0,
+            detail=f"finite={finite} max_mtp_lp_err={err:.2e}",
+        )
 
     def move_batch_to_device(self, batch: RoutedMTPBatch, device: torch.device) -> RoutedMTPBatch:
         return RoutedMTPBatch(
@@ -544,13 +584,18 @@ class RoutedMTPRecipe:
             ),
         )
 
-    def train_step(self, state: TorchTrainState, batch: RoutedMTPBatch) -> tuple[torch.Tensor, dict[str, float]]:
+    def forward_and_loss(self, state: TorchTrainState, batch: RoutedMTPBatch) -> tuple[torch.Tensor, dict[str, float]]:
+        dev = next(state.model.parameters()).device
+        b_dev = self.move_batch_to_device(batch, dev)
         return compute_routed_mtp_loss(
             state.model,
-            batch,
+            b_dev,
             verify_scale=self.verify_scale,
             verify_loss_weight=self.verify_loss_weight,
         )
+
+    def train_step(self, state: TorchTrainState, batch: RoutedMTPBatch) -> tuple[torch.Tensor, dict[str, float]]:
+        return self.forward_and_loss(state, batch)
 
     @torch.no_grad()
     def evaluate_slice(

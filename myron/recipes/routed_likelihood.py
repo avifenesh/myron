@@ -66,8 +66,8 @@ class RoutedLoRALinear(nn.Module):
         if routes is None:
             return base_out
         # x: [B, T, D_in], routes: [B]
-        low = self.lora_a(self.drop(x.float()))  # [B, T, R]
-        b_mat = self.lora_b.index_select(0, routes)  # [B, R, D_out]
+        low = self.lora_a(self.drop(x.to(self.lora_a.weight.dtype)))  # [B, T, R]
+        b_mat = self.lora_b.index_select(0, routes).to(low.dtype)  # [B, R, D_out]
         delta = torch.bmm(low, b_mat) * self.scale  # [B, T, D_out]
         return base_out + delta.to(base_out.dtype)
 

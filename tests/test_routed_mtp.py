@@ -109,9 +109,29 @@ def test_routed_mtp_no_future_leakage_and_grad_flow(tmp_path) -> None:
         state_builder=lambda cfg: TorchTrainState(model=mtp_model),
         data_builder=lambda cfg: ([batch], {"val": [batch]}),
     )
+    pr = recipe.parity_gate(TorchTrainState(model=mtp_model))
+    assert pr.passed
     sm = recipe.evaluate_slice(TorchTrainState(model=mtp_model), "val", [batch])
     assert 0.0 <= sm.score <= 1.0
     assert "ba_speculative_tau" in sm.aux
+
+    # Mixed-precision bfloat16 trunk test: verify FP32 master LoRA weights & zero dtype mismatch
+    bf16_base = _TinyFrozenCausalLM(vocab_size=96, hidden_size=32).to(dtype=torch.bfloat16)
+    bf16_mtp = RoutedAuthorMTP(bf16_base, n_authors=4, horizons=3, n_heads=4, intermediate_size=64, rank=4, alpha=8.0)
+    assert bf16_mtp.mtp_block.eh_proj.lora_a.weight.dtype == torch.float32
+    assert bf16_mtp.mtp_block.eh_proj.lora_b.dtype == torch.float32
+    assert bf16_mtp.mtp_block.eh_proj.base.weight.dtype == torch.bfloat16
+    loss_bf16, _ = bf16_recipe_loss = compute_routed_mtp_loss(
+        bf16_mtp,
+        RoutedMTPBatch(
+            input_ids=ids,
+            attention_mask=mask,
+            candidate_authors=torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.long),
+            word_start_mask=ws,
+        ),
+    )
+    assert torch.isfinite(loss_bf16)
+    loss_bf16.backward()
 
     base_lp = np.random.default_rng(0).normal(size=(6, 6))
     mtp_lp = np.random.default_rng(1).normal(size=(6, 6))
