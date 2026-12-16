@@ -13,6 +13,7 @@ from myron.contracts.leak_guard import (
     LeakageGuard,
     group_key,
     normalize_text,
+    row_is_held_out,
     text_fields,
     word_shingles,
 )
@@ -28,6 +29,7 @@ class _Item:
     explicit: bool
     raw_hex: str
     nonspeech: bool
+    protected: bool
 
 
 def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
@@ -63,6 +65,7 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 bool(spec),
                 raw_hex,
                 bool(row.get("is_nonspeech") and (prompts or outputs)),
+                row_is_held_out(row),
             )
     if not read:
         raise ValueError("Empty audit input")
@@ -115,6 +118,7 @@ def run_leak_audit(
         blocked |= training_blocked(Path(tp))
         for item in _items(Path(tp), audit_field):
             total += 1
+            blocked |= item.protected
             nonspeech_hits += item.nonspeech
             groups_hit += item.group in groups
             hex_exact, hex_sh = hex_guard.is_text_leaked(item.raw_hex)

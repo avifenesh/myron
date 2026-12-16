@@ -20,6 +20,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from myron.contracts import leak_guard
 from myron.contracts.library_bridge import (
     build_sha256_manifest,
     sha256_file,
@@ -47,12 +48,9 @@ CANONICAL_KIND_MAP: dict[str, str] = {
     "harness": "harness",
 }
 
-HELD_OUT_SPLITS: frozenset[str] = frozenset(
-    {
-        "test", "eval", "evals", "held_out", "heldout", "benchmark", "never_train",
-        "val", "valid", "validate", "validation", "dev", "calibrate", "reserved",
-    }
-)
+# Keep the original import path for clients inspecting the role vocabulary.
+HELD_OUT_SPLITS = leak_guard.HELD_OUT_SPLITS
+_row_is_held_out = leak_guard.row_is_held_out
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openai_or_sk_token", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{24,}\b")),
@@ -216,17 +214,6 @@ def _classify_row_thinking(row: Mapping[str, Any]) -> tuple[str, list[str]]:
     else:
         primary = "inline_think_tags"
     return primary, sorted(boundaries)
-
-
-def _row_is_held_out(row: Mapping[str, Any]) -> bool:
-    if row.get("never_train") or row.get("held_out"):
-        return True
-    # A training label in one field must never cancel a protected label in the other.
-    for field in ("split", "role"):
-        if str(row.get(field) or "").strip().lower() in HELD_OUT_SPLITS:
-            return True
-    tag = str(row.get("drive_tag") or "").strip().upper()
-    return tag in {"NEVER-TRAIN", "NEVER TRAIN", "HELD-OUT / NEVER TRAIN"}
 
 
 def _row_files(root: Path, *, trainable: bool = False) -> Iterator[Path]:

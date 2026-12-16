@@ -440,18 +440,147 @@ def test_duplicate_version_and_extra_archive_file_preserve_both_copies(tmp_path:
 
 @pytest.mark.parametrize("field", ["role", "split"])
 @pytest.mark.parametrize(
-    "name", ["val", "valid", "validation", "validate", "eval", "test", "dev", "calibrate", "reserved"]
+    "name",
+    [
+        "val",
+        "valid",
+        "validation",
+        "validate",
+        "eval",
+        "test",
+        "dev",
+        "calibrate",
+        "reserved",
+        "confirmation",
+        "calibration",
+        "development",
+        "evaluation",
+    ],
 )
 def test_training_rejects_evaluation_roles_even_with_a_fit_tag(
     tmp_path: Path, field: str, name: str
 ) -> None:
     path = tmp_path / "speech.jsonl"
     labels = {"split": "fit", "role": "train", field: f" {name.upper()} "}
-    _write_jsonl(path, [{"text": "טקסט לדוגמה", "split": "fit"}, {"text": "excluded", **labels}])
+    _write_jsonl(
+        path, [{"text": "טקסט לדוגמה", "split": "fit"}, {"text": "excluded", **labels}]
+    )
     with pytest.raises(PermissionError, match="speech.jsonl:2") as failure:
         assert_trainable_input(path)
     assert "excluded" not in str(failure.value)
     assert inspect_asset_content(path).row_level_blocked_rows == 1
+
+
+@pytest.mark.parametrize("field", ["split", "role"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "confirmation",
+        "calibration",
+        "development",
+        "evaluation",
+        "evals",
+        "held_out",
+        "heldout",
+        "benchmark",
+        "never_train",
+        "reserved",
+    ],
+)
+def test_protected_roles_reach_both_audits(
+    tmp_path: Path, field: str, name: str
+) -> None:
+    from myron.contracts.jsonl_audit import run_leak_audit
+    from myron.contracts.leak_guard import LeakageGuard
+
+    train = {"group_id": "one", "split": "fit", "audio_md5": "1" * 32}
+    held = {"group_id": "two", field: f" {name.upper()} ", "audio_md5": "2" * 32}
+    guard = LeakageGuard()
+    assert guard.audit_rows([train, held]).passed
+    repeated = {**held, "group_id": "one", "audio_md5": "1" * 32}
+    for rows in ([train, repeated], [repeated, train]):
+        result = guard.audit_rows(rows)
+        assert not result.passed
+        assert result.train_val_group_overlap == result.pcm_md5_hits == 1
+
+    # Opposing assignments within one row are invalid, even without a second group.
+    conflict = {"role": "train", "split": "fit", **held}
+    bad = guard.audit_rows([conflict])
+    assert not bad.passed and bad.never_train_marker_found
+    assert bad.train_val_group_overlap == bad.pcm_md5_hits == 0
+
+    a, b = tmp_path / "train.jsonl", tmp_path / "eval.jsonl"
+    _write_jsonl(a, [train])
+    _write_jsonl(b, [{"group_id": "other", "role": name, "never_train": True}])
+    assert run_leak_audit([a], [b]).passed
+    _write_jsonl(a, [train, conflict])
+    report = run_leak_audit([a], [b])
+    assert report.total_rows == 2
+    assert not report.passed and report.never_train_marker_found
+    assert report.train_val_group_overlap == report.exact_text_hits == 0
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        {"held_out": True},
+        {"never_train": True},
+        {"drive_tag": " never-train "},
+        {"drive_tag": "Never Train"},
+        {"drive_tag": "HELD-OUT / NEVER TRAIN"},
+    ],
+)
+def test_both_audits_respect_protection_markers(tmp_path: Path, tag: dict) -> None:
+    from myron.contracts.jsonl_audit import run_leak_audit
+    from myron.contracts.leak_guard import LeakageGuard
+
+    row = {"split": "fit", "group_id": "a", **tag}
+    source = tmp_path / "part.jsonl"
+    _write_jsonl(source, [row])
+    with pytest.raises(PermissionError):
+        assert_trainable_input(source)
+    evaluation = tmp_path / "independent.jsonl"
+    _write_jsonl(evaluation, [{"group_id": "b"}])
+    for report in (
+        LeakageGuard().audit_rows([row]),
+        run_leak_audit([source], [evaluation]),
+    ):
+        assert not report.passed and report.never_train_marker_found
+
+
+def test_original_role_vocabulary_import_is_shared() -> None:
+    from myron.contracts import data_governance, leak_guard
+
+    assert data_governance.HELD_OUT_SPLITS is leak_guard.HELD_OUT_SPLITS
+
+
+def test_only_exact_labels_exclude_rows(tmp_path: Path) -> None:
+    from myron.contracts.jsonl_audit import run_leak_audit
+    from myron.contracts.leak_guard import LeakageGuard
+
+    rows = [
+        {"role": "user", "text": "evaluation"},
+        {"role": "confirmation_request", "text": "check"},
+        {"role": "development-team", "text": "plan"},
+        {"split": "fit", "role": "assistant", "group_id": "one"},
+    ]
+    train, test = tmp_path / "train.jsonl", tmp_path / "test.jsonl"
+    _write_jsonl(train, rows)
+    _write_jsonl(test, [{"role": "confirmation", "group_id": "two"}])
+    assert_trainable_input(train)
+    assert run_leak_audit([train], [test]).passed
+    guard = LeakageGuard()
+    assert guard.audit_rows(rows).passed
+    for tag in (
+        {"split": "train", "role": "assistant"},
+        {"role": "fit", "split": "other"},
+    ):
+        assert (
+            guard.audit_rows(
+                [{"group_id": "one", **tag}, {"group_id": "one", "split": "dev"}]
+            ).train_val_group_overlap
+            == 1
+        )
 
 
 @pytest.mark.parametrize("suffix", [".rows", ".ROWS", ".ndjson", ".jsonl"])
@@ -487,11 +616,12 @@ def test_fit_speech_and_chat_roles_are_usable(tmp_path: Path) -> None:
     assert_trainable_input(tmp_path)
 
 
-def test_signed_trainable_metadata_cannot_hide_a_reserved_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("role", ["reserved", "confirmation"])
+def test_signed_trainable_metadata_cannot_hide_a_reserved_record(tmp_path: Path, role: str) -> None:
     from myron.contracts.library_bridge import build_sha256_manifest
 
     path = tmp_path / "data" / "part.rows"
-    _write_jsonl(path, [{"text": "example", "role": "reserved"}])
+    _write_jsonl(path, [{"text": "example", "role": role}])
     build_sha256_manifest(
         tmp_path,
         asset_id="prior",

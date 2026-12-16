@@ -1,0 +1,106 @@
+{
+  "code_sha256": {
+    "benchmarks/asr_role_check.py": "4a02411e84a6509ddfd949e2ad009afbc28ffed8246faf949f51be1d451a0171",
+    "myron/contracts/data_governance.py": "469abdf9d2e181c82fd2f939d759321faf21565666cd26038d4fff9b8ac81c38",
+    "myron/contracts/jsonl_audit.py": "f5e32109d75c666a23b393d7200c29b1a9fd246ab1a4912e7655038909059284",
+    "myron/contracts/leak_guard.py": "1fd4e37ddbe8fcc27d3d7b553b199e689e61ba7e97bd592c74e2de73f64005de",
+    "tests/test_data_governance.py": "e94dee7c827734927fd681919d740b248dd22c1b2d3d75e40659552eecf6b7ea"
+  },
+  "order": [
+    "parent",
+    "updated"
+  ],
+  "parent": {
+    "controls": {
+      "clean_roles_accepted": 6,
+      "contradictions_blocked": {
+        "cases": 36,
+        "conflict": 0,
+        "inspection": 28,
+        "stream": 0,
+        "training": 28
+      },
+      "markers_blocked": {
+        "cases": 5,
+        "mixed": 2,
+        "stream": 0
+      },
+      "mixed_rows": {
+        "cases": 36,
+        "disjoint": 36,
+        "group_hits": 18,
+        "pcm_hits": 18
+      }
+    },
+    "inputs": "generated group identifiers and split labels only",
+    "inspection": {
+      "expected_protected": 1024,
+      "median_ms": 7.362,
+      "observed_protected": 798,
+      "samples_ms": [
+        7.456542,
+        6.888875,
+        7.672458,
+        6.991041,
+        6.944667,
+        7.624166,
+        7.267458,
+        8.201125
+      ],
+      "timed": "inspect_asset_content with file reads after one warmup",
+      "total": 4096
+    },
+    "machine": "arm64",
+    "python": "3.12.16",
+    "rows_sha256": "f7b67a6b30a91f0a0a4bdb2df0f16bd6a45005f43859bf85dede8c1e20729ea7",
+    "script_sha256": "4a02411e84a6509ddfd949e2ad009afbc28ffed8246faf949f51be1d451a0171"
+  },
+  "parent_revision": "0ae8ef2bf6ee7a608b6f368f061d7625257d7ec2",
+  "protocol": "In each clean checkout use PYTHONPATH=. python followed by the absolute path of the updated benchmarks/asr_role_check.py. Run parent first. Ignore elapsed-time fields for parity.",
+  "scope": "Synthetic CPU controls. Compare exact counts. Timings describe this local run only.",
+  "updated": {
+    "controls": {
+      "clean_roles_accepted": 6,
+      "contradictions_blocked": {
+        "cases": 36,
+        "conflict": 36,
+        "inspection": 36,
+        "stream": 36,
+        "training": 36
+      },
+      "markers_blocked": {
+        "cases": 5,
+        "mixed": 5,
+        "stream": 5
+      },
+      "mixed_rows": {
+        "cases": 36,
+        "disjoint": 36,
+        "group_hits": 36,
+        "pcm_hits": 36
+      }
+    },
+    "inputs": "generated group identifiers and split labels only",
+    "inspection": {
+      "expected_protected": 1024,
+      "median_ms": 7.246771000000001,
+      "observed_protected": 1024,
+      "samples_ms": [
+        7.426084,
+        7.208,
+        7.238583,
+        7.540917,
+        7.241958,
+        7.107083,
+        7.326542,
+        7.251584
+      ],
+      "timed": "inspect_asset_content with file reads after one warmup",
+      "total": 4096
+    },
+    "machine": "arm64",
+    "python": "3.12.16",
+    "rows_sha256": "f7b67a6b30a91f0a0a4bdb2df0f16bd6a45005f43859bf85dede8c1e20729ea7",
+    "script_sha256": "4a02411e84a6509ddfd949e2ad009afbc28ffed8246faf949f51be1d451a0171"
+  }
+}

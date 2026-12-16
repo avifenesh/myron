@@ -13,6 +13,50 @@ import numpy as np
 
 from myron.contracts.library_bridge import training_blocked
 
+HELD_OUT_SPLITS: frozenset[str] = frozenset(
+    {
+        "test",
+        "eval",
+        "evals",
+        "held_out",
+        "heldout",
+        "benchmark",
+        "never_train",
+        "val",
+        "valid",
+        "validate",
+        "validation",
+        "dev",
+        "calibrate",
+        "reserved",
+        "confirmation",
+        "calibration",
+        "development",
+        "evaluation",
+    }
+)
+
+
+def _row_partitions(row: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return training and evaluation assignments without letting one shadow the other."""
+    split = str(row.get("split") or "").strip().lower()
+    role = str(row.get("role") or "").strip().lower()
+    train = split in ("fit", "train") or role in ("fit", "train") or not (role or split)
+    return train, split in HELD_OUT_SPLITS or role in HELD_OUT_SPLITS
+
+
+def _has_exclusion_marker(row: Mapping[str, Any]) -> bool:
+    if row.get("never_train") or row.get("held_out"):
+        return True
+    tag = str(row.get("drive_tag") or "").strip().upper()
+    return tag in {"NEVER-TRAIN", "NEVER TRAIN", "HELD-OUT / NEVER TRAIN"}
+
+
+def row_is_held_out(row: Mapping[str, Any]) -> bool:
+    """A training input must exclude markers and evaluation assignments alike."""
+    return _has_exclusion_marker(row) or _row_partitions(row)[1]
+
+
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 
 
@@ -240,13 +284,13 @@ class LeakageGuard:
 
         for row in rows:
             total += 1
-            if row.get("never_train") or row.get("held_out"):
+            is_train, is_eval = _row_partitions(row)
+            if _has_exclusion_marker(row) or (is_train and is_eval):
                 never_train = True
-            split = str(row.get("split", row.get("role", "train"))).strip().lower()
-            is_train = split in ("train", "fit")
-            is_eval = split in (
-                "val", "valid", "validate", "validation", "eval", "test", "dev", "calibrate", "reserved"
-            )
+            # Mixed audits allow disjoint eval rows. A conflict must not count as a
+            # second record overlapping itself.
+            if is_eval:
+                is_train = False
             grp = group_key(row)
             if grp:
                 if is_train:
