@@ -30,9 +30,11 @@ I get these **model estimates** for two 65,536-row sequences when I change only 
 
 | Objective | Head | Routed code bpw | Resident GiB | GiB below 20 | KL proxy | Estimated tok/s |
 |---|---:|---:|---:|---:|---:|---:|
-| `quality` | K8 | 3.1167 | 19.972 | .028 | .002557 | 185.43 |
-| `balanced` | K6 | 3.1167 | 19.854 | .146 | .002639 | 190.69 |
-| `speed` | K4 | 3.0208 | 19.376 | .624 | .004922 | 197.41 |
+| `quality` | K8 | 3.1167 | 19.972 | .028 | .004382 | 185.43 |
+| `balanced` | K7 | 3.1167 | 19.913 | .087 | .004398 | 188.02 |
+| `speed` | K5 | 3.0875 | 19.686 | .314 | .004983 | 193.77 |
+
+These three choices come from an 11-point frontier. Whole-layer Qwen4 plans now use [one sensitivity exponent](layer-frontier.md#one-price-for-the-same-allocation), .22, at all budgets. To reproduce the earlier 23-point frontier and K8/K6/K4 choices for this example, add `--alpha-gamma 1`. The two exponents give different meanings to the same KL proxy limit.
 
 The second example allows more traffic than storage. A frequently chosen expert can use more bits than a rarely chosen one.
 
@@ -48,6 +50,7 @@ Here I get 2.789952 stored and 2.859717 usage-weighted code bits per weight. The
 * `constraints` records the request. `budget` shows the effective ceilings. The stricter of your limit and the preset wins. The resident ceiling includes weights, cache and scratch on **each** rank. The host limit is shared and excludes memory-mapped files. On unified memory there is no second host pool.
 * `ledger.headroom_gib_per_rank` is usable memory minus estimated residency. `ledger.budget_remaining_gib_per_rank` subtracts residency from the effective ceiling. The latter already accounts for the safety reserve.
 * `ledger.routed_code_bpw` averages over all stored experts. `ledger.decode_code_bpw` weights them by selection count. The solver applies the limits before rounding and before adding metadata. The [allocator, ledger and exporter](../tests/test_constraints.py) reject a bank that exceeds its stored target even if it fits in memory.
+* `--min-gate-up-k` and `--min-down-k` set [individual matrix minimums](layer-frontier.md#matrix-minimums-and-layer-averages) for every routed expert in the target. The output `recipe` records both minimums, the candidate grid and the sensitivity exponent. The separate drafter has its own precision settings.
 * `quality` minimizes the KL proxy. `speed` maximizes the modeled token rate. `balanced` weights normalized log distortion by .78 and normalized speed loss by .22. A speed objective or throughput floor adds cheaper candidates away from the memory ceiling. Search covers a sampled set of recipes, so a failure means the solver found no feasible candidate in that set.
 * `--max-kl-proxy` and `--min-est-tok-s` gate **estimates**. Confirm them with held-out logits and measured execution on the target hardware. `--mlx-checkpoint` accepts the resident cap for capacity inspection only.
 
@@ -120,7 +123,17 @@ drinkme solve --model qwen4-35b-a3b --door rtx4090-24g --memra \
   --alpha-json results/qwen4-layer-alpha.json --rounds 1 -o measured.json
 ```
 
-This example supplies measured sensitivity only. It uses synthetic routing and the default distortion table. `scripts/check_layer_frontier.py` also supplies the measured layer-12 distortion table for the comparison.
+This example supplies measured sensitivity only. It uses synthetic routing and the default distortion table. Add `--eps2d-json results/qwen4-layer12-eps.json` to use the measured layer-12 distortion points.
+
+For a single 16K sequence with explicit gate/up and down minimums, I used:
+
+```bash
+drinkme solve --model qwen4-35b-a3b --door rtx4090-24g --memra \
+  --verify-tokens 1 --sequences 1 --context-tokens 16384 --rounds 1 \
+  --min-gate-up-k 3.5 --min-down-k 4 -o protected.json
+```
+
+With the default sensitivity and distortion tables, the planner picked a K6 head, 33 layers at `(3.5, 4)` and seven at `(3.5, 5)`. That works out to 3.725 code bpw and an estimated 20.379 GiB resident, just .021 GiB below the planning ceiling. The [physical 4090 test](results.md#rtx-4090-fit-check) used the published allocation and a different runtime.
 
 ## Inspect an existing MLX checkpoint
 

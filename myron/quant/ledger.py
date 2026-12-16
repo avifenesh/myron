@@ -171,7 +171,8 @@ def evaluate_recipe(
 
     from .allocator import (MAX_K_GROUPS, decode_limit_error, default_v41_alpha, distortion_table,
                             expert_floor_error, expert_importance, exl3_banks,
-                            layer_importance, projection_units, storage_limit_error, validate_routing_counts)
+                            layer_importance, projection_error, projection_units, sensitivity_exponent,
+                            storage_limit_error, validate_routing_counts)
     from .contracts import pair_bpw
 
     if model.is_moe and stats is not None:
@@ -204,6 +205,8 @@ def evaluate_recipe(
         if recipe.scheme == "exl3" and door.expert_granularity == "per_expert":
             if reason := expert_floor_error(recipe, model, stats, alpha_per_layer, gu_map, kd_map):
                 prune_reasons.append(reason)
+        if recipe.scheme == "exl3" and (reason := projection_error(recipe, model, gu_map, kd_map, layerwise=layerwise)):
+            prune_reasons.append(reason)
         for l in sorted(gu_map):
             ks = gu_map[l]
             kds = kd_map[l]
@@ -225,7 +228,7 @@ def evaluate_recipe(
             st = (stats or {}).get(l)
             if layerwise and n_grp == 1:
                 # Exactly the same per-layer loss as the discrete search.
-                importance = layer_importance(recipe, raw_a, st)
+                importance = layer_importance(recipe, raw_a, st, model=model)
                 layer_errors.append(0.125 * (importance * eps_2d[pairs_l[0]]))
             elif recipe.scheme == "exl3" and not layerwise:
                 weights = expert_importance(recipe, raw_a, st, len(pairs_l))
@@ -233,9 +236,7 @@ def evaluate_recipe(
                     w * eps_2d[pair] for w, pair in zip(weights, pairs_l, strict=True)
                 ))
             else:
-                gamma = recipe.alpha_temper_gamma
-                if gamma is None:
-                    gamma = 0.22 if door.expert_granularity == "per_layer_2d" and recipe.routed_target_bpw >= 3.55 else 1.0
+                gamma = sensitivity_exponent(recipe, model, layerwise=door.expert_granularity == "per_layer_2d")
                 alpha_l = max(raw_a, 1e-12) ** gamma
                 layer_errors.append(fsum(
                     0.125 * alpha_l * (st.tshare[e] / st.tokens if st else 1.0 / len(pairs_l)) * eps_2d[pair]

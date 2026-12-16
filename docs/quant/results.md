@@ -36,7 +36,7 @@ On multilingual text, turboderp 4.17 had lower KL than my 24 GB build. At 64K, m
 
 ### What changed between builds
 
-My first 24 GB attempt measured 0.05378 mean KL. The next build improved to 0.03864 but still assigned 3 bits to gate and up in some late layers. Raising the minimum to 3.5 and redistributing bits brought KL to 0.03504 at the same measured allocation. The [allocator](../src/drinkme/allocator.py) now limits how far a layer can fall below the target.
+My first 24 GB attempt measured 0.05378 mean KL. The next build improved to 0.03864 but still assigned 3 bits to gate and up in some late layers. I redistributed bits so the lowest gate/up rate was 3.5. KL fell to 0.03504 at the same measured allocation. Several layers changed together, so this comparison cannot isolate the effect of the minimum. Use [`--min-gate-up-k 3.5`](layer-frontier.md#matrix-minimums-and-layer-averages) to enforce that condition in a new plan.
 
 ### RTX 4090 fit check
 

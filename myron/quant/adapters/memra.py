@@ -44,7 +44,7 @@ def check_model(model: ModelSpec) -> None:
                 base = qwen4_dflash2(block.precision, ring=block.kv_max_rows is not None, prefix_rollback=prefix)
             except KeyError as exc:
                 raise ValueError("unknown Memra DFlash2 precision") from exc
-    if replace(model, block_acceptance=None) != base:
+    if replace(model, block_acceptance=None, layer_alpha_gamma=base.layer_alpha_gamma) != base:
         raise ValueError("Memra requires the pinned Qwen4 text model and a known draft layout")
 
 

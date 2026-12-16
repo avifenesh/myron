@@ -5,8 +5,9 @@ from math import isfinite
 from typing import Dict, List, Optional, Tuple
 
 from .adapters import memra
-from .allocator import (LayerBudgetError, allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha,
-                        k_to_char, synthetic_calibration_stats, validate_routing_counts)
+from .allocator import (KCHAR, MAX_K_GROUPS, LayerBudgetError, allocate_routed_experts_2d, allocate_routed_layers_2d,
+                        default_v41_alpha, k_to_char, sensitivity_exponent, synthetic_calibration_stats,
+                        validate_routing_counts)
 from .contracts import ByteAndSpeedLedger, CandidateRecipe, Constraints, DoorSpec, ExpertLayerStats, ModelSpec
 from .ledger import (GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_bank_error, head_resident_bytes,
                      kv_resident_gib, lookup_placement, routed_overhead_bpw, runtime_scratch_gib)
@@ -105,6 +106,16 @@ def estimate_cliff_routed_bpw(
     floor = 3.0 if native else 1.5
     raw_bpw = (avail_routed_bytes_total * 8.0 / float(model.total_routed_params)) - ov_bpw
     return max(floor, min(MAX_EXL3_K, raw_bpw))
+
+
+def minimum_projection_pair(door: DoorSpec, constraints: Constraints) -> tuple[float, float]:
+    """Cheapest compact target pair permitted by the resolved executor and matrix floors."""
+    rates = sorted(k for k in KCHAR if door.executor != "memra" or k in memra.MATRIX_RATES)
+
+    def first(floor):
+        return next(k for k in rates if floor is None or k >= floor)
+
+    return first(constraints.min_gate_up_k), first(constraints.min_down_k)
 
 
 def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
@@ -263,6 +274,26 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
                          (6.0, 6.0), (7.0, 7.0), (7.0, 8.0), (8.0, 8.0))
         super_share = 0.15
 
+    # The sampled staircase may omit the cheapest pair satisfying two
+    # independent floors, e.g. (4, 3) at a cap of 11/3. Include that
+    # endpoint even when the memory cliff is far above it.
+    floor_rate = None
+    low_hull = None
+    if constraints.min_gate_up_k is not None or constraints.min_down_k is not None:
+        gu, down = minimum_projection_pair(door, constraints)
+        floor_rate = (2 * gu + down) / 3
+        # Lift the *generated* ladder so it still has steps for protected
+        # experts. Never add new choices to a caller-supplied recipe.
+        asym_hull = tuple(dict.fromkeys((max(g, gu), max(d, down)) for g, d in asym_hull))
+        if (gu, down) not in asym_hull:
+            if door.expert_granularity == "per_expert" and len(asym_hull) == MAX_K_GROUPS:
+                # Retain the full high grid at its original budgets. Below
+                # its first point, trade the last intermediate step for the
+                # floor, keeping the maximum for protected experts.
+                low_hull = ((gu, down), *asym_hull[:-2], asym_hull[-1])
+            else:
+                asym_hull = ((gu, down), *asym_hull)
+
     # Reconstructed dense projections cost the same in BF16 at every rate.
     dh_tiers = (tuple((8.0, float(k)) for k in range(3, 9)) if native else
                 ((4.0, 5.0), (5.0, 6.0), (8.0, 6.0), (8.0, 8.0)))
@@ -285,6 +316,8 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
                       for off in bpw_offsets}
         if rate_limit < cliff_b:
             bpw_points.add(max(lower, rate_limit))
+        if floor_rate is not None:
+            bpw_points.add(floor_rate)
         if speed_search:
             # The memory cliff alone systematically misses faster, smaller plans.
             bpw_points.update(k / 2 for k in range(int(lower * 2), 10) if k / 2 <= ceiling)
@@ -302,10 +335,13 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
                     drafter_expert_k=model.default_drafter_expert_k, offload_embed_host=off_embed,
                 ))
         for bpw in sorted(bpw_points):
+            ladder = asym_hull
+            if low_hull and bpw < (2 * asym_hull[0][0] + asym_hull[0][1]) / 3:
+                ladder = low_hull
             for rtaq_frac in ((0.0,) if door.expert_granularity == "per_layer_2d" else (0.0, 0.02)):
                 for grid_tag, grid, pairs2d, sauce in (
                     ("int1D", int_grid, None, "stock"),
-                    ("asym2D_sauce", half_grid if door.expert_granularity == "per_layer_2d" else int_grid, asym_hull, "swiglu_2hess_gptaq"),
+                    ("asym2D_sauce", half_grid if door.expert_granularity == "per_layer_2d" else int_grid, ladder, "swiglu_2hess_gptaq"),
                     ("halfK", half_grid, None, "stock"),
                 ):
                     if grid_tag == "halfK" and (half_grid == int_grid or
@@ -336,6 +372,9 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
                             include_drafter=inc_drafter,
                         )
                     )
+    if constraints.min_gate_up_k is not None or constraints.min_down_k is not None:
+        seeds = [replace(s, min_gate_up_k=constraints.min_gate_up_k, min_down_k=constraints.min_down_k)
+                 for s in seeds]
     return seeds
 
 
@@ -352,10 +391,15 @@ class RecursiveQuantSolver:
         eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
         *,
         constraints: Constraints = DEFAULT_CONSTRAINTS,
+        alpha_temper_gamma: Optional[float] = None,
     ):
         self.constraints = constraints
         self.door = memra.resolve(constraints.bind(door), model)
         self.model = model
+        if alpha_temper_gamma is not None and (
+                type(alpha_temper_gamma) not in (int, float) or not 0 <= alpha_temper_gamma <= 1):
+            raise ValueError("alpha exponent must be between 0 and 1")
+        self.alpha_temper_gamma = alpha_temper_gamma
         self.stats = synthetic_calibration_stats(model) if stats is None else stats
         self.alpha = default_v41_alpha(model.num_layers) if alpha_per_layer is None else alpha_per_layer
         self.eps_table = eps_table
@@ -392,14 +436,24 @@ class RecursiveQuantSolver:
 
     def _bounded(self, rec: CandidateRecipe) -> CandidateRecipe:
         """Constrain the allocator itself, including offspring of a Pareto point."""
+        changes = {}
+        for key in ("min_gate_up_k", "min_down_k"):
+            floor = getattr(self.constraints, key)
+            if floor is not None and (getattr(rec, key) is None or getattr(rec, key) < floor):
+                changes[key] = floor
+        gamma = self.alpha_temper_gamma
+        if gamma is None:
+            gamma = sensitivity_exponent(rec, self.model, layerwise=self.door.expert_granularity == "per_layer_2d")
+        if rec.alpha_temper_gamma != gamma:
+            changes["alpha_temper_gamma"] = gamma
         stored, hot = rec.routed_target_bpw, rec.decode_bpw_cap
         if self.constraints.max_routed_bpw is not None:
             stored = min(stored, self.constraints.max_routed_bpw)
         if self.constraints.max_decode_bpw is not None:
             hot = min(hot or MAX_EXL3_K, self.constraints.max_decode_bpw)
-        if (stored, hot) == (rec.routed_target_bpw, rec.decode_bpw_cap):
-            return rec
-        return replace(rec, routed_target_bpw=stored, decode_bpw_cap=hot)
+        if (stored, hot) != (rec.routed_target_bpw, rec.decode_bpw_cap):
+            changes.update(routed_target_bpw=stored, decode_bpw_cap=hot)
+        return replace(rec, **changes) if changes else rec
 
     def _eval_one(self, rec: CandidateRecipe) -> Tuple[CandidateRecipe, ByteAndSpeedLedger]:
         rec = self._bounded(rec)
@@ -459,6 +513,8 @@ class RecursiveQuantSolver:
                 r.drafter_Tap_min_k,
                 r.alpha_temper_gamma,
                 r.max_layer_bpw_drop,
+                r.min_gate_up_k,
+                r.min_down_k,
             )
 
         queue = seed_candidates_for_door(self.door, self.model, constraints=self.constraints)

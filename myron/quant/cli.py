@@ -12,10 +12,10 @@ from pathlib import Path
 from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
 from .adapters import memra
 from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats, parse_eps
-from .contracts import BlockAcceptance, Constraints
+from .contracts import BlockAcceptance, Constraints, pair_bpw
 from .doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from .ledger import exl3_bank_error
-from .solver import RecursiveQuantSolver
+from .solver import RecursiveQuantSolver, minimum_projection_pair
 
 
 def cmd_doors(_args: argparse.Namespace) -> int:
@@ -100,6 +100,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             eps_table=parse_eps(args.eps) if args.eps is not None else None,
             eps_2d=load_eps_2d_json(args.eps2d_json) if args.eps2d_json else None,
             constraints=limits,
+            alpha_temper_gamma=args.alpha_gamma,
         )
     except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
         print(f"Cannot load calibration: {exc}", file=sys.stderr)
@@ -125,7 +126,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
     print(f"Goal  : {limits.objective} | host <= {door.host_ram_offload_gib:g} GiB"
           + (f" | stored <= {limits.max_routed_bpw:g} bpw" if limits.max_routed_bpw else "")
           + (f" | decode <= {limits.max_decode_bpw:g} bpw" if limits.max_decode_bpw else "")
+          + (f" | gate/up >= K{limits.min_gate_up_k:g}" if limits.min_gate_up_k else "")
+          + (f" | down >= K{limits.min_down_k:g}" if limits.min_down_k else "")
           + (f" | estimated >= {limits.min_est_tok_s:g} tok/s" if limits.min_est_tok_s else ""))
+    if res.all_evaluated:
+        print(f"Proxy : sensitivity exponent {res.all_evaluated[0][0].alpha_temper_gamma:g}")
     for rd in res.rounds:
         best_kl = "n/a" if rd.best_kl is None else f"{rd.best_kl:.5f}"
         print(
@@ -142,8 +147,16 @@ def cmd_solve(args: argparse.Namespace) -> int:
         )
 
     if res.recommended is None:
+        gu, down = minimum_projection_pair(door, limits)
+        minimum = pair_bpw(gu, down)
+        capped = [f"{kind} {cap!r}" for kind, cap in (("stored", limits.max_routed_bpw),
+                                                      ("decode", limits.max_decode_bpw))
+                  if cap is not None and minimum > cap]
         if reason := exl3_bank_error(door, model):
             print(reason, file=sys.stderr)
+        elif capped:
+            print(f"Cheapest permitted pair (gate/up K{gu:g}, down K{down:g}) requires "
+                  f"{minimum!r} code bpw, above the requested limit: {', '.join(capped)}.", file=sys.stderr)
         else:
             allocated = [led for rec, led in res.all_evaluated if rec.per_layer_k]
             if allocated:
@@ -218,6 +231,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 "super_expert_min_k": rec.super_expert_min_k,
                 "drafter_Tap_min_k": rec.drafter_Tap_min_k,
                 "alpha_temper_gamma": rec.alpha_temper_gamma,
+                "min_gate_up_k": rec.min_gate_up_k,
+                "min_down_k": rec.min_down_k,
+                "max_layer_bpw_drop": rec.max_layer_bpw_drop,
+                "allowed_k_grid": rec.allowed_k_grid,
+                "allowed_2d_pairs": rec.allowed_2d_pairs,
                 "expert_granularity": door.expert_granularity,
             },
             "ledger": led.__dict__,
@@ -321,6 +339,8 @@ def main(argv=None) -> int:
     goal.add_argument("--max-host-gib", type=float, help="Host offload ceiling, excluding file mappings")
     goal.add_argument("--max-routed-bpw", type=float, help="Maximum mean stored expert code bits per weight")
     goal.add_argument("--max-decode-bpw", type=float, help="Maximum routed code bits weighted by selections")
+    goal.add_argument("--min-gate-up-k", type=float, help="Minimum EXL3 rate for each routed gate and up matrix")
+    goal.add_argument("--min-down-k", type=float, help="Minimum EXL3 rate for each routed down matrix")
     goal.add_argument("--max-kl-proxy", type=float, help="Upper bound on the distortion proxy")
     goal.add_argument("--min-est-tok-s", type=float, help="Lower bound on modeled decode tokens per second")
     p_solve.add_argument("--mlx-checkpoint", help="Check an existing Qwen4 MLX affine checkpoint for UMA capacity")
@@ -339,6 +359,7 @@ def main(argv=None) -> int:
     p_solve.add_argument("--eps", help="1D proxy values overriding the 2D diagonal, e.g. 2:0.024,3:0.0041,4:0.00055")
     p_solve.add_argument("--eps2d-json", default="", help="Empirical 2D eps(K_gu/K_d) JSON from `drinkme probe-2d`")
     p_solve.add_argument("--alpha-json", default="", help="Measured per-layer output-KL sensitivity alpha_l JSON")
+    p_solve.add_argument("--alpha-gamma", type=float, help="Fixed exponent on all layer sensitivities (0 to 1)")
     p_solve.add_argument("--stats-dir", default="", help="Optional pass-0 expert routing statistics directory")
     p_solve.add_argument("-o", "--out", default="")
     p_solve.set_defaults(func=cmd_solve)
@@ -373,6 +394,8 @@ def main(argv=None) -> int:
             ap.error(str(exc))
         if args.rounds < 1:
             ap.error("--rounds must be positive")
+        if args.alpha_gamma is not None and not 0 <= args.alpha_gamma <= 1:
+            ap.error("--alpha-gamma must be between 0 and 1")
         if any(n is not None and n < 1 for n in (args.context_tokens, args.sequences)):
             ap.error("--context-tokens and --sequences must be positive")
         if (args.context_tokens or args.sequences) and not (
@@ -381,7 +404,8 @@ def main(argv=None) -> int:
         if args.mlx_checkpoint:
             if (args.constraints != Constraints(max_resident_gib=args.max_resident_gib)
                     or any((args.dflash2, args.tether, args.memra, args.prefix_rollback, args.acceptance_json,
-                            args.eps is not None, args.eps2d_json, args.alpha_json, args.stats_dir))):
+                             args.eps is not None, args.eps2d_json, args.alpha_json, args.alpha_gamma is not None,
+                             args.stats_dir))):
                 ap.error("--mlx-checkpoint is a capacity check and cannot use EXL3 search or draft options")
         elif "exl3" not in DOORS[args.door].allowed_schemes:
             ap.error("this door cannot export EXL3; use --mlx-checkpoint DIR for a Qwen4 memory check")

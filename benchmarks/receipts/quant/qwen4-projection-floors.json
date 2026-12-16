@@ -1,0 +1,153 @@
+{
+  "model": "qwen4-35b-a3b",
+  "door": "rtx4090-24g",
+  "executor": "memra",
+  "synthetic_seed": 42,
+  "previous_revision": "a8a14f5a1332b202e1f4bc3982dea4076772d3fa",
+  "fixed_bank_kl_cap": 0.0014,
+  "prices": [
+    {
+      "target": 3.5499999999999994,
+      "previous": 0.001168472216,
+      "current": 0.001626668227,
+      "previous_pass": true,
+      "current_pass": false
+    },
+    {
+      "target": 3.55,
+      "previous": 0.001626668227,
+      "current": 0.001626668227,
+      "previous_pass": false,
+      "current_pass": false
+    }
+  ],
+  "panels": [
+    {
+      "gate_up": null,
+      "down": null,
+      "frontier": 31,
+      "pairs": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c434c4c434343434343434343434343434c4",
+      "histogram": {
+        "3.5/4": 26,
+        "3/4": 14
+      },
+      "gate_below_3_5": 14,
+      "stored": 3.55,
+      "resident_gib": 20.246135552,
+      "kl": 0.001324859387
+    },
+    {
+      "gate_up": 3.5,
+      "down": null,
+      "frontier": 24,
+      "pairs": "c4c4c4c4c4c4c4c4c4c4c4ccccccc4cccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "histogram": {
+        "3.5/3.5": 28,
+        "3.5/4": 12
+      },
+      "gate_below_3_5": 0,
+      "stored": 3.55,
+      "resident_gib": 20.246135552,
+      "kl": 0.001453919298
+    },
+    {
+      "gate_up": 3.5,
+      "down": 4,
+      "frontier": 0
+    }
+  ],
+  "endpoints_5090": [
+    {
+      "gate_up": 4,
+      "down": 3,
+      "bpw": 3.6666666666666665,
+      "frontier": 6
+    },
+    {
+      "gate_up": 3.5,
+      "down": 3,
+      "bpw": 3.3333333333333335,
+      "frontier": 6
+    },
+    {
+      "gate_up": 3,
+      "down": 5,
+      "bpw": 3.6666666666666665,
+      "frontier": 6
+    }
+  ],
+  "default_16k_choices": {
+    "plain": {
+      "previous": {
+        "frontier": 9,
+        "name": "r0_3.491b_d8h6_rtaq0_asym2D_sauce",
+        "stored": 3.4875,
+        "head": 6.0,
+        "pairs": "454545454545c5c5c5c5c5c5c5c5c4c4cccccc343433333333333333333333333333333333333333",
+        "kl_at_fixed_gamma": 0.002561482777
+      },
+      "current": {
+        "frontier": 25,
+        "name": "r0_3.726b_d8h6_rtaq0_asym2D_sauce",
+        "stored": 3.725,
+        "head": 6.0,
+        "pairs": "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c4c4c4c4c4c4c4c4c4cccccccccccccccccccccccccccccccc",
+        "kl_at_fixed_gamma": 0.001368328861
+      }
+    },
+    "mtp": {
+      "previous": {
+        "frontier": 23,
+        "name": "r0_3.488b_d8h6_rtaq0_asym2D_sauce",
+        "stored": 3.4875,
+        "head": 6.0,
+        "pairs": "454545454545c5c5c5c5c5c5c5c5c4c4cccccc343433333333333333333333333333333333333333",
+        "kl_at_fixed_gamma": 0.002561482777
+      },
+      "current": {
+        "frontier": 19,
+        "name": "r0_3.503b_d8h5_rtaq0_asym2D_sauce",
+        "stored": 3.5,
+        "head": 5.0,
+        "pairs": "c5c5c5c4c4c4c4c4c4c4c4cccccccccccccccccccccccccccccccc34343434343434343434343333",
+        "kl_at_fixed_gamma": 0.00237687472
+      }
+    },
+    "tether": {
+      "previous": {
+        "frontier": 22,
+        "name": "r0_3.464b_d8h6_rtaq0_asym2D_sauce",
+        "stored": 3.4625,
+        "head": 6.0,
+        "pairs": "4545454545c5c5c5c5c5c5c5c5c4c4cccccc34343433333333333333333333333333333333333333",
+        "kl_at_fixed_gamma": 0.002631343346
+      },
+      "current": {
+        "frontier": 17,
+        "name": "r0_3.479b_d8h5_rtaq0_asym2D_sauce",
+        "stored": 3.475,
+        "head": 5.0,
+        "pairs": "c5c5c4c4c4c4c4c4c4c4cccccccccccccccccccccccccccccccc3434343434343434343434333333",
+        "kl_at_fixed_gamma": 0.00247720797
+      }
+    },
+    "dflash2": {
+      "previous": {
+        "frontier": 14,
+        "name": "r0_3.545b_d8h6_rtaq0_asym2D_sauce",
+        "stored": 3.5416666666666665,
+        "head": 6.0,
+        "pairs": "454545454545c5c5c5c5c5c5c5c5c4c4cccccccc343333cc333333cc333333cc333333cc33333333",
+        "kl_at_fixed_gamma": 0.002303626847
+      },
+      "current": {
+        "frontier": 23,
+        "name": "r0_3.610b_d8h6_rtaq0_asym2D_sauce",
+        "stored": 3.6083333333333334,
+        "head": 6.0,
+        "pairs": "c5c5c5c5c5c5c5c5c4c4c4c4c4c4c4c4cccccccccccccccccccccccccccccccccc3434cc34343434",
+        "kl_at_fixed_gamma": 0.001718300043
+      }
+    }
+  }
+}

@@ -82,6 +82,8 @@ class Constraints:
     max_kl_proxy: Optional[float] = None
     min_est_tok_s: Optional[float] = None
     objective: str = "balanced"
+    min_gate_up_k: Optional[float] = None
+    min_down_k: Optional[float] = None
 
     def __post_init__(self):
         if self.objective not in ("balanced", "quality", "speed"):
@@ -91,7 +93,8 @@ class Constraints:
                 continue
             if (type(value) not in (float, int) or not isfinite(value) or value < 0
                     or (not value and key not in {"max_host_gib", "max_kl_proxy"})
-                    or (key.endswith("_bpw") and value > 8)):
+                    or (key.endswith("_bpw") and value > 8)
+                    or (key in ("min_gate_up_k", "min_down_k") and not 1 <= value <= 8)):
                 raise ValueError(f"invalid {key}: {value!r}")
 
     def bind(self, door: DoorSpec) -> DoorSpec:
@@ -228,8 +231,11 @@ class ModelSpec:
     drafter_packed_dense_bytes: Optional[int] = None
     block_draft: Optional[BlockDraft] = None
     block_acceptance: Optional[BlockAcceptance] = None
+    layer_alpha_gamma: float = 1.0
 
     def __post_init__(self):
+        if type(self.layer_alpha_gamma) not in (int, float) or not 0 <= self.layer_alpha_gamma <= 1:
+            raise ValueError("invalid layer sensitivity exponent")
         if self.block_draft and (self.drafter_layers < 1 or self.drafter_routed_experts
                                  or self.drafter_packed_dense_bytes is not None):
             raise ValueError("a dense block drafter must replace the original drafter")
@@ -294,6 +300,8 @@ class CandidateRecipe:
     encoder_sauce: str = "stock"  # "stock" or "swiglu_2hess_gptaq"
     per_layer_k: Optional[Dict[int, List[float]]] = None
     per_layer_k_down: Optional[Dict[int, List[float]]] = None
+    min_gate_up_k: Optional[float] = None
+    min_down_k: Optional[float] = None
 
 
 @dataclass
