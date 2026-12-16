@@ -291,18 +291,21 @@ def quantize_gate_up_2hess_pair(
 def encode_swiglu_expert_batch_sauce(
     W1, W3, W2, x_routed, g_routed, tok_weights, x_prior, H_all_prior_mean,
     mean_g2_layer, k_gu, k_d, limit, tau, seed, work_dir, device_idx=0,
-    expert_chunk=2048, sigma_reg=0.025, activation="silu",
+    expert_chunk=2048, sigma_reg=0.025, activation="silu", *, k4_search=None,
 ):
     """Encode a resident batch of experts. Routed inputs are ragged lists, prior shared.
 
     Returns a list of single-expert dictionaries. Expert j uses seed + 3*j so
     changing batch size or resuming mid-layer preserves the sign choices.
+    Pass a drinkme.trellis_k4.K4Search to accelerate four-bit projections
+    on its own CUDA stream. Other rates still use ExLlamaV3.
     """
     from .sauce_batch import encode_batch
 
     return encode_batch(W1, W3, W2, x_routed, g_routed, tok_weights, x_prior,
                         H_all_prior_mean, mean_g2_layer, k_gu, k_d, limit, tau, seed,
-                        work_dir, device_idx, expert_chunk, sigma_reg, activation)
+                        work_dir, device_idx, expert_chunk, sigma_reg, activation,
+                        k4_search=k4_search)
 
 
 @torch.inference_mode()

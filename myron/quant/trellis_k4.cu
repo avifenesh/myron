@@ -1,0 +1,157 @@
+// Experimental EXL3 MUL1 search for 256-value rings. The first half pass
+// only needs minima. Store one four-bit decision per state when tracing.
+// Codebook and tie order follow ExLlamaV3 1.7.4 (see EXLLAMAV3-LICENSE.txt).
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace {
+constexpr int threads = 1024;
+constexpr int states = 4096;
+constexpr int steps = 256;
+constexpr int pairs = states / 2;
+
+__device__ __forceinline__ half value(unsigned code) {
+    const auto u = __dp4a(code * 0x83dcd12du, 0x01010101u, 0x6400u);
+    return __hfma(__ushort_as_half(u), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
+}
+
+// Preserve the reference's 32-warp argmin tree on equal rounded costs.
+// The same five-bit reversal inverts each field.
+__device__ __forceinline__ unsigned reverse5(unsigned n) {
+    return __brev(n) >> 27;
+}
+
+__device__ __forceinline__ unsigned best_edge(const half* cost, unsigned* minima) {
+    unsigned best = 0x7c00ffff;
+    #pragma unroll
+    for (unsigned e = threadIdx.x; e < states; e += threads) {
+        const unsigned tie = reverse5(e >> 5) << 10 | reverse5(e) << 5 | e >> 10;
+        best = min(best, (static_cast<unsigned>(__half_as_ushort(cost[e])) << 16) | tie);
+    }
+    best = __reduce_min_sync(0xffffffff, best);
+    if ((threadIdx.x & 31) == 0) minima[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        best = __reduce_min_sync(0xffffffff, minima[threadIdx.x]);
+        if (!threadIdx.x) {
+            minima[0] = best >= 0x7c000000 ? 0 :
+                ((best & 3) << 10) | (reverse5(best >> 10) << 5) | reverse5(best >> 5);
+        }
+    }
+    __syncthreads();
+    return minima[0];
+}
+
+template<bool save, bool first>
+__device__ __forceinline__ void advance(
+    const half2 (&levels)[2][16], half2 x, const half* prev, half2* next,
+    uint8_t* decisions, int start) {
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const unsigned pair = threadIdx.x + part * threads;
+        half2 best = __half2half2(__ushort_as_half(0x7c00));
+        unsigned branch = 0;
+        #pragma unroll
+        for (unsigned b = 0; b < 16; ++b) {
+            const int from = b * 256 + (pair >> 3);
+            const auto d = __hsub2(levels[part][b], x);
+            half2 score;
+            if constexpr (first) {
+                score = start < 0 || from == start ? __hmul2(d, d)
+                                                  : __half2half2(__ushort_as_half(0x7c00));
+            } else {
+                score = __hfma2(d, d, __half2half2(prev[from]));
+            }
+            if constexpr (save) {
+                // A strict comparison retains the smallest predecessor on ties.
+                const unsigned mask = __hlt2_mask(score, best);
+                branch = (branch & ~mask) | ((b * 0x00010001u) & mask);
+            }
+            best = __hmin2(score, best);
+        }
+        next[pair] = best;
+        if constexpr (save) decisions[pair] = (branch & 15u) | (branch >> 12);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int trace(const uint8_t* decisions, unsigned edge, int len,
+                                     float* decoded, uint16_t* codes) {
+    for (int i = len - 1; i >= 0; --i) {
+        const unsigned packed = decisions[i * pairs + (edge >> 1)];
+        const unsigned b = (packed >> (4 * (edge & 1))) & 15u;
+        const unsigned code = (b << 12) | edge;
+        edge = code >> 4;
+        if (codes) {
+            codes[i] = code;
+            decoded[i] = __half2float(value(code));
+        }
+    }
+    return edge;
+}
+
+__global__ __launch_bounds__(threads, 1) void search_k4(
+    const float* input, float* decoded, uint16_t* codes, uint8_t* history, int* invalid, int count) {
+    __shared__ __align__(4) half costs[2][states];
+    __shared__ half tile[steps];
+    __shared__ unsigned minima[32];
+    __shared__ int anchor;
+    uint8_t* const decisions = history + static_cast<size_t>(blockIdx.x) * pairs * steps;
+    half2 levels[2][16];
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            const unsigned code = b * states + 2 * (part * threads + threadIdx.x);
+            levels[part][b] = __halves2half2(value(code), value(code + 1));
+        }
+    }
+    // One history slice per persistent block, never indexed by input tile.
+    for (size_t i = blockIdx.x; i < static_cast<size_t>(count); i += gridDim.x) {
+        const size_t base = i * steps;
+        if (threadIdx.x < steps) tile[threadIdx.x] = __float2half_rn(input[base + threadIdx.x]);
+        __syncthreads();
+        advance<false, true>(levels, __half2half2(tile[128]), nullptr,
+                             reinterpret_cast<half2*>(costs[0]), nullptr, -1);
+        #pragma unroll 1
+        for (int j = 129; j < steps; ++j) {
+            advance<false, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
+                                  reinterpret_cast<half2*>(costs[j & 1]), nullptr, -1);
+        }
+        #pragma unroll 1
+        for (int j = 0; j < steps / 2; ++j) {
+            advance<true, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
+                                 reinterpret_cast<half2*>(costs[j & 1]), decisions + j * pairs, -1);
+        }
+        const unsigned last = best_edge(costs[1], minima);
+        if (!threadIdx.x) {
+            if (!__hlt(costs[1][last], __ushort_as_half(0x7c00))) atomicOr(invalid, 1);
+            anchor = trace(decisions, last, steps / 2, nullptr, nullptr);
+        }
+        __syncthreads();
+        advance<true, true>(levels, __half2half2(tile[0]), nullptr,
+                            reinterpret_cast<half2*>(costs[0]), decisions, anchor);
+        #pragma unroll 1
+        for (int j = 1; j < steps; ++j) {
+            advance<true, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
+                                 reinterpret_cast<half2*>(costs[j & 1]), decisions + j * pairs, anchor);
+        }
+        if (!threadIdx.x) {
+            const int origin = trace(decisions, anchor, steps, decoded + base, codes + base);
+            if (!__hlt(costs[1][anchor], __ushort_as_half(0x7c00))) atomicOr(invalid, 2);
+            if (origin != anchor) atomicOr(invalid, 4);
+        }
+        __syncthreads();
+    }
+}
+}  // namespace
+
+extern "C" int drinkme_k4_mul1_v1(const float* x, float* y, uint16_t* codes, uint8_t* history,
+                                   int* invalid, int count, int slots, cudaStream_t stream) {
+    if (count < 0 || slots < 1 || !x || !y || !codes || !history || !invalid)
+        return cudaErrorInvalidValue;
+    if (count) search_k4<<<count < slots ? count : slots, threads, 0, stream>>>(
+        x, y, codes, history, invalid, count);
+    return cudaPeekAtLastError();
+}

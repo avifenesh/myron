@@ -47,7 +47,7 @@ def _factor(h, scales, out_damping=None):
     return result
 
 
-def _regularize(w, h_out, seeds, args):
+def _regularize(w, h_out, seeds, args, search=None):
     # Match ExLlama's independent per-tensor sign draws without changing the
     # caller's RNG state. Only the search and matrix work are shared.
     rng = torch.Generator(device=w.device)
@@ -72,22 +72,30 @@ def _regularize(w, h_out, seeds, args):
     su = su * rms.masked_fill(rms < 1e-30, 0.1) / (-q.codebook_scale) + 1e-10
     r = _had(r / su[:, :, None], True)
     samples = [q.sample_scale_tiles(a) * q.ldlq_drift(args["K"]) for a in r]
-    scales = q.g_scale_search_batch(samples, args)
-    g = r.new_tensor([scale for scale, _ in scales])
+    if search is None:
+        scales = [scale for scale, _ in q.g_scale_search_batch(samples, args)]
+    else:
+        scales = search.scales(samples, args)
+    g = r.new_tensor(scales)
     r *= g[:, None, None]
     su /= g[:, None]
     return r, su, sv
 
 
-def _project(w, hin, hout, seeds, args):
-    r, su, sv = _regularize(w, hout, seeds, args)
+def _project(w, hin, hout, seeds, args, k4_search):
+    search = k4_search if args["K"] == 4 else None
+    r, su, sv = _regularize(w, hout, seeds, args, search)
     lk = _factor(hin, su)
     if hout is not None:
         ln = _factor(hout, sv, args["sigma_reg"])
-        z, enc = wavefront(r, lk, ln, args)
+        z, enc = wavefront(r, lk, ln, args, quantize_tiles=search)
         del ln
+    elif search is not None:
+        z, enc = search.ldlq(r, lk, args)
     else:
         z, enc = q.ldlq_batched(r, lk, args)
+    if search is not None:
+        search.check()
     del lk, r
     z = _had(_had(z, True) * su[:, :, None], False) * sv[:, None, :]
     packed = q.pack_trellis(enc.flatten(0, 1), args).view(*enc.shape[:-1], -1)
@@ -95,7 +103,8 @@ def _project(w, hin, hout, seeds, args):
 
 
 def encode_batch(w1, w3, w2, xs, gs, token_weights, prior, h_prior, mean_g2,
-                 k_gu, k_d, limit, tau, seed, work_dir, device_idx, chunk, damping, activation):
+                 k_gu, k_d, limit, tau, seed, work_dir, device_idx, chunk, damping, activation,
+                 *, k4_search=None):
     b, n, k = w1.shape
     if (not w1.is_cuda or w1.device.index != device_idx or w3.shape != w1.shape
             or w2.shape != (b, k, n) or n % 128 or k % 128 or len(xs) != b or len(gs) != b):
@@ -148,7 +157,7 @@ def encode_batch(w1, w3, w2, xs, gs, token_weights, prior, h_prior, mean_g2,
     hi = torch.cat((h, h))
     del h, cov
     w = torch.cat((w1.mT, w3.mT)).float().contiguous()
-    z, su, sv, packed = _project(w, hi, ho, seeds + [s + 1 for s in seeds], qa)
+    z, su, sv, packed = _project(w, hi, ho, seeds + [s + 1 for s in seeds], qa, k4_search)
     ho /= _mean(ho).clamp_min(1e-30).unsqueeze(-1)
     _diag(ho).add_(damping)
     z, su, sv = refit_two_sided(w, z, hi, ho, su, sv)
@@ -178,7 +187,7 @@ def encode_batch(w1, w3, w2, xs, gs, token_weights, prior, h_prior, mean_g2,
     hd = hqq / count
     _diag(hd).add_(damping * _mean(hd))
     qa["K"] = _fmt_k(k_d)
-    z, su, sv, packed = _project(target, hd, None, [s + 2 for s in seeds], qa)
+    z, su, sv, packed = _project(target, hd, None, [s + 2 for s in seeds], qa, k4_search)
     hqq /= denom[:, None, None]
     hqn /= denom[:, None, None]
     d = damping * _mean(hqq)

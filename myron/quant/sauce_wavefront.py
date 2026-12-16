@@ -1,4 +1,4 @@
-"""Separable two-sided block LDLQ feedback. CUDA only; tile coding stays in ExLlama."""
+"""Separable two-sided block LDLQ feedback with a selectable tile search."""
 
 import torch
 import triton
@@ -48,8 +48,11 @@ def _commit(W, Q, I, P, E, R, Enc, diag, first, K: tl.constexpr, N: tl.constexpr
     tl.store(Enc + dst, tl.load(I + s + j))
 
 
-def wavefront(w, lk, ln, args):
+def wavefront(w, lk, ln, args, *, quantize_tiles=None):
     from exllamav3.modules.quant.exl3_lib import quantize as q
+
+    if quantize_tiles is None:
+        quantize_tiles = q.quantize_tiles
 
     def tiles(x):
         b, k, n = x.shape
@@ -68,6 +71,6 @@ def wavefront(w, lk, ln, args):
         count = min(K, diag + 1) - first
         t = torch.empty((batch * count, 256), device=w.device, dtype=w.dtype)
         _feedback[count, batch, 1](w, lk, ln, err, right, t, diag, first, K, N, num_warps=1)
-        values, codes = q.quantize_tiles(t[:, perm], args)
+        values, codes = quantize_tiles(t[:, perm], args)
         _commit[count, batch, 1](w, values, codes, inv, err, right, enc, diag, first, K, N, num_warps=1)
     return w.transpose(2, 3).reshape(batch, k, n), enc.view(batch, K, N, 256)
