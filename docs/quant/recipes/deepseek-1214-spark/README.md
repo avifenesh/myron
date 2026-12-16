@@ -37,7 +37,7 @@ python3 pair.py down --head spark-a --worker spark-b
 | Start with | Per-request limit, including output | What I tested |
 |---|---:|---|
 | `--profile text` (default) | 1,048,576 tokens, no images | Retrieved a code from 1,048,064 uncached input tokens. First token in 525.4 s. |
-| `--profile vision` | 131,072 tokens, one image | Read a code and identified the image in a 130,336-token request. First token in 53.5 s. |
+| `--profile vision` | 131,072 tokens, one image | Read a code and identified the image in a 130,336-token request. First token in 77.8 s. |
 
 One million tokens uses nearly the whole shared cache. Leave both machines idle apart from the server. The [measurements](RESULTS.md) include the short decode runs, available memory, cold prompts and cached follow-ups.
 

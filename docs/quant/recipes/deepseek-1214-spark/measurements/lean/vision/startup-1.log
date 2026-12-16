@@ -1,0 +1,7 @@
+2026-12-16T09:55:28.602899887Z TP2 peer heartbeat established
+2026-12-16T09:55:48.998004654Z (Worker_TP1 pid=201) INFO 12-16 09:55:48 [mm_encoder_attention.py:372] Using AttentionBackendEnum.FLASH_ATTN for MMEncoderAttention.
+2026-12-16T09:58:42.774055211Z (Worker_TP1 pid=201) INFO 12-16 09:58:42 [dspark.py:607] DSpark draft model loaded: 141 params
+2026-12-16T09:58:43.481511335Z (Worker_TP1 pid=201) WARNING 12-16 09:58:43 [speculator.py:239] Draft model DSparkDeepseekV4ForCausalLM does not support external multimodal embeddings. Embeddings from the target model will not be passed to the drafter; using text-only draft inputs instead.
+2026-12-16T09:58:43.901715603Z (Worker_TP1 pid=201) INFO 12-16 09:58:43 [model_runner.py:413] Model loading took 97.03 GiB memory and 175.089882 seconds
+2026-12-16T09:58:56.361052578Z (Worker_TP1 pid=201) INFO 12-16 09:58:56 [rdma.py:92] EXL3 RDMA all-reduce: rank 1 of 2 on rocep1s0f0, gid 3, proxy on cpu 19, up to 512 KB
+2026-12-16T09:58:57.503400964Z (Worker_TP1 pid=201) INFO 12-16 09:58:57 [depth_policy.py:130] DSpark depth policy conf (k=5), round cost ms by depth [28.9, 32.85, 36.57, 40.13, 42.62, 45.69]
