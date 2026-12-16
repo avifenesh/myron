@@ -22,14 +22,35 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
+from .allocator import KCHAR, MAX_K_GROUPS, k_to_char
+
 DECISION_IDS_1214 = {1, 128806, 128807, 128808, 128809, 128814, 128821, 128822, 128825, 128829, 128838}
-KCHAR = {"a": 1.5, "b": 2.5, "c": 3.5}
+_RATES = {code: int(k) if k.is_integer() else k for k, code in KCHAR.items()}
 
 
 def kval(c) -> int | float:
-    k = KCHAR.get(c, None) if isinstance(c, str) else None
-    v = float(k if k is not None else c)
-    return int(v) if v.is_integer() else v
+    code = c if isinstance(c, str) else k_to_char(c)
+    if code not in _RATES:
+        raise ValueError(f"Unsupported EXL3 rate: {c!r}")
+    return _RATES[code]
+
+
+def expert_rates(entry, count):
+    gu = entry["k"]
+    down = entry.get("k_down", gu)
+    if not all(isinstance(row, (str, list, tuple)) and len(row) == count for row in (gu, down)):
+        raise ValueError("Incomplete expert plan")
+    rates = [(kval(a), kval(b)) for a, b in zip(gu, down)]
+    if len(set(rates)) > MAX_K_GROUPS:
+        raise ValueError(f"Expert plan exceeds MAX_K_GROUPS={MAX_K_GROUPS}")
+    return rates
+
+
+def check_trellis(proj, shape, rates, layer, expert):
+    rate = rates[1 if proj == "w2" else 0]
+    expected = (144, 320) if proj == "w2" else (320, 144)
+    if tuple(shape) != (*expected, int(16 * rate)):
+        raise ValueError(f"Layer {layer} expert {expert} {proj}: shape {tuple(shape)} disagrees with K={rate}")
 
 
 def build_token_weights(
@@ -349,7 +370,7 @@ def wait_parts(out_dir: str, l: int, part: int, nparts: int):
                 time.sleep(1.0)
 
 
-def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int = 262144):
+def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int = 262144, *, rates):
     """Fast argsort-grouped replay_layer reconstructing each active expert once per 262K-token chunk."""
     import torch
     from safetensors.torch import load_file
@@ -359,7 +380,11 @@ def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int
     tens = {}
     files = sorted(glob.glob(os.path.join(out_dir, f"layer_{l:02d}.part*.safetensors")))
     for f in files:
-        tens.update(load_file(f, device=str(s.device)))
+        part = load_file(f, device=str(s.device))
+        if tens.keys() & part.keys():
+            raise ValueError(f"Overlapping expert parts at layer {l}")
+        tens.update(part)
+        del part
         drop_page_cache(f)
     have = {int(k.split(".")[4]) for k in tens if ".ffn.experts." in k}
     if len(have) != 384:
@@ -370,6 +395,9 @@ def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int
         parts = k.split(".")
         if len(parts) == 7 and parts[1] == str(l) and parts[3] == "experts":
             by_ep.setdefault((int(parts[4]), parts[5]), {})[parts[6]] = v
+    for e, rates_e in enumerate(rates):
+        for proj in ("w1", "w3", "w2"):
+            check_trellis(proj, by_ep[e, proj]["trellis"].shape, rates_e, l, e)
 
     @torch.inference_mode()
     def moe(x, b):
@@ -446,6 +474,7 @@ def run_part(args) -> int:
 
     limit = float(s.args.swiglu_limit)
     for l in range(0, hi + 1):
+        rates = expert_rates(plan["layers"][str(l)], 384)
         t0 = time.time()
         torch.set_default_dtype(torch.bfloat16)
         blk = s.load(l)
@@ -482,7 +511,7 @@ def run_part(args) -> int:
             if args.dense_out and not dense_done:
                 while not os.path.exists(os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors")):
                     time.sleep(1.0)
-            fast_replay_layer(s, blk, l, args.out, limit)
+            fast_replay_layer(s, blk, l, args.out, limit, rates=rates)
             log(f"layer {l:2d}: replayed existing quantized tensors in {time.time() - t0:.1f}s")
             if not (args.dense_out and args.head_k > 0 and part == 0 and l == hi == s.args.n_layers - 1):
                 del blk
@@ -535,13 +564,8 @@ def run_part(args) -> int:
                 del H_attn, n_attn
                 log(f"  layer {l:2d}: encoded dense_L{l:02d}.safetensors in {dense_sec:.1f}s")
 
-            ks_str = plan["layers"][str(l)]["k"]
-            kd_str = plan["layers"][str(l)].get("k_down", ks_str)
-            k_gu_list = [kval(c) for c in ks_str]
-            k_d_list = [kval(c) for c in kd_str]
-
             # Load-balance across parts by descending bit-cost (2*K_gu + K_d)
-            order = sorted(range(384), key=lambda e: (-(2.0 * float(k_gu_list[e]) + float(k_d_list[e])), e))
+            order = sorted(range(384), key=lambda e: (-(2 * rates[e][0] + rates[e][1]), e))
             mine = sorted(order[part::nparts])
 
             tensors = {}
@@ -560,13 +584,15 @@ def run_part(args) -> int:
                 g_e = Wr[tok, slot]
                 tw_e = tok_w[tok]
 
-                K_gu, K_d = int(k_gu_list[e]), int(k_d_list[e])
+                K_gu, K_d = rates[e]
                 te0 = time.time()
                 tens = encode_swiglu_expert_sauce(
                     W1, W3, W2, x_e, g_e, tw_e, xs, H_all_mean, mean_g2,
                     k_gu=K_gu, k_d=K_d, limit=limit, tau=args.tau,
                     seed=l * 1000 + e * 17 + 1, work_dir=work_dir,
                 )
+                for name in ("w1", "w3", "w2"):
+                    check_trellis(name, tens[name]["trellis"].shape, rates[e], l, e)
                 te1 = time.time()
                 t_enc += te1 - te0
 
@@ -628,7 +654,7 @@ def run_part(args) -> int:
             wait_parts(args.out, l, part, nparts)
         t_s = time.time()
         torch.set_default_dtype(torch.bfloat16)
-        fast_replay_layer(s, blk, l, args.out, limit)
+        fast_replay_layer(s, blk, l, args.out, limit, rates=rates)
         log(
             f"layer {l:2d} DONE part {part}/{nparts}: rel_rmse={metrics['routed_out_rel_err']:.4f}, "
             f"sec={metrics['seconds']}, wait={t_s - t_w:.1f}s, replay={time.time() - t_s:.1f}s"

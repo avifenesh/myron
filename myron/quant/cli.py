@@ -4,13 +4,16 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
-from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats
+from .adapters import memra
+from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats, parse_eps
 from .contracts import BlockAcceptance
 from .doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
+from .ledger import exl3_bank_error
 from .solver import RecursiveQuantSolver
 
 
@@ -40,31 +43,70 @@ def load_acceptance(path, width):
     return rows[width]
 
 
+def _save_plan(path, payload):
+    """Only replace the destination after a complete finite JSON write."""
+    path = Path(path)
+    data = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def cmd_solve(args: argparse.Namespace) -> int:
     door = DOORS[args.door]
     model = MODELS[args.model]
-    if args.verify_tokens is not None:
-        door = replace(door, verify_tokens=args.verify_tokens)
+    door = replace(door, verify_tokens=args.verify_tokens or door.verify_tokens,
+                   context_tokens=args.context_tokens or door.context_tokens,
+                   max_concurrent_seqs=args.sequences or door.max_concurrent_seqs)
+    if args.mlx_checkpoint:
+        from .adapters.mlx import checkpoint_capacity
+        try:
+            payload = checkpoint_capacity(args.mlx_checkpoint, door, model)
+        except (KeyError, OSError, TypeError, ValueError, IndexError) as exc:
+            print(f"Cannot inspect MLX checkpoint: {exc}", file=sys.stderr)
+            return 2
+        ledger = payload["ledger"]
+        print(payload["scope"])
+        print(f"{payload['tensor_count']} tensors, {payload['tensor_bytes']:,} bytes. "
+              f"Estimated {ledger['total_resident_gib_per_rank']:.2f} GiB including cache and scratch "
+              f"of {ledger['ceiling_gib_per_rank']:.2f} GiB available.")
+        if not ledger["fits_memory"]:
+            print("Checkpoint exceeds memory budget. No output written.", file=sys.stderr)
+            return 1
+        if args.out:
+            _save_plan(args.out, payload)
+        return 0
     if args.dflash2 or args.tether:
         model = args.block_model
-        # Match the Memra BF16 probe: reconstructed trunk, F32 embedding
-        # gathers on the host, and mapped n-grams on discrete GPUs.
-        door = replace(door, resident_dense_bits=16, resident_embedding_bits=32,
-                       mmap_cpu_lookup=door.nvme_mmap_allowed and not door.unified_memory)
-    eps_table = None
-    if args.eps:
-        eps_table = {float(k): float(v) for k, v in (item.split(":") for item in args.eps.split(","))}
-    eps_2d = load_eps_2d_json(args.eps2d_json) if args.eps2d_json else None
-    alpha = load_alpha_json(args.alpha_json) if args.alpha_json else None
-    stats = load_real_pass0_stats(args.stats_dir, model.num_layers) if args.stats_dir else None
-
-    solver = RecursiveQuantSolver(
-        door=door, model=model, stats=stats, alpha_per_layer=alpha, eps_table=eps_table, eps_2d=eps_2d
-    )
+    if args.memra or model.block_draft:
+        try:
+            door = memra.resolve(replace(door, executor="memra", mtp_prefix_rollback=bool(
+                args.prefix_rollback and not model.block_draft)), model)
+        except ValueError as exc:
+            print(f"Cannot plan Memra: {exc}", file=sys.stderr)
+            return 2
+    try:
+        solver = RecursiveQuantSolver(
+            door=door, model=model,
+            stats=load_real_pass0_stats(args.stats_dir, model.num_layers) if args.stats_dir else None,
+            alpha_per_layer=load_alpha_json(args.alpha_json) if args.alpha_json else None,
+            eps_table=parse_eps(args.eps) if args.eps is not None else None,
+            eps_2d=load_eps_2d_json(args.eps2d_json) if args.eps2d_json else None,
+        )
+    except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
+        print(f"Cannot load calibration: {exc}", file=sys.stderr)
+        return 2
     res = solver.solve(max_rounds=args.rounds)
 
     print("=== drinkme planning estimates (not measured inference results) ===")
     print(f"Model : {model.name}")
+    if door.executor == "memra":
+        print(f"Memra : BF16 trunk, Q8 state, {door.max_concurrent_seqs} × {door.context_tokens:,} rows")
     if model.block_draft:
         print(f"Draft : {model.block_draft.source} ({model.block_draft.precision}, "
               f"{door.verify_tokens - 1} proposals per round)")
@@ -76,9 +118,10 @@ def cmd_solve(args: argparse.Namespace) -> int:
             print("Yield : assuming half the proposals are accepted")
     print(f"Door  : {door.name} (ceiling {door.max_resident_model_gib_per_rank:.2f} GiB/rank, KL <= {door.max_kl_nats})")
     for rd in res.rounds:
+        best_kl = "n/a" if rd.best_kl is None else f"{rd.best_kl:.5f}"
         print(
             f"  [Round {rd.round_idx}] evaluated={rd.evaluated:3d} | feasible={rd.feasible:3d} "
-            f"| pareto={rd.pareto_count:2d} | min_KL_proxy={rd.best_kl if rd.best_kl is not None else -1:.5f}"
+            f"| pareto={rd.pareto_count:2d} | min_KL_proxy={best_kl}"
         )
 
     print("\n--- Control Baselines ---")
@@ -89,6 +132,11 @@ def cmd_solve(args: argparse.Namespace) -> int:
             f"| KL_proxy={led.est_kl_proxy:.5f} | {status}"
         )
 
+    if res.recommended is None:
+        if reason := exl3_bank_error(door, model):
+            print(reason, file=sys.stderr)
+        print(f"No feasible plan for {model.id} on {door.id}. No output written.", file=sys.stderr)
+        return 1
     print("\n--- Feasible plans on the estimated Pareto frontier ---")
     for rec, led in res.pareto_frontier:
         star = " <-- RECOMMENDED" if (res.recommended and rec.name == res.recommended[0].name) else ""
@@ -101,9 +149,12 @@ def cmd_solve(args: argparse.Namespace) -> int:
     if args.out and res.recommended:
         rec, led = res.recommended
         kd_map = rec.per_layer_k_down or rec.per_layer_k or {}
-        moe_plan = export_exl3_moe_plan(rec, model, stats, alpha) if rec.per_layer_k else {}
+        moe_plan = export_exl3_moe_plan(rec, model, solver.stats, solver.alpha, door=door) if rec.per_layer_k else {}
         payload = {
             "door": door.id,
+            "executor": "memra" if door.executor == "memra" else "generic",
+            "context_tokens": door.context_tokens,
+            "max_concurrent_seqs": door.max_concurrent_seqs,
             "verify_tokens": door.verify_tokens,
             "model": model.id,
             "revision": model.revision,
@@ -116,6 +167,9 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 "dense_k": rec.dense_k,
                 "wo_a_k": rec.wo_a_k,
                 "head_k": rec.head_k,
+                "offload_embed_host": rec.offload_embed_host,
+                "offload_engram_nvme": rec.offload_engram_nvme,
+                "drop_vision_tower": rec.drop_vision_tower,
                 "include_drafter": rec.include_drafter,
                 "drafter_dense_k": rec.drafter_dense_k,
                 "drafter_expert_k": rec.drafter_expert_k,
@@ -137,25 +191,27 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 for l, ks in (rec.per_layer_k or {}).items()
             },
         }
-        if model.block_draft:
-            if model.block_acceptance:
-                payload["block_acceptance"] = asdict(model.block_acceptance)
+        if door.executor == "memra":
             payload["target_layout"] = {
                 "resident_dense_bits": door.resident_dense_bits,
                 "resident_embedding_bits": door.resident_embedding_bits,
                 "mmap_cpu_lookup": door.mmap_cpu_lookup,
                 "unified_memory": door.unified_memory,
+                "embedding_k": 6, "ngram_k": 8,
             }
+        if model.block_draft:
+            if model.block_acceptance:
+                payload["block_acceptance"] = asdict(model.block_acceptance)
             payload["recipe"].pop("drafter_dense_k")
             payload["recipe"].pop("drafter_expert_k")
             payload["recipe"]["block_draft"] = {
                 **asdict(model.block_draft), "target_layers": model.drafter_reads_layers,
                 "verify_tokens": door.verify_tokens, "kv_bytes": model.block_draft.kv_bytes(door),
                 "target_read_bytes_per_round": model.block_draft.target_read_bytes(door),
-                "rollback_bytes": model.block_draft.rollback_bytes(door),
+                "rollback_bytes": led.execution_layout["state_per_sequence"]["rollback_bytes"]
+                                  * door.max_concurrent_seqs,
             }
-        with open(args.out, "w") as f:
-            json.dump(payload, f, indent=2)
+        _save_plan(args.out, payload)
         print(f"\nSaved recommended {model.num_layers}-layer 2D allocation plan to {args.out}")
     return 0
 
@@ -215,7 +271,12 @@ def main(argv=None) -> int:
     p_solve.add_argument("--door", default="2x-spark-1m", choices=sorted(DOORS.keys()))
     p_solve.add_argument("--model", default="dsv41-flash-1214", choices=sorted(MODELS.keys()))
     p_solve.add_argument("--rounds", type=int, default=3)
+    p_solve.add_argument("--mlx-checkpoint", help="Check an existing Qwen4 MLX affine checkpoint for UMA capacity")
+    p_solve.add_argument("--memra", action="store_true",
+                         help="Use native Qwen4 EXL3 residency for plain or MTP (automatic for Tether/DFlash2)")
     p_solve.add_argument("--verify-tokens", type=int, help="Verification width including the known token")
+    p_solve.add_argument("--context-tokens", type=int, help="Allocated cache rows per sequence (Memra or MLX)")
+    p_solve.add_argument("--sequences", type=int, help="Concurrent resident sequences (Memra or MLX)")
     p_solve.add_argument("--acceptance-json", help="Measured block proposal counts at this verification width")
     p_solve.add_argument("--prefix-rollback", action="store_true",
                          help="Plan a verifier that only snapshots proper recurrent prefixes")
@@ -223,7 +284,7 @@ def main(argv=None) -> int:
     draft.add_argument("--dflash2", choices=("q4", "q8", "mixed", "bf16"),
                        help="Plan causal DFlash2 instead of MTP")
     draft.add_argument("--tether", action="store_true", help="Plan Tether v4 with shared target state")
-    p_solve.add_argument("--eps", default="", help="Empirical 1D eps(K) table, e.g. 2:0.024,3:0.0041,4:0.00055,5:0.00009")
+    p_solve.add_argument("--eps", help="1D proxy values overriding the 2D diagonal, e.g. 2:0.024,3:0.0041,4:0.00055")
     p_solve.add_argument("--eps2d-json", default="", help="Empirical 2D eps(K_gu/K_d) JSON from `drinkme probe-2d`")
     p_solve.add_argument("--alpha-json", default="", help="Measured per-layer output-KL sensitivity alpha_l JSON")
     p_solve.add_argument("--stats-dir", default="", help="Optional pass-0 expert routing statistics directory")
@@ -254,6 +315,19 @@ def main(argv=None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "solve":
+        if args.rounds < 1:
+            ap.error("--rounds must be positive")
+        if any(n is not None and n < 1 for n in (args.context_tokens, args.sequences)):
+            ap.error("--context-tokens and --sequences must be positive")
+        if (args.context_tokens or args.sequences) and not (
+                args.memra or args.dflash2 or args.tether or args.mlx_checkpoint):
+            ap.error("context and sequence overrides require a Memra or MLX cache layout")
+        if args.mlx_checkpoint:
+            if any((args.dflash2, args.tether, args.memra, args.prefix_rollback, args.acceptance_json,
+                    args.eps is not None, args.eps2d_json, args.alpha_json, args.stats_dir)):
+                ap.error("--mlx-checkpoint is a capacity check and cannot use EXL3 search or draft options")
+        elif "exl3" not in DOORS[args.door].allowed_schemes:
+            ap.error("this door cannot export EXL3; use --mlx-checkpoint DIR for a Qwen4 memory check")
         width = DOORS[args.door].verify_tokens if args.verify_tokens is None else args.verify_tokens
         if width < 1:
             ap.error("--verify-tokens must be positive")
@@ -270,8 +344,10 @@ def main(argv=None) -> int:
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     ap.error(f"--acceptance-json: {exc}")
             args.block_model = draft
-        elif args.acceptance_json or args.prefix_rollback:
-            ap.error("--acceptance-json and --prefix-rollback require a block drafter")
+        elif args.acceptance_json:
+            ap.error("--acceptance-json requires a block drafter")
+        elif args.prefix_rollback and not (args.memra and width > 1):
+            ap.error("--prefix-rollback requires a block drafter or --memra with MTP")
     return args.func(args)
 
 

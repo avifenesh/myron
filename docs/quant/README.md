@@ -22,6 +22,10 @@ A **door** is a [hardware profile](src/drinkme/doors.py). The example budgets 28
 
 Open `plan.json` and look at `ledger` for the memory breakdown and `layers` for the allocation. The planner uses estimates and synthetic routing statistics by default. It writes a plan, not model weights. The released checkpoints below used additional calibration and testing.
 
+The EXL3 search covers rates through K8. The fastest estimated plan can use fewer bits than the largest one that fits. `effective_routed_bpw` includes the sign planes; the compact plan reports code bits alone. The CLI exits with status 1 if no plan fits and 2 for invalid inputs. It replaces the output file only after a successful solve.
+
+For Qwen4, [plan a Memra request](docs/execution.md) with a specific cache capacity and sequence count, or inspect an existing MLX checkpoint on Apple Silicon. For eight-bit MLX weights, [compare the encoders](docs/w8.md) before choosing one. The result changes with the model, precision and execution phase.
+
 ## Download a checkpoint
 
 | Model | When to use it | Memory I measured |
@@ -60,7 +64,7 @@ Replace `--dflash2 q4` with `--tether` to plan for [Tether v4](https://huggingfa
 
 Both block drafters need target rollback storage. Each extra verification row adds about 61 MiB per live sequence for recurrent snapshots and convolution inputs. `rollback_bytes` includes the history and residual ring for a 128-token prefill chunk. It is part of runtime scratch, separate from KV.
 
-Use `--prefix-rollback` for Memra builds that keep the final recurrent state live and save only shorter prefixes. This [saves 60 MiB per sequence](docs/results.md#tether-memory-check) at every supported width. The default budgets all snapshots for older verifiers.
+Use `--prefix-rollback` for Memra builds that keep the final recurrent state live and save only shorter prefixes. This [saves 60 MiB per sequence](docs/results.md#tether-memory-check) at every supported speculative width. The default budgets all snapshots for older verifiers.
 
 By default the planner assumes half the proposals are accepted. With eight proposals that predicts 5 tokens per round. On an [RTX 4090 with Tether](docs/tether-4090.json), Memra accepted 1,798 proposals in 1,252 rounds, or **2.44 tokens per round** including the known token. Seven proposals already gave 2.42. To plan from measured counts:
 

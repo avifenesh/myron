@@ -1,0 +1,3 @@
+include docs/*.md docs/*.json
+include scripts/*.py scripts/*.sh
+include results/*.json

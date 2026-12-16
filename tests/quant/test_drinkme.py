@@ -98,7 +98,8 @@ def test_draft_bank_residency_and_shared_head_traffic():
 
 
 def test_block_draft_census_ring_and_placement():
-    door = replace(DOORS["rtx4090-24g"], verify_tokens=4, resident_dense_bits=16,
+    # A hypothetical layout with optional 16-bit host embeddings, unlike Memra.
+    door = replace(DOORS["rtx4090-24g"], executor="generic", verify_tokens=4, resident_dense_bits=16,
                    mmap_cpu_lookup=True, context_tokens=16384, max_concurrent_seqs=2)
     model = qwen4_dflash2()
     rec = seed_candidates_for_door(door, model)[-1]
@@ -125,7 +126,7 @@ def test_block_draft_census_ring_and_placement():
     plain = evaluate_recipe(replace(rec, include_drafter=False), door, model)
     assert plain.drafter_gib_per_rank == 0 and plain.kv_gib_per_rank == door.kv_pool_gib_per_rank
     assert plain.host_pinned_gib * 2**30 == model.embed_params * 2
-    uma = replace(DOORS["1x-spark-128g"], mmap_cpu_lookup=True)
+    uma = replace(DOORS["1x-spark-128g"], executor="generic", mmap_cpu_lookup=True)
     shared = evaluate_recipe(rec, uma, model)
     assert shared.host_pinned_gib == shared.nvme_mmap_gib == 0
     assert (shared.head_embed_gib_per_rank - led.head_embed_gib_per_rank) * 2**30 == pytest.approx(
@@ -146,7 +147,7 @@ def test_block_draft_cli_binds_target_layout_and_sidecar(tmp_path):
     assert "drafter" not in plan["exl3_moe_plan"]
     assert plan["ledger"]["host_pinned_gib"] * 2**30 == 508_559_360 * 4 + 254_279_680
     assert plan["ledger"]["nvme_mmap_gib"] * 2**30 == 20_800_491_544
-    assert plan["ledger"]["dense_gib_per_rank"] * 2**30 == (40 * 48_000_000 + 32_000_000) * 2
+    assert plan["ledger"]["dense_gib_per_rank"] * 2**30 == 3_711_843_976
 
 
 def test_tether_matches_measured_cuda_pool_deltas():
@@ -174,9 +175,16 @@ def test_prefix_rollback_matches_live_bytes_and_scales_with_sessions():
             assert (a.runtime_scratch_gib_per_rank - b.runtime_scratch_gib_per_rank) * 2**30 == pytest.approx(3 * 62_914_560)
             assert a.est_tokens_per_round == b.est_tokens_per_round
             assert a.kv_gib_per_rank == b.kv_gib_per_rank
-            assert estimate_cliff_routed_bpw(door, new, dense_k=rec.dense_k, head_k=rec.head_k,
-                                             offload_embed_host=rec.offload_embed_host) > estimate_cliff_routed_bpw(
-                door, old, dense_k=rec.dense_k, head_k=rec.head_k, offload_embed_host=rec.offload_embed_host)
+            # Three sessions can push both cliffs below the K3 native floor.
+            # Check the actual released budget on a door with room above K3.
+            roomy = replace(door, usable_vram_gib_per_rank=24.0)
+            before, after = (estimate_cliff_routed_bpw(roomy, m, dense_k=rec.dense_k, head_k=rec.head_k,
+                                                       offload_embed_host=rec.offload_embed_host)
+                             for m in (old, new))
+            assert (after - before) * old.total_routed_params / 8 == pytest.approx(3 * 62_914_560)
+            if b.total_resident_gib_per_rank > door.max_resident_model_gib_per_rank and r["width"] >= 8:
+                assert not a.feasible and not b.feasible
+                assert estimate_cliff_routed_bpw(door, old, head_k=8) == 3
 
 
 def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path):
@@ -250,7 +258,9 @@ def test_tether_charges_live_state_only_as_traffic(tmp_path):
     full = evaluate_recipe(rec, door, model)
     short = evaluate_recipe(rec, replace(door, context_tokens=128), model)
     assert full.drafter_gib_per_rank * 2**30 == 787_128_960
-    assert full.kv_gib_per_rank == short.kv_gib_per_rank == door.kv_pool_gib_per_rank
+    assert short.kv_gib_per_rank == door.kv_pool_gib_per_rank
+    assert full.kv_gib_per_rank * 2**30 == 3 * (779_190_272 + 89_128_960 + 83_886_080)
+    assert full.execution_layout["state_per_sequence"]["block_kv_bytes"] == 0
     assert full.est_verify_step_ms > short.est_verify_step_ms
     assert full.est_verify_step_ms == evaluate_recipe(rec, replace(door, context_tokens=1024), model).est_verify_step_ms
     output = tmp_path / "plan.json"
@@ -283,12 +293,13 @@ def test_block_verify_width_moves_the_residency_cliff(model):
     extra = (large.total_resident_gib_per_rank - small.total_resident_gib_per_rank) * 2**30
     assert extra == pytest.approx(2 * 63_930_372)
     plain = replace(rec, include_drafter=False)
-    assert evaluate_recipe(plain, door, model).runtime_scratch_gib_per_rank == 1.20
+    plain_door = replace(door, executor="memra", verify_tokens=1)
+    assert evaluate_recipe(plain, plain_door, MODELS[model.id]).runtime_scratch_gib_per_rank == 1.20
 
 
 def test_block_draft_shared_head_is_read_once_per_round():
     model = qwen4_dflash2()
-    door = DOORS["rtx4090-24g"]
+    door = replace(DOORS["rtx4090-24g"], executor="generic")
     rec = replace(seed_candidates_for_door(door, model)[-1], include_drafter=True)
     def shared_cost(width):
         d = replace(door, verify_tokens=width)

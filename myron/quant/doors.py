@@ -8,12 +8,12 @@ from .contracts import BlockDraft, DoorSpec, ModelSpec
 
 # Memra spec_arm_ring, 128-token prefill chunks. Reserve the full 256-row
 # residual ring even for short prompts. All histories and snapshots are F32.
-def _qwen4_rollback(prefix_only: bool) -> Dict[str, int]:
+def _qwen4_rollback(prefix_only: bool, ring_rows: int = 256) -> Dict[str, int]:
     recurrent = 4 * 30 * 32 * 128 * 128
     # Every input still needs QKV, the PLE streams and one u32 token.
     row = 4 * (30 * 8192 + 4 * 2048 + 1)
     return {
-        "rollback_fixed_bytes": 4 * (30 * 3 * 8192 + (9 + 256) * 4 * 2048),
+        "rollback_fixed_bytes": 4 * (30 * 3 * 8192 + (9 + ring_rows) * 4 * 2048),
         "rollback_bytes_per_row": row if prefix_only else row + recurrent,
         "rollback_bytes_per_prefix": recurrent if prefix_only else 0,
     }
@@ -29,7 +29,7 @@ def qwen4_dflash2(precision: str = "q4", *, ring: bool = True, prefix_rollback: 
     block, window = 8, 2048
     draft = BlockDraft(
         source="RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
-        precision=precision, block_rows=block,
+        precision=precision, block_rows=block, executor="memra",
         device_weight_bytes=int((proj * p + ffn * f) / 8) + scalar * 4,
         host_weight_bytes=2 * 248_320 * 256 * 2,
         kv_bytes_per_row=5 * 2 * 2 * 128 * 4, kv_extra_rows=block,
@@ -48,7 +48,7 @@ def qwen4_tether(*, prefix_rollback: bool = False) -> ModelSpec:
     matrices, scalars = 393_019_392, 270_368
     draft = BlockDraft(
         source="Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
-        precision="bf16", block_rows=9,  # known bonus + all eight learned slots
+        precision="bf16", block_rows=9, executor="memra",  # known bonus + all eight learned slots
         device_weight_bytes=2 * matrices + 4 * (scalars + 2048 + 128),
         host_weight_bytes=2 * 248_320 * 256 * 2, kv_bytes_per_row=0,
         # Five recurrent matrices and the anchor's four residual streams.
@@ -237,7 +237,7 @@ DOORS: Dict[str, DoorSpec] = {
         verify_tokens=8,
         max_kl_nats=0.025,
         allowed_schemes=("oq4e", "oq6e", "mlx8"),
-        notes="Metal 4 TensorOps + affine8 KV + DFlash2/MTP bit-exact shared-tile verify.",
+        notes="Check existing MLX affine tensor storage. KV and scratch are estimates; no EXL3 search.",
     ),
 }
 
@@ -303,7 +303,7 @@ MODELS: Dict[str, ModelSpec] = {
         id="qwen4-35b-a3b",
         name="Qwen4-35B-A3B (256-Expert MoE + QSA + GDN + 20.5B PLE)",
         hf_repo="Qwen/Qwen4-35B-A3B",
-        revision="main",
+        revision="c93e56b88723044caa5fb44d752795e41f7a0cc8",
         num_layers=40,
         hidden_size=2048,
         vocab_size=248_320,
@@ -312,13 +312,15 @@ MODELS: Dict[str, ModelSpec] = {
         top_k_experts=8,
         moe_interm_size=512,
         routed_proj_count=3,
-        dense_params_per_layer=48_000_000,
+        # Mean across the 30 GDN and 10 QSA layers. Only the 260 packed
+        # projections scale with dense_k; routers, mixers and norms stay fixed.
+        dense_params_per_layer=1_418_199_040 // 40,
         wo_a_params_per_layer=0,
         embed_params=508_559_360,
         head_params=508_559_360,
-        norm_gate_params=32_000_000,
+        norm_gate_params=390_034_560,
         engram_or_ple_bytes_fp8=20_800_491_544,  # ng8 ngram_embedding.safetensors
-        vision_bytes_bf16=893_000_000,
+        vision_bytes_bf16=2 * 446_571_248,
         drafter_layers=1,
         # mtp4: 6/8-bit projections plus FP16/BF16 norms, mixers and router.
         # The routed weights are resident together but only eight are read per proposal.

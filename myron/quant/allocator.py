@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from math import fsum, isfinite
 import os
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .contracts import CandidateRecipe, ExpertLayerStats, ModelSpec, pair_bpw
+from .contracts import CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec, pair_bpw
 
-KCHAR = {1.5: "a", 2.0: "2", 2.5: "b", 3.0: "3", 3.5: "c", 4.0: "4", 5.0: "5", 6.0: "6", 7.0: "7", 8.0: "8"}
+KCHAR = {1.0: "1", 1.5: "a", 2.0: "2", 2.5: "b", 3.0: "3", 3.5: "c", 4.0: "4", 5.0: "5", 6.0: "6", 7.0: "7", 8.0: "8"}
+MAX_K_GROUPS = 8
 
 DEFAULT_2D_EPS_STOCK: Dict[Tuple[float, float], float] = {
     (2.0, 2.0): 0.02600,
@@ -76,6 +78,41 @@ QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE: Dict[Tuple[float, float], float] = {
 }
 
 
+def _unique(items):
+    out = {}
+    for key, value in items:
+        if key in out:
+            raise ValueError(f"duplicate calibration key: {key}")
+        out[key] = value
+    return out
+
+
+def _read_mapping(path, field=None):
+    with open(path) as f:
+        data = json.load(f, object_pairs_hook=_unique)
+    if isinstance(data, dict) and field in data:
+        data = data[field]
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"expected nonempty calibration object: {path}")
+    return data
+
+
+def _nonnegative(value):
+    if isinstance(value, bool) or not isfinite(float(value)) or float(value) < 0:
+        raise ValueError(f"expected a finite nonnegative calibration value: {value}")
+    return float(value)
+
+
+def parse_eps(text):
+    def rows():
+        for item in text.split(","):
+            rate, value = item.split(":")
+            k = float(rate)
+            k_to_char(k)
+            yield k, _nonnegative(value)
+    return _unique(rows())
+
+
 def normalize_empirical_eps_2d(
     raw_eps_2d: Dict[Tuple[float, float], float],
     sauce: bool = True,
@@ -100,22 +137,18 @@ def normalize_empirical_eps_2d(
 
 def load_eps_2d_json(path: str) -> Dict[Tuple[float, float], float]:
     """Parse an empirical 2D distortion JSON file (`{"3.5/5.0": 0.007395, ...}` or `{"eps_2d": {...}}`)."""
-    raw = json.load(open(path))
-    if "eps_2d" in raw and isinstance(raw["eps_2d"], dict):
-        raw = raw["eps_2d"]
-    out: Dict[Tuple[float, float], float] = {}
-    for k_str, val in raw.items():
-        sep = "/" if "/" in k_str else ","
-        a, b = k_str.split(sep)
-        out[(float(a.strip()), float(b.strip()))] = float(val)
-    return out
+    def rows():
+        for key, value in _read_mapping(path, "eps_2d").items():
+            a, b = map(float, key.replace(",", "/").split("/"))
+            k_to_char(a)
+            k_to_char(b)
+            yield (a, b), _nonnegative(value)
+    return _unique(rows())
 
 
 def k_to_char(k: float) -> str:
-    if k in KCHAR:
+    if isinstance(k, (int, float)) and not isinstance(k, bool) and k in KCHAR:
         return KCHAR[k]
-    if float(k).is_integer():
-        return str(int(k))
     raise ValueError(f"Unsupported EXL3 bitrate for compact plan encoding: {k}")
 
 
@@ -165,10 +198,7 @@ def default_v41_alpha(num_layers: int = 40) -> Dict[int, float]:
 
 
 def load_alpha_json(path: str) -> Dict[int, float]:
-    raw = json.load(open(path))
-    if "alpha" in raw and isinstance(raw["alpha"], dict):
-        raw = raw["alpha"]
-    return {int(k): float(v) for k, v in raw.items()}
+    return _unique((int(k), _nonnegative(v)) for k, v in _read_mapping(path, "alpha").items())
 
 
 def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, ExpertLayerStats]:
@@ -176,23 +206,37 @@ def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, Exp
     out: Dict[int, ExpertLayerStats] = {}
     for l in range(num_layers):
         p = os.path.join(stats_dir, f"layer_{l:02d}.json")
-        d = json.load(open(p))
+        d = _read_mapping(p)
+        if "layer" in d and d["layer"] != l:
+            raise ValueError(f"statistics for the wrong layer: {p}")
         E = len(d["count"])
+
+        def vector(values):
+            if not isinstance(values, list) or len(values) != E:
+                raise ValueError(f"expected {E} expert measurements in {p}")
+            return [_nonnegative(x) for x in values]
+
+        tokens = _nonnegative(d["tokens"])
+        counts = vector(d["count"])
+        if not tokens.is_integer() or not all(x.is_integer() for x in counts):
+            raise ValueError(f"non-integral observations in {p}")
+        domains = d.get("domains", {})
+        if not isinstance(domains, dict) or not all(isinstance(v, dict) for v in domains.values()):
+            raise ValueError(f"invalid domain mapping in {p}")
         if "decision_tshare" in d:
-            dshare = [float(x) for x in d["decision_tshare"]]
-        elif "domains" in d and ("agentic" in d["domains"] or "code" in d["domains"]):
-            ag = d["domains"].get("agentic", {}).get("tshare", [0.0] * E)
-            cd = d["domains"].get("code", {}).get("tshare", [0.0] * E)
-            ins = d["domains"].get("instruct", {}).get("tshare", [0.0] * E)
-            dshare = [2.0 * float(ag[i]) + 0.6 * float(cd[i]) + 0.6 * float(ins[i]) for i in range(E)]
+            dshare = vector(d["decision_tshare"])
+        elif "agentic" in domains or "code" in domains:
+            ag, cd, ins = (vector(domains.get(k, {}).get("tshare", [0.0] * E))
+                           for k in ("agentic", "code", "instruct"))
+            dshare = [2.0 * ag[i] + 0.6 * cd[i] + 0.6 * ins[i] for i in range(E)]
         else:
-            dshare = [float(x) for x in d["tshare"]]
+            dshare = vector(d["tshare"])
         out[l] = ExpertLayerStats(
             layer=l,
-            tokens=int(d["tokens"]),
-            counts=[int(round(x)) for x in d["count"]],
-            out_energy=[float(x) for x in d["out_energy"]],
-            tshare=[float(x) for x in d["tshare"]],
+            tokens=int(tokens),
+            counts=list(map(int, counts)),
+            out_energy=vector(d["out_energy"]),
+            tshare=vector(d["tshare"]),
             decision_share=dshare,
         )
     return out
@@ -228,7 +272,7 @@ def synthetic_calibration_stats(model: ModelSpec, seed: int = 42) -> Dict[int, E
             energies.append(en)
             tshares.append(tsh)
             dshares.append(dsh)
-        tsum = max(sum(tshares), 1e-12)
+        tsum = max(fsum(tshares), 1e-12)
         tshares_norm = [(v / tsum) * (0.36 * total_tokens) for v in tshares]
         out[l] = ExpertLayerStats(
             layer=l,
@@ -241,13 +285,21 @@ def synthetic_calibration_stats(model: ModelSpec, seed: int = 42) -> Dict[int, E
     return out
 
 
-def _build_eps_2d_table(
+def distortion_table(
     recipe: CandidateRecipe,
-    raw_pairs: Sequence[Tuple[float, float]],
+    raw_pairs: Iterable[Tuple[float, float]],
     eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+    eps_table: Optional[Dict[float, float]] = None,
 ) -> Dict[Tuple[float, float], float]:
+    """Use one distortion surface for allocation and scoring.
+
+    The 2D probe emits relative MSE. Explicit 1D points are already in proxy
+    units and replace only their diagonal, after normalizing the 2D table.
+    """
     sauce = recipe.encoder_sauce != "stock"
     tbl = normalize_empirical_eps_2d(eps_2d, sauce=sauce) if eps_2d else dict(DEFAULT_2D_EPS_SAUCE if sauce else DEFAULT_2D_EPS_STOCK)
+    if eps_table:
+        tbl.update({(k, k): v for k, v in eps_table.items()})
     for gu, kd in raw_pairs:
         if (gu, kd) not in tbl:
             b = pair_bpw(gu, kd)
@@ -263,6 +315,7 @@ def allocate_routed_experts_2d(
     stats: Dict[int, ExpertLayerStats],
     alpha_per_layer: Optional[Dict[int, float]] = None,
     eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+    eps_table: Optional[Dict[float, float]] = None,
 ) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
     """Convex Lagrangian greedy bit allocator over the 2D Asymmetric SwiGLU (K_gu, K_d) lower convex hull.
     Returns (per_layer_k_gu, per_layer_k_down)."""
@@ -270,7 +323,7 @@ def allocate_routed_experts_2d(
     if not raw_pairs:
         raise ValueError("CandidateRecipe has neither allowed_2d_pairs nor allowed_k_grid")
 
-    tbl = _build_eps_2d_table(recipe, raw_pairs, eps_2d)
+    tbl = distortion_table(recipe, raw_pairs, eps_2d, eps_table)
     hull = lower_convex_hull_2d(raw_pairs, tbl)
     bpws = [pair_bpw(p[0], p[1]) for p in hull]
     epss = [tbl[p] for p in hull]
@@ -287,7 +340,7 @@ def allocate_routed_experts_2d(
     all_dscores: List[Tuple[float, int, int]] = []
     for l in range(model.num_layers):
         st = stats[l]
-        tot_d = max(sum(st.decision_share), 1e-12)
+        tot_d = max(fsum(st.decision_share), 1e-12)
         for e, dval in enumerate(st.decision_share):
             all_dscores.append(((dval / tot_d) * (alpha[l] ** 0.25), l, e))
     all_dscores.sort(reverse=True)
@@ -299,7 +352,7 @@ def allocate_routed_experts_2d(
     for l in range(model.num_layers):
         st = stats[l]
         tok = max(1, st.tokens)
-        etot = max(sum(st.out_energy), 1e-12)
+        etot = max(fsum(st.out_energy), 1e-12)
         fl_idx = 0
         if recipe.include_drafter and l in model.drafter_reads_layers:
             fl_idx = max(fl_idx, snap_floor_by_eps_or_bpw(recipe.drafter_Tap_min_k))
@@ -331,7 +384,7 @@ def allocate_routed_experts_2d(
     def solve_for_penalty(lam_usage: float) -> Tuple[Dict[int, List[int]], float]:
         if H_len == 1:
             idx_map = {l: [0] * model.num_routed_experts for l in range(model.num_layers)}
-            u = sum(u_e * bpws[0] for _, _, _, u_e, _ in flat_meta)
+            u = fsum(u_e * bpws[0] for _, _, _, u_e, _ in flat_meta)
             return idx_map, u
 
         eff_imps = [imp / (1.0 + lam_usage * u_e * total_experts) for _, _, imp, u_e, _ in flat_meta]
@@ -398,7 +451,7 @@ def allocate_routed_experts_2d(
                 hi = mid
                 idx_sol = cand_idx
 
-    if recipe.k_bucket_penalty > 0 or len(hull) > 8:
+    if recipe.k_bucket_penalty > 0 or len(hull) > MAX_K_GROUPS:
         for l in range(model.num_layers):
             row = idx_sol[l]
             counts_by_i: Dict[int, List[int]] = {}
@@ -423,9 +476,45 @@ def allocate_routed_experts(
     eps_table: Optional[Dict[float, float]] = None,
 ) -> Dict[int, List[float]]:
     """Backwards-compatible 1D wrapper returning per_layer_k_gu."""
-    eps_2d = {(k, k): v for k, v in eps_table.items()} if eps_table else None
-    k_gu, _ = allocate_routed_experts_2d(recipe, model, stats, alpha_per_layer, eps_2d)
+    k_gu, _ = allocate_routed_experts_2d(recipe, model, stats, alpha_per_layer, eps_table=eps_table)
     return k_gu
+
+
+def exl3_banks(recipe: CandidateRecipe, model: ModelSpec, door: Optional[DoorSpec] = None):
+    """Validate the allocation before either accounting for or serializing it."""
+    if recipe.scheme != "exl3":
+        raise ValueError(f"Cannot export {recipe.scheme} as EXL3")
+    if recipe.per_layer_k is None:
+        raise ValueError("Recipe must be allocated before exporting exl3_moe_plan.json")
+    k_gu_map = recipe.per_layer_k
+    k_d_map = recipe.per_layer_k_down if recipe.per_layer_k_down is not None else k_gu_map
+    expected = set(range(model.num_layers))
+    if (set(k_gu_map) != expected or set(k_d_map) != expected
+            or any(type(l) is not int for bank in (k_gu_map, k_d_map) for l in bank)):
+        raise ValueError("EXL3 plan does not cover the model layers exactly")
+    if recipe.include_drafter and model.drafter_routed_experts:
+        if model.drafter_layers < 1 or model.drafter_routed_experts % model.drafter_layers:
+            raise ValueError("Unequal drafter expert banks cannot be represented")
+        k_to_char(recipe.drafter_expert_k)
+    for l in range(model.num_layers):
+        for row in (k_gu_map[l], k_d_map[l]):
+            if not isinstance(row, (list, tuple)) or len(row) != model.num_routed_experts:
+                raise ValueError(f"Incomplete EXL3 expert bank at layer {l}")
+            for k in row:
+                k_to_char(k)
+    from .adapters import memra
+    if door is not None:
+        door = memra.resolve(door, model)
+    if (door and door.executor == "memra") or (
+            not door and model.block_draft and model.block_draft.executor == "memra"):
+        memra.check_recipe(recipe, model, door)
+        memra.check_banks(k_gu_map, k_d_map)
+    return k_gu_map, k_d_map
+
+
+def projection_units(gu: float, down: float) -> int:
+    """Sixths of a bit per routed weight. Rates already passed k_to_char."""
+    return int(4 * gu + 2 * down)
 
 
 def export_exl3_moe_plan(
@@ -433,25 +522,37 @@ def export_exl3_moe_plan(
     model: ModelSpec,
     stats: Optional[Dict[int, ExpertLayerStats]] = None,
     alpha_per_layer: Optional[Dict[int, float]] = None,
+    *,
+    door: Optional[DoorSpec] = None,
 ) -> dict:
     """Export a vllm_exl3_moe / p4_pass1 compatible exl3_moe_plan.json (with asymmetric k & k_down + drafter)."""
-    if recipe.per_layer_k is None:
-        raise ValueError("Recipe must be allocated before exporting exl3_moe_plan.json")
-    k_gu_map = recipe.per_layer_k
-    k_d_map = recipe.per_layer_k_down or k_gu_map
+    k_gu_map, k_d_map = exl3_banks(recipe, model, door)
+    if door is not None:
+        from .adapters import memra
+        from .ledger import exl3_bank_error
+
+        door = memra.resolve(door, model)
+        if "exl3" not in door.allowed_schemes:
+            raise ValueError(f"No EXL3 export for {door.id}")
+        if reason := exl3_bank_error(door, model):
+            raise ValueError(reason)
 
     layers_dict = {}
     hist_2d: Dict[str, int] = {}
-    total_bpw_sum = 0.0
+    units = 0
     total_exp = 0
-    usage_num = 0.0
-    usage_den = 0.0
+    usage_num = usage_den = 0
 
     for l in range(model.num_layers):
         gu_row = k_gu_map[l]
         kd_row = k_d_map[l]
-        k_str = "".join(k_to_char(x) for x in gu_row)
-        kd_str = "".join(k_to_char(x) for x in kd_row)
+        k_str = "".join(map(KCHAR.__getitem__, gu_row))
+        kd_str = "".join(map(KCHAR.__getitem__, kd_row))
+        groups = len(set(zip(k_str, kd_str)))
+        if groups > MAX_K_GROUPS:
+            raise ValueError(f"EXL3 layer {l} exceeds MAX_K_GROUPS={MAX_K_GROUPS}")
+        if door and door.expert_granularity == "per_layer_2d" and groups != 1:
+            raise ValueError(f"EXL3 layer {l} requires uniform projection rates on {door.id}")
         entry = {"k": k_str}
         if kd_str != k_str:
             entry["k_down"] = kd_str
@@ -459,20 +560,21 @@ def export_exl3_moe_plan(
 
         st = (stats or {}).get(l)
         for e, (gu, kd) in enumerate(zip(gu_row, kd_row)):
-            b = pair_bpw(gu, kd)
-            total_bpw_sum += b
+            b = projection_units(gu, kd)
+            units += b
             total_exp += 1
-            tag = f"{int(gu) if gu.is_integer() else gu}/{int(kd) if kd.is_integer() else kd}"
+            tag = f"{gu:g}/{kd:g}"
             hist_2d[tag] = hist_2d.get(tag, 0) + 1
-            cnt = float(st.counts[e]) if st else 1.0
+            cnt = st.counts[e] if st else 1
             usage_num += cnt * b
             usage_den += cnt
 
-    avg_bpw = total_bpw_sum / max(1, total_exp)
-    dec_bpw = usage_num / max(1.0, usage_den)
+    avg_bpw = units / (6 * max(1, total_exp))
+    dec_bpw = usage_num / (6 * max(1, usage_den))
     params_one = model.single_expert_params
-    ov_bits_one = 3 * (model.hidden_size + model.moe_interm_size) * 16
-    gib_tp2 = (total_bpw_sum * params_one + total_exp * ov_bits_one) / 8.0 / 2.0 / (1024.0 ** 3)
+    # vllm_exl3_moe: per-rank intermediate slices, replicated hidden vectors.
+    ov_bits_one = 3 * (2 * model.hidden_size + model.moe_interm_size) * 16
+    gib_tp2 = (units * params_one / 6 + total_exp * ov_bits_one) / (16 * 1024**3)
 
     plan = {
         "format": "exl3_moe_plan",
@@ -512,6 +614,7 @@ def allocate_routed_layers_2d(
     stats: Dict[int, ExpertLayerStats],
     alpha_per_layer: Optional[Dict[int, float]] = None,
     eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
+    eps_table: Optional[Dict[float, float]] = None,
 ) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
     """Layer-wise 2D Asymmetric SwiGLU (K_gu(l), K_down(l)) convex-hull allocator for engines like stock ExLlamaV3
     where MultiLinear requires uniform K_gu across a layer's gates/ups and uniform K_down across a layer's downs.
@@ -528,7 +631,7 @@ def allocate_routed_layers_2d(
         if guarded and min(pair_bpw(p[0], p[1]) for p in guarded) <= recipe.routed_target_bpw + 1e-6:
             raw_pairs = guarded
 
-    tbl = _build_eps_2d_table(recipe, raw_pairs, eps_2d)
+    tbl = distortion_table(recipe, raw_pairs, eps_2d, eps_table)
     hull = lower_convex_hull_2d(raw_pairs, tbl)
     bpws = [pair_bpw(p[0], p[1]) for p in hull]
     epss = [tbl[p] for p in hull]
@@ -541,7 +644,7 @@ def allocate_routed_layers_2d(
     layer_imp = []
     for l in range(model.num_layers):
         st = stats[l]
-        d_ratio = sum(st.decision_share) / max(sum(st.tshare), 1e-12)
+        d_ratio = fsum(st.decision_share) / max(fsum(st.tshare), 1e-12)
         fl = 0
         if recipe.include_drafter and l in model.drafter_reads_layers:
             for idx, b in enumerate(bpws):
@@ -552,7 +655,7 @@ def allocate_routed_layers_2d(
 
     picks = {l: fl for l, _, fl in layer_imp}
     target_sum = recipe.routed_target_bpw * model.num_layers
-    cur_sum = sum(bpws[picks[l]] for l in range(model.num_layers))
+    cur_sum = fsum(bpws[picks[l]] for l in range(model.num_layers))
 
     while cur_sum < target_sum - 1e-6:
         best_gain = -1.0

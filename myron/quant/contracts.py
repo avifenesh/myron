@@ -39,8 +39,19 @@ class DoorSpec:
     resident_embedding_bits: int = 16
     mmap_cpu_lookup: bool = False
     unified_memory: bool = False
+    # "auto" binds the Qwen4 block-draft factories to their native executor.
+    # "generic" keeps the hardware-only layout for hypothetical placements.
+    executor: str = "auto"
+    mtp_prefix_rollback: bool = False
 
     def __post_init__(self):
+        if self.executor not in ("auto", "generic", "memra"):
+            raise ValueError("unknown executor")
+        if self.mtp_prefix_rollback and self.executor != "memra":
+            raise ValueError("MTP prefix rollback requires Memra")
+        if any(type(n) is not int or n < 1 for n in
+               (self.context_tokens, self.max_concurrent_seqs, self.verify_tokens, self.tp_ranks)):
+            raise ValueError("invalid capacity, sequence count, verification width or rank count")
         if self.resident_dense_bits not in (None, 16, 32) or self.resident_embedding_bits not in (16, 32):
             raise ValueError("unsupported resident precision")
         if self.mmap_cpu_lookup and not self.nvme_mmap_allowed:
@@ -75,8 +86,11 @@ class BlockDraft:
     rollback_bytes_per_row: int = 0
     # A runtime can keep the last state live and only copy proper prefixes.
     rollback_bytes_per_prefix: int = 0
+    executor: str = "generic"
 
     def __post_init__(self):
+        if self.executor not in ("generic", "memra"):
+            raise ValueError("unknown block draft executor")
         if self.block_rows < 2 or self.device_weight_bytes <= 0:
             raise ValueError("invalid proposal block or weight size")
         if min(self.host_weight_bytes, self.kv_bytes_per_row, self.kv_extra_rows,
@@ -220,7 +234,7 @@ class CandidateRecipe:
     allowed_k_grid: Tuple[float, ...]
     dense_k: float
     wo_a_k: float
-    head_k: float  # 8.0 = FP8, 4.0/5.0/6.0 = EXL3/Q6
+    head_k: float  # EXL3 code bits for a packed head; 16 for a dense control
     drafter_dense_k: float
     drafter_expert_k: float
     super_expert_energy_share: float
@@ -268,6 +282,7 @@ class ByteAndSpeedLedger:
     est_kl_proxy: float
     pareto_optimal: bool = False
     est_tokens_per_round: float = 1.0
+    execution_layout: Optional[dict] = None
 
 
 @dataclass
