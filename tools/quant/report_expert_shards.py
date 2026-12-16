@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from itertools import pairwise
 from pathlib import Path
 
-from report_trellis_k4 import digest, require
+from report_trellis_k4 import GROUPED_SOURCE, GROUPED_WHEEL, digest, require
 
 ROOT = Path(__file__).resolve().parents[1]
 RESTART = ("part", "retry", "reload")
@@ -219,7 +219,7 @@ def grouped_workers(folder, original, control):
     require(rows[-1] == original[-1] == {"kind": "complete"}, "incomplete grouped run")
     current = ROOT / "results/trellis-k4/grouped/wheel/raw.jsonl"
     wheel = json.loads(current.read_text().splitlines()[0])
-    require(wheel["source"]["trellis_k4.cu"] == digest(ROOT / "src/drinkme/trellis_k4.cu")
+    require(digest(current) == GROUPED_WHEEL and wheel["source"]["trellis_k4.cu"] == GROUPED_SOURCE
             and wheel["library"] != original[0]["sources"]["library"], "wrong grouped source")
     source = {**original[0]["sources"], "library": wheel["library"]}
     plan = {**original[0]["plan"], "encoder_sha256": fingerprint(source)}

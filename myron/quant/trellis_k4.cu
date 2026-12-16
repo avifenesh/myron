@@ -2,6 +2,7 @@
 // only needs minima. Store one four-bit decision per state when tracing.
 // Codebook and tie order follow ExLlamaV3 1.7.4 (see EXLLAMAV3-LICENSE.txt).
 #include <cuda_fp16.h>
+#include <cuda_pipeline_primitives.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -84,18 +85,39 @@ __device__ __forceinline__ void advance(
     __syncthreads();
 }
 
-__device__ __forceinline__ int trace(const uint8_t* decisions, unsigned edge, int len,
-                                     float* decoded, uint16_t* codes) {
-    for (int i = len - 1; i >= 0; --i) {
-        const unsigned packed = decisions[i * pairs + (edge >> 1)];
-        const unsigned b = (packed >> (4 * (edge & 1))) & 15u;
-        const unsigned code = (b << 12) | edge;
-        edge = code >> 4;
-        if (codes) {
-            codes[i] = code;
-            decoded[i] = __half2float(value(code));
+template<int len, bool emit>
+__device__ __forceinline__ unsigned trace(const uint8_t* decisions, unsigned edge,
+                                           uint2* staging, uint16_t* path) {
+    // Fetch the next four decision rows while tracing the current four.
+    constexpr int rows = threads * sizeof(uint2) / pairs;
+    static_assert(len % rows == 0);
+    const auto* history = reinterpret_cast<const uint2*>(decisions);
+    const unsigned tid = threadIdx.x;
+    __pipeline_memcpy_async(staging + tid, history + (len / rows - 1) * threads + tid, sizeof(uint2));
+    __pipeline_commit();
+    unsigned slot = 0;
+    #pragma unroll 1
+    for (int i = len - rows; i >= 0; i -= rows) {
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        const auto* bytes = reinterpret_cast<const uint8_t*>(staging + slot);
+        slot ^= threads;
+        if (i) {
+            __pipeline_memcpy_async(staging + slot + tid, history + (i / rows - 1) * threads + tid, sizeof(uint2));
+            __pipeline_commit();
+        }
+        if (!tid) {
+            #pragma unroll
+            for (int j = rows - 1; j >= 0; --j) {
+                const unsigned packed = bytes[j * pairs + (edge >> 1)];
+                const unsigned b = (packed >> (4 * (edge & 1))) & 15u;
+                const unsigned code = (b << 12) | edge;
+                edge = code >> 4;
+                if constexpr (emit) path[i + j] = code;
+            }
         }
     }
+    __syncthreads();
     return edge;
 }
 
@@ -105,6 +127,8 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
     __shared__ half tile[steps];
     __shared__ unsigned minima[32];
     __shared__ int anchor;
+    __shared__ uint2 staging[2 * threads];
+    __shared__ uint16_t path[steps];
     uint8_t* const decisions = history + static_cast<size_t>(blockIdx.x) * pairs * steps;
     half2 levels[2][16];
     #pragma unroll
@@ -133,9 +157,10 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
                                  reinterpret_cast<half2*>(costs[j & 1]), decisions + j * pairs, -1);
         }
         const unsigned last = best_edge(costs[1], minima);
+        const unsigned start = trace<steps / 2, false>(decisions, last, staging, nullptr);
         if (!threadIdx.x) {
             if (!__hlt(costs[1][last], __ushort_as_half(0x7c00))) atomicOr(invalid, 1);
-            anchor = trace(decisions, last, steps / 2, nullptr, nullptr);
+            anchor = start;
         }
         __syncthreads();
         advance<true, true>(levels, __half2half2(tile[0]), nullptr,
@@ -145,10 +170,15 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
             advance<true, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
                                  reinterpret_cast<half2*>(costs[j & 1]), decisions + j * pairs, anchor);
         }
+        const int origin = trace<steps, true>(decisions, anchor, staging, path);
         if (!threadIdx.x) {
-            const int origin = trace(decisions, anchor, steps, decoded + base, codes + base);
             if (!__hlt(costs[1][anchor], __ushort_as_half(0x7c00))) atomicOr(invalid, 2);
             if (origin != anchor) atomicOr(invalid, 4);
+        }
+        if (threadIdx.x < steps) {
+            const unsigned code = path[threadIdx.x];
+            codes[base + threadIdx.x] = code;
+            decoded[base + threadIdx.x] = __half2float(value(code));
         }
         __syncthreads();
     }

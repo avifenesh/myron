@@ -10,6 +10,15 @@ import statistics as st
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Only these exact wheel records may use an older CUDA source.
+GROUPED_WHEEL = "0c73a2b715a0a88f50542c99b28ef559cbdbb4b8b9b94a0dfe71a274687e8e4e"
+GROUPED_SOURCE = "996080e966096bf6e5e44eebac73aac173479720af3f6cb5f9ce90e9b606eb4b"
+ARCHIVED_KERNELS = {
+    "6c7f1c988a0b99044b5d79f9e0a1d8b0b37665f8966ef7b166e414d38c3fe17b":
+        "7bfada8d20ae3167b63e5b1fed2e3e8524ab5765d59fce8ff797ee312b5dd179",
+    GROUPED_WHEEL: GROUPED_SOURCE,
+}
+
 
 def require(ok, label):
     if not ok:
@@ -20,12 +29,10 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def report(raw, telemetry=None, baseline=None):
+def report(raw, telemetry=None, baseline=None, *, sample_ms=250):
     records = [json.loads(line) for line in raw.read_text().splitlines()]
     cfg = records[0]
-    # Only the exact original wheel receipt predates grouped predecessor reads.
     raw_hash = digest(raw)
-    historical = raw_hash == "6c7f1c988a0b99044b5d79f9e0a1d8b0b37665f8966ef7b166e414d38c3fe17b"
     require(cfg["kind"] == "config" and records[-1] == {"kind": "complete"}, "incomplete run")
     require(
         all(
@@ -50,8 +57,8 @@ def report(raw, telemetry=None, baseline=None):
     ):
         folder = "scripts" if file.startswith(("bench_", "compare_")) else "src/drinkme"
         expected = digest(roots / folder / file)
-        if historical and file == "trellis_k4.cu":
-            expected = "7bfada8d20ae3167b63e5b1fed2e3e8524ab5765d59fce8ff797ee312b5dd179"
+        if file == "trellis_k4.cu":
+            expected = ARCHIVED_KERNELS.get(raw_hash, expected)
         require(cfg["source"][file] == expected, f"source mismatch: {file}")
     exact = [row for row in records if row["kind"] == "exact"]
     counts = [1, 16, sms - 1, sms, sms + 1, 257, 576, 4099, 41472]
@@ -93,7 +100,8 @@ def report(raw, telemetry=None, baseline=None):
                 at = datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
                 gpu.append((int(at.timestamp() * 1e9), *map(float, row)))
         gaps = [(b[0] - a[0]) / 1e6 for a, b in itertools.pairwise(gpu)]
-        require(min(gaps) > 0 and max(gaps) < 500 and 245 <= st.median(gaps) <= 265, "telemetry gaps")
+        require(min(gaps) > 0 and max(gaps) < 2 * sample_ms
+                and sample_ms - 5 <= st.median(gaps) <= sample_ms + 15, "telemetry gaps")
         result["telemetry"] = {
             "samples": len(gpu),
             "sha256": digest(telemetry),
@@ -223,5 +231,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("raw", type=Path)
     parser.add_argument("--telemetry", type=Path)
+    parser.add_argument("--sample-ms", type=int, choices=(100, 250), default=250)
     parser.add_argument("--baseline", type=Path)
     print(json.dumps(report(**vars(parser.parse_args())), indent=2, allow_nan=False))

@@ -1,6 +1,6 @@
 # Faster four-bit EXL3 expert encoding on SM120
 
-On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **6.07 seconds** with the optional K4 search, down from **11.19 seconds** with ExLlamaV3 1.7.4. That is 1.84× the throughput across five paired runs at 77.19–88.66 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
+On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.96 seconds** with the optional K4 search, down from **11.23 seconds** with ExLlamaV3 1.7.4. That is 1.88× the throughput across five paired runs at 80.75–89.12 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
 
 ## Reproduce the comparison
 
@@ -22,16 +22,17 @@ No checkpoint is required. Add `--check-baseline` to require my exact batch dige
 To check the recorded runs on CPU with only Python 3.10+:
 
 ```bash
+python scripts/report_k4_search.py --trace
 python scripts/report_k4_search.py
 ```
 
-To isolate the latest change, build the [previous K4 source](https://github.com/avifenesh/drinkme/blob/87731e9098412263181f3d2a443946b59ace2bb0/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. The first library is the control. The second is the current build from above.
+The first report checks the [traceback comparisons](#moving-traceback-into-shared-memory). The second checks the earlier [grouped search](#sharing-predecessor-reads). To isolate traceback, build the [grouped K4 source](https://github.com/avifenesh/drinkme/blob/8167c836ef26829d215613625f8a9307346de666/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. The first library is the control. The second is the current build from above.
 
 ```bash
-git show 87731e9098412263181f3d2a443946b59ace2bb0:src/drinkme/trellis_k4.cu > previous.cu
+git show 8167c836ef26829d215613625f8a9307346de666:src/drinkme/trellis_k4.cu > previous.cu
 nvcc -O3 -std=c++17 -ccbin g++-13 -arch=sm_120 -Xcompiler=-fPIC \
   --shared --cudart shared previous.cu -o previous.so
-OMP_NUM_THREADS=4 python scripts/compare_k4_search.py ./previous.so ./trellis-k4.so --batch > grouped.jsonl
+OMP_NUM_THREADS=4 python scripts/compare_k4_search.py ./previous.so ./trellis-k4.so --batch > trace.jsonl
 ```
 
 ## Use the encoder
@@ -48,6 +49,21 @@ packed = encode_swiglu_expert_batch_sauce(**inputs, k4_search=search)
 
 Reuse `search` on the same device and stream. Only four-bit MUL1 projections use it. Other rates use ExLlamaV3, as does the whole batch when you omit `k4_search`. The [CUDA kernel](../src/drinkme/trellis_k4.cu) keeps all 4,096 states, rounds costs in half precision and prefers the lowest predecessor on a tie. It skips decisions for the half-pass that never enters traceback. Each persistent block packs two four-bit decisions per byte and reuses its scratch across tiles. The [wrapper](../src/drinkme/trellis_k4.py) checks for nonfinite costs and broken rings before returning a projection.
 
+### Moving traceback into shared memory
+
+Each chosen predecessor determines the address of the next decision. The grouped kernel followed 128 links to find the starting state, then 256 links to reconstruct the ring. It fetched a single byte from global memory for each link. The new kernel fetches four complete rows of decisions at once. While one thread follows those links in shared memory, the block fetches the next four rows into a second buffer. Finally, 256 threads write the codes and decoded values in parallel. This trades more bytes read for fewer dependent global loads.
+
+| Control | Work | Control median | Async traceback median | Ratio | Five paired ratios, min–max | Sampled °C |
+|---|---|---:|---:|---:|---:|---:|
+| [Grouped K4](../results/trellis-k4/trace/batch/raw.jsonl) | Search and packing, 41,472 tiles | 270.2 ms | 260.8 ms | 1.036× | 1.033–1.048× | 59.19–70.75 |
+| Grouped K4 | Four experts | 5.835 s | 5.721 s | 1.020× | 1.002–1.043× | 72.84–87.31 |
+| [ExLlamaV3 1.7.4](../results/trellis-k4/trace/wheel/raw.jsonl) | Search and packing, 41,472 tiles | 594.5 ms | 269.8 ms | 2.204× | 2.150–2.301× | 67.09–77.53 |
+| ExLlamaV3 1.7.4 | Four experts | 11.226 s | 5.958 s | 1.884× | 1.884–1.922× | 80.75–89.12 |
+
+I used the same inputs and timing rule [described below](#what-i-measured), with 100 ms temperature samples. Async traceback won all five full-batch pairs against grouped K4. The smallest gain was 0.16%, and the candidate's range was 6.01% of its median. Use the [paired measurements](../results/trellis-k4/trace/batch/gpu.csv) for the incremental change. The [ExLlama comparison](../results/trellis-k4/trace/wheel/gpu.csv) ran separately with the new encoder installed from a wheel.
+
+I also tried [staging eight rows synchronously](../results/trellis-k4/trace/staged/trellis_k4.cu). In three search pairs it took [262.0 vs 268.1 ms](../results/trellis-k4/trace/staged/raw.jsonl) at 56.34–68.44 °C. The [compiler](../results/trellis-k4/trace/staged/nvcc.log) reported 72 bytes each of spill loads and stores. In a separate three-pair screen, the double buffer took [258.5 vs 268.1 ms](../results/trellis-k4/trace/search/raw.jsonl) at 56.94–68.56 °C. It used [64 registers, 33,928 bytes of shared memory and no spills](../results/trellis-k4/trace/nvcc.log). I took only the double buffer to the full batch comparison.
+
 ### Sharing predecessor reads
 
 Each thread used to update two pairs of states 2,048 positions apart. I moved the two pairs next to each other. Four adjacent states share the same 16 predecessors, so one load now supplies both `half2` comparisons. Each thread writes its four decisions as a single 16-bit word. The order of candidates, half-precision arithmetic, circular traceback and output layout stay the same. The [compiler log](../results/trellis-k4/grouped/nvcc.log) shows 64 registers per thread, 17,028 bytes of shared memory and no spills.
@@ -56,7 +72,7 @@ In a [separate profile of the previous kernel](https://github.com/avifenesh/drin
 
 ## What I measured
 
-December 16, 2026. One GPU, 82 SMs. After one warmup per arm, I alternated the order of the two paths for three pairs, extending to five when the range divided by the median exceeded 0.5% or the gap was within twice the sum of the spreads. Each comparison triggered the spread rule. Timings include synchronization and packing. Fixture construction and the independent byte checks run outside the timers.
+December 16, 2026. One GPU, 82 SMs. After one warmup per arm, I alternated the order of the two paths for three pairs, extending to five when the range divided by the median exceeded 0.5% or the gap was within twice the sum of the spreads. Each full batch comparison triggered the spread rule. Timings include synchronization and packing. Fixture construction and the independent byte checks run outside the timers.
 
 | Control | Work | Control median | Grouped K4 median | Ratio | Five paired ratios, min–max | Sampled °C |
 |---|---|---:|---:|---:|---:|---:|
