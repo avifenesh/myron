@@ -2,6 +2,17 @@
 
 `drinkme-affine-text-v1` is a group-affine safetensors format. It preserves the text backbone, input embeddings and original tokenizer. Qwen4 also retains the original BF16 n-gram table, sharded for mapped host lookup. The language-model head, MTP and vision tower are omitted. This is a different format from EXL3, bitsandbytes NF4 and standard Transformers weight directories.
 
+## Download a verified W8 pack
+
+Install `python -m pip install -e '.[affine]'` in this checkout on Linux with CUDA. Choose one pack:
+
+| Checkpoint | Download | Frozen device weights | Command |
+| --- | ---: | ---: | --- |
+| [Qwen3.8-27B](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA) | 35.79 GiB | 33.41 GiB | `python -m drinkme.affine.fetch q38 ./q38-w8` |
+| [Qwen4-35B-A3B](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA) | 74.35 GiB | 35.24 GiB | `python -m drinkme.affine.fetch q4 ./q4-w8` |
+
+The downloader checks the pinned manifest. The loader verifies file sizes and SHA-256 before placing the weights. Keep Qwen4 on local SSD for the 38.15 GiB host table. The device column excludes activations and optimizer state. See [Myron’s measurements](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/qwen_style) for peak training memory and comparisons with BF16.
+
 ## Export
 
 Start with a Linux CUDA installation of PyTorch 2.14 or 2.15. Install `python -m pip install -e '.[affine]'` in this checkout. Download one original model:
