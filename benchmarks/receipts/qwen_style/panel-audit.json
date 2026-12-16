@@ -1,0 +1,86 @@
+{
+  "audit": {
+    "passed": true,
+    "total_rows": 72,
+    "train_val_group_overlap": 0,
+    "shingle_hits": 0,
+    "exact_text_hits": 0,
+    "pcm_md5_hits": 0,
+    "nonspeech_nonempty_hits": 0,
+    "never_train_marker_found": false,
+    "disallowed_licenses": {},
+    "unauditable_rows": 0,
+    "invalid_audio_hashes": 0
+  },
+  "before": {
+    "passed": false,
+    "total_rows": 72,
+    "train_val_group_overlap": 0,
+    "shingle_hits": 1,
+    "exact_text_hits": 0,
+    "pcm_md5_hits": 0,
+    "nonspeech_nonempty_hits": 0,
+    "never_train_marker_found": false,
+    "disallowed_licenses": {},
+    "unauditable_rows": 0,
+    "invalid_audio_hashes": 0
+  },
+  "panels": {
+    "panel": {
+      "test.jsonl": "a553d02c96d7cec98b3191c0792d0af63b75695200568479bfe435abd8ae6e96",
+      "train.jsonl": "7eb15c89232f6ab71c8e136918daf8f887d01983f07e24387a988b05bd94203d"
+    },
+    "panel-audit": {
+      "test.jsonl": "a553d02c96d7cec98b3191c0792d0af63b75695200568479bfe435abd8ae6e96",
+      "train.jsonl": "81835a806eae9364e587ff2b5f14a5928071eb3bd594c6dc9e81b871ee959f13"
+    }
+  },
+  "models": {
+    "q38": {
+      "512": {
+        "identical_examples": 108,
+        "train": 72,
+        "test": 36,
+        "shared_word_12grams": 0,
+        "input_sha256": "88b1f3eeead43e9980ea31377dfaa7b13f745bc728394124c2c2fee1bf78664b"
+      },
+      "1024": {
+        "identical_examples": 108,
+        "train": 72,
+        "test": 36,
+        "shared_word_12grams": 0,
+        "input_sha256": "ab5896df88a9c6577372a35eb7a3f26adbfd1984082a1a5c66dbccadb74f5eae"
+      },
+      "2048": {
+        "identical_examples": 108,
+        "train": 72,
+        "test": 36,
+        "shared_word_12grams": 0,
+        "input_sha256": "1a1e09b2a5245e7a273c4de4e61ce3a368893b6f26a50f5b769967ea5658c5d0"
+      }
+    },
+    "q4": {
+      "512": {
+        "identical_examples": 108,
+        "train": 72,
+        "test": 36,
+        "shared_word_12grams": 0,
+        "input_sha256": "270d77d93d48ac5ba72a9a136c02307232a4fe40e8845d5d62d3a7377ecffd7f"
+      },
+      "1024": {
+        "identical_examples": 108,
+        "train": 72,
+        "test": 36,
+        "shared_word_12grams": 0,
+        "input_sha256": "7e62bfab14dfe567b0b48c4c51fcb498cb0df0109373ef9a154a3ee52be2a6e8"
+      },
+      "2048": {
+        "identical_examples": 108,
+        "train": 72,
+        "test": 36,
+        "shared_word_12grams": 0,
+        "input_sha256": "22b1f611d9c5f567116d9c029c8159e1f9a78024b8354338a3097658212baedd"
+      }
+    }
+  }
+}

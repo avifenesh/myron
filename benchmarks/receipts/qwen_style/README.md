@@ -1,0 +1,9 @@
+# Qwen classifier measurements
+
+The two `*-a100-local-encode.jsonl` logs record real rank-16 training steps, including the two warmups at each shape. They used original shards on the same 40 GB A100. Qwen3.8 ran before the trainer moved into Myron. Qwen4 ran through the Myron benchmark with a BF16 expert input cast and an explicit FLA backward tile. The model weights stay frozen. `exact_reload` refers to resetting and reloading the adapter and head at the first shape.
+
+The Qwen3.8 log includes all 64 layer digests. `q4-a100-fingerprint.jsonl` comes from an earlier load of the same pinned source and encoder, before the Qwen4 forward fix. That attempt stopped on a dtype mismatch. The next backward attempt failed during FLA autotuning. The successful Qwen4 run has its own log. `a100-postsplit-replay.json` checks that the final split reproduces the first layer of each model. `a100-gated-delta.json` checks the Qwen4 tile against FP32 recurrence on two PyTorch versions.
+
+`q38-a100.json` scores the stored A100 layer files. `q38-l4.json` and `q38-a100-minmax.json` score locally encoded controls on identical input IDs. These comparisons use an RTX 5090 Laptop. They do not time an L4. `q38-pack-cpu.json` checks frozen checkpoint loading and trainable-only state size. `q38-l4-cli-*` uses three training and two validation examples to check engineering behavior, including a short accumulation group and a fresh process. Its scores are not accuracy estimates.
+
+`panel-audit.json` links the original timing panel to the [reproduction script](../../../experiments/qwen_style/books.py). A passage repeated across two Russell volumes beyond token 2,048 in one training excerpt. I trimmed that unused suffix. All 108 inputs match at every measured length for both tokenizers, and the revised raw files pass the 12-word overlap audit. The second works are for evaluation only.

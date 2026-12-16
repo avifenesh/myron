@@ -2090,8 +2090,8 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       status: "SHIPPED",
       short: "2 · LoRA/Sidecar & WiSE-FT",
       title: "Slice 2 [MEASURED & SHIPPED] — 248K Fused Kernels, DoRA/DeltaSidecar, SMPO & WiSE-FT",
-      ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA, zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT.",
-      gate: "PASSED on RTX PRO 6000 Blackwell: 16K-tok KL runs in 6.70 GiB @ 41.8k tok/s (unchunked KL OOMs >95 GiB); FP32 grad err 3.42e-10 (cos 1.0).",
+      ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA, zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT, train-style.",
+      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. A100 40 GB: Qwen3.8 and Qwen4 passed rank-16 classification through 2,048 tokens with exact adapter and head reload.",
     },
     {
       id: 3,

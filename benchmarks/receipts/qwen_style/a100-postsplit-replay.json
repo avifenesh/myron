@@ -1,0 +1,20 @@
+[
+  {
+    "name": "q4",
+    "layer": 0,
+    "sha256": "d167ca9c1c19e6e12939ddf23ff2344a02886610212c93997851041c714083f8",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "torch": "2.15.0+cu132",
+    "card": "NVIDIA A100-SXM4-40GB",
+    "frozen": true
+  },
+  {
+    "name": "q38",
+    "layer": 0,
+    "sha256": "e9fed7487c322fb41115864c397038fcf4424b6b8532dd07959804adbf2709c3",
+    "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+    "torch": "2.15.0+cu132",
+    "card": "NVIDIA A100-SXM4-40GB",
+    "frozen": true
+  }
+]

@@ -1,0 +1,55 @@
+{
+  "device": "NVIDIA A100-SXM4-40GB",
+  "fla-core": "0.6.1",
+  "seed": 35,
+  "shape": {
+    "batch": 1,
+    "tokens": 80,
+    "qk_heads": 16,
+    "value_heads": 32,
+    "head_dim": 128
+  },
+  "baseline": "naive_recurrent_gated_delta_rule FP32",
+  "kernel": "chunk_gated_delta_rule_bwd_kernel_wy_dqkg",
+  "tile": {
+    "BK": 32,
+    "BV": 64,
+    "warps": 4,
+    "stages": 2
+  },
+  "trials": [
+    {
+      "torch": "2.15.0",
+      "cuda": "13.2",
+      "triton": "3.9.0",
+      "relative_l2": {
+        "out": 0.004185930825769901,
+        "dq": 0.00485421996563673,
+        "dk": 0.004865771159529686,
+        "dv": 0.004387343302369118,
+        "dg": 0.003529706969857216,
+        "dbeta": 0.004468717612326145
+      },
+      "log_sha256": "756f93e37314958c1094df64d3c1b7a55b7142c7484d424e122efee3f8cfb335"
+    },
+    {
+      "torch": "2.14.1",
+      "cuda": "12.6",
+      "triton": "3.8.0",
+      "relative_l2": {
+        "out": 0.004185930825769901,
+        "dq": 0.00485421996563673,
+        "dk": 0.004865771159529686,
+        "dv": 0.004387343302369118,
+        "dg": 0.003529706969857216,
+        "dbeta": 0.004468717612326145
+      },
+      "log_sha256": "90bd319650da9197fccac9158f60b511193686b037632cd500b7bbfebd9c10b4"
+    }
+  ],
+  "tests_colab_stack": {
+    "affine_and_inputs": 17,
+    "fla_relative_l2": 1,
+    "affine_and_inputs_log_sha256": "e4e8bf930ef87d26ae742e7170994c60e951f6cd857d4dedcd0fc9a3a46b726f"
+  }
+}

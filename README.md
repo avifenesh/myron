@@ -8,6 +8,10 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 ---
 
+## Train an 18-way Qwen classifier
+
+[Open the A100 notebook](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) or [run `myron train-style`](experiments/qwen_style/README.md). Myron trains rank-16 PEFT adapters and a classification head on Qwen3.8-27B or Qwen4-35B-A3B. The frozen base comes from drinkme. Your JSONL needs raw `text` and an integer `label`.
+
 ## Architecture
 
 <p align="center">

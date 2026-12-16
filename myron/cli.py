@@ -596,6 +596,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    from myron.recipes.qwen_style.train import add_arguments
+    add_arguments(sub.add_parser("train-style", help="Train a PEFT text classifier on frozen Qwen weights"))
+
     # 1. audit-leak
     p_leak = sub.add_parser("audit-leak", help="Run LeakageGuard shingle/exact/group check against held-out evals")
     p_leak.add_argument("--train-jsonl", nargs="+", required=True)

@@ -668,11 +668,36 @@
               <td>Myron preserved the receipt’s training restriction. All 12 checks passed, up from six.</td>
               <td><code>e01ff751236f29b0…</code></td>
             </tr>
+            <tr>
+              <td><a href="#qwen-style">Qwen3.8-27B</a></td>
+              <td class="col-ours">A100 SXM4 40 GB</td>
+              <td>35.04 GiB</td>
+              <td>810 training tokens/s at 1,024 tokens. All 162 gradient tensors passed.</td>
+              <td><code>1214610e85d9a3…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#qwen-style">Qwen4-35B-A3B</a></td>
+              <td class="col-ours">A100 SXM4 40 GB</td>
+              <td>36.94 GiB</td>
+              <td>97 training tokens/s at 1,024 tokens. All 102 gradient tensors passed.</td>
+              <td><code>bb1a10729b5b55…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="qwen-style">
+          <h3>Which Qwen fits an 18-class training run on one A100?</h3>
+          <p>Both fit. At 1,024 tokens per example, I measured <strong>810 training tokens/s for Qwen3.8</strong> and <strong>97 for Qwen4</strong>. These are medians of five and three optimizer steps respectively, after two warmups each. At 2,048 tokens Qwen4 peaked at 38.58 GiB, leaving little room on a 40 GB card.</p>
+          <p>I used rank-16 PEFT adapters and a separate classifier. Reloading them reproduced the logits exactly for both models. The base weights were quantized on the A100. The L4 layout has only been tested on other hardware.</p>
+          <details>
+            <summary>What did the checks catch?</summary>
+            <p>Qwen4 needed a BF16 cast at the expert boundary. A large Flash Linear Attention tuning candidate also ran out of memory during backward. I chose a smaller tile and checked all five input gradients against a recurrent FP32 calculation. The largest relative error was below 0.5%.</p>
+            <p>The Qwen3.8 W8 checkpoint agreed with BF16 on 99.18% of top tokens across 18,432 positions. The two frozen classifiers made the same 36 predictions and got 20 right. This small test used excerpts from different books, before fine-tuning.</p>
+          </details>
+          <p><a href="https://github.com/avifenesh/myron/tree/main/experiments/qwen_style">Train a classifier</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/qwen_style">Inspect the measurements</a> · 16 December 2026</p>
+        </article>
         <article class="journal-entry" id="slice11-inkling2">
           <div class="journal-meta">
             <span>2026-12-16 · Entry 011 · Slice 11 Shipped on RTX PRO 6000 Blackwell: Inkling-2-Mini (26.4B Looped MoE, V = 200,058, softcap = 30.0) + drinkme 594B Teacher, Data Governance &amp; Runner/Speech Hardening</span>

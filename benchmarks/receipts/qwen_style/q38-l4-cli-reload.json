@@ -1,0 +1,32 @@
+{
+  "model": "q38",
+  "profile": "l4",
+  "device": "NVIDIA GeForce RTX 5090 Laptop GPU",
+  "fresh_process": true,
+  "identical_confusion": true,
+  "label_order": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17"
+  ],
+  "examples": 2,
+  "history_sha256": "817b245ff9f7508b34b46b8d5d6657d26c3a9584e559f7c22f2591953f681a8a",
+  "best_save_bytes": 59146363,
+  "adapter_sha256": "d64b360be764c9c304f10d15e90345938cbc909c6c815e3d0a95853233c1c916",
+  "head_sha256": "7912b1b4b52a4de213947f73365cf6ed6f723e472c6144fc00f57b2c5ad6d38f"
+}

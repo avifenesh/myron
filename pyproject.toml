@@ -26,6 +26,9 @@ dev = ["pytest>=8.0"]
 [tool.setuptools.packages.find]
 include = ["myron*"]
 
+[tool.setuptools.package-data]
+"myron.recipes.qwen_style" = ["sm80/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
