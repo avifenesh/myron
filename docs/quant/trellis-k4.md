@@ -1,6 +1,6 @@
 # Faster four-bit EXL3 expert encoding on SM120
 
-On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.87 seconds** with the optional K4 search, down from **11.33 seconds** with ExLlamaV3 1.7.4. That is 1.93× the throughput across five paired runs at 80.84–89.53 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
+On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.44 seconds** with the optional K4 search, down from **10.98 seconds** with ExLlamaV3 1.7.4. That is 2.02× the throughput across five paired runs at 77.62–88.91 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
 
 ## Reproduce the comparison
 
@@ -22,15 +22,16 @@ No checkpoint is required. Add `--check-baseline` to require my exact batch dige
 To check the recorded runs on CPU with only Python 3.10+:
 
 ```bash
+python scripts/report_k4_search.py --transpose
 python scripts/report_k4_search.py --paired
 python scripts/report_k4_search.py --trace
 python scripts/report_k4_search.py
 ```
 
-The reports check [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/44548819442d14cb816ceef9a07df1f61a6f077f/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
+The reports check [transposed costs](#transposed-costs), [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/f46414fc87c3a08cb4b9b3dc7b17abbd7a543a9b/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
 
 ```bash
-git show 44548819442d14cb816ceef9a07df1f61a6f077f:src/drinkme/trellis_k4.cu > previous.cu
+git show f46414fc87c3a08cb4b9b3dc7b17abbd7a543a9b:src/drinkme/trellis_k4.cu > previous.cu
 nvcc -O3 -std=c++17 -ccbin g++-13 -arch=sm_120 -Xcompiler=-fPIC \
   --shared --cudart shared previous.cu -o previous.so
 OMP_NUM_THREADS=4 python scripts/compare_k4_search.py ./previous.so ./trellis-k4.so --batch > steps.jsonl
@@ -49,6 +50,23 @@ packed = encode_swiglu_expert_batch_sauce(**inputs, k4_search=search)
 ```
 
 Reuse `search` on the same device and stream. Only four-bit MUL1 projections use it. Other rates use ExLlamaV3, as does the whole batch when you omit `k4_search`. The [CUDA kernel](../src/drinkme/trellis_k4.cu) keeps all 4,096 states, rounds costs in half precision and prefers the lowest predecessor on a tie. It skips decisions for the half-pass that never enters traceback. Each persistent block packs two four-bit decisions per byte and reuses its scratch across tiles. The [wrapper](../src/drinkme/trellis_k4.py) checks for nonfinite costs and broken rings before returning a projection.
+
+### Transposed costs
+
+Each group of four states reads 16 predecessor costs. Pairing those reads [lost time before](#two-steps-per-loop) because it scattered the writes. I changed the thread order so a warp can write two transposed 8 × 8 matrices with `stmatrix`. Each thread then reads all 16 predecessors with two aligned 128-bit loads. Traceback translates the physical decision index back to the original ring order. The tie rule still uses the logical state number.
+
+| Control | Work | Control median | Transpose median | Ratio | Paired range | Sampled °C |
+|---|---|---:|---:|---:|---:|---:|
+| [Paired steps](../results/trellis-k4/transpose/batch/raw.jsonl) | Search and packing, 41,472 tiles | 249.25 ms | 234.18 ms | 1.064× | 1.062–1.065× | 58.50–68.75 |
+| Paired steps | Four experts | 5.472 s | 5.229 s | 1.046× | 1.046–1.052× | 70.25–86.28 |
+| [ExLlamaV3 1.7.4](../results/trellis-k4/transpose/wheel/raw.jsonl) | Search and packing, 41,472 tiles | 597.61 ms | 239.99 ms | 2.490× | 2.422–2.528× | 64.84–75.53 |
+| ExLlamaV3 1.7.4 | Four experts | 10.976 s | 5.441 s | 2.017× | 2.017–2.126× | 77.62–88.91 |
+
+The direct comparison stopped at three pairs for search and extended to five for the full batch. Both wheel comparisons ran five pairs. All timed pairs favored the transpose. The [wheel run](../results/trellis-k4/transpose/wheel/gpu.csv) had 9.20% upstream and 8.93% candidate batch spread. Use the [direct comparison](../results/trellis-k4/transpose/batch/gpu.csv) to estimate the incremental gain. Each comparison passed the 60,116-tile equality checks and the full batches matched the independent 12-projection control. The [worker test](expert-shards.md#paired-steps-through-reload) also matched every file and reloaded expert output.
+
+The [compiler](../results/trellis-k4/transpose/nvcc.log) used 64 registers and 33,928 shared bytes. The two-step loop that saves final decisions went from 366 instructions to 345, including four 128-bit shared loads in place of 32 half loads. The compiler also reported 120 bytes of spill stores and 192 bytes of spill loads. In the CUDA 12.8 disassembly the local-memory instructions fell outside the three repeated transition loops.
+
+In a separate [screen](../results/trellis-k4/transpose/search/raw.jsonl), the transpose won five search pairs, 233.74 vs 250.35 ms. I also tried [unsigned comparisons](../results/trellis-k4/transpose/unsigned/trellis_k4.cu) on the nonnegative prefix costs. The instruction count stayed at 235 per two steps there. The [five-pair result](../results/trellis-k4/transpose/unsigned/raw.jsonl) was mixed, 250.13 vs 249.63 ms. I kept the half-precision comparisons.
 
 ### Two steps per loop
 
