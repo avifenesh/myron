@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
+import myron.backends.torch_cuda.dist as dist_module
 from myron.backends.torch_cuda.dist import DistContext
 
 
@@ -21,6 +22,15 @@ def _worker_noncontiguous(rank: int, world_size: int, init_file: str, out_file: 
     )
     try:
         ctx = DistContext.detect_and_init()
+        # Gloo accepts non-contiguous tensors; NCCL raises. Enforce the NCCL rule here.
+        original = dist_module.dist.broadcast
+
+        def nccl_like_broadcast(tensor, *args, **kwargs):
+            if not tensor.is_contiguous():
+                raise ValueError("Tensors must be contiguous")
+            return original(tensor, *args, **kwargs)
+
+        dist_module.dist.broadcast = nccl_like_broadcast
         base = torch.arange(24, dtype=torch.float32).reshape(4, 6) + float(rank * 100)
         noncontig = base.t()
         assert not noncontig.is_contiguous()
