@@ -59,6 +59,14 @@ from myron.recipes.rl_grpo import (
     make_hf_kv_rollout_generator,
     mask_post_eos_labels,
 )
+from myron.recipes.routed_mtp import (
+    CausalRoutedMTPBlock,
+    RoutedAuthorMTP,
+    RoutedMTPBatch,
+    RoutedMTPRecipe,
+    cluster_mtp_confidence_logprobs,
+    compute_routed_mtp_loss,
+)
 from myron.recipes.routed_likelihood import (
     RoutedAuthorCausalLM,
     RoutedLikelihoodBatch,
@@ -91,6 +99,12 @@ __all__ = [
     "RoutedLikelihoodRecipe",
     "RoutedLikelihoodBatch",
     "RoutedAuthorCausalLM",
+    "compute_routed_mtp_loss",
+    "cluster_mtp_confidence_logprobs",
+    "RoutedMTPRecipe",
+    "RoutedMTPBatch",
+    "RoutedAuthorMTP",
+    "CausalRoutedMTPBlock",
     "SftBatch",
     "SftPreferenceRecipe",
     "StreamingFastConformerRNNT",
