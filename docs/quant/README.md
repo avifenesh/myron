@@ -107,6 +107,8 @@ To rebuild either profile, run `python scripts/memra_acceptance.py SWEEP SPEED_J
 
 To benchmark expert encoding without a checkpoint, [compare the optional SM120 K4 search with ExLlamaV3](docs/trellis-k4.md). The benchmark checks packed projections, scales and circular decoding.
 
+For parallel encoding, [partition whole batches](docs/expert-shards.md). Changing the number of experts in a batch changed all 12 packed projections in a synthetic four-expert test, even with fixed seeds. You can change the worker count on restart while keeping the batches fixed.
+
 The [layer-at-a-time exporter](src/drinkme/inkling2_quant.py) keeps packed experts in durable storage and replay states on the working disk. Each retired layer enters a [bounded verification queue](docs/streaming-integrity.md). Publication still requires an ordered hash manifest and successful readback through Myron.
 
 ## Development
