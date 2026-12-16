@@ -1,0 +1,296 @@
+{
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "mixed": [
+    {
+      "active_rows": 1484,
+      "autocast_bf16": false,
+      "blank_id": 96,
+      "errors": {
+        "abs_loss_error": 1.9073486328125e-06,
+        "gradient_cosine": 0.9999999999982441,
+        "gradient_norms": {
+          "bias": {
+            "dense": 3.093247640380121,
+            "max_abs_delta": 2.384185791015625e-07,
+            "tiled": 3.093247877592994
+          },
+          "encoder": {
+            "dense": 0.08452006895737668,
+            "max_abs_delta": 1.641456037759781e-08,
+            "tiled": 0.08452007010683238
+          },
+          "predictor": {
+            "dense": 0.252112609659579,
+            "max_abs_delta": 1.3783574104309082e-07,
+            "tiled": 0.25211251588056666
+          },
+          "weight": {
+            "dense": 3.7939180905351733,
+            "max_abs_delta": 2.6673078536987305e-06,
+            "tiled": 3.793916968703181
+          }
+        },
+        "gradient_relative_l2": 1.879846497193597e-06
+      },
+      "initial": {
+        "dense": {
+          "elapsed_ms": 16.16849983111024,
+          "extra_peak_bytes": null,
+          "forward_calls": 1,
+          "forward_rows": 4182,
+          "max_rows": 4182,
+          "nll": 16.93994903564453
+        },
+        "tiled": {
+          "elapsed_ms": 344.10512493923306,
+          "extra_peak_bytes": null,
+          "forward_calls": 6,
+          "forward_rows": 1484,
+          "max_rows": 256,
+          "nll": 16.9399471282959
+        }
+      },
+      "measurements": {
+        "dense": [
+          {
+            "elapsed_ms": 3.8802078925073147,
+            "extra_peak_bytes": null,
+            "forward_calls": 1,
+            "forward_rows": 4182,
+            "max_rows": 4182,
+            "nll": 16.93994903564453
+          },
+          {
+            "elapsed_ms": 3.7878339644521475,
+            "extra_peak_bytes": null,
+            "forward_calls": 1,
+            "forward_rows": 4182,
+            "max_rows": 4182,
+            "nll": 16.93994903564453
+          },
+          {
+            "elapsed_ms": 3.7046668585389853,
+            "extra_peak_bytes": null,
+            "forward_calls": 1,
+            "forward_rows": 4182,
+            "max_rows": 4182,
+            "nll": 16.93994903564453
+          }
+        ],
+        "tiled": [
+          {
+            "elapsed_ms": 3.8236668333411217,
+            "extra_peak_bytes": null,
+            "forward_calls": 6,
+            "forward_rows": 1484,
+            "max_rows": 256,
+            "nll": 16.9399471282959
+          },
+          {
+            "elapsed_ms": 3.810625057667494,
+            "extra_peak_bytes": null,
+            "forward_calls": 6,
+            "forward_rows": 1484,
+            "max_rows": 256,
+            "nll": 16.9399471282959
+          },
+          {
+            "elapsed_ms": 3.7805840838700533,
+            "extra_peak_bytes": null,
+            "forward_calls": 6,
+            "forward_rows": 1484,
+            "max_rows": 256,
+            "nll": 16.9399471282959
+          }
+        ]
+      },
+      "median_ms": {
+        "dense": 3.7878339644521475,
+        "tiled": 3.810625057667494
+      },
+      "sizes": [
+        [
+          41,
+          16
+        ],
+        [
+          37,
+          9
+        ],
+        [
+          25,
+          12
+        ],
+        [
+          18,
+          2
+        ],
+        [
+          1,
+          3
+        ],
+        [
+          34,
+          0
+        ]
+      ],
+      "tile_rows": 256,
+      "width": 64
+    },
+    {
+      "active_rows": 1484,
+      "autocast_bf16": true,
+      "blank_id": 96,
+      "errors": {
+        "abs_loss_error": 1.9073486328125e-06,
+        "gradient_cosine": 0.999998695553646,
+        "gradient_norms": {
+          "bias": {
+            "dense": 3.097689318231622,
+            "max_abs_delta": 0.005859375,
+            "tiled": 3.0918712542332107
+          },
+          "encoder": {
+            "dense": 0.08449969834766657,
+            "max_abs_delta": 2.9709190130233765e-06,
+            "tiled": 0.08449946723986385
+          },
+          "predictor": {
+            "dense": 0.2520437945538988,
+            "max_abs_delta": 3.0137598514556885e-06,
+            "tiled": 0.2520435294634495
+          },
+          "weight": {
+            "dense": 3.792874946070444,
+            "max_abs_delta": 0.00244140625,
+            "tiled": 3.7940581613098168
+          }
+        },
+        "gradient_relative_l2": 0.001709807445482662
+      },
+      "initial": {
+        "dense": {
+          "elapsed_ms": 13.87775014154613,
+          "extra_peak_bytes": null,
+          "forward_calls": 1,
+          "forward_rows": 4182,
+          "max_rows": 4182,
+          "nll": 16.940296173095703
+        },
+        "tiled": {
+          "elapsed_ms": 6.646875059232116,
+          "extra_peak_bytes": null,
+          "forward_calls": 6,
+          "forward_rows": 1484,
+          "max_rows": 256,
+          "nll": 16.940298080444336
+        }
+      },
+      "measurements": {
+        "dense": [
+          {
+            "elapsed_ms": 10.682292049750686,
+            "extra_peak_bytes": null,
+            "forward_calls": 1,
+            "forward_rows": 4182,
+            "max_rows": 4182,
+            "nll": 16.940296173095703
+          },
+          {
+            "elapsed_ms": 10.845499811694026,
+            "extra_peak_bytes": null,
+            "forward_calls": 1,
+            "forward_rows": 4182,
+            "max_rows": 4182,
+            "nll": 16.940296173095703
+          },
+          {
+            "elapsed_ms": 10.678541846573353,
+            "extra_peak_bytes": null,
+            "forward_calls": 1,
+            "forward_rows": 4182,
+            "max_rows": 4182,
+            "nll": 16.940296173095703
+          }
+        ],
+        "tiled": [
+          {
+            "elapsed_ms": 6.712457863613963,
+            "extra_peak_bytes": null,
+            "forward_calls": 6,
+            "forward_rows": 1484,
+            "max_rows": 256,
+            "nll": 16.940298080444336
+          },
+          {
+            "elapsed_ms": 6.562459049746394,
+            "extra_peak_bytes": null,
+            "forward_calls": 6,
+            "forward_rows": 1484,
+            "max_rows": 256,
+            "nll": 16.940298080444336
+          },
+          {
+            "elapsed_ms": 6.658624857664108,
+            "extra_peak_bytes": null,
+            "forward_calls": 6,
+            "forward_rows": 1484,
+            "max_rows": 256,
+            "nll": 16.940298080444336
+          }
+        ]
+      },
+      "median_ms": {
+        "dense": 10.682292049750686,
+        "tiled": 6.658624857664108
+      },
+      "sizes": [
+        [
+          41,
+          16
+        ],
+        [
+          37,
+          9
+        ],
+        [
+          25,
+          12
+        ],
+        [
+          18,
+          2
+        ],
+        [
+          1,
+          3
+        ],
+        [
+          34,
+          0
+        ]
+      ],
+      "tile_rows": 256,
+      "width": 64
+    }
+  ],
+  "python": "3.12.16",
+  "torch": "2.15.0",
+  "uniform": {
+    "abs_loss_error": 5.013544956966598e-07,
+    "expected_nll": 10.102216268261234,
+    "extra_peak_bytes": null,
+    "forward_calls": 8,
+    "gradient_max_abs_error": 1.4747540966197903e-07,
+    "max_rows": 8,
+    "ms": 1.6321251168847084,
+    "nll": 10.102215766906738,
+    "t": 9,
+    "total_logits": 6111,
+    "u": 6
+  },
+  "vocab_size": 97,
+  "workload": "Synthetic joint and transducer forward + backward, two warmups, three alternating pairs per precision. Uniform case uses an analytic control."
+}
