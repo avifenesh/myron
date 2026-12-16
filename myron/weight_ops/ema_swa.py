@@ -36,13 +36,18 @@ class _EmaSwap:
 class DeviceEmaTracker(_EmaSwap):
     """Dense FP32 EMA on the training device, using a one-based, decaying update weight.
 
-    The first update copies the first optimized weights. The coefficient drops as
-    2 / (step + 1) until it reaches update_floor. Only trainable parameters have
+    The first update copies the first optimized weights. Linear warmup weights
+    recent iterates more heavily with 2 / (step + 1). Uniform warmup uses 1 / step.
+    Both stop at update_floor. Only trainable parameters have
     shadows. They cost four bytes per scalar, plus a temporary copy during validation.
     """
 
-    def __init__(self, module: nn.Module, *, update_floor: float) -> None:
+    def __init__(
+        self, module: nn.Module, *, update_floor: float, warmup: str = "linear"
+    ) -> None:
         self.validate_floor(update_floor)
+        self.validate_warmup(warmup)
+        self.warmup = warmup
         self.update_floor = float(update_floor)
         self.num_updates = 0
         self.shadow = {
@@ -52,6 +57,15 @@ class DeviceEmaTracker(_EmaSwap):
         }
         if not self.shadow:
             raise ValueError("Device EMA needs trainable parameters")
+
+    @staticmethod
+    def validate_warmup(warmup: str) -> None:
+        if type(warmup) is not str or warmup not in ("linear", "uniform"):
+            raise ValueError("Device EMA warmup must be linear or uniform")
+
+    @staticmethod
+    def _kind(warmup: str) -> str:
+        return "device_lerp_v1" if warmup == "linear" else "device_lerp_uniform_v1"
 
     @staticmethod
     def validate_floor(floor: float) -> None:
@@ -67,16 +81,17 @@ class DeviceEmaTracker(_EmaSwap):
         ):
             raise ValueError("Trainable parameters changed during device EMA")
         step = self.num_updates + 1
+        weight = 1.0 / step if self.warmup == "uniform" else 2.0 / (step + 1)
         torch._foreach_lerp_(
             list(self.shadow.values()),
             [current[name].float() for name in self.shadow],
-            max(self.update_floor, 2.0 / (step + 1)),
+            max(self.update_floor, weight),
         )
         self.num_updates = step
 
     def state_dict(self) -> dict[str, object]:
         return {
-            "kind": "device_lerp_v1",
+            "kind": self._kind(self.warmup),
             "update_floor": self.update_floor,
             "num_updates": self.num_updates,
             "shadow": {
@@ -90,9 +105,12 @@ class DeviceEmaTracker(_EmaSwap):
         reference: Mapping[str, Tensor],
         floor: float,
         expected_updates: int | None = None,
+        *,
+        warmup: str = "linear",
     ) -> tuple[int, dict[str, Tensor]]:
         """Validate on every worker before the runner mutates any model or optimizer."""
-        if not isinstance(state, dict) or state.get("kind") != "device_lerp_v1":
+        DeviceEmaTracker.validate_warmup(warmup)
+        if not isinstance(state, dict) or state.get("kind") != DeviceEmaTracker._kind(warmup):
             raise ValueError("Missing or incompatible device EMA checkpoint")
         if (
             type(state.get("update_floor")) is not float
@@ -126,7 +144,7 @@ class DeviceEmaTracker(_EmaSwap):
         self, state: object, *, expected_updates: int | None = None
     ) -> None:
         count, values = self.validated(
-            state, self.shadow, self.update_floor, expected_updates
+            state, self.shadow, self.update_floor, expected_updates, warmup=self.warmup
         )
         for name, dest in self.shadow.items():
             dest.copy_(values[name])

@@ -38,6 +38,9 @@ class RunConfig:
     # Bind positional optimizer state to model parameter names and static group options.
     # Requires ordinary unsharded PyTorch state dicts and scalar/container options.
     torch_strict_optimizer_resume: bool = False
+    # Early device EMA weights on iterates are linear (2/(t+1)) or uniform (1/t).
+    # Both schedules stop decreasing at torch_device_ema_floor.
+    torch_device_ema_warmup: str = "linear"
 
 
 @dataclass(frozen=True)

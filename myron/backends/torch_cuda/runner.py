@@ -59,6 +59,9 @@ def _resume_signature(
         raise ValueError("Strict optimizer resume needs a live optimizer identity")
     if type(cfg.torch_cosine_at_step_end) is not bool:
         raise ValueError("torch_cosine_at_step_end must be a bool")
+    DeviceEmaTracker.validate_warmup(cfg.torch_device_ema_warmup)
+    if cfg.torch_device_ema_warmup != "linear" and cfg.torch_device_ema_floor is None:
+        raise ValueError("Uniform device EMA warmup requires torch_device_ema_floor")
     if cfg.torch_device_ema_floor is not None:
         DeviceEmaTracker.validate_floor(cfg.torch_device_ema_floor)
         if cfg.ema_decay != 0:
@@ -80,6 +83,8 @@ def _resume_signature(
     # Moving a run or changing when it checkpoints or pauses must remain possible.
     settings = asdict(cfg)
     # Keep existing signed checkpoints readable without re-signing or migrating them.
+    if cfg.torch_device_ema_warmup == "linear":
+        settings.pop("torch_device_ema_warmup")
     if not cfg.torch_strict_optimizer_resume:
         settings.pop("torch_strict_optimizer_resume")
     else:
@@ -229,7 +234,10 @@ class CudaEngineRunner:
         elif self.cfg.torch_device_ema_floor is not None:
             # Only the main rank retains the shadow. Every rank must detect corruption.
             params = {name: p for name, p in model.named_parameters() if p.requires_grad}
-            DeviceEmaTracker.validated(payload.get("ema"), params, self.cfg.torch_device_ema_floor, payload["step"])
+            DeviceEmaTracker.validated(
+                payload.get("ema"), params, self.cfg.torch_device_ema_floor, payload["step"],
+                warmup=self.cfg.torch_device_ema_warmup,
+            )
         model.load_state_dict(payload["model"], strict=not bool(payload.get("is_partial", False)))
         optimizer.load_state_dict(payload["optimizer"])
         random.setstate(payload["py_rng"])
@@ -361,7 +369,11 @@ class CudaEngineRunner:
                         "Cannot resume: ranks failed to verify the same unsharded input stream"
                     ) from identity_error
             if self.cfg.torch_device_ema_floor is not None and dctx.is_main:
-                ema = DeviceEmaTracker(state.model, update_floor=self.cfg.torch_device_ema_floor)
+                ema = DeviceEmaTracker(
+                    state.model,
+                    update_floor=self.cfg.torch_device_ema_floor,
+                    warmup=self.cfg.torch_device_ema_warmup,
+                )
             latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
             step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema)
             dctx.broadcast_trainable_params(trainable)

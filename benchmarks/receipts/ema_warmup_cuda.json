@@ -1,0 +1,143 @@
+{
+  "clipped": 120,
+  "cuda": "13.0",
+  "device": "cuda",
+  "exact": true,
+  "floor": 0.012,
+  "hardware": "NVIDIA GB10",
+  "measurement": {
+    "alternating_inputs": true,
+    "median_ms": {
+      "linear": 0.552541333793973,
+      "uniform": 0.5499753363740941
+    },
+    "scalars": 1341440,
+    "steps_per_trial": 24,
+    "tensors": 655,
+    "trials_ms": {
+      "linear": [
+        0.5531307057632754,
+        0.552541333793973,
+        0.5487026258682212
+      ],
+      "uniform": [
+        0.5502553346256415,
+        0.5496280015601466,
+        0.5499753363740941
+      ]
+    },
+    "warmup_pairs": 2
+  },
+  "peak_bytes": 23114240,
+  "python": "3.12.16",
+  "seed": 7181,
+  "snapshots": {
+    "linear": {
+      "1": {
+        "bf16": "ae1c491212cee55ffa5581e362056fab9d683badc0e4ba4cca7f851d92c130a2",
+        "fp32": "eb1d4f78680a4da23963c0703b1c3157ebdf48f3058486ae39e51796bfdc4d98"
+      },
+      "2": {
+        "bf16": "37219c1f079121317ab83a00926ffd20cc97bd58d84ea427f894b99b2829a783",
+        "fp32": "04ad2b3f85f5650e9144aecc263eb7515569d1965e35c778310207c4da18bb79"
+      },
+      "73": {
+        "bf16": "38975614deccf8c92e8d2fad5bec0f9592dc41a389056211cbcd3867653f82af",
+        "fp32": "28c5dc42116c6a77fc5e40d4ed5d7da5fbe149e9881894f7533b3dd368d36970"
+      },
+      "83": {
+        "bf16": "8bfb5f6ef64de6dbc8ed06fcf109bb60456828dbd8a87147d728f22998834cfa",
+        "fp32": "049d68a1d76845dd2f894807fef034805be232d9a2a805706678b63cc0d1f02c"
+      },
+      "84": {
+        "bf16": "4874912941f7b98584722b533dccf54ae55a882e09ce2b0e92db59bcfe08e241",
+        "fp32": "0cfccd21fcf6fb84b3ace270d794179a2a921a1d241bc2b00754f48b63573011"
+      },
+      "165": {
+        "bf16": "d0f72f73dca3ef8c062a837365c353dc640e327fe134262677df2b2aec45d1da",
+        "fp32": "2f77e91c12df400fb44eac71cdb6158e8a4c33383bd6c071cc93715cde913031"
+      },
+      "166": {
+        "bf16": "a15b1b867c9fb298850bdf1f5965053381772f1de63cd5241096d14cb02050b2",
+        "fp32": "7e0809f03bf475df8ed87b2de2ca4fbbb95ea845d0f3c70970b8dc7b1f7552e0"
+      },
+      "192": {
+        "bf16": "d84d4ac716b786e197884d6817cb5f7a314495d8780fe96e67594fa24c89d820",
+        "fp32": "480b0411845d7b42063b8f1a4a7f3dda6f7a77e069eb60b8ff85d77c1270a900"
+      }
+    },
+    "raw": {
+      "1": {
+        "bf16": "ae1c491212cee55ffa5581e362056fab9d683badc0e4ba4cca7f851d92c130a2",
+        "fp32": "eb1d4f78680a4da23963c0703b1c3157ebdf48f3058486ae39e51796bfdc4d98"
+      },
+      "2": {
+        "bf16": "559351b7ee771b240c14a92b11083dd1d60a449909edafb2c35d8a3e21dc788c",
+        "fp32": "94dd52df8fcb4602714eafb6d39d9c4eb4577fc4e63c1630149ffecf1fa613e3"
+      },
+      "73": {
+        "bf16": "047b1b6e6e792040f7911f23bec2967567dbe35824c455e694807fa1b5f11901",
+        "fp32": "eb7ac65087f9c3a29b95247bbcc5756503ffc34d4fcb6333a8533a7454a96ad7"
+      },
+      "83": {
+        "bf16": "67ed066253ed0615a8ffc5e223c755c7bff189f9b8d421aea19d5d325d0c88d4",
+        "fp32": "d2344a5aff6c60030097fd8a6a9933f16cd717d2e7981861bd7e2205b9165be4"
+      },
+      "84": {
+        "bf16": "4350c5f7c4c88fae2e3b9b56494d5564f02de6c43d51d1c403bfcb316b9d596e",
+        "fp32": "9b74915718fde6b8e78453ec9eed665d6f66cc07e8477c9835d7b46503325258"
+      },
+      "165": {
+        "bf16": "e707a19aec0684fcf65b8fa4fb119841cfabdd3de824e2c818537fc68c2ce8ce",
+        "fp32": "2dc98bb93b5cad6042e27d3da05c2ecb1af90a6dfbd7901ff851201ee51ca26b"
+      },
+      "166": {
+        "bf16": "b289578df69dab05b8dfeadb5cf421e57c5c66035a6323643d92ca3b5a36a23f",
+        "fp32": "001f4cb9273916ecfa320604de67b9e5c0422706aa1744831ae0bf71e3edaa5d"
+      },
+      "192": {
+        "bf16": "1227893ae881f017bf41b735dbd8e62a91c5d16fb0bb9370ae776074a82ff20c",
+        "fp32": "1358bcadf3be4bc6f77ff679f50344b1ceb10f55f2d335905a840486f4342bc1"
+      }
+    },
+    "uniform": {
+      "1": {
+        "bf16": "ae1c491212cee55ffa5581e362056fab9d683badc0e4ba4cca7f851d92c130a2",
+        "fp32": "eb1d4f78680a4da23963c0703b1c3157ebdf48f3058486ae39e51796bfdc4d98"
+      },
+      "2": {
+        "bf16": "28a2821923871cd252550b93f90290dff9550677563b1d6111424231f94a6e9c",
+        "fp32": "706bd1ddbb0a3327ab4cddc03cc34d71cb858b3588630c6aa035504b31e341e9"
+      },
+      "73": {
+        "bf16": "3e71d70c2d3ce10f3b5392a3321edbcb3b4337de189226d142d8065940d1beaf",
+        "fp32": "e649698b088d72a14d181382bd91dda7a649f4a5675407f4ee882742b0e4eddf"
+      },
+      "83": {
+        "bf16": "41da22248f67a9bb9de18ab4cc2cd7bc9ae5a0a753e59b9adc475784de55900b",
+        "fp32": "47d46175ff4a730e3984ae0f984bfaa3a739e81d16288ed98da1934038dc7544"
+      },
+      "84": {
+        "bf16": "bfecf3d3a46466fc0ff0e028116e5dd9e997a6d41ca235aa98b3fc5cdac8ba9f",
+        "fp32": "d76580e66d6d7e3b2fc9cd82729133e691e8708d18b6c4610a6215d2d534457a"
+      },
+      "165": {
+        "bf16": "7a5e6de7c32227cde5b41753cf52e194df78be9748eb58b5f36f77b47ac077a7",
+        "fp32": "4bc5aadbc044c6f891c8a2dd96d239b98faf5a543a5fd7469313a9e0b25a44a0"
+      },
+      "166": {
+        "bf16": "fc12c680525e24ffdb595da8e6caf40d8202efb4580f4e63297819fa2ee2825e",
+        "fp32": "a2ad9500d03410a453744dc15b145106b2f1fefbfc60cf16adb04bfe386be309"
+      },
+      "192": {
+        "bf16": "fecd64bd93308129cc49ded4bebb836f8eebe464eb7ba37e46d7cb275916babb",
+        "fp32": "acee9fd76c17a87763283926465911d951b603fd6300d00a9ecce04068a85b1a"
+      }
+    }
+  },
+  "steps": 192,
+  "stop": 73,
+  "temporary_removed": true,
+  "torch": "2.14.1+cu130",
+  "workload": "Synthetic AdamW and device EMA, step-by-step replay, isolated update timings"
+}
