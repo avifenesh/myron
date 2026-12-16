@@ -66,7 +66,7 @@
 
 ### Slice 2 follow-up — Qwen text classification on a frozen drinkme backbone
 
-- **Status:** `measured & shipped` for local encoding on one `a100` (40 GB). Both models passed 512, 1,024 and 2,048 tokens at rank 16. Physical L4 and recipient-corpus results remain unmeasured.
+- **Status:** `measured & shipped` for local encoding on one `a100` (40 GB). Both models passed 512, 1,024 and 2,048 tokens at rank 16. Stored W8 layers matched every A100 fingerprint and beat the lower-memory layouts on KL and top-k. Physical L4 and recipient-corpus results remain unmeasured.
 - **Files:** `myron/recipes/qwen_style/`, `myron/cli.py`, `experiments/qwen_style/`, `benchmarks/bench_qwen_style.py`, `tests/test_qwen_style*.py`, `benchmarks/receipts/qwen_style/`, `JOURNAL.md`, `web/`.
 - **Baseline:** the original BF16 text backbone and the same-rank PEFT implementation. Compare frozen representation geometry and top-k on distinct works. For the product and input gradients compare the packed kernel with independent BF16 reconstruction, including empty experts and routing-score gradients.
 - **Gate:** reject restricted or overlapping inputs, verify the source and packed layer digests, check two gradient steps across all adapted layers and the 18-class head, and reload identical logits. Report peak memory and actual optimizer-step throughput per length; a frozen-feature proxy is not a trained validation score. Stop a profile on nonfinite gradients or weight mismatch.

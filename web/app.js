@@ -2091,7 +2091,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "2 · LoRA/Sidecar & WiSE-FT",
       title: "Slice 2 [MEASURED & SHIPPED] — 248K Fused Kernels, DoRA/DeltaSidecar, SMPO & WiSE-FT",
       ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA, zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT, train-style.",
-      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. A100 40 GB: Qwen3.8 and Qwen4 passed rank-16 classification through 2,048 tokens with exact adapter and head reload.",
+      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. A100 40 GB: Qwen3.8 and Qwen4 trained at 2,048 tokens. Both restored identical logits at 512. Qwen4 W4 on GB10 exceeded 22.5 GiB at 2,048.",
     },
     {
       id: 3,

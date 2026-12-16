@@ -1,0 +1,21 @@
+{
+  "model": "q4",
+  "device": "cpu",
+  "torch": "2.14.1+cu126",
+  "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+  "partial": true,
+  "frozen": true,
+  "reloaded": 40,
+  "trainable": 5034002,
+  "checkpoint_bytes": 20136288,
+  "ngram_parts": 128,
+  "gather_matches": true,
+  "adapter_reload": true,
+  "persistent_buffers": [
+    "backbone.base_model.model.layers.1.ple.ple_embedding.layer_multipliers",
+    "backbone.base_model.model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+    "backbone.base_model.model.layers.1.ple.ple_embedding.ngram_heads_offsets"
+  ],
+  "buffer_bytes": 280,
+  "raw_sha256": "b09e6bf4c9e6fc7855d61791c05dc4dc08cd2bb4d3da1c17183c434c3eb7be4d"
+}

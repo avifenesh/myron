@@ -694,7 +694,8 @@
           <details>
             <summary>What did the checks catch?</summary>
             <p>Qwen4 needed a BF16 cast at the expert boundary. A large Flash Linear Attention tuning candidate also ran out of memory during backward. I chose a smaller tile and checked all five input gradients against a recurrent FP32 calculation. The largest relative error was below 0.5%.</p>
-            <p>The Qwen3.8 W8 checkpoint agreed with BF16 on 99.18% of top tokens across 18,432 positions. The two frozen classifiers made the same 36 predictions and got 20 right. This small test used excerpts from different books, before fine-tuning.</p>
+            <p>Across 18,432 positions, W8 agreed with each model’s BF16 top token 99.18% of the time for Qwen3.8 and 92.12% for Qwen4. A nearest-centroid probe on frozen features matched all 36 BF16 predictions for each model, with 20 and 21 correct respectively. This small test used excerpts from different books, before fine-tuning.</p>
+            <p>On a GB10, the lower-memory Qwen4 layout still used 22.71 GiB at 2,048 tokens. For a 22.5 GiB budget, start with Qwen3.8 at 512 tokens.</p>
           </details>
           <p><a href="https://github.com/avifenesh/myron/tree/main/experiments/qwen_style">Train a classifier</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/qwen_style">Inspect the measurements</a> · 16 December 2026</p>
         </article>

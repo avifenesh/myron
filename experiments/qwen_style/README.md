@@ -17,7 +17,7 @@ Qwen3.8 also reached 953 tokens/s at 4 × 512 (36.03 GiB). Both models had finit
 
 The full-model runs used PyTorch 2.15.0, CUDA 13.2 and Triton 3.9.0. The notebook uses PyTorch 2.14.1, CUDA 12.6 and Triton 3.8.0 for driver compatibility. On the physical A100 I checked its affine kernels, data handling and [gated DeltaNet backward](../../benchmarks/receipts/qwen_style/a100-gated-delta.json) against a recurrent FP32 reference. The notebook itself was not timed on Colab.
 
-**L4 fallback:** use the original BF16 download with `--profile l4`, not a W8 pack. Start with Qwen3.8, one 512-token example and accumulation. On an [RTX 5090 Laptop](../../benchmarks/receipts/qwen_style/q38-l4-layout-rtx5090.jsonl) this layout peaked at 19.28, 19.77 and 20.76 GiB at the three lengths. A physical L4 has not been tested.
+**L4 fallback:** use the original BF16 download with `--profile l4`, not a W8 pack. Start with Qwen3.8, one 512-token example and accumulation. On an [RTX 5090 Laptop](../../benchmarks/receipts/qwen_style/q38-l4-layout-rtx5090.jsonl) this layout peaked at 19.28, 19.77 and 20.76 GiB at the three lengths. [Qwen4 W4 on GB10](../../benchmarks/receipts/qwen_style/q4-l4-layout-gb10.jsonl) reached 20.35, 21.06 and 22.71 GiB. That last allocation alone exceeds 22.5 GiB. A physical L4 has not been tested.
 
 ## Quick start
 
@@ -39,13 +39,16 @@ Use one JSON object per line in `train.jsonl` and `valid.jsonl`. Label IDs start
 {"text":"Please confirm receipt by close of business.","label":17}
 ```
 
+For the [Qwen3.8 W8 pack](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA), allow 35.79 GiB for the files. The Qwen4 W8 pack takes 74.35 GiB. The download command checks the pinned manifest and the loader checks the files before use.
+
 ```bash
-myron train-style --model q38 --profile a100 \
+python -m drinkme.affine.fetch q38 ./q38-w8
+myron train-style --model q38 --profile a100 --source ./q38-w8 \
   --train train.jsonl --validation valid.jsonl \
   --length 512 --micro 1 --accumulate 8 --out style-run
 ```
 
-Choose `--model q4` for the MoE. Without `--source`, training downloads the original pinned shards and quantizes one matrix at a time. Allow about 55 GiB of free disk for Qwen3.8 or 110 GiB for Qwen4, plus the Python environment and training data. With `--source /path/to/model` it reads either those original files or a prepared drinkme pack. Keep the Qwen4 files on local SSD: each batch gathers rows from the original 38.15 GiB BF16 n-gram table. Only the rows used move to CUDA. The notebook's `auto` mode selects a complete public W8 pack when the manifest matches and otherwise uses the pinned original.
+Choose `q4` and `./q4-w8` in both commands for the MoE. Without `--source`, training downloads the original pinned shards and quantizes one matrix at a time. Allow about 55 GiB of free disk for Qwen3.8 or 110 GiB for Qwen4, plus the Python environment and training data. With `--source /path/to/model` it reads either those original files or a prepared drinkme pack. Keep the Qwen4 files on local SSD: each batch gathers rows from the original 38.15 GiB BF16 n-gram table. Only the rows used move to CUDA. The notebook's `auto` mode selects a complete public W8 pack when the manifest matches and otherwise uses the pinned original.
 
 `--length` truncates on the right. Use the same value for prediction. Try 1,024 before 2,048. `--accumulate 8` combines eight microbatches per optimizer step; the final short step is weighted by its actual example count. `--last-layers 8` limits adapter placement and backpropagation to the top eight blocks. It changes the experiment. Compare validation macro-F1 before adopting it.
 
@@ -84,5 +87,7 @@ The benchmark does real optimizer steps and checks nonzero finite gradients on t
 The fidelity check needs the **original** BF16 files. It streams a single decoder block at a time and uses independent live routing for each precision. The [fixed Gutenberg panel](books.py) uses two works per author, 72 training windows and 36 test windows. A nearest-centroid check fits one centroid per author to frozen features from the first work and predicts labels on the second. Vocabulary metrics reattach the original output projection only for evaluation: top-1 agreement, top-k intersection divided by k and full-vocabulary KL(BF16‖packed) in nats. They measure agreement before fine-tuning. Neither this small panel nor its author labels establish accuracy on another style task. Some works differ in topic, genre or translation.
 
 At 18,432 held-out positions on an RTX 5090 Laptop, [Qwen3.8 W8](../../benchmarks/receipts/qwen_style/q38-a100.json) scored 99.18% top-1 agreement, 98.98% top-5 overlap, 99.08% top-128 overlap and 0.00024133 KL. Mean-pooled feature cosine was 0.999992. The [L4 layout](../../benchmarks/receipts/qwen_style/q38-l4.json) scored 92.98% top-1 and 0.015672 KL. W8 had lower KL on all 36 windows. BF16 and both quantizations made the same 36 mean-centroid predictions, 20 correct. A [min/max-only W8 control](../../benchmarks/receipts/qwen_style/q38-a100-minmax.json) had slightly lower KL and higher top-5 overlap but lower top-1; neither W8 method won across all metrics.
+
+On the same excerpts, [Qwen4 W8](../../benchmarks/receipts/qwen_style/q4-a100.json) scored 92.12% top-1 agreement, 91.54% top-5 overlap, 91.77% top-128 overlap and 0.02566 KL. Mean-pooled cosine was 0.999704. Its mean-centroid predictions matched BF16 on all 36 windows, 21 correct. The [W4 layout](../../benchmarks/receipts/qwen_style/q4-l4.json) scored 86.21% top-1 and 0.08291 KL. The [min/max W8 control](../../benchmarks/receipts/qwen_style/q4-a100-minmax.json) had higher top-1 agreement (92.40%) but slightly worse KL and top-k overlap. The main W8 advantage here is over W4.
 
 To persist a quantization from original files, run `python -m drinkme.affine.checkpoint q38 a100 /path/to/q38-bf16 /path/to/new-pack`. This writes a second copy of the retained tensors and checks every decoder layer after loading it back. Use that exact pack for later runs. The same source packed independently on different GPU generations produced different bytes.

@@ -1,0 +1,21 @@
+{"repo": "Qwen/Qwen4-35B-A3B", "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8", "profile": "l4", "device": "NVIDIA GB10", "capability": [12, 1], "device_gib": 121.68754196166992, "cuda": "13.0", "versions": {"torch": "2.14.0+cu130", "transformers": "5.27.1", "peft": "0.22.0", "triton": "3.8.0", "fla-core": "0.6.1", "safetensors": "0.8.0", "tokenizers": "0.23.3"}, "train_sha256": "81835a806eae9364e587ff2b5f14a5928071eb3bd594c6dc9e81b871ee959f13", "last_layers": null, "seed": 20261216}
+{"base_bytes": 20729227800, "peak_load_gib": 20.151183605194092}
+{"trainable": 5034002, "adapted_layers": 40, "adapter_matrices": 100, "adapter_dtype": "torch.float32", "resident_gib": 19.324390411376953}
+{"step": 0, "warmup": true, "micro": 1, "length": 512, "loss": 1.0266939401626587, "grad_norm": 54.0320930480957, "elapsed": 56.04687787394505}
+{"nonzero_finite_gradients": 102, "minimum_grad_norm": 8.224110388255212e-06, "maximum_grad_norm": 0.9995115995407104}
+{"step": 1, "warmup": true, "micro": 1, "length": 512, "loss": 2.434553623199463, "grad_norm": 84.5227279663086, "elapsed": 4.195620752987452}
+{"step": 2, "warmup": false, "micro": 1, "length": 512, "loss": 4.822775363922119, "grad_norm": 87.42349243164062, "elapsed": 3.802638281020336}
+{"step": 3, "warmup": false, "micro": 1, "length": 512, "loss": 3.593918800354004, "grad_norm": 95.06358337402344, "elapsed": 4.325796677963808}
+{"shape": [1, 512], "measured_steps": 2, "median_step_s": 4.064217479492072, "tokens_per_second": 125.97751045152916, "examples_per_second": 0.24604982510064288, "peak_allocated_gib": 20.346091747283936, "peak_reserved_gib": 20.431640625}
+{"restored_logits_sha256": "6254657211728cba683059efa2d6a2c7cee7b31dc92fc4d095a997eb7bcb7fc8", "exact_reload": true}
+{"step": 4, "warmup": true, "micro": 1, "length": 1024, "loss": 4.779913425445557, "grad_norm": 91.87203216552734, "elapsed": 7.746369821019471}
+{"step": 5, "warmup": true, "micro": 1, "length": 1024, "loss": 5.615530490875244, "grad_norm": 96.24065399169922, "elapsed": 6.974352977937087}
+{"step": 6, "warmup": false, "micro": 1, "length": 1024, "loss": 7.044693470001221, "grad_norm": 88.34380340576172, "elapsed": 6.574000357999466}
+{"step": 7, "warmup": false, "micro": 1, "length": 1024, "loss": 6.535440921783447, "grad_norm": 87.82467651367188, "elapsed": 6.106145893922076}
+{"shape": [1, 1024], "measured_steps": 2, "median_step_s": 6.340073125960771, "tokens_per_second": 161.51233269014128, "examples_per_second": 0.1577268873927161, "peak_allocated_gib": 21.064224243164062, "peak_reserved_gib": 21.1171875}
+{"step": 8, "warmup": true, "micro": 1, "length": 2048, "loss": 6.976189136505127, "grad_norm": 98.09818267822266, "elapsed": 11.532964762998745}
+{"step": 9, "warmup": true, "micro": 1, "length": 2048, "loss": 7.878142356872559, "grad_norm": 84.67842102050781, "elapsed": 13.791387291974388}
+{"step": 10, "warmup": false, "micro": 1, "length": 2048, "loss": 5.215198993682861, "grad_norm": 88.13507843017578, "elapsed": 11.680497508961707}
+{"step": 11, "warmup": false, "micro": 1, "length": 2048, "loss": 8.12153434753418, "grad_norm": 89.50173950195312, "elapsed": 10.792329267947935}
+{"shape": [1, 2048], "measured_steps": 2, "median_step_s": 11.236413388454821, "tokens_per_second": 182.26456514178065, "examples_per_second": 0.08899636969813508, "peak_allocated_gib": 22.70712661743164, "peak_reserved_gib": 22.775390625}
+{"complete": true}
