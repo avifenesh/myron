@@ -19,10 +19,11 @@ I ran the same 18-author check from each published pack: 72 training excerpts of
 | --- | --- | ---: | --- | ---: | --- | ---: |
 | [Qwen3.8 W8](q38-a100-public/run.json) | A100 40 GB | 162/162 | Unchanged | 3.051 → 1.467 | Identical logits | 34.31 |
 | [Qwen4 W8](q4-gb10-public/run.json) | GB10 (DGX Spark) | 102/102 | Unchanged | 3.021 → 1.810 | Identical logits | 36.28 |
+| [Qwen4 W8](q4-a100-public/run.json) | A100 40 GB | 102/102 | Unchanged | 3.027 → 1.814 | Identical logits | 36.24 |
 
-The Qwen4 row is a GB10 result, not an A100 result. The same commands from that pack on the A100 were stopped by the job's 1,192 s limit before they wrote a result. I did not keep that log, so I can't say what was slow. On the GB10 the whole check took 6 min 42 s, including loading, hashing and the replay.
+Qwen4 passed on both machines, and both runs left the same frozen bytes: `frozen_identity` and the 41.98 GB host-table hash match exactly. On the GB10, with the layers on local NVMe, the whole check took 6 min 42 s. On the A100 it took 22 min 30 s, because the layers sat on the box's network filesystem and every frozen byte is hashed before and after training. The training process spent about 5 min reading 80 GB, about 6 min hashing before the first step and about 4 min hashing and exporting after it. The nine optimizer steps took 174 s. An earlier A100 job from the same pack had 19 min 52 s left and stopped before it wrote a result. The [A100 timeline](q4-a100-public/sampler.log) has 10 s samples of memory, GPU use and bytes read.
 
-Probe CE uses 18 training examples, one per class. It shows that the optimizer moved the adapters and the head. It does not show that the classifier generalizes. After one epoch, validation accuracy was 11/36 for Qwen3.8 and 15/36 for Qwen4. The panel is too small to rank the two models.
+Probe CE uses 18 training examples, one per class. It shows that the optimizer moved the adapters and the head. It does not show that the classifier generalizes. After one epoch, validation accuracy was 11/36 for Qwen3.8 and 15/36 for Qwen4 on both machines. The panel is too small to rank the two models.
 
 ## How closely did each download match BF16?
 
@@ -45,6 +46,6 @@ The Qwen3.8 log includes all 64 layer digests. `q4-a100-fingerprint.jsonl` comes
 
 `q4-a100.json`, `q4-l4.json` and `q4-a100-minmax.json` use the same protocol and RTX 5090 Laptop with the Qwen4 tokenizer. The W8 manifest binds all 40 stored layers to the A100 fingerprints. `q4-pack-cpu.json` checks layer hashes, host table gathers and adapter restore. Myron's internal partial checkpoint includes 280 bytes of persistent n-gram metadata, not the table. `q4-l4-layout-gb10.jsonl` is a separate W4 training run on a GB10. Its 2,048-token peak exceeds 22.5 GiB.
 
-`q38-a100-public/` and `q4-gb10-public/` hold the checks above. `run.json` records the pack revision, GPU, driver, CUDA, PyTorch and package versions, the workload and wall time. `history.json` has the validation metrics, the confusion matrix and the update audit. `log.jsonl` lists every step, `replay.json` is the fresh-process result and `style.json` carries the adapter hashes. `SHA256SUMS` covers the other files in each directory.
+`q38-a100-public/`, `q4-a100-public/` and `q4-gb10-public/` hold the checks above. `run.json` records the pack revision, GPU, driver, CUDA, PyTorch and package versions, the workload and wall time. `history.json` has the validation metrics, the confusion matrix and the update audit. `log.jsonl` lists every step, `replay.json` is the fresh-process result and `style.json` carries the adapter hashes. `q4-a100-public/` also has `phases.txt` and `sampler.log` for the timing breakdown. `SHA256SUMS` covers the other files in each directory.
 
 `panel-audit.json` links the original timing panel to the [reproduction script](../../../experiments/qwen_style/books.py). A passage repeated across two Russell volumes beyond token 2,048 in one training excerpt. I trimmed that unused suffix. All 108 inputs match at every measured length for both tokenizers, and the revised raw files pass the 12-word overlap audit. The second works are for evaluation only.

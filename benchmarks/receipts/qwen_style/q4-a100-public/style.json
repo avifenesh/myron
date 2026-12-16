@@ -1,0 +1,35 @@
+{
+  "model": "q4",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "profile": "a100",
+  "label_names": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17"
+  ],
+  "rank": 16,
+  "last_layers": 40,
+  "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+  "format": "drinkme-style-v1",
+  "pooling": "masked_mean",
+  "files": {
+    "classifier.safetensors": "5ebf739d27aaa3a5cc014d0cd3e4053fbc2ab598447d8db0e0a00efa81822bbd",
+    "adapter_config.json": "fa380c2cd39e458390a3f94bc6a210878eb4f7cf2b2ffe01ea1a9257f0d6a339",
+    "adapter_model.safetensors": "53e9a60e6cb48e8aed0c0a7a0896b950fd8bc8b638c2fc1fa8d7df0c402760e4"
+  }
+}

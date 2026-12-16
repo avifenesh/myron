@@ -1,0 +1,9 @@
+2026-12-16T22:38:39Z setup_start
+2026-12-16T22:40:21Z env_ready
+2026-12-16T22:46:09Z fetch_done
+947362864 bytes (947 MB, 903 MiB) copied, 2.1827 s, 434 MB/s
+2026-12-16T22:47:48Z table_staged
+2026-12-16T22:48:23Z run_start
+2026-12-16T22:48:27Z train_start
+2026-12-16T23:05:59Z train_done
+2026-12-16T23:10:53Z replay_done
