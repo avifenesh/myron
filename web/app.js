@@ -1958,8 +1958,9 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       summary: "Intra-utterance bounded RNN-T projection with fp32 feature grad accumulation, Triton edge/FP64 wavefront kernels, pooled microbatch scales, and torch-free NumPy beam search.",
       code: `loss = asr_transducer_loss(enc, pred, joiner, targets, enc_lens, tgt_lens,
     accumulate_feature_grads_fp32=True, edge_backend="triton", alignment_backend="triton")
-cands = asr_transducer_beam_search(frames, step_fn, blank_id=0, beam_size=4, max_symbols_per_frame=10, early_stop=True)`,
-      invariants: "770 → 52 MB synthetic GB10 joint VRAM; 2e-16 pooled microbatch grad parity; 200→36 beam calls & 1.60e-16 omitted gap.",
+scorer = TransducerStateScorer(initial, step, joint, batch_step=batch_step, fingerprint=fp)
+cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_symbols_per_frame=10, early_stop=True)`,
+      invariants: "770 → 52 MB synthetic GB10 joint VRAM; 200→36 beam calls & 1,419→169 predictor rows (38 peak states).",
       provenance: "Verified on synthetic tensors across NVIDIA GB10 CUDA 13.0 and native CPU/MLX.",
     },
     {
@@ -2161,7 +2162,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "11 · Inkling-2 Looped MoE",
       title: "Slice 11 [MEASURED & SHIPPED] — Inkling-2-Mini (26.4B Looped MoE, 200K, softcap=30) + drinkme 594B Teacher, Governance & Speech Hardening",
       ships: "30.0-softcapped giant-vocab kernels, Thin-QR SVD anchored WiSE-FT, grouped_mm + Triton sconv, hybrid-cache RL rollouts, myron data seal/restore/clean, atomic runner guards & bounded RNN-T/beam primitives.",
-      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 954+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms).",
+      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,026+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms).",
     },
   ];
 
