@@ -1,0 +1,144 @@
+{
+  "set": "b",
+  "max_tokens": 384,
+  "temperature": 0,
+  "enable_thinking": false,
+  "runs": {
+    "code": [
+      {
+        "rep": 0,
+        "prompt_tokens": 43,
+        "tokens": 384,
+        "unix": 1797412476.782805,
+        "ttft_s": 0.15156706795096397,
+        "decode_s": 4.06560231000185,
+        "decode_tps": 94.20498386125368,
+        "sha256": "47017dc96ffe0c9862acd2aa455810a999fffab16ecfa1c6d6a91c407e2c9d63"
+      },
+      {
+        "rep": 1,
+        "prompt_tokens": 43,
+        "tokens": 384,
+        "unix": 1797412481.0134907,
+        "ttft_s": 0.15110946900676936,
+        "decode_s": 4.069538873038255,
+        "decode_tps": 94.11385710982486,
+        "sha256": "47017dc96ffe0c9862acd2aa455810a999fffab16ecfa1c6d6a91c407e2c9d63"
+      },
+      {
+        "rep": 2,
+        "prompt_tokens": 43,
+        "tokens": 384,
+        "unix": 1797412485.2475498,
+        "ttft_s": 0.15635641291737556,
+        "decode_s": 4.147431096062064,
+        "decode_tps": 92.34632019894288,
+        "sha256": "47017dc96ffe0c9862acd2aa455810a999fffab16ecfa1c6d6a91c407e2c9d63"
+      },
+      {
+        "rep": 3,
+        "prompt_tokens": 43,
+        "tokens": 384,
+        "unix": 1797412489.5622995,
+        "ttft_s": 0.15604487899690866,
+        "decode_s": 4.075862025027163,
+        "decode_tps": 93.96785211281717,
+        "sha256": "47017dc96ffe0c9862acd2aa455810a999fffab16ecfa1c6d6a91c407e2c9d63"
+      },
+      {
+        "rep": 4,
+        "prompt_tokens": 43,
+        "tokens": 384,
+        "unix": 1797412493.8042405,
+        "ttft_s": 0.15781270992010832,
+        "decode_s": 4.051563805085607,
+        "decode_tps": 94.53140032479568,
+        "sha256": "47017dc96ffe0c9862acd2aa455810a999fffab16ecfa1c6d6a91c407e2c9d63"
+      }
+    ],
+    "prose": [
+      {
+        "rep": 0,
+        "prompt_tokens": 23,
+        "tokens": 376,
+        "unix": 1797412498.6775975,
+        "ttft_s": 0.1112753179622814,
+        "decode_s": 7.019823212991469,
+        "decode_tps": 53.42014871628018,
+        "sha256": "e560313581450d67fa033009830723f531766660dcaebea190341716705ed910"
+      },
+      {
+        "rep": 1,
+        "prompt_tokens": 23,
+        "tokens": 376,
+        "unix": 1797412505.8241231,
+        "ttft_s": 0.12814045592676848,
+        "decode_s": 7.039941746043041,
+        "decode_tps": 53.267486227535514,
+        "sha256": "e560313581450d67fa033009830723f531766660dcaebea190341716705ed910"
+      },
+      {
+        "rep": 2,
+        "prompt_tokens": 23,
+        "tokens": 376,
+        "unix": 1797412513.0039034,
+        "ttft_s": 0.14539046003483236,
+        "decode_s": 7.050210761954077,
+        "decode_tps": 53.18989923303553,
+        "sha256": "e560313581450d67fa033009830723f531766660dcaebea190341716705ed910"
+      }
+    ],
+    "structured": [
+      {
+        "rep": 0,
+        "prompt_tokens": 23,
+        "tokens": 384,
+        "unix": 1797412520.6052082,
+        "ttft_s": 0.12388849805574864,
+        "decode_s": 2.8415071779163554,
+        "decode_tps": 134.78762361629842,
+        "sha256": "0b54494021b8a09daadd9d0b7e6a629dd336464dc8d94a537f480c5d1a7dcc17"
+      },
+      {
+        "rep": 1,
+        "prompt_tokens": 23,
+        "tokens": 384,
+        "unix": 1797412523.5858858,
+        "ttft_s": 0.15153573104180396,
+        "decode_s": 2.8288583350367844,
+        "decode_tps": 135.39030755141005,
+        "sha256": "0b54494021b8a09daadd9d0b7e6a629dd336464dc8d94a537f480c5d1a7dcc17"
+      },
+      {
+        "rep": 2,
+        "prompt_tokens": 23,
+        "tokens": 384,
+        "unix": 1797412526.5818193,
+        "ttft_s": 0.12838712194934487,
+        "decode_s": 2.84621056902688,
+        "decode_tps": 134.56488573540355,
+        "sha256": "0b54494021b8a09daadd9d0b7e6a629dd336464dc8d94a537f480c5d1a7dcc17"
+      },
+      {
+        "rep": 3,
+        "prompt_tokens": 23,
+        "tokens": 384,
+        "unix": 1797412529.5716884,
+        "ttft_s": 0.13112434709910303,
+        "decode_s": 2.841143027995713,
+        "decode_tps": 134.80489937537135,
+        "sha256": "0b54494021b8a09daadd9d0b7e6a629dd336464dc8d94a537f480c5d1a7dcc17"
+      },
+      {
+        "rep": 4,
+        "prompt_tokens": 23,
+        "tokens": 384,
+        "unix": 1797412532.5591764,
+        "ttft_s": 0.1453193959314376,
+        "decode_s": 2.8390794000588357,
+        "decode_tps": 134.9028843617628,
+        "sha256": "0b54494021b8a09daadd9d0b7e6a629dd336464dc8d94a537f480c5d1a7dcc17"
+      }
+    ]
+  }
+}

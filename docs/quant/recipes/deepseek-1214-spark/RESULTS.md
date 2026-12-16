@@ -2,6 +2,30 @@
 
 I used the [1214 2.8 bpw weights](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/a3b1cfea181a49f459b0a7874b98cb1a94837472) with TP2, disk-backed Engram and confidence-based DSpark up to five drafts. The [launch recipe](README.md) includes the settings and model checks. All requests here used temperature 0 with thinking off, except the tokenization fixtures that explicitly request thinking.
 
+## Reproducing the short prompts
+
+I started both ranks from [the public recipe at `6016159`](https://github.com/avifenesh/drinkme/tree/601615986894241571c91af17d335f2e9bac7901/recipes/deepseek-1214-spark) on December 16. I used the text profile, a 1,048,576-token limit and `--tune` to record DSpark decisions. **The short prompts below used only 23 or 43 input tokens.** I warmed each prompt with 32 output tokens, then ran it three times. I extended to five when the range exceeded 0.5% of the median. [Request timings and response hashes](measurements/policy/decode.json).
+
+| Set B prompt | Input | Output | Repeats | Median TTFT | Median decode | Range, tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Python LRU cache | 43 | 384 | 5 | 156 ms | 94.11 tok/s | 92.35–94.53 |
+| Printing press essay | 23 | 376 | 3 | 128 ms | 53.27 tok/s | 53.19–53.42 |
+| Counting, one number per line | 23 | 384 | 5 | 131 ms | 134.80 tok/s | 134.56–135.39 |
+
+I also ran [five groups at each concurrency](measurements/policy/concurrent.jsonl), alternating ascending and descending order. All 70 streams reached 256 output tokens with no cached prompt tokens. Aggregate throughput includes prefill and runs from the first request to the last response. The other columns pool individual streams.
+
+| Simultaneous set A requests | Median aggregate, tok/s | Range, tok/s | Median stream TTFT | Median stream decode |
+|---|---:|---:|---:|---:|
+| 2 | 69.36 | 67.49–75.72 | 297 ms | 45.01 tok/s |
+| 4 | 102.42 | 100.25–108.66 | 516 ms | 34.75 tok/s |
+| 8 | 136.85 | 132.33–138.19 | 817 ms | 24.68 tok/s |
+
+### Why the default draft policy stayed
+
+I screened fixed depths 0–5 with three 192-token runs per prompt. The essay peaked at two drafts; code and counting peaked at five. Depth zero still runs the drafter. I then compared three cost tables based on measured round times with the installed confidence policy. In five alternating repetitions at a 384-token cap, the geometric mean of the three prompt medians was **87.58 tok/s with the original table and 87.53 with the best challenger**. I kept the original. [All 120 timed requests](measurements/policy/policies.json) include the output hashes and round counts.
+
+Repeated responses matched within each prompt in the short table and the cost-table comparison. In the fixed-depth screen one essay changed at output token 92. A separate [111-token diagnostic](measurements/policy/prose.json) found tied top log probabilities for “mechanical” and “modified” there, and for “was” and “stands” at token 18. I saw both openings even with temperature zero. Don't rely on byte-identical prose across calls.
+
 ## Original short-prompt run
 
 I used local overlays on the pinned image for the original run. [Full client results](measurements/original/decode_set_b.json) from December 15, 2026: one stream, three warmed repetitions per prompt, 384 output tokens maximum. All three texts matched within each prompt. Decode excludes time to first token (TTFT) and uses `(completion tokens − 1) / (last content chunk time − first content chunk time)`.
@@ -14,12 +38,13 @@ I used local overlays on the pinned image for the original run. [Full client res
 
 Counting is particularly easy to predict. The essay varied the most. The [original multi-stream client](measurements/original/concurrent_2_4_8.json) recorded 133.46 and 126.92 tok/s **aggregate** across eight streams, including prefill, 256 tokens per stream. That file does not record which prompt set was used.
 
-To reproduce the single-stream workload, run this on the head after `up`:
+To reproduce the workloads, run this on the head while the server is idle. The client runs the listed streams in order; I reversed the order on alternate repetitions for the table above.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bertholomus/TensorFold/fe6f9f7b373db76422ddfa121577238474c0a1b7/tools/dsv41/kit_bench.py -o kit_bench.py
 echo '83a4fbeb987032f906cf00d3f6c9dd2fad47dd675e75dd498c4c4188d63a6c0d  kit_bench.py' | sha256sum -c -
 python3 kit_bench.py --base http://127.0.0.1:8000 --model dsv41 decode --set b --tokens 384 --reps 3
+python3 kit_bench.py --base http://127.0.0.1:8000 --model dsv41 concurrent --set a --streams 2,4,8 --tokens 256 --reps 5
 ```
 
 ## Cold retrieval and cached follow-up

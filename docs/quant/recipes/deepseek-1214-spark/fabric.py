@@ -24,5 +24,25 @@ def address(nic, hca):
     raise ValueError(f"No RoCE v2 IPv4 GID for {nic} {ip} on {hca} port 1")
 
 
+def ports():
+    """List port-1 devices with an active IPv4 RoCE v2 GID."""
+    result = {}
+    for device in sorted(Path("/sys/class/infiniband").glob("*")):
+        attrs = device / "ports/1/gid_attrs/ndevs"
+        for path in attrs.glob("*"):
+            try:
+                # Unused GID slots exist in sysfs but return EINVAL on read.
+                nic = path.read_text().strip()
+                ip, gid = address(nic, device.name)
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                continue
+            result[device.name] = {"nic": nic, "ip": ip, "gid": gid}
+            break
+    return result
+
+
 if __name__ == "__main__":
-    print(*address(*sys.argv[1:]))
+    if sys.argv[1:] == ["--list"]:
+        print(json.dumps(ports()))
+    else:
+        print(*address(*sys.argv[1:]))

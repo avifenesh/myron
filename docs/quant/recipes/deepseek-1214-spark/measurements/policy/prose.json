@@ -1,0 +1,130 @@
+[
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "fixed:1",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally "
+  },
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "fixed:1",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally ",
+    "top_ties": {
+      "17": [
+        [
+          " was",
+          -0.9174900054931641
+        ],
+        [
+          " stands",
+          -0.9174900054931641
+        ]
+      ],
+      "91": [
+        [
+          " mechanical",
+          -0.96608567237854
+        ],
+        [
+          " modified",
+          -0.96608567237854
+        ]
+      ]
+    }
+  },
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "conf:28.90,32.85,36.57,40.13,42.62,45.69",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally "
+  },
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "conf:28.90,32.85,36.57,40.13,42.62,45.69",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally ",
+    "top_ties": {
+      "17": [
+        [
+          " was",
+          -0.9174900054931641
+        ],
+        [
+          " stands",
+          -0.9174900054931641
+        ]
+      ],
+      "91": [
+        [
+          " mechanical",
+          -0.96608567237854
+        ],
+        [
+          " modified",
+          -0.96608567237854
+        ]
+      ]
+    }
+  },
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "fixed:1",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally "
+  },
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "fixed:1",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally ",
+    "top_ties": {
+      "17": [
+        [
+          " was",
+          -0.9174900054931641
+        ],
+        [
+          " stands",
+          -0.9174900054931641
+        ]
+      ],
+      "91": [
+        [
+          " mechanical",
+          -0.96608567237854
+        ],
+        [
+          " modified",
+          -0.96608567237854
+        ]
+      ]
+    }
+  },
+  {
+    "sha256": "a4244cc09f5d3f6dc9674fa7817d205f333f262475aebeff3668008776320970",
+    "policy": "conf:28.90,32.85,36.57,40.13,42.62,45.69",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg stands as one of the most transformative events in Europea"
+  },
+  {
+    "sha256": "ffb0dfceca67ca68c01c9121fe0de479606aaca61ef751010d83c76df2a2d216",
+    "policy": "conf:28.90,32.85,36.57,40.13,42.62,45.69",
+    "start": "The invention of the printing press in the mid-15th century by Johannes Gutenberg was a watershed moment in European history, fundamentally ",
+    "top_ties": {
+      "17": [
+        [
+          " was",
+          -0.9174900054931641
+        ],
+        [
+          " stands",
+          -0.9174900054931641
+        ]
+      ],
+      "91": [
+        [
+          " mechanical",
+          -0.96608567237854
+        ],
+        [
+          " modified",
+          -0.96608567237854
+        ]
+      ]
+    }
+  }
+]

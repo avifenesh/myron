@@ -1,5 +1,7 @@
 # drinkme
 
+**Here to run DeepSeek V4.1 Flash 1214 EXL3?** [Start the two-Spark server](recipes/deepseek-1214-spark/#quick-start). The launcher installs the rank-block loader inside a pinned vLLM container. You can skip the quantization planner below.
+
 `drinkme` plans how to quantize a mixture-of-experts model for a fixed memory budget. Give it a model and a hardware profile. It estimates what fits after reserving space for the cache, then picks a precision for each expert or layer.
 
 I built it because two checkpoints can use the same amount of memory and give different answers. Moving bits between layers in my 24 GB Qwen4 build cut mean KL divergence from 0.03864 to 0.03504. Both versions allocated 19.35 GiB with a 16K cache.

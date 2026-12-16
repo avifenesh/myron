@@ -3,9 +3,14 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+QUANT = "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+UPSTREAM = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+ENGRAM = {"model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"}
 
 
 def identity(path):
@@ -13,17 +18,63 @@ def identity(path):
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
-def main(root, cache):
+def runtime_files():
     manifest = Path(__file__).with_name("checkpoint.sha256").read_bytes()
     if (
         hashlib.sha256(manifest).hexdigest()
         != "fc9be921a3438aacda939472159c67603db303776bf4d0bbd8a3c9159be40276"
     ):
         raise ValueError("wrong 1214 manifest")
-    files = {s[66:]: s[:64] for s in manifest.decode().splitlines() if not s.endswith("  README.md")}
+    return {s[66:]: s[:64] for s in manifest.decode().splitlines() if not s.endswith("  README.md")}
+
+
+def download(root, files):
+    """Fetch only missing files. Never replace an existing shard or follow a link outside the model."""
+    missing = set()
+    present = 0
+    for name in files:
+        path = root / name
+        if not path.resolve().is_relative_to(root.resolve()) or path.is_symlink():
+            raise ValueError(f"{path}: use real files under --model")
+        if path.is_file():
+            present += path.stat().st_size
+        else:
+            missing.add(name)
+    if not missing:
+        print(f"All runtime files present in {root}; skipping download.")
+        return
+    if not shutil.which("hf"):
+        raise RuntimeError("Install the Hugging Face CLI (hf) on each Spark and make it available over SSH.")
+    root.mkdir(parents=True, exist_ok=True)
+    needed = max(0, 406_750_004_094 - present)
+    if shutil.disk_usage(root).free < needed:
+        raise RuntimeError(f"{root}: need {needed / 1e9:.1f} GB for missing files, plus cache space")
+    for repo, revision, names in (
+        (QUANT, "a3b1cfea181a49f459b0a7874b98cb1a94837472", missing - ENGRAM),
+        (UPSTREAM, "8108c1f477ea07125394e8be834696f6f9b13cfe", missing & ENGRAM),
+    ):
+        if names:
+            print(f"Downloading {len(names)} files from {repo} to {root}", flush=True)
+            subprocess.run(
+                ["hf", "download", repo, *sorted(names), "--revision", revision, "--local-dir", root],
+                check=True,
+            )
+
+
+def main(root, cache, fetch=False):
+    files = runtime_files()
     tensors = {n for n in files if n.endswith(".safetensors")}
-    if {p.name for p in root.glob("*.safetensors")} != tensors:
-        raise ValueError("unexpected or missing safetensors shards; use a clean 1214 --local-dir")
+    extra = {p.name for p in root.glob("*.safetensors")} - tensors
+    if extra:
+        raise ValueError(f"{root}: unexpected shard {min(extra)}; use a clean 1214 --model directory")
+    if fetch:
+        download(root, files)
+    missing = [n for n in files if not (root / n).is_file()]
+    if missing:
+        raise ValueError(
+            f"{root}: missing {len(missing)} files including {missing[0]}. "
+            "Set --model to the directory on both Sparks or run launch with --download."
+        )
     receipt = cache / "verified.json"
     saved = json.loads(receipt.read_text()) if receipt.is_file() else {}
     verified = {}
@@ -56,4 +107,4 @@ def main(root, cache):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]))
+    main(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:] == ["--download"])

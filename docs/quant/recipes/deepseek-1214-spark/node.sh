@@ -3,6 +3,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 image=ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark@sha256:5817414f92e9bec0406dfc4575e16b282209f0cb1ead16fe53d51bac7ac9e9e4
 model=${MODEL_DIR:-"$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"}
+# The original model card used a shorter directory. Reuse that download too.
+if [[ -z ${MODEL_DIR:-} && ! -d $model && -d $HOME/models/deepseek-1214-exl3 ]]; then
+    model="$HOME/models/deepseek-1214-exl3"
+fi
 cache=${CACHE_DIR:-"$HOME/.cache/drinkme-1214"}
 nic=${FAB_IF:-enp1s0f0np0}
 hca=${FAB_HCA:-rocep1s0f0}
@@ -21,6 +25,7 @@ case "$1" in
     fi
     ;;
   verify) exec python3 "$here/verify.py" "$model" "$cache" ;;
+  download) exec python3 "$here/verify.py" "$model" "$cache" --download ;;
   check) exec docker run --rm --network none "${args[@]}" "$image" /recipe/install.sh python3 /recipe/check.py ;;
   build) exec docker run --rm --network none --gpus all "${args[@]}" "$image" /recipe/install.sh timeout 1200 python3 /recipe/prebuild.py ;;
   fabric) exec python3 "$here/fabric.py" "$nic" "$hca" ;;
@@ -102,5 +107,5 @@ case "$1" in
         ;;
     esac
     ;;
-  *) echo "usage: bash node.sh pull|verify|check|build|fabric|preflight|start|status|logs|stop" >&2; exit 2 ;;
+  *) echo "usage: bash node.sh pull|download|verify|check|build|fabric|preflight|start|status|logs|stop" >&2; exit 2 ;;
 esac

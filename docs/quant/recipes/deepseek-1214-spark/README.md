@@ -1,23 +1,80 @@
 # DeepSeek V4.1 Flash 1214 on two DGX Sparks
 
-I ran [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/a3b1cfea181a49f459b0a7874b98cb1a94837472) on two 128 GB GB10s. The gate and up weights have a separate block for each rank. [Patch 01](patches/01-rank-block.patch) teaches `vllm_exl3_moe` to load them. **Use the checkpoint as downloaded.** You don't need to convert it, build vLLM or install a fork.
+Run [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/a3b1cfea181a49f459b0a7874b98cb1a94837472) with **`pair.py` in this directory**. It starts one vLLM server across two 128 GB DGX Sparks. The head serves the API. The worker holds the other half of the model. The launcher installs [the rank-block loader](patches/01-rank-block.patch) in both containers. Stock `vllm serve` can't read this layout.
+
+## Quick start
+
+Run these commands **once on your laptop or another machine that can SSH into both Sparks**. Replace `spark-a` and `spark-b` with the names you use for SSH. You need Git, Python 3.10+ and `rsync` on that machine.
+
+Both Sparks need NVIDIA Docker, `rsync`, a working RoCE link between them, and SSH access that can run Docker without a password. Use these commands if you already put the weights in `~/models/deepseek-1214-exl3` or `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` on both Sparks:
+
+```bash
+git clone --single-branch --branch serve/deepseek-1214-spark https://github.com/avifenesh/drinkme.git
+cd drinkme/recipes/deepseek-1214-spark
+python3 pair.py launch --head spark-a --worker spark-b
+```
+
+- **Different folder?** Add `--model /absolute/path/on/both/sparks` to the last line. Use the directory containing `model.safetensors.index.json`, not the path on your laptop.
+- **Missing weights or Engram files?** Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) on both Sparks and add `--download` to the last line. Allow **407 GB per Spark** plus space for the image and caches. A fresh download goes to `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` unless you set `--model`.
+
+`launch` finds the RoCE ports, pulls the pinned image, verifies the weights, builds the CUDA extensions and starts both ranks. `--download` fetches only missing files from the two pinned revisions. The first verification reads 407 GB on each Spark. My first text startup took another 324 seconds after preparation.
+
+Wait for **`First request: 13 × 17 = 221`** and **`Ready`**. The command returns and both containers keep running. Try your own question from the same terminal:
+
+```bash
+python3 pair.py ask --head spark-a --prompt "Why is the sky blue? Answer in one sentence."
+```
+
+Stop both ranks when you're done:
+
+```bash
+python3 pair.py down --head spark-a --worker spark-b
+```
+
+## Choose text or vision
 
 | Start with | Per-request limit, including output | What I tested |
 |---|---:|---|
 | `--profile text` (default) | 1,048,576 tokens, no images | Retrieved a code from 1,000,000 uncached input tokens. First token in 606.4 s. |
 | `--profile vision` | 131,072 tokens, one image | Read a code and identified the image in a 130,336-token request. First token in 53.5 s. |
 
-One million tokens uses nearly the whole shared cache. Leave both machines idle apart from the server. [Measurements and limits](RESULTS.md) include short decode speeds, memory headroom, the cold prompts and cached follow-ups.
+One million tokens uses nearly the whole shared cache. Leave both machines idle apart from the server. [Measurements and limits](RESULTS.md) include short decode speeds, memory headroom, cold prompts and cached follow-ups.
 
-## Before starting
+To enable images, add `--profile vision` to `launch`. If text is already running, stop it first. Once you've prepared the nodes, `up` starts either profile without rebuilding. Repeat your `--model` option if you chose a custom path.
 
-- On both Sparks: Docker with NVIDIA GPU access, local NVMe, Python 3.10+, Bash, `sha256sum`, `ip`, `rsync`, `curl` and a configured RoCE link. I used driver `580.196.07` and two active 200 Gb/s ports per Spark. Check `rdma link show` and `ip -br -4 addr` on each. The example uses the same interface names on both machines. The selected port needs one global IPv4 address per Spark, with a direct route to the peer.
-- Use a trusted private fabric. The containers use host networking and IPC. Allow rank communication, including TCP 25000, UDP 25001 for peer health and the ports NCCL/Gloo negotiate. The chat API binds only to `127.0.0.1:8000` on the head.
-- On the controller: Bash, Python 3.10+, `rsync`, and noninteractive SSH to each Spark with permission to run Docker. The controller can be a laptop. No CUDA or Python packages are needed there.
+```bash
+python3 pair.py down --head spark-a --worker spark-b
+python3 pair.py up --head spark-a --worker spark-b --profile vision
+ssh spark-a 'python3 ~/.cache/drinkme-1214/recipe/probe.py vision'
+```
 
-### Weights on each Spark
+The [vision probe](probe.py) sends four PNGs to `/v1/chat/completions`. The target processes one `image_url` block per request. DSpark sees text only. I used the checkpoint's tower and aligner without conversion.
 
-If you already have the quant and **both 1214 Engram shards**, skip these downloads. Point `--model` below at the same absolute path on both machines. Use real files in a clean directory. Budget 407 GB per machine for the model, plus the container image, compiler caches and download space.
+## Connect an OpenAI-compatible client
+
+The API listens on the **head's** loopback address. To use it from your laptop, leave this SSH tunnel running in a separate terminal:
+
+```bash
+ssh -N -L 8000:127.0.0.1:8000 spark-a
+```
+
+Use base URL `http://127.0.0.1:8000/v1` and model `dsv41`. In another terminal on your laptop:
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv41","messages":[{"role":"user","content":"What is 13 times 17? Reply with just the integer."}],"temperature":0,"max_tokens":16,"chat_template_kwargs":{"enable_thinking":false}}'
+```
+
+Allow at least 15 minutes for a cold million-token prefill. Prompts, chat framing and generated tokens share the context limit.
+
+## Manual setup and diagnostics
+
+Use these steps if you want to control the download, select the network devices yourself or separate preparation from startup.
+
+**On each Spark:** use local NVMe, Python 3.10+, Bash, `sha256sum`, `ip`, `rsync`, `curl`, Docker with NVIDIA GPU access and a configured RoCE link. I used driver `580.196.07` and two active 200 Gb/s ports per Spark. The containers use host networking and IPC on a trusted private fabric. Allow TCP 25000, UDP 25001 for peer health and the ports NCCL/Gloo negotiate.
+
+To download manually, run this on **both** Sparks. Skip it if `launch --download` already fetched the weights.
 
 ```bash
 model="$HOME/models/deepseek-1214-exl3"
@@ -29,53 +86,23 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 echo "$model"
 ```
 
-### Launch from the controller
-
-Replace the SSH names and the model path. Set `--nic` and `--hca` to the matching netdev and RDMA device from `rdma link show`. The example lists both connected adapters for NCCL. If you have only one, omit `--nccl-hcas` to use just `--hca`; I measured the two-port setup.
+**Back on the controller:** from the recipe directory, use `rdma link show` and `ip -br -4 addr` over SSH to identify the active ports. Discovery expects the same device names on both Sparks, one global IPv4 address on each selected interface and direct routes to the peer. Here is my explicit two-port configuration. For one port omit `--nccl-hcas`.
 
 ```bash
-git clone -b serve/deepseek-1214-spark --single-branch https://github.com/avifenesh/drinkme.git
-cd drinkme/recipes/deepseek-1214-spark
 head=spark-a
 worker=spark-b
 pair=(--head "$head" --worker "$worker" --model /home/USER/models/deepseek-1214-exl3
       --nic enp1s0f0np0 --hca rocep1s0f0 --nccl-hcas rocep1s0f0,roceP2p1s0f0)
 python3 -u pair.py prepare "${pair[@]}"
 python3 -u pair.py up "${pair[@]}"
-ssh "$head" 'python3 ~/.cache/drinkme-1214/recipe/probe.py smoke'
-```
-
-`prepare` copies this directory, pulls the pinned image if missing, verifies the files, exercises both rank selections and the chat encoder on CPU, then compiles the CUDA extensions **before** loading weights. The first integrity check reads 407 GB per node. Reuse the same cache and run `prepare` again after updating the recipe. `up` verifies both copies, starts both ranks and waits up to 20 minutes for the API. My first text boot took 324 seconds after preparation.
-
-Ask a question from the controller:
-
-```bash
-ssh "$head" 'curl -fsS http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d @-' <<'JSON'
-{"model":"dsv41","messages":[{"role":"user","content":"What is 13 times 17? Reply with just the integer."}],"temperature":0,"max_tokens":16,"chat_template_kwargs":{"enable_thinking":false}}
-JSON
-```
-
-For a local client, run `ssh -N -L 8000:127.0.0.1:8000 "$head"` and use `http://127.0.0.1:8000/v1` with model `dsv41`. Allow at least 15 minutes for a cold million-token prefill. Prompts, chat framing and generated tokens share the context limit.
-
-```bash
 python3 pair.py status "${pair[@]}"
 python3 pair.py logs "${pair[@]}"
+ssh "$head" 'python3 ~/.cache/drinkme-1214/recipe/probe.py smoke'
 ssh "$head" 'python3 ~/.cache/drinkme-1214/recipe/probe.py long --length 65536 --followup'
 python3 pair.py down "${pair[@]}"
 ```
 
-### Switch to vision
-
-Stop text first. The vision profile enables the existing tower and aligner, reduces the KV reservation and allows one `image_url` block per prompt. The target processes the image; DSpark receives text-only draft inputs. I didn't need to convert the vision weights.
-
-```bash
-python3 -u pair.py up "${pair[@]}" --profile vision
-ssh "$head" 'python3 ~/.cache/drinkme-1214/recipe/probe.py vision'
-ssh "$head" 'python3 ~/.cache/drinkme-1214/recipe/probe.py vision-long'
-python3 pair.py down "${pair[@]}"
-```
-
-The [vision probe](probe.py) sends PNG data URLs to `/v1/chat/completions`. Run probes with no other clients: they check server-wide counters.
+`prepare` copies this directory, verifies the files, exercises both rank selections and the 1214 chat encoder on CPU, then compiles the CUDA extensions before loading weights. Run it again after updating the recipe. `up` verifies both copies, starts both ranks and waits up to 20 minutes for the API. Run probes with no other clients: they check server-wide counters.
 
 ## If startup fails
 
