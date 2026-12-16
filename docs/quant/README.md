@@ -73,7 +73,7 @@ All three Qwen4 builds use a **20.8 GB embedding table**. On a discrete GPU you 
 
 Each SwiGLU expert has three matrices. Adding one bit to the down projection costs a third of a bit per weight across the expert. Adding one bit to both gate and up costs twice as much. I measure the error for each pair of settings, then use layer sensitivity to decide where that extra precision helps most.
 
-The runtime limits the choices. Qwen4 uses one pair per layer so ExLlamaV3 can run the experts together. The DeepSeek loader accepts a different pair for each expert.
+The runtime limits the choices. Qwen4 uses one pair per layer so ExLlamaV3 can run the experts together. The DeepSeek loader accepts a different pair for each expert. For that path, the solver [checks each expert's minimum rate](docs/execution.md#per-expert-floors) before pruning the grid.
 
 For whole layers, `drinkme` searches [discrete rate pairs](docs/layer-frontier.md) under storage and decode budgets. A fractional mixture can look cheaper on paper even when the runtime cannot use it. The solver reproduced all 40 pairs in the published Qwen4 24 GB plan.
 
