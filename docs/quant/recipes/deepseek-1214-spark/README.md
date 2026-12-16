@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash 1214 on two DGX Sparks
 
-Run [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/a3b1cfea181a49f459b0a7874b98cb1a94837472) with **`pair.py` in this directory**. It starts one vLLM server across two 128 GB DGX Sparks. The head serves the API. The worker holds the other half of the model. The launcher installs [the rank-block loader](patches/01-rank-block.patch) in both containers. Stock `vllm serve` can't read this layout.
+Run [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) with **`pair.py` in this directory**. It starts one vLLM server across two 128 GB DGX Sparks. The head serves the API. The worker holds the other half of the model. The launcher installs [the rank-block loader](patches/01-rank-block.patch) in both containers. Stock `vllm serve` can't read this layout.
 
 ## Quick start
 
@@ -9,13 +9,14 @@ Run these commands **once on your laptop or another machine that can SSH into bo
 Both Sparks need NVIDIA Docker, `rsync`, a working RoCE link between them, and SSH access that can run Docker without a password. Use these commands if you already put the weights in `~/models/deepseek-1214-exl3` or `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` on both Sparks:
 
 ```bash
-git clone --single-branch --branch serve/deepseek-1214-spark https://github.com/avifenesh/drinkme.git
-cd drinkme/recipes/deepseek-1214-spark
+git clone -b serve/deepseek-1214-spark --single-branch https://github.com/avifenesh/drinkme.git drinkme-1214
+cd drinkme-1214/recipes/deepseek-1214-spark
 python3 pair.py launch --head spark-a --worker spark-b
 ```
 
 - **Different folder?** Add `--model /absolute/path/on/both/sparks` to the last line. Use the directory containing `model.safetensors.index.json`, not the path on your laptop.
 - **Missing weights or Engram files?** Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) on both Sparks and add `--download` to the last line. Allow **407 GB per Spark** plus space for the image and caches. A fresh download goes to `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` unless you set `--model`.
+- **Already cloned this branch?** Run `git pull --ff-only` from your serving checkout. The original `6016159` snapshot predates `launch` and `ask`.
 
 `launch` finds the RoCE ports, pulls the pinned image, verifies the weights, builds the CUDA extensions and starts both ranks. `--download` fetches only missing files from the two pinned revisions. The first verification reads 407 GB on each Spark. My first text startup took another 324 seconds after preparation.
 

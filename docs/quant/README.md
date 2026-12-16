@@ -1,12 +1,32 @@
 # drinkme
 
-**Here to run DeepSeek V4.1 Flash 1214 EXL3?** [Start the two-Spark server](recipes/deepseek-1214-spark/#quick-start). The launcher installs the rank-block loader inside a pinned vLLM container. You can skip the quantization planner below.
-
 `drinkme` plans how to quantize a mixture-of-experts model for a fixed memory budget. Give it a model and a hardware profile. It estimates what fits after reserving space for the cache, then picks a precision for each expert or layer.
 
-I built it because two checkpoints can use the same amount of memory and give different answers. Moving bits between layers in my 24 GB Qwen4 build cut mean KL divergence from 0.03864 to 0.03504. Both versions allocated 19.35 GiB with a 16K cache.
+## Run DeepSeek V4.1 Flash 1214 on two DGX Sparks
+
+For [the 2.8 bpw checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw), use the [serving branch](https://github.com/avifenesh/drinkme/tree/serve/deepseek-1214-spark/recipes/deepseek-1214-spark#quick-start). Its launcher installs the rank-block loader in a pinned vLLM container on each Spark. You can skip the planner.
+
+Run this once from a machine with Git, Python 3.10+, `rsync` and SSH access to both 128 GB Sparks. Replace `spark-a` and `spark-b` with your SSH names. Both Sparks need NVIDIA Docker, `rsync` and a working RoCE link.
+
+```bash
+git clone -b serve/deepseek-1214-spark --single-branch https://github.com/avifenesh/drinkme.git drinkme-1214
+cd drinkme-1214/recipes/deepseek-1214-spark
+python3 pair.py launch --head spark-a --worker spark-b
+```
+
+`launch` looks for the weights in `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` or `~/models/deepseek-1214-exl3` on each Spark. Add `--model /absolute/path/on/both/sparks` for another directory. Add `--download` to fetch missing files with `hf` on both Sparks (407 GB each from scratch).
+
+After `Ready`, ask a question from the same terminal:
+
+```bash
+python3 pair.py ask --head spark-a --prompt "Why is the sky blue? Answer in one sentence."
+```
+
+Stop both ranks with `python3 pair.py down --head spark-a --worker spark-b`. The [full recipe](https://github.com/avifenesh/drinkme/tree/serve/deepseek-1214-spark/recipes/deepseek-1214-spark#choose-text-or-vision) covers vision, the OpenAI-compatible API and troubleshooting.
 
 ## Try the planner
+
+I built the planner because two checkpoints can use the same amount of memory and give different answers. Moving bits between layers in my 24 GB Qwen4 build cut mean KL divergence from 0.03864 to 0.03504. Both versions allocated 19.35 GiB with a 16K cache.
 
 Python 3.10 or newer is enough. This example runs on CPU without downloading weights.
 
@@ -35,7 +55,7 @@ For Qwen4, [plan a Memra request](docs/execution.md) with a specific cache capac
 | [Qwen4 · 24 GB](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-24GB) | Smallest Qwen4 build | 19.35 GiB at 16K |
 | [Qwen4 · 32 GB](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-32GB) | Save 2 GiB over the 6-bit build | 26.01 GiB at 64K |
 | [Qwen4 · 6.0 bpw](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-EXL3-6.0bpw) | Closest to BF16 on my Qwen4 panel | 28.01 GiB at 64K |
-| [DeepSeek V4.1 Flash 1214 · 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | [Run on two DGX Sparks](recipes/deepseek-1214-spark/) | 189.67 GiB of core weights, plus Engram on disk |
+| [DeepSeek V4.1 Flash 1214 · 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | [Run on two DGX Sparks](#run-deepseek-v41-flash-1214-on-two-dgx-sparks) | 189.67 GiB of core weights, plus Engram on disk |
 
 I measured the Qwen4 figures on an RTX PRO 6000 Blackwell with the model and cache loaded. I used allocator limits for the 24 GB and 32 GB targets. I also [ran the 24 GB build on an RTX 4090](docs/results.md#rtx-4090-fit-check) with a 16K cache. The 32 GB build still needs a physical 5090 test.
 
