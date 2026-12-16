@@ -1968,9 +1968,9 @@ cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_
       group: "Weight Ops & Recipes",
       path: "recipes/orthogonal_signature.py",
       tag: "Sig ⊥ Prompt",
-      summary: "Disentangled authorship & multi-voice attribution recipes: MultiDepthSpanReadout + OrthogonalSignatureHead, K-voice RoutedAuthorCausalLM, and sequential t+1..t+4 RoutedMtpRecipe.",
+      summary: "Disentangled authorship & multi-voice attribution recipes: MultiDepthSpanReadout + OrthogonalSignatureHead, K-voice RoutedAuthorCausalLM, and FP32-master sequential t+1..t+4 RoutedMTPRecipe.",
       code: `# 1. OrthogonalSignatureClassifier: u_sig ⊥ u_prompt + Sub-Center ArcFace + SupCon + damped Sinkhorn
-# 2. RoutedAuthorCausalLM & RoutedMtpRecipe: K virtual prefixes + routed-B bmm LoRA + t+1..t+4 MTP verifier`,
+# 2. RoutedAuthorCausalLM & RoutedMTPRecipe: K virtual prefixes + FP32 routed-B bmm LoRA + t+1..t+4 MTP verifier`,
       invariants: "Initial cross-Gram penalty < 1e-6; equal-prior centered multi-voice Bayes scoring & prompt-similarity repulsion.",
       provenance: "Dogfooded across encoder and embedding backbones over 4-GPU torchrun DDP.",
     },
@@ -2163,7 +2163,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "11 · Inkling-2 Looped MoE",
       title: "Slice 11 [MEASURED & SHIPPED] — Inkling-2-Mini (26.4B Looped MoE, 200K, softcap=30) + drinkme 594B Teacher, Governance & Speech Hardening",
       ships: "30.0-softcapped giant-vocab kernels, Thin-QR SVD anchored WiSE-FT, grouped_mm + Triton sconv, hybrid-cache RL rollouts, myron data seal/restore/clean, atomic runner guards & bounded RNN-T/beam primitives.",
-      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,189+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms).",
+      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,210+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms).",
     },
   ];
 
