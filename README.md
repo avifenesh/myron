@@ -220,13 +220,15 @@ myron data restore data/train_pool   # stages in sibling dir & verifies pinned M
 myron data clean runs/ --ceiling-gib 120 --include-intermediate-ckpts --apply
 ```
 
+Secret checks in `myron data mark|verify|seal` automatically invoke [`scrump`](https://github.com/avifenesh/scrump) (`scrump scan --fail-on-hit` on nested `.tar`/`.zst`/`.zip`/SQLite/binary capture artifacts and batched `scrump --records scan --fail-on-hit -` on text/JSONL shards) when `scrump` is installed, and retain built-in Python token/key regexes as a zero-dependency fallback when `scrump` is absent.
+
 ---
 
 ## Repository Guide
 
 | Directory / Document | Contents |
 | :--- | :--- |
-| [`myron/`](myron/README.md) | Core engine package: `protocol.py` (`TaskRecipe`), Layer 0 `contracts/` (`leak_guard`, `data_governance`, `library_bridge`), `backends/torch_cuda/` & `backends/mlx_metal/`, `adapters/`, `weight_ops/`, `recipes/`, `hf.py`, `data.py`, `harvester.py`, `fleet/`, and `cli.py`. |
+| [`myron/`](myron/README.md) | Core engine package: `protocol.py` (`TaskRecipe`), Layer 0 `contracts/` (`leak_guard`, `pcm_overlap`, `secret_scan`, `data_governance`, `library_bridge`), `backends/torch_cuda/` & `backends/mlx_metal/`, `adapters/`, `weight_ops/`, `recipes/`, `hf.py`, `data.py`, `harvester.py`, `fleet/`, and `cli.py`. |
 | [`benchmarks/`](benchmarks/README.md) | Multi-architecture CUDA benchmark scripts (`Blackwell SM120`, `Ampere SM80`, `Ada SM89`, `GB10`) and SHA-256-verified JSON hardware receipts. |
 | [`experiments/qwen_machine_code/`](experiments/qwen_machine_code/README.md) | Cross-family raw `x86-64` System V machine-code specialization benchmark, `PROT_EXEC` `mmap` silicon harness, 200-game Tic-Tac-Toe referee, and 8-arm cross-family campaigns (`Qwen3-1.7B`, `Gemma-3 12B`, `Inkling-2-Mini`) against `TRL 1.20.0`. |
 | [`web/`](web/README.md) | Self-contained interactive architecture and empirical data-visualization monograph (`python3 -m http.server 8765 -d web`). |

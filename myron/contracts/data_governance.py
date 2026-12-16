@@ -155,33 +155,22 @@ def canonical_kind(kind: str) -> str:
     return CANONICAL_KIND_MAP[norm]
 
 
-def scan_for_secrets(root_or_file: str | Path, *, max_bytes_per_file: int = 64 * 1024 * 1024) -> tuple[bool, list[str]]:
-    """Scan text/metadata/JSONL files for accidental API tokens or private keys without logging values."""
-    target = Path(root_or_file)
-    paths: list[Path] = []
-    if target.is_file():
-        paths = [target]
-    elif target.is_dir():
-        for base, _, names in os.walk(target):
-            for name in sorted(names):
-                p = Path(base) / name
-                if p.is_file() and not p.is_symlink() and p.suffix.lower() in _TEXT_SCAN_SUFFIXES:
-                    paths.append(p)
-    findings: list[str] = []
-    base_root = target if target.is_dir() else target.parent
-    for p in paths:
-        if p.stat().st_size > max_bytes_per_file:
-            continue
-        rel = p.relative_to(base_root).as_posix()
-        try:
-            with p.open("r", encoding="utf-8", errors="replace") as stream:
-                for line_no, line in enumerate(stream, start=1):
-                    for pat_name, regex in _SECRET_PATTERNS:
-                        if regex.search(line):
-                            findings.append(f"{rel}:{line_no}:{pat_name}")
-        except OSError as exc:
-            findings.append(f"{rel}:0:read_error:{exc}")
-    return (len(findings) == 0), findings
+def scan_for_secrets(
+    root_or_file: str | Path,
+    *,
+    max_bytes_per_file: int = 64 * 1024 * 1024,
+    use_scrump: bool = True,
+    scrump_bin: str | Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Scan text/metadata/JSONL and capture/archive files via `scrump` with Python regex fallback."""
+    from myron.contracts.secret_scan import scan_for_secrets as _scan
+
+    return _scan(
+        root_or_file,
+        max_bytes_per_file=max_bytes_per_file,
+        use_scrump=use_scrump,
+        scrump_bin=scrump_bin,
+    )
 
 
 def _classify_row_thinking(row: Mapping[str, Any]) -> tuple[str, list[str]]:
