@@ -224,12 +224,17 @@ class RoutedAuthorMTP(nn.Module):
         rank: int = 24,
         alpha: float = 48.0,
         vocab_tile_tokens: int = 512,
+        *,
+        fused_accept_stats: bool = False,
     ) -> None:
         super().__init__()
         if horizons < 2:
             raise ValueError("horizons must be >= 2 for Multi-Token Prediction")
         self.n_authors = int(n_authors)
         self.horizons = int(horizons)
+        if type(fused_accept_stats) is not bool:
+            raise TypeError("fused_accept_stats must be a bool")
+        self.fused_accept_stats = fused_accept_stats
         self.vocab_tile_tokens = int(vocab_tile_tokens)
         if self.vocab_tile_tokens <= 0:
             raise ValueError("vocab_tile_tokens must be positive")
@@ -345,6 +350,16 @@ class RoutedAuthorMTP(nn.Module):
         step = self.vocab_tile_tokens
         for s in range(0, N * L, step):
             e = min(s + step, N * L)
+            if need_accept_stats and self.fused_accept_stats and not torch.is_grad_enabled():
+                from myron.backends.torch_cuda.kernels.selected_logprobs import (
+                    selected_logprobs,
+                )
+
+                lp, first = selected_logprobs(F.linear(flat_h[s:e], w, b), flat_t[s:e])
+                lps.append(lp)
+                top1s.append((first == flat_t[s:e]).float())
+                probs.append(torch.exp(lp))
+                continue
             lg = F.linear(flat_h[s:e], w, b).float()
             lse = torch.logsumexp(lg, dim=-1)
             t_lg = lg.gather(-1, flat_t[s:e].unsqueeze(1)).squeeze(1)
