@@ -1,0 +1,51 @@
+{
+  "calibration": {
+    "exact": true,
+    "groups": 4,
+    "negative_controls": [
+      "order",
+      "beta",
+      "class",
+      "scale",
+      "saved_scale"
+    ],
+    "partial": true,
+    "steps": 8,
+    "stop": 3,
+    "temporary_removed": true
+  },
+  "cuda": "13.0",
+  "device": "cuda",
+  "hardware": "NVIDIA GB10",
+  "measurement": {
+    "additional_device_bytes": 0,
+    "groups": 4,
+    "iterations": 10,
+    "median_ms": {
+      "pack": 0.14306489611044526,
+      "pack_with_check": 0.8537795976735651
+    },
+    "parameters": 655,
+    "samples_ms": {
+      "pack": [
+        0.14306489611044526,
+        0.14398809289559722,
+        0.14251290122047067
+      ],
+      "pack_with_check": [
+        0.8537795976735651,
+        0.8548275101929903,
+        0.8383938926272094
+      ]
+    },
+    "shape": [
+      8,
+      8
+    ],
+    "warmup_pairs": 2
+  },
+  "python": "3.12.16",
+  "replay_peak_bytes": 31232,
+  "torch": "2.14.1+cu130",
+  "workload": "Synthetic grouped AdamW restart and optimizer checkpoint metadata, excluding serialization and storage"
+}

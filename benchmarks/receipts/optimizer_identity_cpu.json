@@ -1,0 +1,51 @@
+{
+  "calibration": {
+    "exact": true,
+    "groups": 4,
+    "negative_controls": [
+      "order",
+      "beta",
+      "class",
+      "scale",
+      "saved_scale"
+    ],
+    "partial": true,
+    "steps": 8,
+    "stop": 3,
+    "temporary_removed": true
+  },
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "measurement": {
+    "additional_device_bytes": null,
+    "groups": 4,
+    "iterations": 10,
+    "median_ms": {
+      "pack": 0.12723749969154596,
+      "pack_with_check": 0.7339791860431433
+    },
+    "parameters": 655,
+    "samples_ms": {
+      "pack": [
+        0.1282749930396676,
+        0.12723749969154596,
+        0.12593748979270458
+      ],
+      "pack_with_check": [
+        0.7390583166852593,
+        0.7288499968126416,
+        0.7339791860431433
+      ]
+    },
+    "shape": [
+      8,
+      8
+    ],
+    "warmup_pairs": 2
+  },
+  "python": "3.12.16",
+  "replay_peak_bytes": null,
+  "torch": "2.15.0",
+  "workload": "Synthetic grouped AdamW restart and optimizer checkpoint metadata, excluding serialization and storage"
+}

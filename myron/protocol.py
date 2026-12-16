@@ -35,6 +35,9 @@ class RunConfig:
     # Keep FP32 EMA on the training device. Use max(floor, 2 / (1 + update)) as the new weight.
     # None preserves the host EMA path controlled by ema_decay.
     torch_device_ema_floor: float | None = None
+    # Bind positional optimizer state to model parameter names and static group options.
+    # Requires ordinary unsharded PyTorch state dicts and scalar/container options.
+    torch_strict_optimizer_resume: bool = False
 
 
 @dataclass(frozen=True)

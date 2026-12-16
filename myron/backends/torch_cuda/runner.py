@@ -21,6 +21,10 @@ import torch
 from torch import nn
 
 from myron.backends.torch_cuda.dist import DistContext
+from myron.backends.torch_cuda.optimizer_identity import (
+    optimizer_identity,
+    verify_optimizer_state,
+)
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import CpuEmaTracker, DeviceEmaTracker
@@ -42,9 +46,17 @@ def _atomic_torch_save(value: Any, path: Path) -> None:
 
 
 def _resume_signature(
-    recipe: TaskRecipe[Any, Any], cfg: RunConfig, gate: ValDeltaGate, world_size: int
+    recipe: TaskRecipe[Any, Any],
+    cfg: RunConfig,
+    gate: ValDeltaGate,
+    world_size: int,
+    optimizer_key: str | None = None,
 ) -> str | None:
     """Opt-in recipe.resume_identity() binds the exact stream to a training trajectory."""
+    if type(cfg.torch_strict_optimizer_resume) is not bool:
+        raise ValueError("torch_strict_optimizer_resume must be a bool")
+    if cfg.torch_strict_optimizer_resume and not optimizer_key:
+        raise ValueError("Strict optimizer resume needs a live optimizer identity")
     if type(cfg.torch_cosine_at_step_end) is not bool:
         raise ValueError("torch_cosine_at_step_end must be a bool")
     if cfg.torch_device_ema_floor is not None:
@@ -53,7 +65,11 @@ def _resume_signature(
             raise ValueError("CPU and device EMA are mutually exclusive")
     hook = getattr(recipe, "resume_identity", None)
     if hook is None:
-        if not cfg.torch_cosine_at_step_end and cfg.torch_device_ema_floor is None:
+        if (
+            not cfg.torch_cosine_at_step_end
+            and cfg.torch_device_ema_floor is None
+            and not cfg.torch_strict_optimizer_resume
+        ):
             return None
         # Bind an explicit update policy even for recipes without a stream fingerprint.
         stream = None
@@ -64,6 +80,10 @@ def _resume_signature(
     # Moving a run or changing when it checkpoints or pauses must remain possible.
     settings = asdict(cfg)
     # Keep existing signed checkpoints readable without re-signing or migrating them.
+    if not cfg.torch_strict_optimizer_resume:
+        settings.pop("torch_strict_optimizer_resume")
+    else:
+        settings["optimizer_identity"] = optimizer_key
     if not cfg.torch_cosine_at_step_end:
         settings.pop("torch_cosine_at_step_end")
     if cfg.torch_device_ema_floor is None:
@@ -136,6 +156,7 @@ class CudaEngineRunner:
         self.cfg = cfg
         self.gate = gate or ValDeltaGate(higher_is_better=cfg.higher_is_better)
         self._resume_identity: str | None = None
+        self._optimizer_key: str | None = None
 
     def _seed_all(self, seed: int) -> None:
         random.seed(seed)
@@ -154,12 +175,15 @@ class CudaEngineRunner:
         ema: CpuEmaTracker | DeviceEmaTracker | None,
     ) -> None:
         mut_sd, is_partial = _export_cpu_state_dict(model, self.cfg.save_trainable_only)
+        opt_state = optimizer.state_dict()
+        if self._optimizer_key is not None:
+            verify_optimizer_state(self._optimizer_key, model, optimizer, opt_state)
         payload: dict[str, Any] = {
             "step": step,
             "batches_consumed": batches_consumed,
             "model": mut_sd,
             "is_partial": is_partial,
-            "optimizer": optimizer.state_dict(),
+            "optimizer": opt_state,
             "py_rng": random.getstate(),
             "np_rng": np.random.get_state(),
             "torch_rng": torch.get_rng_state(),
@@ -198,6 +222,8 @@ class CudaEngineRunner:
                 or cursor != step * self.cfg.grad_accum
             ):
                 raise ValueError("Cannot resume: invalid checkpoint step or batch cursor")
+        if self._optimizer_key is not None:
+            verify_optimizer_state(self._optimizer_key, model, optimizer, payload.get("optimizer"))
         if isinstance(ema, DeviceEmaTracker):
             ema.load_state_dict(payload.get("ema"), expected_updates=payload["step"])
         elif self.cfg.torch_device_ema_floor is not None:
@@ -314,7 +340,14 @@ class CudaEngineRunner:
             # All ranks enter the same collectives, even if only one hook is missing or fails.
             identity_error = None
             try:
-                self._resume_identity = _resume_signature(recipe, self.cfg, self.gate, dctx.world_size)
+                self._optimizer_key = (
+                    optimizer_identity(state.model, optimizer)
+                    if self.cfg.torch_strict_optimizer_resume is True
+                    else None
+                )
+                self._resume_identity = _resume_signature(
+                    recipe, self.cfg, self.gate, dctx.world_size, self._optimizer_key
+                )
             except Exception as exc:
                 if not dctx.is_distributed:
                     raise
@@ -359,6 +392,29 @@ class CudaEngineRunner:
                 else self.cfg.total_steps
             )
 
+            def _save_latest() -> None:
+                # Check for rank-local drift before the main rank publishes a checkpoint.
+                strict_dist = self._optimizer_key is not None and dctx.is_distributed
+                error = None
+                if strict_dist:
+                    try:
+                        if optimizer_identity(state.model, optimizer) != self._optimizer_key:
+                            raise ValueError("Optimizer identity changed during training")
+                    except (ValueError, TypeError, RuntimeError, LookupError, ArithmeticError) as exc:
+                        error = exc
+                    if dctx.all_reduce_scalar(float(error is not None), trainable[0].device):
+                        raise ValueError("Strict optimizer identity changed on a rank") from error
+                if dctx.is_main:
+                    try:
+                        self._atomic_save_ckpt(latest_ckpt, step, batches_consumed, state.model, optimizer, ema)
+                    except Exception as exc:
+                        if not strict_dist:
+                            raise
+                        error = exc
+                if strict_dist and dctx.broadcast_object(error is not None):
+                    raise ValueError("Strict optimizer checkpoint save failed") from error
+                dctx.barrier()
+
             def _run_isolated_eval(cur_step: int, log_handle) -> None:
                 nonlocal eval_seconds_total, train_peak_bytes
                 if torch.cuda.is_available() and cur_step > 0:
@@ -394,11 +450,7 @@ class CudaEngineRunner:
                         hit_deadline = bool(dctx.broadcast_object(hit_deadline))
                     if hit_deadline:
                         stopped_by_deadline = True
-                        if dctx.is_main:
-                            self._atomic_save_ckpt(
-                                latest_ckpt, step, batches_consumed, state.model, optimizer, ema
-                            )
-                        dctx.barrier()
+                        _save_latest()
                         break
 
                     lr_now = cosine_lr(step, self.cfg)
@@ -460,11 +512,7 @@ class CudaEngineRunner:
                     if self.cfg.ckpt_every > 0 and (
                         step % self.cfg.ckpt_every == 0 or step == target_step
                     ):
-                        if dctx.is_main:
-                            self._atomic_save_ckpt(
-                                latest_ckpt, step, batches_consumed, state.model, optimizer, ema
-                            )
-                        dctx.barrier()
+                        _save_latest()
 
             return StageReceipt(
                 completed_steps=step,
