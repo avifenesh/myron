@@ -18,7 +18,7 @@ python3 pair.py launch --head spark-a --worker spark-b
 - **Missing weights or Engram files?** Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) on both Sparks and add `--download` to the last line. Allow **407 GB per Spark** plus space for the image and caches. A fresh download goes to `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` unless you set `--model`.
 - **Already cloned this branch?** Run `git pull --ff-only` from your serving checkout. The original `6016159` snapshot predates `launch` and `ask`.
 
-`launch` finds the RoCE ports, pulls the pinned image, verifies the weights, builds the CUDA extensions and starts both ranks. `--download` fetches only missing files from the two pinned revisions. The first verification reads 407 GB on each Spark. My first text startup took another 324 seconds after preparation.
+`launch` finds the RoCE ports, pulls the pinned image if needed, verifies the weights, builds the CUDA extensions and starts both ranks. `--download` fetches only missing files from the two pinned revisions. The first verification reads 407 GB on each Spark. In my [fresh-clone check](RESULTS.md#first-launch-from-a-public-clone), compilation took about five minutes per Spark in parallel, then startup took another five minutes.
 
 Wait for **`First request: 13 × 17 = 221`** and **`Ready`**. The command returns and both containers keep running. Try your own question from the same terminal:
 

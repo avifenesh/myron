@@ -6,6 +6,14 @@ I used the [1214 2.8 bpw weights](https://huggingface.co/Avifenesh/DeepSeek-V4.1
 
 I ran `pair.py launch` without `--tune` on December 16. With the weights and compiled extensions already on both hosts, the server [answered its first question](measurements/lean/launch.log) 219.6 seconds after startup began. vLLM reported **96.64 GiB loaded per rank** on the [head](measurements/lean/startup-0.log) and [worker](measurements/lean/startup-1.log), 1,114,407 shared KV tokens and a 1,048,576-token limit per request, including chat framing and output.
 
+### First launch from a public clone
+
+I repeated the quick start from a [fresh public checkout](https://github.com/avifenesh/drinkme/tree/fbfd7b2b338be86c9fb97f03683eeaf2ae819681/recipes/deepseek-1214-spark) with the default paths and empty verification and compilation caches. The image and weights were already on each Spark. I supplied the two SSH names and a shutdown deadline. The launcher detected both RoCE ports, hashed 112 files per node and ran the loader, chat and GPU checks. [Extension build times](measurements/lean/clean/launch.log) summed to 295.1 and 294.2 seconds on the two nodes, in parallel. The 305.8 seconds from starting vLLM to the first correct answer **exclude** file verification and compilation.
+
+The [head](measurements/lean/clean/startup-0.log) and [worker](measurements/lean/clean/startup-1.log) used the same RDMA device and memory settings. I ran the `ask` example, verified [all seven tokenization fixtures and arithmetic](measurements/lean/clean/smoke.jsonl), then ran `down` and confirmed that both containers had stopped.
+
+### Cold input with a warmed server
+
 I used a new synthetic journal and a new cache salt for each test. The API reported zero cached prompt tokens for both. Each answer matched the hidden code exactly. The follow-up asked for 256 tokens of counting and returned 1 through 128. The last column is the counting rate, not the rate of the seven-token retrieval answer.
 
 | Input tokens | Cold TTFT | Reused tokens | Follow-up TTFT | Counting decode |
