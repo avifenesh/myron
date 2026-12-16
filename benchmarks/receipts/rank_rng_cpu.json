@@ -1,0 +1,125 @@
+{
+  "checks": [
+    {
+      "cursor_equal": true,
+      "frames": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "rank": 0,
+      "reference_and_resumed_log_equal": true,
+      "reference_trajectory_equal": true,
+      "resumed_trajectory_equal": true,
+      "scalars": 58,
+      "split_after": 2,
+      "state_equal": [
+        "model",
+        "optimizer",
+        "ema",
+        "gate"
+      ],
+      "steps": 6,
+      "worker_rng_equal": true
+    },
+    {
+      "cursor_equal": true,
+      "frames": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "rank": 1,
+      "reference_and_resumed_log_equal": true,
+      "reference_trajectory_equal": true,
+      "resumed_trajectory_equal": true,
+      "scalars": 58,
+      "split_after": 2,
+      "state_equal": [
+        "model",
+        "optimizer",
+        "ema",
+        "gate"
+      ],
+      "steps": 6,
+      "worker_rng_equal": true
+    }
+  ],
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "numpy": "2.5.5",
+  "publishing_rank": {
+    "capture": {
+      "median_ms": {
+        "default": 0.019718747353181243,
+        "rank_rng": 0.6663542590104043
+      },
+      "paired_delta_ms": 0.6471146480180323,
+      "samples_ms": {
+        "default": [
+          0.018333375919610262,
+          0.020322855561971664,
+          0.01930739381350577,
+          0.019718747353181243,
+          0.019239610992372036,
+          0.020526000298559666,
+          0.020057254005223513
+        ],
+        "rank_rng": [
+          0.7950312283355743,
+          0.7249582558870316,
+          0.64828124595806,
+          0.6498646398540586,
+          0.6663542590104043,
+          0.6808802718296647,
+          0.6583281210623682
+        ]
+      }
+    },
+    "capture_includes_collective": true,
+    "includes_model_or_io": false,
+    "iterations": 8,
+    "local_restore": {
+      "median_ms": {
+        "default": 0.018890626961365342,
+        "rank_rng": 0.20623960881493986
+      },
+      "paired_delta_ms": 0.18978133448399603,
+      "samples_ms": {
+        "default": [
+          0.01676037209108472,
+          0.023453118046745658,
+          0.02046360168606043,
+          0.016458274330943823,
+          0.020166742615401745,
+          0.01850526314228773,
+          0.018890626961365342
+        ],
+        "rank_rng": [
+          0.20094786304980516,
+          0.2158802526537329,
+          0.19897386664524674,
+          0.20623960881493986,
+          0.21283849491737783,
+          0.20907286670990288,
+          0.2051562478300184
+        ]
+      }
+    },
+    "restore_includes_rank_agreement": false,
+    "serialized_bytes": {
+      "default": 14441,
+      "rank_rng": 48813
+    },
+    "warmup_pairs": 2
+  },
+  "torch": "2.15.0",
+  "world_size": 2
+}

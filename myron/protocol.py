@@ -47,6 +47,9 @@ class RunConfig:
     # Require finite accumulated loss and gradient norm after reduction, even without clipping.
     # Every worker must pass before any optimizer, EMA or checkpoint update.
     torch_require_finite_update: bool = False
+    # Save each rank's default Python, NumPy, Torch CPU and local CUDA generators.
+    # Requires a deterministic data cursor. Private and loader-worker generators are external.
+    torch_rank_rng: bool = False
 
 
 @dataclass(frozen=True)

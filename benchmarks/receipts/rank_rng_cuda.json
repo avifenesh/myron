@@ -1,0 +1,100 @@
+{
+  "checks": [
+    {
+      "cursor_equal": true,
+      "frames": [
+        3,
+        11,
+        3,
+        11,
+        3,
+        11
+      ],
+      "rank": 0,
+      "reference_and_resumed_log_equal": true,
+      "reference_trajectory_equal": true,
+      "resumed_trajectory_equal": true,
+      "scalars": 58,
+      "split_after": 2,
+      "state_equal": [
+        "model",
+        "optimizer",
+        "ema",
+        "gate"
+      ],
+      "steps": 6,
+      "worker_rng_equal": true
+    }
+  ],
+  "cuda": "13.0",
+  "device": "cuda",
+  "hardware": "NVIDIA GB10",
+  "numpy": "2.3.5",
+  "publishing_rank": {
+    "capture": {
+      "median_ms": {
+        "default": 0.029796123271808028,
+        "rank_rng": 0.1010023697745055
+      },
+      "paired_delta_ms": 0.07120624650269747,
+      "samples_ms": {
+        "default": [
+          0.029759990866295993,
+          0.029892136808484793,
+          0.029793998692184687,
+          0.0298541272059083,
+          0.029796123271808028,
+          0.02984012826345861,
+          0.029776114388369024
+        ],
+        "rank_rng": [
+          0.10122849198523909,
+          0.10094836761709303,
+          0.10074449528474361,
+          0.10107236448675394,
+          0.1010023697745055,
+          0.10077437036670744,
+          0.10169438610319048
+        ]
+      }
+    },
+    "capture_includes_collective": false,
+    "includes_model_or_io": false,
+    "iterations": 8,
+    "local_restore": {
+      "median_ms": {
+        "default": 0.026470122975297272,
+        "rank_rng": 0.2564309979788959
+      },
+      "paired_delta_ms": 0.22998287749942392,
+      "samples_ms": {
+        "default": [
+          0.026442125090397894,
+          0.026506124413572252,
+          0.026430003345012665,
+          0.026370122213847935,
+          0.026470122975297272,
+          0.026490131858736277,
+          0.026514127966947854
+        ],
+        "rank_rng": [
+          0.25665899738669395,
+          0.2564890019129962,
+          0.2564309979788959,
+          0.25583298702258617,
+          0.2568408672232181,
+          0.25631087191868573,
+          0.25605900736991316
+        ]
+      }
+    },
+    "restore_includes_rank_agreement": false,
+    "serialized_bytes": {
+      "default": 14629,
+      "rank_rng": 25133
+    },
+    "warmup_pairs": 2
+  },
+  "torch": "2.14.1+cu130",
+  "world_size": 1
+}
