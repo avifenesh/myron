@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from itertools import pairwise
 from pathlib import Path
 
-from report_trellis_k4 import GROUPED_SOURCE, GROUPED_WHEEL, digest, require
+from report_trellis_k4 import GROUPED_SOURCE, GROUPED_WHEEL, PAIRED_SOURCE, PAIRED_WHEEL, digest, require
 
 ROOT = Path(__file__).resolve().parents[1]
 RESTART = ("part", "retry", "reload")
@@ -207,12 +207,17 @@ def telemetry(folder):
             "run_seconds": (times[-1] - times[0]).total_seconds()}
 
 
-def upgraded_workers(folder, original, control, *, paired=False):
+def upgraded_workers(folder, original, control):
     """The library changes the plan ID. The actual files and output hashes must match."""
     files = {"device.csv", "raw.jsonl", "start.txt", "end.txt", "gpu.csv", "exit.txt"}
     manifest = folder / "files.sha256"
-    expected = ("08913b61d4ad27ce77d7e3e9a52084b6140461067a52000cbc49dc52d825dcfb" if paired else
-                "6605a12c5a4aa8ceb571be7af71190d19915ed7a4b0eb11f0d991d2dc8cd26d9")
+    expected, wheel_hash, kernel = {
+        "grouped": ("6605a12c5a4aa8ceb571be7af71190d19915ed7a4b0eb11f0d991d2dc8cd26d9", GROUPED_WHEEL, GROUPED_SOURCE),
+        "paired": ("08913b61d4ad27ce77d7e3e9a52084b6140461067a52000cbc49dc52d825dcfb", PAIRED_WHEEL, PAIRED_SOURCE),
+        "transpose": ("b406506a869cbe0fb6b543f6c2c149fc172ff4667bed695752bcb05ffe39e0ca",
+                      "0b5e4afcf3c23a8bbe049d98de6d44b12c99f567e31549891043853d0b37d835",
+                      "8034937dc2b69e1d30f76a6e1abbc83a2b4994e0a28bde27f02491ee9b2a1383"),
+    }[folder.name]
     require(digest(manifest) == expected, "different worker archive")
     for line in manifest.read_text().splitlines():
         h, name = line.split("  ")
@@ -221,10 +226,8 @@ def upgraded_workers(folder, original, control, *, paired=False):
     require(not files and (folder / "exit.txt").read_text().strip() == "0", "partial worker run")
     rows = [json.loads(s) for s in (folder / "raw.jsonl").read_text().splitlines()]
     require(rows[-1] == original[-1] == {"kind": "complete"}, "incomplete worker run")
-    current = ROOT / "results/trellis-k4" / ("paired" if paired else "grouped") / "wheel/raw.jsonl"
+    current = ROOT / "results/trellis-k4" / folder.name / "wheel/raw.jsonl"
     wheel = json.loads(current.read_text().splitlines()[0])
-    wheel_hash = "47fed1ee893b1ce5045adfb559099944379203d3106adb470da3af645452933e" if paired else GROUPED_WHEEL
-    kernel = "222e8679bea3bb04baa97c553c21ae5c0b01864f60f8da0bc002dfd205be7e29" if paired else GROUPED_SOURCE
     require(digest(current) == wheel_hash and wheel["source"]["trellis_k4.cu"] == kernel
             and wheel["library"] != original[0]["sources"]["library"], "wrong worker kernel")
     source = {**original[0]["sources"], "library": wheel["library"]}
@@ -240,7 +243,7 @@ def upgraded_workers(folder, original, control, *, paired=False):
     return summary
 
 
-def report(root, *, paired=False):
+def report(root, *, paired=False, transpose=False):
     files = {f"{name}/{leaf}" for name in CASES for leaf in
              ("raw.jsonl", "start.txt", "end.txt", "gpu.csv", "device.csv", "exit.txt")}
     for text in (root / "files.sha256").read_text().splitlines():
@@ -301,11 +304,14 @@ def report(root, *, paired=False):
             else:
                 full = rows
     summaries["restart"] = restart(processes, small)
-    summaries["grouped"] = upgraded_workers(root / "grouped", full, baseline[0])
-    samples["grouped"] = telemetry(root / "grouped")
-    if paired:
-        summaries["paired"] = upgraded_workers(root / "paired", full, baseline[0], paired=True)
-        samples["paired"] = telemetry(root / "paired")
+    kernels = ["grouped"]
+    if paired or transpose:
+        kernels.append("paired")
+    if transpose:
+        kernels.append("transpose")
+    for kernel in kernels:
+        summaries[kernel] = upgraded_workers(root / kernel, full, baseline[0])
+        samples[kernel] = telemetry(root / kernel)
     return dict(telemetry=samples, **summaries)
 
 
@@ -313,5 +319,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, nargs="?", default=ROOT / "results/expert-shards")
     parser.add_argument("--paired", action="store_true", help="also check the paired-step wheel and decoded outputs")
+    parser.add_argument("--transpose", action="store_true", help="also check the paired and transpose wheels")
     args = parser.parse_args()
-    print(json.dumps(report(args.archive, paired=args.paired), indent=2, allow_nan=False))
+    print(json.dumps(report(args.archive, paired=args.paired, transpose=args.transpose), indent=2, allow_nan=False))

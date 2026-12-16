@@ -69,6 +69,8 @@ I ran the [paired-step K4 wheel](trellis-k4.md#two-steps-per-loop) on the same f
 
 The [whole check](../results/expert-shards/paired/raw.jsonl) took 74.778 seconds on one RTX 5090 Laptop, including all three partitions, retries, reloads and file checks. [Temperature samples](../results/expert-shards/paired/gpu.csv) ranged from 47.56 to 86.09 °C. This verifies integration on a single GPU. For speed comparisons use the interleaved encoder measurements above.
 
+I repeated the same check for the [transposed-cost kernel](trellis-k4.md#transposed-costs). The [12 files and reloaded outputs](../results/expert-shards/transpose/raw.jsonl) matched all three earlier kernels. The complete check took 71.728 seconds with [713 temperature samples](../results/expert-shards/transpose/gpu.csv) at 54.12–88.78 °C. Run `python scripts/report_expert_shards.py --transpose` to include this comparison in the replay.
+
 ## Reproduce the checks
 
 For the recorded runs, `python scripts/report_expert_shards.py --paired` checks the [archive hashes](../results/expert-shards/files.sha256), source files, independent B4 control, batch coverage, retries, ordered seals, reconstruction signatures, stage counts and telemetry using only the Python standard library. Omit `--paired` for the original report. The archive contains receipts and digests. To regenerate the packed tensors and perform the actual reload, run on the GPU:
