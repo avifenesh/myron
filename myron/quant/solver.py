@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .adapters import memra
 from .allocator import (allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha,
-                        k_to_char, synthetic_calibration_stats)
+                        k_to_char, synthetic_calibration_stats, validate_routing_counts)
 from .contracts import ByteAndSpeedLedger, CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec
 from .ledger import (GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_bank_error, head_resident_bytes,
                      kv_resident_gib, lookup_placement, routed_overhead_bpw, runtime_scratch_gib)
@@ -352,8 +352,9 @@ class RecursiveQuantSolver:
 
     def _validate_calibration(self):
         layers = set(range(self.model.num_layers))
-        if set(self.stats) != layers or set(self.alpha) != layers:
-            raise ValueError("statistics and sensitivity must cover exactly the model layers")
+        validate_routing_counts(self.stats, self.model)
+        if set(self.alpha) != layers or any(type(l) is not int for l in self.alpha):
+            raise ValueError("sensitivity must cover exactly the model layers")
 
         def valid(x):
             return not isinstance(x, bool) and isfinite(x) and x >= 0
@@ -361,12 +362,9 @@ class RecursiveQuantSolver:
         if not all(map(valid, self.alpha.values())) or not any(self.alpha.values()):
             raise ValueError("invalid layer sensitivities")
         for layer, row in self.stats.items():
-            vectors = (row.counts, row.tshare, row.out_energy, row.decision_share)
-            if (row.layer != layer or type(row.tokens) is not int or row.tokens <= 0
-                    or any(len(v) != self.model.num_routed_experts or not all(map(valid, v)) for v in vectors)
-                    or any(type(n) is not int or n > row.tokens for n in row.counts)
-                    or sum(row.counts) != row.tokens * self.model.top_k_experts
-                    or not any(row.counts) or not any(row.tshare)):
+            vectors = (row.tshare, row.out_energy, row.decision_share)
+            if (any(len(v) != self.model.num_routed_experts or not all(map(valid, v)) for v in vectors)
+                    or not any(row.tshare)):
                 raise ValueError(f"invalid expert statistics for layer {layer}")
         for table, width in ((self.eps_table, 1), (self.eps_2d, 2)):
             if table is None:

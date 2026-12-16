@@ -243,6 +243,19 @@ def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, Exp
     return out
 
 
+def validate_routing_counts(stats: Dict[int, ExpertLayerStats], model: ModelSpec) -> None:
+    """Every routed slot must contribute once to usage-weighted costs."""
+    if set(stats) != set(range(model.num_layers)) or any(type(l) is not int for l in stats):
+        raise ValueError("statistics must cover exactly the model layers")
+    for layer, row in stats.items():
+        if (type(row.layer) is not int or row.layer != layer
+                or type(row.tokens) is not int or row.tokens <= 0
+                or len(row.counts) != model.num_routed_experts
+                or any(type(n) is not int or not 0 <= n <= row.tokens for n in row.counts)
+                or sum(row.counts) != row.tokens * model.top_k_experts or not any(row.counts)):
+            raise ValueError(f"invalid routing statistics for layer {layer}")
+
+
 def _slot_counts(weights: List[int], tokens: int, top_k: int) -> List[int]:
     """Apportion all router slots, at most once per expert per token."""
     if not 1 <= top_k <= len(weights):
@@ -345,6 +358,7 @@ def allocate_routed_experts_2d(
 ) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
     """Convex Lagrangian greedy bit allocator over the 2D Asymmetric SwiGLU (K_gu, K_d) lower convex hull.
     Returns (per_layer_k_gu, per_layer_k_down)."""
+    validate_routing_counts(stats, model)
     raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
     if not raw_pairs:
         raise ValueError("CandidateRecipe has neither allowed_2d_pairs nor allowed_k_grid")
@@ -590,6 +604,8 @@ def export_exl3_moe_plan(
 ) -> dict:
     """Export a vllm_exl3_moe / p4_pass1 compatible exl3_moe_plan.json (with asymmetric k & k_down + drafter)."""
     k_gu_map, k_d_map = exl3_banks(recipe, model, door)
+    if stats is not None:
+        validate_routing_counts(stats, model)
     if door is not None:
         from .adapters import memra
         from .ledger import exl3_bank_error
@@ -685,6 +701,7 @@ def allocate_routed_layers_2d(
     where MultiLinear requires uniform K_gu across a layer's gates/ups and uniform K_down across a layer's downs.
     Applies high-bitrate cliff protection (`max_layer_bpw_drop=0.50` when `routed_target_bpw >= 3.55`) so no deep layer
     crosses the 5.2x K_gu=3.0 SwiGLU product cliff, and tempers single-layer sigma=0.10 sensitivity (`gamma=0.22`)."""
+    validate_routing_counts(stats, model)
     raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
     max_drop = recipe.max_layer_bpw_drop
     if max_drop is None and recipe.routed_target_bpw >= 3.55:

@@ -169,8 +169,12 @@ def evaluate_recipe(
     if recipe.scheme == "exl3" and (reason := exl3_bank_error(door, model)):
         prune_reasons.append(reason)
 
-    from .allocator import MAX_K_GROUPS, decode_limit_error, distortion_table, exl3_banks, projection_units
+    from .allocator import (MAX_K_GROUPS, decode_limit_error, distortion_table, exl3_banks,
+                            projection_units, validate_routing_counts)
     from .contracts import pair_bpw
+
+    if model.is_moe and stats is not None:
+        validate_routing_counts(stats, model)
 
     eps = eps_table or {
         1.5: 0.068, 2.0: 0.026, 2.5: 0.0105, 3.0: 0.0042, 3.5: 0.0016,

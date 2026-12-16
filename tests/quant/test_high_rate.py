@@ -47,6 +47,12 @@ def test_decode_cap_counts_hot_experts_and_excludes_metadata():
     assert not violation.feasible and any("decode" in reason for reason in violation.prune_reasons)
     with pytest.raises(ValueError, match="decode"):
         export_exl3_moe_plan(forced, model, stats)
+    for bad in ({}, {0: replace(stats[0], counts=[0] * 16)},
+                {0: replace(stats[0], counts=[0] * 7 + [1] * 9)}):
+        with pytest.raises(ValueError, match="statistics"):
+            evaluate_recipe(forced, door, model, bad)
+        with pytest.raises(ValueError, match="statistics"):
+            export_exl3_moe_plan(forced, model, bad)
     assert evaluate_recipe(replace(forced, decode_bpw_cap=8), door, model, stats).feasible
     assert evaluate_recipe(replace(forced, decode_bpw_cap=0), door, model, stats).feasible
     for d in (door, replace(door, expert_granularity="per_layer_2d")):
