@@ -23,13 +23,14 @@ To check the recorded runs on CPU with only Python 3.10+:
 
 ```bash
 python scripts/report_k4_search.py --anchor
+python scripts/report_k4_stages.py
 python scripts/report_k4_search.py --transpose
 python scripts/report_k4_search.py --paired
 python scripts/report_k4_search.py --trace
 python scripts/report_k4_search.py
 ```
 
-The reports check [direct initialization](#three-steps-with-no-choice), [transposed costs](#transposed-costs), [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/bc8af6238e08adf93f580a23fdf94681348e61e0/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
+The reports check [direct initialization](#three-steps-with-no-choice), [stage costs](#where-the-encoder-spends-time), [transposed costs](#transposed-costs), [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/bc8af6238e08adf93f580a23fdf94681348e61e0/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
 
 ```bash
 git show bc8af6238e08adf93f580a23fdf94681348e61e0:src/drinkme/trellis_k4.cu > previous.cu
@@ -66,6 +67,25 @@ The second pass starts at one known 12-bit state. Each step shifts in four new b
 The [same-run comparison](../results/trellis-k4/anchor/batch/gpu.csv) measures the incremental gain. The [installed wheel](../results/trellis-k4/anchor/wheel/gpu.csv) includes every earlier improvement and had 7.56% upstream and 6.13% candidate batch spread. The [compiler](../results/trellis-k4/anchor/nvcc.log) reported 64 registers, 33,928 shared bytes and no spills. All 60,116 test tiles matched upstream, including the circular decode check. Both full runs matched all 12 stored projections. I also [checked the packed files after reload](expert-shards.md#direct-initialization-through-reload).
 
 Before the full comparison, [direct initialization](../results/trellis-k4/anchor/search/raw.jsonl) won five search pairs, 230.99 vs 234.29 ms. I rejected two alternatives that changed only how traceback reads its decisions. [Reordering groups during the copy](../results/trellis-k4/anchor/plain/trellis_k4.cu) shortened the final traceback loop from 84 to 63 instructions but [lost all five pairs](../results/trellis-k4/anchor/plain/raw.jsonl), 249.67 vs 247.06 ms. [Spreading the writes across shared-memory banks](../results/trellis-k4/anchor/swizzle/trellis_k4.cu) gave [mixed results](../results/trellis-k4/anchor/swizzle/raw.jsonl), 233.55 vs 233.66 ms. Both passed the same tile gates.
+
+### Where the encoder spends time
+
+After direct initialization, the 579 tile searches still took **74.81–75.03%** of CUDA time on the synthetic four-expert batch. Refitting scales took another **15.27–15.48%**. Packing took less than 0.60 ms for the entire batch. I would work on the search and the refits before changing the file format.
+
+| Stage | Median CUDA ms, three profiles | Share of each profile |
+|---|---:|---:|
+| Tile search, 594,864 tiles | 3,806.49 | 74.81–75.03% |
+| Gate/up and down scale refits, including their solves | 779.47 | 15.27–15.48% |
+| Feedback loops outside tile search | 229.67 | 4.521–4.523% |
+| Three factor builds, including their solves | 92.19 | 1.82–1.83% |
+| Packing | 0.59 | .012% |
+| Remaining work | 170.36 | 3.33–3.36% |
+
+The search splits into 97,200 scale-selection tiles, 331,776 gate/up tiles and 165,888 down tiles. In the middle profile they took 588, 2,143 and 1,075 ms. Holding all other work fixed, halving search time would speed up this batch by about 1.60×. Even a zero-cost search would leave roughly 1.27 seconds. These calculations apply to the resident batch only.
+
+I ran [one instrumented process](../results/trellis-k4/stages/raw.jsonl) with the same installed K4 library and fixture as the [paired comparison](#three-steps-with-no-choice). On the RTX 5090 Laptop, [340 device samples](../results/trellis-k4/stages/gpu.csv) ranged from 49.28 to 79.34 °C, including startup. I alternated three instrumented batches with two uninstrumented controls (5.041 and 5.094 s) after one warmup. All six matched the aggregate digest of the [12 upstream projections](../results/trellis-k4/baseline/raw.jsonl). I use this run for attribution, not a speed comparison between builds.
+
+The [CPU replay](../scripts/report_k4_stages.py) checks both reference runs, work counts, source files, the timing tree and telemetry. To collect your own profile after [building the library](#reproduce-the-comparison), run `OMP_NUM_THREADS=4 python scripts/profile_expert_k4.py ./trellis-k4.so > profile.jsonl`. Add `--pinned` to require the original byte digest on matched hardware and software.
 
 ### Transposed costs
 
