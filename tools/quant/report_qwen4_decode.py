@@ -14,6 +14,7 @@ from check_w8_states import history, require, unique
 ROOT = Path(__file__).resolve().parents[1]
 PARENT = "13e08404265247eda171fab84fc93a61dab3e6142fe901c10526e572de52cbef"
 RECORDED = "888303f017ee259481d4a75050249f0eb3abcfe99576cbf6ca35aa121d6d8b7b"
+ORIGINAL_MODULE = "c33ab6f159599c6e3a23229be0a0859ff3dea2785c30f1019b41cb59ae9482db"
 
 
 def sha(path):
@@ -49,11 +50,11 @@ def summarize(rows):
                 paired_range=[min(ratios), max(ratios)])
 
 
-def verify(run, parent):
+def verify(run, parent, *, archived=True):
     pins = parent["identity"]
     require(run["identity"] == dict(parent_sha256=PARENT, inputs=pins["inputs"],
             script_sha256=sha(ROOT / "scripts/check_qwen4_decode.py"),
-            module_sha256=sha(ROOT / "src/drinkme/mlx_decode.py"), mlx=pins["mlx"],
+            module_sha256=ORIGINAL_MODULE if archived else sha(ROOT / "src/drinkme/mlx_decode.py"), mlx=pins["mlx"],
             device=pins["device"], revision=pins["revision"], prefix=192, suffix=64, vocab=248320),
             "different evaluation program or rows")
     require(run["text_tensors"] == 1102 and valid(run["state_sha256"]) and
@@ -85,6 +86,22 @@ def verify(run, parent):
 
 
 def state(root, run):
+    # The packed comparison supplies the archived control. A new dense
+    # measurement has its own timings, history, and therefore file hash.
+    # Accept that file only after matching every numerical observation.
+    if (root / "results.json").is_file():
+        measured = json.loads((root / "results.json").read_bytes(), object_pairs_hook=unique)
+        if measured != run:
+            require(measured["identity"] == {**run["identity"],
+                    "module_sha256": sha(ROOT / "src/drinkme/mlx_decode.py")}
+                    and measured["windows"] == run["windows"] and measured["text_tensors"] == run["text_tensors"]
+                    and len(measured["layers"]) == len(run["layers"]) == 40, "different dense measurement")
+            for i, (row, control) in enumerate(zip(measured["layers"], run["layers"], strict=True)):
+                times(row["timing"], i)
+                require({**row, "timing": control["timing"]} == control and
+                        row["timing"]["matched_sha256"] == control["timing"]["matched_sha256"],
+                        "changed dense layer or cache")
+            run = measured
     progress = json.loads((root / "progress.json").read_bytes(), object_pairs_hook=unique)
     require(progress == {k: run[k] for k in ("layers", "identity", "state_sha256")}, "wrong progress journal")
     path = root / "state-40.safetensors"
@@ -108,9 +125,10 @@ def main():
     args = p.parse_args()
     phase = args.results / "qwen4-bf16-phase.json"
     path = args.run / "results.json" if args.run else args.results / "qwen4-bf16-decode.json"
-    require(sha(phase) == PARENT and (args.run or sha(path) == RECORDED), "changed archived receipts")
+    archived = sha(path) == RECORDED
+    require(sha(phase) == PARENT and (args.run or archived), "changed archived receipts")
     run = json.loads(path.read_bytes(), object_pairs_hook=unique)
-    report = verify(run, json.loads(phase.read_bytes(), object_pairs_hook=unique))
+    report = verify(run, json.loads(phase.read_bytes(), object_pairs_hook=unique), archived=archived)
     if args.run:
         state(args.run, run)
     print(json.dumps(dict(receipt_sha256=sha(path), **report), indent=2, allow_nan=False))

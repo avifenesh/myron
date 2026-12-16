@@ -4,7 +4,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
-from drinkme.mlx_decode import DecodeLayer, decode_attention, decode_linear
+from drinkme.mlx_decode import DecodeLayer, DecodeScorer, decode_attention, decode_linear
 
 
 def equal(a, b):
@@ -48,8 +48,8 @@ def test_unaligned_shapes_fail_closed():
             decode_attention(x, k, v, scale=.125)
 
 
-def small_layer(q4, kind, ple=False):
-    args = q4.TextArgs(
+def small_args(q4, kind, ple=False):
+    return q4.TextArgs(
         hidden_size=256, num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=1,
         head_dim=256, vocab_size=32, rms_norm_eps=1e-6,
         rope_parameters={"rope_theta": 10000000, "partial_rotary_factor": .25},
@@ -59,7 +59,10 @@ def small_layer(q4, kind, ple=False):
         hc_count=4, hc_lowrank=32, indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
         indexer_budget=128, indexer_compress_ratio=4, ngram_size=3, heads_per_ngram=8,
         ngram_vocab_size_base=17, ple_embed_dim=128, ple_layer_ids=[1] if ple else [], layer_types=[kind])
-    layer = q4.DecoderLayer(args, layer_idx=0)
+
+
+def small_layer(q4, kind, ple=False):
+    layer = q4.DecoderLayer(small_args(q4, kind, ple), layer_idx=0)
     layer.set_dtype(mx.bfloat16)
     layer.eval()
     mx.eval(layer.parameters())
@@ -113,3 +116,54 @@ def test_sparse_boundary_rejects_before_cache_mutation():
     with pytest.raises(ValueError, match="sparse attention"):
         view(mx.ones((1, 129, 1024), mx.bfloat16), mx.zeros((1, 129), mx.int32), cache)
     assert cache[0].offset == cache[1].offset == 0
+
+
+def small_model(quantized):
+    from dataclasses import asdict
+    q4 = pytest.importorskip("mlx_lm.models.qwen4_exp")
+    mx.random.seed(116)
+    cfg = asdict(small_args(q4, "linear_attention", ple=True))
+    cfg.update(num_hidden_layers=2, layer_types=["linear_attention", "full_attention"], hc_lowrank=64)
+    model = q4.Model(q4.ModelArgs("qwen4_moe", cfg))
+    model.set_dtype(mx.bfloat16)
+    if quantized:
+        def choose(name, layer):
+            if not hasattr(layer, "to_quantized") or name.endswith("mlp.gate") or "ngram_embedding" in name:
+                return False
+            bits = 4 if "switch_mlp" in name else 6 if name == "lm_head" else 8
+            return dict(group_size=64, bits=bits, mode="affine")
+
+        nn.quantize(model, class_predicate=choose)
+    model.eval()
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_scorer_matches_full_vocabulary_and_continuation(packed):
+    model = small_model(packed)
+    scorer = DecodeScorer(model)
+    ids = mx.array([[t % 29 for t in range(42)]])
+    serial, batched = model.make_cache(), model.make_cache()
+    mx.eval(model(ids[:, :17], cache=serial), model(ids[:, :17], cache=batched))
+    ref = mx.concatenate([model(ids[:, i:i+1], cache=serial) for i in range(17, 41)], axis=1)
+    result = scorer(ids[:, 17:41], batched)
+    assert equal(ref, result)
+    assert equal(model(ids[:, 41:], cache=serial), model(ids[:, 41:], cache=batched))
+
+
+def test_reject_sparse_or_unprimed_cache_before_advancing_recurrence():
+    model = small_model(True)
+    scorer = DecodeScorer(model)
+    cache = model.make_cache()
+    with pytest.raises(ValueError, match="primed"):
+        scorer(mx.ones((1, 7), mx.int32), cache)
+    mx.eval(model(mx.ones((1, 16), mx.int32), cache=cache))
+    snapshot = tuple(cache[0].cache)
+    for ids in (mx.ones((1, 113), mx.int32), mx.ones((1, 2)), mx.ones((2, 8), mx.int32)):
+        with pytest.raises(ValueError):
+            scorer(ids, cache)
+    cache[1][1].offset -= 1
+    with pytest.raises(ValueError, match="offsets"):
+        scorer(mx.ones((1, 7), mx.int32), cache)
+    assert all(x is y for x, y in zip(snapshot, cache[0].cache, strict=True))
