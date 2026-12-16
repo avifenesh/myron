@@ -1,0 +1,151 @@
+{
+  "counts": {
+    "mismatch": {
+      "changes": {
+        "agreements": 3072,
+        "known_saved": -27,
+        "lower": -27,
+        "radius": 0,
+        "reviewed": 1024,
+        "rows": 4096,
+        "unresolved": 0,
+        "upper": -27
+      },
+      "complete": {
+        "agreements": 3072,
+        "known_saved": -27,
+        "lower": -27,
+        "radius": 0,
+        "reviewed": 4096,
+        "rows": 4096,
+        "unresolved": 0,
+        "upper": -27
+      },
+      "none": {
+        "agreements": 3072,
+        "known_saved": 0,
+        "lower": -1024,
+        "radius": 1024,
+        "reviewed": 0,
+        "rows": 4096,
+        "unresolved": 1024,
+        "upper": 1024
+      },
+      "partial": {
+        "agreements": 3072,
+        "known_saved": -9,
+        "lower": -521,
+        "radius": 512,
+        "reviewed": 512,
+        "rows": 4096,
+        "unresolved": 512,
+        "upper": 503
+      }
+    },
+    "word_edits": {
+      "changes": {
+        "agreements": 3072,
+        "known_saved": -454,
+        "lower": -454,
+        "radius": 0,
+        "reviewed": 1024,
+        "rows": 4096,
+        "unresolved": 0,
+        "upper": -454
+      },
+      "complete": {
+        "agreements": 3072,
+        "known_saved": -454,
+        "lower": -454,
+        "radius": 0,
+        "reviewed": 4096,
+        "rows": 4096,
+        "unresolved": 0,
+        "upper": -454
+      },
+      "none": {
+        "agreements": 3072,
+        "known_saved": 0,
+        "lower": -2560,
+        "radius": 2560,
+        "reviewed": 0,
+        "rows": 4096,
+        "unresolved": 1024,
+        "upper": 2560
+      },
+      "partial": {
+        "agreements": 3072,
+        "known_saved": -77,
+        "lower": -1869,
+        "radius": 1792,
+        "reviewed": 512,
+        "rows": 4096,
+        "unresolved": 512,
+        "upper": 1715
+      }
+    }
+  },
+  "data": "synthetic",
+  "exact_completions_checked": 6750,
+  "groups": 512,
+  "machine": "arm64",
+  "measurement": "CPU word edits on prebuilt pairs. Separate Python peak allocation pass. Differences designed, no labeling time or WER.",
+  "median_ms": {
+    "changes": 21.5388,
+    "complete": 21.4697,
+    "none": 14.1079,
+    "partial": 17.7085
+  },
+  "os": "Darwin",
+  "peak_bytes": {
+    "changes": 238176,
+    "complete": 238176,
+    "none": 236280,
+    "partial": 236224
+  },
+  "python": "3.12.16",
+  "rows": 4096,
+  "samples_ms": {
+    "changes": [
+      21.4565,
+      21.5381,
+      21.5662,
+      21.5585,
+      21.4946,
+      21.6273,
+      21.2285,
+      21.5395
+    ],
+    "complete": [
+      21.5794,
+      21.476,
+      21.4492,
+      21.8377,
+      21.4271,
+      21.4177,
+      21.4635,
+      21.5764
+    ],
+    "none": [
+      14.187,
+      14.0818,
+      14.1341,
+      14.2282,
+      13.9905,
+      14.0614,
+      14.0776,
+      14.2308
+    ],
+    "partial": [
+      17.7871,
+      17.7217,
+      17.6953,
+      17.8341,
+      17.575,
+      17.6719,
+      17.5343,
+      17.9107
+    ]
+  },
+  "seed": 26053
+}
