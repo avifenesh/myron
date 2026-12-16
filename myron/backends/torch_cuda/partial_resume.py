@@ -60,14 +60,33 @@ def _check_tensor(t: Any, name: str) -> None:
         raise ValueError(f"Expected a materialized strided checkpoint tensor: {name}")
 
 
-def _check_destination(value: Tensor, name: str) -> None:
-    # A copy into a broadcast/overlapping destination can fail midway through load.
+def _byte_span(value: Tensor, name: str, save: bool) -> int:
+    """Bound a nonempty tensor, including holes in non-contiguous views."""
     span = 1
     for stride, size in sorted(zip(value.stride(), value.shape, strict=True)):
         if size > 1:
-            if stride < span:
+            # A broadcast/overlapping destination can fail midway through load.
+            if stride < 0 or (save and stride < span):
                 raise ValueError(f"Unsupported overlapping checkpoint destination: {name}")
             span += (size - 1) * stride
+    return span * value.element_size()
+
+
+def _check_ranges(ranges: list[tuple[int, int, bool, str]]) -> None:
+    """Every restored tensor must be disjoint from every other logical tensor.
+
+    cuDNN may flatten a whole LSTM into one allocation. Conversely, two
+    storage objects can expose intersecting parts of a single host buffer.
+    Compare half-open byte addresses on one device, allowing overlap only
+    among omitted tensors. Interleaved strided views fail conservatively.
+    """
+    end = saved_end = 0
+    for start, stop, save, name in sorted(ranges):
+        if start < (end if save else saved_end):
+            raise ValueError(f"Unsupported shared checkpoint storage: {name}")
+        end = max(end, stop)
+        if save:
+            saved_end = stop
 
 
 @dataclass(frozen=True)
@@ -98,7 +117,8 @@ class PartialResume:
         fields = {}
         records = []
         canonical: dict[int, str] = {}
-        storage: dict[tuple[torch.device, int], tuple[int, bool]] = {}
+        ranges: dict[torch.device, list[tuple[int, int, bool, str]]] = {}
+        seen: set[tuple[int, bool]] = set()
         for name in sorted(state):
             value = state[name]
             if name in params:
@@ -115,14 +135,14 @@ class PartialResume:
                 raise ValueError(f"Unsupported state_dict transformation: {name}")
             save = not trainable_only or kind != "frozen"
             leader = canonical.setdefault(id(value), name)
-            if value.numel():
-                if save:
-                    _check_destination(value, name)
-                key = (value.device, value.untyped_storage().data_ptr())
-                owner, saved = storage.setdefault(key, (id(value), save))
-                if saved != save or (save and owner != id(value)):
-                    # Distinct views need overlap and load-order semantics.
-                    raise ValueError(f"Unsupported shared checkpoint storage: {name}")
+            # Visit tied registrations once per role. A saved alias of an
+            # omitted tensor still has to collide with that tensor.
+            key = (id(value), save)
+            if value.numel() and key not in seen:
+                seen.add(key)
+                start = value.data_ptr()
+                stop = start + _byte_span(value, name, save)
+                ranges.setdefault(value.device, []).append((start, stop, save, name))
             checksum = None
             if save:
                 fields[name] = _Field(tuple(value.shape), value.dtype, leader)
@@ -131,6 +151,8 @@ class PartialResume:
                 if name == leader:
                     checksum = _digest(value, name, checksum=True)
             records.append((name, kind, leader, list(value.shape), str(value.dtype), checksum))
+        for group in ranges.values():
+            _check_ranges(group)
         raw = json.dumps((1, trainable_only, records), separators=(",", ":")).encode()
         return cls(hashlib.sha256(raw).hexdigest(), trainable_only, omitted, fields)
 
