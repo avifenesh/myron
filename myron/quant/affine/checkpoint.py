@@ -142,6 +142,7 @@ def load(root, name, profile, device="cuda", *, verify=True):
     if (any(t.is_meta for t in (*base.parameters(), *base.buffers()))
             or sum(t.nbytes for t in base.state_dict().values()) != lock["device_weight_bytes"]):
         raise ValueError("Incomplete device state")
+    base.drinkme_manifest_sha256 = sha256(root / "drinkme.json")
     return base
 
 

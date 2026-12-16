@@ -15,7 +15,7 @@ PACKS = {
     "q4": ("Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA",
            "acd15c455b8dac97ebfb17fbba403752c5147633ee8d36c44aad1cfb0430f659"),
     "q38": ("Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA",
-            "57c4cba0b01e2b380b8c3209ead207689e4237b4c74909638bdbff9a8220eb07"),
+            "f094c508ecf8ba5ba1e6385385c0c86bd79b046a9fd5fe5f5b9e1ae4611580b2"),
 }
 
 
