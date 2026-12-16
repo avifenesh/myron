@@ -145,3 +145,52 @@ def test_classifier_pack_binding_and_full_reload(tmp_path):
     model.manifest_sha256 = "a" * 64
     assert adapter.restore(model, path, name="q38", profile="a100") == labels
     assert torch.equal(expected, model(**batch(rows, device="cpu"))["logits"])
+
+
+def test_update_audit_detects_frozen_drift_and_checks_optimizer_groups(tmp_path):
+    pytest.importorskip("triton")
+    pytest.importorskip("drinkme.affine")
+    pytest.importorskip("peft")
+    from types import SimpleNamespace
+    from transformers import PretrainedConfig
+    from drinkme.affine.qwen import HostWords
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+    from myron.protocol import RunConfig
+    from myron.recipes.qwen_style.model import Classifier
+    from myron.recipes.qwen_style.train import StyleRecipe, evaluate
+    from myron.recipes.qwen_style.verify import UpdateAudit
+
+    class Trunk(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = PretrainedConfig(hidden_size=4)
+            self.embed_tokens = HostWords(torch.eye(4))
+            self.layers = torch.nn.ModuleList([torch.nn.ModuleDict({"q_proj": torch.nn.Linear(4, 4)})])
+
+        def forward(self, input_ids, **kwargs):
+            hidden = self.layers[0]["q_proj"](self.embed_tokens(input_ids))
+            return SimpleNamespace(last_hidden_state=hidden)
+
+    torch.manual_seed(101)
+    model = Classifier(Trunk(), labels=3, rank=2, checkpoint=False)
+    rows = [([1, 2], 0), ([3], 1), ([1], 2)]
+    val = [([2], 0), ([3, 2], 1)]
+    audit = UpdateAudit(model, rows, 1.e-3, 2.e-3)
+    cfg = RunConfig(run_dir=tmp_path, total_steps=2, lr=1.e-3, min_lr_ratio=1., warmup_steps=0,
+                    eval_every=2, ckpt_every=0, save_trainable_only=True, primary_metric="macro_f1")
+    recipe = StyleRecipe(model, rows, val, micro=1, accumulate=2, epochs=1, head_lr=2.e-3, audit=audit)
+    result = CudaEngineRunner(cfg).run(recipe)
+    checks = audit.finish(model, result.completed_steps)
+    assert checks["step_two_gradient_norms"]["count"] == 4
+    assert checks["adapter_max_logit_delta"] > 0
+    assert recipe.last_validation == evaluate(model.eval(), val, 1)
+    assert not model.training
+    base = model.backbone.get_base_model()
+    base.embed_tokens.weight[0, 0] = 0
+    with pytest.raises(ValueError, match="Host table"):
+        audit.finish(model, 2)
+    base.embed_tokens.weight[0, 0] = 1
+    with torch.no_grad():
+        base.layers[0]["q_proj"].base_layer.weight.add_(.1)
+    with pytest.raises(ValueError, match="Frozen parameters"):
+        audit.finish(model, 2)

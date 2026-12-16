@@ -39,7 +39,7 @@ Use one JSON object per line in `train.jsonl` and `valid.jsonl`. Label IDs start
 {"text":"Please confirm receipt by close of business.","label":17}
 ```
 
-For the [Qwen3.8 W8 pack](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA), allow 35.79 GiB for the files. The Qwen4 W8 pack takes 74.35 GiB. The download command checks the pinned manifest and the loader checks the files before use.
+For the [Qwen3.8 W8 pack](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA), allow 35.79 GiB for the files. The [Qwen4 W8 pack](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA) takes 74.35 GiB. The download command checks the pinned manifest and the loader checks the files before use.
 
 ```bash
 python -m drinkme.affine.fetch q38 ./q38-w8
@@ -58,6 +58,23 @@ Choose `q4` and `./q4-w8` in both commands for the MoE. Without `--source`, trai
 python -m myron.recipes.qwen_style.predict --source /path/to/model \
   --adapter style-run/adapter --text "The letter never arrived."
 ```
+
+## Verify an actual fine-tune
+
+For a small check, add `--verify-updates` to `train-style` with a packed source, a validation split and at least two optimizer steps. It reads the entire frozen model twice more, so leave it off for routine runs. To reproduce the 18-author check, first create `books/` with the script below, then run:
+
+```bash
+myron train-style --model q38 --profile a100 --source ./q38-w8 \
+  --train books/train.jsonl --validation books/test.jsonl --length 512 \
+  --micro 1 --accumulate 8 --rank 16 --epochs 1 --seed 42 \
+  --lr 0.0001 --head-lr 0.0005 --verify-updates --out audit-q38
+python -m myron.recipes.qwen_style.verify --source ./q38-w8 \
+  --run audit-q38 --validation books/test.jsonl
+```
+
+The first command checks the learning rates, both LoRA factors and the head, and compares frozen weight hashes before and after training. It checks gradients on step two because PEFT initializes the B factor to zero. `probe_ce_before` and `probe_ce_after` measure loss on the first training example of each class. `probe_ce_adapter_off` keeps the trained head and disables LoRA on those same examples. Use the separate validation metrics to judge generalization.
+
+The second command starts fresh, restores the saved adapter and head, and checks the label order, validation file, confusion matrix and SHA-256 of every validation logit. Use the same hardware, software and batch shape for this exact comparison. Replace `q38` with `q4` throughout to check the other model.
 
 ## What is trainable?
 
