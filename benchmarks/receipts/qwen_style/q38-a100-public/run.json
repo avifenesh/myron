@@ -1,0 +1,39 @@
+{
+  "model": "Qwen/Qwen3.8-27B",
+  "pack": "Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA",
+  "pack_revision": "8f85c81a6b95ae6b51a0ebd925200047b3506e0a",
+  "manifest_sha256": "f094c508ecf8ba5ba1e6385385c0c86bd79b046a9fd5fe5f5b9e1ae4611580b2",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "compute_capability": "8.0",
+  "driver": "595.112.07",
+  "cuda": "12.6",
+  "torch": "2.14.1+cu126",
+  "python": "3.13.5",
+  "packages": {
+    "peft": "0.22.0",
+    "triton": "3.8.0",
+    "fla-core": "0.6.1",
+    "transformers": "5.27.1",
+    "accelerate": "1.16.0",
+    "safetensors": "0.8.0",
+    "tokenizers": "0.23.3"
+  },
+  "myron_commit": "aaf5275881770c67a35dc41855728ab01c456e60",
+  "drinkme_commit": "01d5c04541b4681c51f755f8358ffe8ea6e531b0",
+  "workload": {
+    "command": "myron train-style --model q38 --profile a100 --length 512 --micro 1 --accumulate 8 --rank 16 --epochs 1 --seed 42 --lr 0.0001 --head-lr 0.0005 --verify-updates, then python -m myron.recipes.qwen_style.verify",
+    "train_rows": 72,
+    "validation_rows": 36,
+    "tokens_per_row": 512,
+    "optimizer_steps": 9,
+    "train_sha256": "81835a806eae9364e587ff2b5f14a5928071eb3bd594c6dc9e81b871ee959f13",
+    "validation_sha256": "a553d02c96d7cec98b3191c0792d0af63b75695200568479bfe435abd8ae6e96"
+  },
+  "wall_time": {
+    "training_seconds": 326.7792670479994,
+    "final_validation_seconds": 20.10064253300061,
+    "note": "Training time includes cold Triton compilation. Checkpoint loading and the separate replay process are not timed in these files."
+  },
+  "peak_allocated_bytes": 36843623424,
+  "date": "2026-12-16"
+}
