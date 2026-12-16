@@ -59,6 +59,8 @@ I scheduled whole batches in reverse worker order and retried the completed half
 
 The full run sampled [49.50–87.44 °C](../results/expert-shards/full/gpu.csv). It ran the partitions sequentially on one device. Multi-GPU scaling and [end-to-end teacher delivery](https://github.com/avifenesh/drinkme/issues/1) remain unmeasured here.
 
+I repeated the 16-expert check with the [grouped K4 kernel](trellis-k4.md#sharing-predecessor-reads) and the worker code in the same installed wheel. All 12 safetensors files across the three partitions matched the previous run, as did the projection and decoded output hashes. The [ordered manifests](../results/expert-shards/grouped/raw.jsonl) changed because they include the encoder identity. The [temperature samples](../results/expert-shards/grouped/gpu.csv) ranged from 48.19 to 86.78 °C. I used this run for parity only.
+
 In three [separate CUDA profiles](../results/expert-shards/profile/raw.jsonl) of a resident four-expert batch, the K4 searches took 80.40–80.54% of elapsed device time, including scale selection. The two refits together took 11.99–12.08% and the three factor builds 1.45–1.46%. Packing took under 0.58 ms. Nested solves are included in their parent stages. All three profiles and the intervening uninstrumented controls reproduced the original packed digest.
 
 ## Reproduce the checks

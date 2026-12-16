@@ -207,6 +207,33 @@ def telemetry(folder):
             "run_seconds": (times[-1] - times[0]).total_seconds()}
 
 
+def grouped_workers(folder, original, control):
+    """The library changes the plan ID. The actual files and output hashes must match."""
+    files = {"device.csv", "raw.jsonl", "start.txt", "end.txt", "gpu.csv", "exit.txt"}
+    for line in (folder / "files.sha256").read_text().splitlines():
+        h, name = line.split("  ")
+        require(name in files and digest(folder / name) == h, "changed grouped worker receipt")
+        files.remove(name)
+    require(not files and (folder / "exit.txt").read_text().strip() == "0", "partial grouped run")
+    rows = [json.loads(s) for s in (folder / "raw.jsonl").read_text().splitlines()]
+    require(rows[-1] == original[-1] == {"kind": "complete"}, "incomplete grouped run")
+    current = ROOT / "results/trellis-k4/grouped/wheel/raw.jsonl"
+    wheel = json.loads(current.read_text().splitlines()[0])
+    require(wheel["source"]["trellis_k4.cu"] == digest(ROOT / "src/drinkme/trellis_k4.cu")
+            and wheel["library"] != original[0]["sources"]["library"], "wrong grouped source")
+    source = {**original[0]["sources"], "library": wheel["library"]}
+    plan = {**original[0]["plan"], "encoder_sha256": fingerprint(source)}
+    require(rows[0] == {**original[0], "plan": plan, "sources": source}, "different worker fixture")
+    summary = workers(rows[0], rows[1:-1], control)
+    for old, new in zip(original, rows, strict=True):
+        if old["kind"] == "reload":
+            require(all(old[k] == new[k] for k in ("signature", "reconstructed", "workers")),
+                    "grouped projection or decoded output changed")
+            for a, b in zip(old["seal"]["batches"], new["seal"]["batches"], strict=True):
+                require({**a, "layer_sha256": b["layer_sha256"]} == b, "grouped packed file changed")
+    return summary
+
+
 def report(root):
     files = {f"{name}/{leaf}" for name in CASES for leaf in
              ("raw.jsonl", "start.txt", "end.txt", "gpu.csv", "device.csv", "exit.txt")}
@@ -265,7 +292,11 @@ def report(root):
             summaries[case] = workers(cfg, body, baseline[0])
             if case == "small":
                 small = rows
+            else:
+                full = rows
     summaries["restart"] = restart(processes, small)
+    summaries["grouped"] = grouped_workers(root / "grouped", full, baseline[0])
+    samples["grouped"] = telemetry(root / "grouped")
     return dict(telemetry=samples, **summaries)
 
 
