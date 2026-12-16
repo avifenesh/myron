@@ -55,6 +55,10 @@ The mixer's own output first differed at 25 values across 12 rows. With identica
 
 With a fixed wide first half, switching just the routed expert dispatch changed 990 rows before combination and 390 after the second residual update. The [MLX SwitchGLU](https://github.com/avifenesh/mlx-lm/blob/88df6e796caeaf59eb98af3f4564c8b119fac177/mlx_lm/models/switch_layers.py#L198-L220) sorts at 64 IDs. One token supplies eight. Forcing sorted dispatch, including the matching gather and inverse permutation, on single rows restored every bit of the wide routed output. Disabling sorting on the wide call yielded the same tail **counts** as ordinary single-row dispatch. The [Metal backend](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/matmul.cpp#L2978-L2993) selects different matrix operations for sorted and unsorted IDs. Other projections still changed when switched separately.
 
+## A faster reference with live routing
+
+I changed how MLX batches projections, dispatches experts and groups causal queries. With the same known suffix, [the batched evaluator](mlx-decode.md) reproduced the serial layer states, ordered IDs and full vocabulary. It needs no external route trace.
+
 ## Replay on CPU
 
 From the repository or unpacked source distribution, use Python 3.10+ with NumPy:
