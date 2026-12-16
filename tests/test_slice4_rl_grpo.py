@@ -182,3 +182,29 @@ def test_adapter_delta_sync_and_online_rl_verifiable_reward_climb(tmp_path: Path
         r_p0 = (gen_cat[:16] == 7).float().mean().item()
         r_p1 = (gen_cat[16:] == 9).float().mean().item()
     assert (0.5 * (r_p0 + r_p1)) > 0.35, f"Expected >0.35 post-GSPO verifiable reward, got {(0.5*(r_p0+r_p1)):.3f}"
+
+
+def test_make_hf_kv_rollout_generator_enters_eval_and_preserves_native_cache() -> None:
+    from myron.recipes.rl_grpo import make_hf_kv_rollout_generator
+
+    seen: dict[str, object] = {}
+
+    class DummyHybridGenModel(nn.Module):
+        def generate(self, **kwargs: object) -> torch.Tensor:
+            seen["training_during_generate"] = self.training
+            seen["cache_implementation"] = kwargs.get("cache_implementation")
+            seen["use_cache"] = kwargs.get("use_cache")
+            ids = kwargs["input_ids"]
+            assert isinstance(ids, torch.Tensor)
+            return torch.cat([ids, torch.ones((ids.shape[0], 3), dtype=ids.dtype)], dim=1)
+
+    m = DummyHybridGenModel()
+    m.train()
+    gen_fn = make_hf_kv_rollout_generator(m, pad_token_id=0, eos_token_ids=[2])
+    prompts = torch.tensor([[0, 4, 5], [1, 4, 5]], dtype=torch.long)
+    out = gen_fn(lambda x: x, torch.empty(1), prompts, 3)
+    assert out.shape == (2, 3)
+    assert seen["training_during_generate"] is False
+    assert seen["cache_implementation"] is None
+    assert seen["use_cache"] is True
+    assert m.training is True

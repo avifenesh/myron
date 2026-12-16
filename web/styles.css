@@ -275,7 +275,7 @@ h2 {
 }
 
 h1 {
-  font-size: clamp(2.35rem, 4.1vw, 3.7rem);
+  font-size: clamp(2.0rem, 4.1vw, 3.7rem);
   line-height: 1.06;
   letter-spacing: -0.032em;
   margin: 0 0 20px;

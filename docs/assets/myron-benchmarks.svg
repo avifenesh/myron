@@ -1,118 +1,157 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 364" width="960" height="364" role="img" aria-label="Measured hardware benchmarks comparing Myron against HuggingFace TRL 1.20.0 across 152K, 248K, and 262K vocabularies on Blackwell SM120 and 2x A100 SM80">
-  <rect x="0" y="0" width="960" height="364" rx="10" fill="#0d262f"/>
-  <rect x="1" y="1" width="958" height="362" rx="9.5" fill="none" stroke="#2c4a53" stroke-width="1.2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 442" width="960" height="442" role="img" aria-label="Measured hardware benchmarks comparing Myron against HuggingFace TRL 1.20.0 across Qwen3-1.7B (152K), Inkling-2-Mini 26.4B / 594B Looped MoE (200K), and Gemma-3 12B / 27B VLM (262K) on Blackwell SM120 and 2x A100 SM80">
+  <rect x="0" y="0" width="960" height="442" rx="10" fill="#0d262f"/>
+  <rect x="1" y="1" width="958" height="440" rx="9.5" fill="none" stroke="#2c4a53" stroke-width="1.2"/>
 
   <!-- LEFT PANEL: GIANT-VOCAB WHITE-BOX KD VRAM & THROUGHPUT -->
-  <rect x="20" y="18" width="452" height="328" rx="7" fill="#112f3a" stroke="#2c4d57" stroke-width="1"/>
+  <rect x="20" y="18" width="452" height="406" rx="7" fill="#112f3a" stroke="#2c4d57" stroke-width="1"/>
   <text x="36" y="39" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">A · GIANT-VOCAB WHITE-BOX DISTILLATION ROOF</text>
-  <text x="36" y="55" fill="#8fb3bc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8">Peak GPU memory &amp; speed across 152K–262K vocabularies (0 GiB teacher in Myron)</text>
+  <text x="36" y="55" fill="#8fb3bc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.6">Peak GPU memory &amp; speed across 152K–262K vocabularies (0 GiB teacher in Myron)</text>
 
   <!-- Case 1: 248K Kernel Roofline -->
-  <g transform="translate(36, 72)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
-    <text x="0" y="11" fill="#e6f2f0" font-size="10.8" font-weight="600">1. V = 248,320 Kernel @ 16,384 Active Tokens (Blackwell 95 GiB)</text>
+  <g transform="translate(36, 70)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.5" font-weight="600">1. V = 248,320 Kernel @ 16,384 Active Tokens (Blackwell 95 GiB)</text>
 
-    <text x="0" y="30" fill="#ff8e8e" font-size="9.8">Dense 2-Model KL</text>
-    <rect x="116" y="19" width="218" height="14" rx="2.5" fill="#2c1d23" stroke="#7d414a" stroke-width="0.9"/>
-    <rect x="116" y="19" width="218" height="14" rx="2.5" fill="#ff8e8e" fill-opacity="0.82"/>
-    <text x="340" y="30" fill="#ff8e8e" font-size="9.8" font-weight="600">&gt;95 GiB OOM</text>
+    <text x="0" y="29" fill="#ff8e8e" font-size="9.6">Dense 2-Model KL</text>
+    <rect x="116" y="18" width="206" height="13.5" rx="2.5" fill="#2c1d23" stroke="#7d414a" stroke-width="0.9"/>
+    <rect x="116" y="18" width="206" height="13.5" rx="2.5" fill="#ff8e8e" fill-opacity="0.82"/>
+    <text x="328" y="28.5" fill="#ff8e8e" font-size="9.5" font-weight="600">&gt;95 GiB OOM</text>
 
-    <text x="0" y="50" fill="#7df1bf" font-size="9.8" font-weight="600">myron shortlist_kl</text>
-    <rect x="116" y="39" width="218" height="14" rx="2.5" fill="#163844"/>
-    <rect x="116" y="39" width="8" height="14" rx="2" fill="#7df1bf"/>
-    <text x="130" y="50" fill="#7df1bf" font-size="9.8" font-weight="600">2.44 GiB · 47.0k tok/s</text>
+    <text x="0" y="47" fill="#7df1bf" font-size="9.6" font-weight="600">myron shortlist_kl</text>
+    <rect x="116" y="36" width="206" height="13.5" rx="2.5" fill="#163844"/>
+    <rect x="116" y="36" width="8" height="13.5" rx="2" fill="#7df1bf"/>
+    <text x="130" y="46.5" fill="#7df1bf" font-size="9.5" font-weight="600">2.44 GiB · 47.0k tok/s</text>
   </g>
 
-  <line x1="36" y1="138" x2="456" y2="138" stroke="#213f48" stroke-width="1"/>
+  <line x1="36" y1="132" x2="456" y2="132" stroke="#213f48" stroke-width="1"/>
 
   <!-- Case 2: Qwen3 4B -> 1.7B -->
-  <g transform="translate(36, 150)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
-    <text x="0" y="11" fill="#e6f2f0" font-size="10.8" font-weight="600">2. Qwen3-4B → 1.7B KD (V = 151,936 · 17.4M LoRA · Blackwell)</text>
+  <g transform="translate(36, 143)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.5" font-weight="600">2. Qwen3-4B → 1.7B Dense KD (V = 151,936 · Blackwell)</text>
 
-    <text x="0" y="30" fill="#ffba83" font-size="9.8">TRL 1.20 Distill</text>
-    <rect x="116" y="19" width="218" height="14" rx="2.5" fill="#163844"/>
-    <rect x="116" y="19" width="145" height="14" rx="2.5" fill="#ffba83"/>
-    <text x="267" y="30" fill="#e5c8ae" font-size="9.6">13.28G · 1,293s (0% MC)</text>
+    <text x="0" y="29" fill="#ffba83" font-size="9.6">TRL 1.20 Distill</text>
+    <rect x="116" y="18" width="206" height="13.5" rx="2.5" fill="#163844"/>
+    <rect x="116" y="18" width="136" height="13.5" rx="2.5" fill="#ffba83"/>
+    <text x="258" y="28.5" fill="#e5c8ae" font-size="9.4">13.28G · 1,293s (0% MC)</text>
 
-    <text x="0" y="50" fill="#7df1bf" font-size="9.8" font-weight="600">myron Top-128 KD</text>
-    <rect x="116" y="39" width="218" height="14" rx="2.5" fill="#163844"/>
-    <rect x="116" y="39" width="52" height="14" rx="2.5" fill="#7df1bf"/>
-    <text x="174" y="50" fill="#7df1bf" font-size="9.8" font-weight="600">4.75G · 99.1s (13.0× · 583× shard)</text>
+    <text x="0" y="47" fill="#7df1bf" font-size="9.6" font-weight="600">myron Top-128 KD</text>
+    <rect x="116" y="36" width="206" height="13.5" rx="2.5" fill="#163844"/>
+    <rect x="116" y="36" width="49" height="13.5" rx="2.5" fill="#7df1bf"/>
+    <text x="171" y="46.5" fill="#7df1bf" font-size="9.5" font-weight="600">4.75G · 99.1s (13.0× · 583× shard)</text>
   </g>
 
-  <line x1="36" y1="216" x2="456" y2="216" stroke="#213f48" stroke-width="1"/>
+  <line x1="36" y1="205" x2="456" y2="205" stroke="#213f48" stroke-width="1"/>
 
   <!-- Case 3: Gemma-3 27B -> 12B VLM -->
-  <g transform="translate(36, 228)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
-    <text x="0" y="11" fill="#e6f2f0" font-size="10.8" font-weight="600">3. Gemma-3 27B → 12B VLM KD (V = 262,208 · 65.5M LoRA · 2×A100)</text>
+  <g transform="translate(36, 216)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.5" font-weight="600">3. Gemma-3 27B → 12B VLM KD (V = 262,208 · 2×A100-40GB)</text>
 
-    <text x="0" y="30" fill="#ff8e8e" font-size="9.8">TRL 1.20 Distill</text>
-    <rect x="116" y="19" width="218" height="14" rx="2.5" fill="#2c1d23" stroke="#7d414a" stroke-width="0.9"/>
-    <rect x="116" y="19" width="206" height="14" rx="2.5" fill="#ff8e8e" fill-opacity="0.82"/>
-    <text x="328" y="30" fill="#ff8e8e" font-size="9.6" font-weight="600">74.8G OOM (step 0)</text>
+    <text x="0" y="29" fill="#ff8e8e" font-size="9.6">TRL 1.20 Distill</text>
+    <rect x="116" y="18" width="206" height="13.5" rx="2.5" fill="#2c1d23" stroke="#7d414a" stroke-width="0.9"/>
+    <rect x="116" y="18" width="194" height="13.5" rx="2.5" fill="#ff8e8e" fill-opacity="0.82"/>
+    <text x="328" y="28.5" fill="#ff8e8e" font-size="9.3" font-weight="600">74.8G OOM (step 0)</text>
 
-    <text x="0" y="50" fill="#7df1bf" font-size="9.8" font-weight="600">myron 2×DDP KD</text>
-    <rect x="116" y="39" width="218" height="14" rx="2.5" fill="#163844"/>
-    <rect x="116" y="39" width="76" height="14" rx="2.5" fill="#7df1bf"/>
-    <text x="198" y="50" fill="#7df1bf" font-size="9.8" font-weight="600">26.2G/rk · 1,563/s (1,006× shard)</text>
+    <text x="0" y="47" fill="#7df1bf" font-size="9.6" font-weight="600">myron 2×DDP KD</text>
+    <rect x="116" y="36" width="206" height="13.5" rx="2.5" fill="#163844"/>
+    <rect x="116" y="36" width="72" height="13.5" rx="2.5" fill="#7df1bf"/>
+    <text x="194" y="46.5" fill="#7df1bf" font-size="9.5" font-weight="600">26.2G/rk · 1,563/s (1,006× shard)</text>
+  </g>
+
+  <line x1="36" y1="278" x2="456" y2="278" stroke="#213f48" stroke-width="1"/>
+
+  <!-- Case 4: Inkling-2-Small 594B -> Mini 26.4B Looped MoE -->
+  <g transform="translate(36, 289)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.5" font-weight="600">4. Inkling-2 594B → 26.4B Looped MoE (V = 200,058 · softcap 30)</text>
+
+    <text x="0" y="29" fill="#ff8e8e" font-size="9.6">TRL 1.20 Distill</text>
+    <rect x="116" y="18" width="206" height="13.5" rx="2.5" fill="#2c1d23" stroke="#7d414a" stroke-width="0.9"/>
+    <rect x="116" y="18" width="206" height="13.5" rx="2.5" fill="#ff8e8e" fill-opacity="0.82"/>
+    <text x="328" y="28.5" fill="#ff8e8e" font-size="9.3" font-weight="600">87.2G OOM (1.1TB)</text>
+
+    <text x="0" y="47" fill="#7df1bf" font-size="9.6" font-weight="600">myron + drinkme</text>
+    <rect x="116" y="36" width="206" height="13.5" rx="2.5" fill="#163844"/>
+    <rect x="116" y="36" width="132" height="13.5" rx="2.5" fill="#7df1bf"/>
+    <text x="254" y="46.5" fill="#7df1bf" font-size="9.3" font-weight="600">61.4G (+744KB · 768×)</text>
   </g>
 
   <!-- Footer callout Left -->
-  <rect x="36" y="298" width="420" height="34" rx="5" fill="#0d252e" stroke="#2b4e58" stroke-width="1"/>
-  <text x="48" y="319" fill="#b9d8dc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2">Gemma-3 27B Top-128: 145.3 MiB (1,006× vs fp16) in 115.8s</text>
+  <rect x="36" y="376" width="420" height="34" rx="5" fill="#0d252e" stroke="#2b4e58" stroke-width="1"/>
+  <text x="48" y="397" fill="#b9d8dc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0">drinkme 594B EXL3 (4.14 bpw, 0.0113 KL) → 559.9 MiB Top-128 shards</text>
 
   <!-- RIGHT PANEL: CROSS-FAMILY ANTI-FORGETTING RETENTION -->
-  <rect x="488" y="18" width="452" height="328" rx="7" fill="#112f3a" stroke="#2c4d57" stroke-width="1"/>
-  <text x="504" y="39" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">B · UNSEEN 4-SLICE RETENTION AFTER x86-64 TRAINING</text>
-  <text x="504" y="55" fill="#8fb3bc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.4">Held-out test_heldout (math_comb · logic_quant · cs_systems · strict_format)</text>
+  <rect x="488" y="18" width="452" height="406" rx="7" fill="#112f3a" stroke="#2c4d57" stroke-width="1"/>
+  <text x="504" y="39" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">B · HELD-OUT RETENTION AFTER x86-64 SPECIALIZATION</text>
+  <text x="504" y="55" fill="#8fb3bc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.3">Unseen test_heldout across 3 model families (math · logic · cs · fmt · hebrew)</text>
 
   <!-- Family 1: Qwen3-1.7B -->
-  <g transform="translate(504, 72)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
-    <text x="0" y="11" fill="#e6f2f0" font-size="10.8" font-weight="600">Qwen/Qwen3-1.7B (152K Vocab · Base Reference: 66.7%)</text>
+  <g transform="translate(504, 70)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.5" font-weight="600">1. Qwen/Qwen3-1.7B Dense (152K Vocab · Base: 66.7%)</text>
 
-    <text x="0" y="30" fill="#ff8e8e" font-size="9.5">TRL SFT (no replay)</text>
-    <rect x="128" y="19" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="19" width="30.6" height="13" rx="2.5" fill="#ff8e8e"/>
-    <text x="164" y="29.5" fill="#ff8e8e" font-size="9.3">14.6% (-52.1 pp collapse)</text>
+    <text x="0" y="29" fill="#ff8e8e" font-size="9.4">TRL SFT (no replay)</text>
+    <rect x="128" y="18" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="18" width="23.4" height="12.5" rx="2.5" fill="#ff8e8e"/>
+    <text x="157" y="28" fill="#ff8e8e" font-size="9.2">14.6% (-52.1 pp)</text>
 
-    <text x="0" y="48" fill="#ffba83" font-size="9.5">TRL SFT (+25% Qwen)</text>
-    <rect x="128" y="37" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="37" width="65.6" height="13" rx="2.5" fill="#ffba83"/>
-    <text x="199" y="47.5" fill="#e5c8ae" font-size="9.3">31.3% (-35.4 pp)</text>
+    <text x="0" y="46" fill="#ffba83" font-size="9.4">TRL SFT (+25% Qwen)</text>
+    <rect x="128" y="35" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="35" width="50.1" height="12.5" rx="2.5" fill="#ffba83"/>
+    <text x="184" y="45" fill="#e5c8ae" font-size="9.2">31.3% (-35.4 pp)</text>
 
-    <text x="0" y="66" fill="#7df1bf" font-size="9.5" font-weight="600">myron SFT / Top-128</text>
-    <rect x="128" y="55" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="55" width="118.1" height="13" rx="2.5" fill="#7df1bf"/>
-    <text x="252" y="65.5" fill="#7df1bf" font-size="9.3" font-weight="600">52.1–56.3% (2.04× tok/s)</text>
+    <text x="0" y="63" fill="#7df1bf" font-size="9.4" font-weight="600">myron SFT / Top-128</text>
+    <rect x="128" y="52" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="52" width="90.1" height="12.5" rx="2.5" fill="#7df1bf"/>
+    <text x="224" y="62" fill="#7df1bf" font-size="9.2" font-weight="600">52.1–56.3% (2.04× tok/s)</text>
   </g>
 
-  <line x1="504" y1="152" x2="924" y2="152" stroke="#213f48" stroke-width="1"/>
+  <line x1="504" y1="145" x2="924" y2="145" stroke="#213f48" stroke-width="1"/>
 
   <!-- Family 2: Gemma-3 12B VLM -->
-  <g transform="translate(504, 164)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
-    <text x="0" y="11" fill="#e6f2f0" font-size="10.8" font-weight="600">Google Gemma-3 12B-IT VLM (262K Vocab · Base: 47.9%)</text>
+  <g transform="translate(504, 156)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.5" font-weight="600">2. Google Gemma-3 12B-IT VLM (262K Vocab · Base: 47.9%)</text>
 
-    <text x="0" y="30" fill="#a2cfff" font-size="9.5">Untrained Base 12B</text>
-    <rect x="128" y="19" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="19" width="100.6" height="13" rx="2.5" fill="#a2cfff"/>
-    <text x="234" y="29.5" fill="#c7e2ff" font-size="9.3">47.9% (0% strict_format)</text>
+    <text x="0" y="29" fill="#ffba83" font-size="9.4">TRL SFT+Rp / GRPO</text>
+    <rect x="128" y="18" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="18" width="83.3" height="12.5" rx="2.5" fill="#ffba83"/>
+    <text x="217" y="28" fill="#e5c8ae" font-size="9.2">50.0–52.1% (logic 75→33%)</text>
 
-    <text x="0" y="48" fill="#ffba83" font-size="9.5">TRL SFT+Rp / GRPO</text>
-    <rect x="128" y="37" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="37" width="109.4" height="13" rx="2.5" fill="#ffba83"/>
-    <text x="243" y="47.5" fill="#e5c8ae" font-size="9.3">50.0–52.1% (logic 75→33%)</text>
+    <text x="0" y="46" fill="#53cbb8" font-size="9.4" font-weight="600">myron 2×DDP Top-128</text>
+    <rect x="128" y="35" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="35" width="100.0" height="12.5" rx="2.5" fill="#53cbb8"/>
+    <text x="234" y="45" fill="#9ce9cd" font-size="9.2" font-weight="600">62.5% (+14.6 pp vs Base)</text>
 
-    <text x="0" y="66" fill="#53cbb8" font-size="9.5" font-weight="600">myron 2×DDP Top-128</text>
-    <rect x="128" y="55" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="55" width="131.2" height="13" rx="2.5" fill="#53cbb8"/>
-    <text x="265" y="65.5" fill="#9ce9cd" font-size="9.3" font-weight="600">62.5% (+14.6 pp vs Base)</text>
+    <text x="0" y="63" fill="#7df1bf" font-size="9.4" font-weight="600">myron Chained+WiSE</text>
+    <rect x="128" y="52" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="52" width="106.7" height="12.5" rx="2.5" fill="#7df1bf"/>
+    <text x="240" y="62" fill="#7df1bf" font-size="9.2" font-weight="600">66.7% (+18.8 pp vs Base)</text>
+  </g>
 
-    <text x="0" y="84" fill="#7df1bf" font-size="9.5" font-weight="600">myron Chained+WiSE</text>
-    <rect x="128" y="73" width="168" height="13" rx="2.5" fill="#163844"/>
-    <rect x="128" y="73" width="140.0" height="13" rx="2.5" fill="#7df1bf"/>
-    <text x="274" y="83.5" fill="#7df1bf" font-size="9.3" font-weight="600">66.7% (+18.8 pp vs Base)</text>
+  <line x1="504" y1="231" x2="924" y2="231" stroke="#213f48" stroke-width="1"/>
+
+  <!-- Family 3: Inkling-2-Mini 26.4B Looped MoE -->
+  <g transform="translate(504, 242)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="0" y="11" fill="#e6f2f0" font-size="10.2" font-weight="600">3. Inkling-2-Mini 26.4B MoE (200K · 5-Slice + He · Base: 86.7%)</text>
+
+    <text x="0" y="29" fill="#ff8e8e" font-size="9.4">TRL SFT (+replay)</text>
+    <rect x="128" y="18" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="18" width="98.7" height="12.5" rx="2.5" fill="#ff8e8e"/>
+    <text x="233" y="28" fill="#ff8e8e" font-size="9.1">61.7% (-25.0 pp · He 58%)</text>
+
+    <text x="0" y="46" fill="#ffba83" font-size="9.4">TRL GRPO (silicon)</text>
+    <rect x="128" y="35" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="35" width="104.0" height="12.5" rx="2.5" fill="#ffba83"/>
+    <text x="238" y="45" fill="#e5c8ae" font-size="9.1">65.0% (-21.7 pp · He 50%)</text>
+
+    <text x="0" y="63" fill="#53cbb8" font-size="9.4" font-weight="600">myron Chained+DAPO</text>
+    <rect x="128" y="52" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="52" width="136.0" height="12.5" rx="2.5" fill="#53cbb8"/>
+    <text x="270" y="62" fill="#9ce9cd" font-size="9.1" font-weight="600">85.0% (100% He · +20 pp)</text>
+
+    <text x="0" y="80" fill="#7df1bf" font-size="9.4" font-weight="600">myron SFT+WiSE-FT</text>
+    <rect x="128" y="69" width="160" height="12.5" rx="2.5" fill="#163844"/>
+    <rect x="128" y="69" width="141.3" height="12.5" rx="2.5" fill="#7df1bf"/>
+    <text x="275" y="79" fill="#7df1bf" font-size="9.1" font-weight="600">88.3% (37.5% C · 1.18×)</text>
   </g>
 
   <!-- Footer callout Right -->
-  <rect x="504" y="298" width="420" height="34" rx="5" fill="#0d252e" stroke="#2b4e58" stroke-width="1"/>
-  <text x="516" y="319" fill="#b9d8dc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2">On-Policy Self-Replay + token_alpha_kl preserves native CoT</text>
+  <rect x="504" y="376" width="420" height="34" rx="5" fill="#0d252e" stroke="#2b4e58" stroke-width="1"/>
+  <text x="516" y="397" fill="#b9d8dc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8">Limit: r=16 attn-only LoRA on 3× looped MoE = 0% raw-hex syn pass@1</text>
 </svg>

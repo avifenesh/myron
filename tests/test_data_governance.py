@@ -559,3 +559,27 @@ def test_row_guard_hides_invalid_record_content(tmp_path: Path) -> None:
     path.write_bytes(b'{"text": "do not include this in errors"}\n{"id": "\xff"}\n')
     with pytest.raises(ValueError, match=r"speech.ndjson:2: invalid JSON record$"):
         assert_trainable_input(path)
+
+
+@pytest.mark.parametrize("filename", ["batch.jsonl", "batch.rows", "batch.ndjson", "batch.json", "batch.txt", "batch"])
+def test_explicit_train_file_contract_blocks_held_out_across_all_filenames(
+    tmp_path: Path, filename: str
+) -> None:
+    from myron.data import load_jsonl_rows
+
+    path = tmp_path / filename
+    clean_row = {"held_out": False, "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}
+    _write_jsonl(path, [clean_row])
+    assert_trainable_input(path)
+    assert len(load_jsonl_rows(path)) == 1
+
+    blocked_row = {**clean_row, "held_out": True}
+    _write_jsonl(path, [blocked_row])
+    with pytest.raises(PermissionError, match="held_out/never_train"):
+        assert_trainable_input(path)
+
+    path.write_text("[]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected JSON object"):
+        assert_trainable_input(path)
+    with pytest.raises(ValueError, match="expected JSON object"):
+        load_jsonl_rows(path)

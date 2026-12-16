@@ -209,22 +209,31 @@ def make_hf_kv_rollout_generator(
         # Ensure at least the final prompt token is attended even if pad_token_id == bos/eos
         att_mask[:, -1] = 1
         in_len = int(expanded_prompts.shape[1])
-        with merged_lora(model):
-            gen_kw = dict(
-                input_ids=expanded_prompts,
-                attention_mask=att_mask,
-                max_new_tokens=gen_len,
-                do_sample=(temperature > 0.0),
-                temperature=max(1e-4, temperature),
-                top_p=top_p,
-                pad_token_id=pad_token_id,
-                eos_token_id=eos_arg,
-                use_cache=True,
-            )
-            try:
-                out = model.generate(**gen_kw, cache_implementation="dynamic", logits_to_keep=1)  # type: ignore[operator]
-            except TypeError:
-                out = model.generate(**gen_kw)  # type: ignore[operator]
+        # Switch to eval() so gradient-checkpointed HF decoder layers do not force use_cache=False
+        # (`if self.gradient_checkpointing and self.training: use_cache = False`), and allow native
+        # hybrid conv/sliding-window caches (Inkling-2, Gemma-3, Jamba) rather than forcing DynamicCache.
+        was_training = model.training
+        model.eval()
+        try:
+            with merged_lora(model):
+                gen_kw = dict(
+                    input_ids=expanded_prompts,
+                    attention_mask=att_mask,
+                    max_new_tokens=gen_len,
+                    do_sample=(temperature > 0.0),
+                    temperature=max(1e-4, temperature),
+                    top_p=top_p,
+                    pad_token_id=pad_token_id,
+                    eos_token_id=eos_arg,
+                    use_cache=True,
+                )
+                try:
+                    out = model.generate(**gen_kw, logits_to_keep=1)  # type: ignore[operator]
+                except TypeError:
+                    out = model.generate(**gen_kw)  # type: ignore[operator]
+        finally:
+            if was_training:
+                model.train()
         return out[:, in_len:]
 
     return _gen

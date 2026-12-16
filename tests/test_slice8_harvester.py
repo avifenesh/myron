@@ -521,6 +521,7 @@ def test_verifier_coupled_hedging_never_cancels_accurate_sibling_on_fast_wrong_h
     import time
 
     seen_thinking_flags: list[bool] = []
+    hedge_rejected = threading.Event()
 
     class VerifierHedgeHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -536,8 +537,8 @@ def test_verifier_coupled_hedging_never_cancels_accurate_sibling_on_fast_wrong_h
             self.end_headers()
             try:
                 if mod == "accurate-primary":
-                    # Takes 0.18s -> hedged at 0.05s, returns VALID <hex>8d 04 37 c3</hex>
-                    time.sleep(0.18)
+                    # Hold deterministically until the wrong hedge has fired and been verifier-rejected
+                    hedge_rejected.wait(timeout=2.0)
                     c = {"choices": [{"delta": {"content": "<think>exact</think>\n<hex>8d 04 37 c3</hex>"}}]}
                 else:
                     # fast-sloppy-hedge: returns in 0.01s with WRONG <hex>00 00</hex>!
@@ -548,6 +549,12 @@ def test_verifier_coupled_hedging_never_cancels_accurate_sibling_on_fast_wrong_h
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 return
+
+    def _verifier_with_event(_sp: HarvestItemSpec, resp: str) -> tuple[bool, dict[str, object]]:
+        ok = "<hex>8d 04 37 c3</hex>" in resp.lower()
+        if not ok:
+            hedge_rejected.set()
+        return ok, {}
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VerifierHedgeHandler)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -563,7 +570,7 @@ def test_verifier_coupled_hedging_never_cancels_accurate_sibling_on_fast_wrong_h
         )
         harvester = VerifiedDistillHarvester(
             client=client,
-            verifier_fn=lambda sp, r: ("<hex>8d 04 37 c3</hex>" in r.lower(), {}),
+            verifier_fn=_verifier_with_event,
             diagnostic_fn=lambda sp, r, m: "fail",
             policy=HarvestPolicyConfig(
                 max_concurrency=1,
@@ -583,6 +590,7 @@ def test_verifier_coupled_hedging_never_cancels_accurate_sibling_on_fast_wrong_h
         assert rec.hedged_wins == 0
         assert seen_thinking_flags[0] is False
     finally:
+        hedge_rejected.set()
         srv.shutdown()
         srv.server_close()
 

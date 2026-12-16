@@ -21,12 +21,14 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: clampInt(parseInt(params.get("slice"), 10), 1, 10, 10),
-    dfmodel: params.get("dfmodel") === "qwen3_1_7b" ? "qwen3_1_7b" : "gemma3_12b",
+    slice: clampInt(parseInt(params.get("slice"), 10), 1, 11, 11),
+    dfmodel: ["inkling2_mini", "gemma3_12b", "qwen3_1_7b"].includes(params.get("dfmodel"))
+      ? params.get("dfmodel")
+      : "inkling2_mini",
     dfview: ["pareto_dev", "pareto_test", "resources"].includes(params.get("dfview"))
       ? params.get("dfview")
       : "pareto_test",
-    dfarm: clampInt(parseInt(params.get("dfarm"), 10), 0, 7, 7),
+    dfarm: clampInt(parseInt(params.get("dfarm"), 10), 0, 7, 3),
   };
 
   function clampNum(v, lo, hi, fallback) {
@@ -47,10 +49,10 @@
     if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
-    if (state.slice !== 10) p.set("slice", String(state.slice));
-    if (state.dfmodel !== "gemma3_12b") p.set("dfmodel", state.dfmodel);
+    if (state.slice !== 11) p.set("slice", String(state.slice));
+    if (state.dfmodel !== "inkling2_mini") p.set("dfmodel", state.dfmodel);
     if (state.dfview !== "pareto_test") p.set("dfview", state.dfview);
-    if (state.dfarm !== 7) p.set("dfarm", String(state.dfarm));
+    if (state.dfarm !== 3) p.set("dfarm", String(state.dfarm));
     const qs = p.toString();
     const next = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
     window.history.replaceState(null, "", next);
@@ -1236,21 +1238,196 @@
     },
   ];
 
+  // Measured in benchmarks/receipts/slice11_inkling2_mini_vs_trl_cuda.json (1x RTX PRO 6000 Blackwell 94.97 GiB)
+  const SLICE11_ARMS = [
+    {
+      idx: 0,
+      id: "0_base_inkling2_mini",
+      short: "0 · Base 26.4B",
+      family: "base",
+      color: "#a2cfff",
+      oom: false,
+      vram: 0.0,
+      timeS: 0.0,
+      tokS: null,
+      devMc: 0.0,
+      devSyn: 0.0,
+      devTr: 0.0,
+      devKnow: 88.33,
+      testTr: 0.0,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 86.67,
+      strictFmtDev: 100.0,
+      note: "Untrained Inkling-2-Mini (26.4B looped MoE, V = 200,058, softcap = 30.0): 0.0% x86-64 MC (100% <|content_thinking|> truncation) · 88.33% dev / 86.67% test 5-slice retention (91.7% Hebrew, 100% math & strict_format).",
+    },
+    {
+      idx: 1,
+      id: "1_trl_sft_no_replay",
+      short: "1 · TRL SFT",
+      family: "trl",
+      color: "#ffba83",
+      oom: false,
+      vram: 60.421,
+      timeS: 1214.05,
+      tokS: 729,
+      devMc: 12.5,
+      devSyn: 0.0,
+      devTr: 25.0,
+      devKnow: 81.67,
+      testTr: 45.83,
+      testVec: 3.12,
+      tttScore: 0.0,
+      testKnow: 75.0,
+      strictFmtDev: 100.0,
+      note: "TRL 1.20 SFTTrainer (200 steps, no replay): reaches highest unseen binary-to-C translation (45.83%, 29.17% exact I/O), at the cost of -11.67 pp 5-slice forgetting (75.00% test know: strict_format 100%→75%, CS 75%→58.3%) & 0.0% raw-hex synthesis.",
+    },
+    {
+      idx: 2,
+      id: "2_trl_sft_replay",
+      short: "2 · TRL SFT+Rp",
+      family: "trl",
+      color: "#ff8e8e",
+      oom: false,
+      vram: 60.422,
+      timeS: 1200.77,
+      tokS: 718,
+      devMc: 16.67,
+      devSyn: 0.0,
+      devTr: 33.33,
+      devKnow: 66.67,
+      testTr: 29.17,
+      testVec: 4.95,
+      tttScore: 0.0,
+      testKnow: 61.67,
+      strictFmtDev: 75.0,
+      note: "TRL 1.20 SFTTrainer (200 steps, unweighted replay): 29.17% test translation (25.0% C-equiv), while unweighted mixed replay collapses 5-slice retention to 61.67% (-25.00 pp: Hebrew 91.7%→58.3%, logic 66.7%→33.3%).",
+    },
+    {
+      idx: 3,
+      id: "3_myron_sft",
+      short: "3 · myron SFT",
+      family: "myron",
+      color: "#7df1bf",
+      oom: false,
+      vram: 61.355,
+      timeS: 1021.34,
+      tokS: 844,
+      devMc: 12.5,
+      devSyn: 0.0,
+      devTr: 25.0,
+      devKnow: 86.67,
+      testTr: 37.5,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 88.33,
+      strictFmtDev: 100.0,
+      note: "myron SFT (200K 30.0-softcapped Chunked CE + On-Policy Self-Replay + WiSE-FT 0.98/0.95): 1,021.3s (844 tok/s, 1.18× faster than TRL), 37.50% unseen translation (+12.5 pp C-equiv vs TRL SFT+Rp), and 88.33% 5-slice retention (+1.7 pp vs Base, +26.7 pp vs TRL SFT+Rp; 0.0% raw-hex syn).",
+    },
+    {
+      idx: 4,
+      id: "4_trl_gkd_whitebox_small",
+      short: "4 · TRL 594B OOM",
+      family: "trl",
+      color: "#ff8e8e",
+      oom: true,
+      vram: 87.24,
+      timeS: 42.0,
+      tokS: null,
+      devMc: 0.0,
+      devSyn: 0.0,
+      devTr: 0.0,
+      devKnow: 0.0,
+      testTr: 0.0,
+      testVec: 0.0,
+      tttScore: 0.0,
+      testKnow: 0.0,
+      strictFmtDev: 0.0,
+      note: "TRL 1.20 DistillationTrainer (co-resident 594B Inkling-2-Small → 26.4B Inkling-2-Mini): CUDA OOM at 87.24 GiB (co-resident BF16 teacher + student requires ~1,143.6 GiB on a 94.97 GiB GPU).",
+    },
+    {
+      idx: 5,
+      id: "5_myron_topk_kd",
+      short: "5 · myron 594B KD",
+      family: "myron",
+      color: "#53cbb8",
+      oom: false,
+      vram: 61.356,
+      timeS: 1069.57,
+      tokS: 806,
+      devMc: 16.67,
+      devSyn: 0.0,
+      devTr: 33.33,
+      devKnow: 71.67,
+      testTr: 29.17,
+      testVec: 3.12,
+      tttScore: 0.0,
+      testKnow: 73.33,
+      strictFmtDev: 8.33,
+      note: "myron Top-128 KD from drinkme 4.14 bpw 594B Inkling-2-Small (313 shards = 559.9 MiB, 767.8× compression): 61.356 GiB (+744 KiB teacher VRAM!), 1,069.6s, lifts logic_quant 66.7%→91.7% (+25 pp) & CS 75%→83.3% (strict_format 0% due to 0 JSON replay rows in KD split).",
+    },
+    {
+      idx: 6,
+      id: "6_trl_grpo_verifiable",
+      short: "6 · TRL GRPO",
+      family: "trl",
+      color: "#ffba83",
+      oom: false,
+      vram: 61.425,
+      timeS: 1228.68,
+      tokS: null,
+      devMc: 16.67,
+      devSyn: 0.0,
+      devTr: 33.33,
+      devKnow: 65.0,
+      testTr: 29.17,
+      testVec: 8.99,
+      tttScore: 0.0,
+      testKnow: 65.0,
+      strictFmtDev: 58.33,
+      note: "TRL 1.20 GRPOTrainer (16 silicon steps): 61.425 GiB, 1,228.7s, 29.17% test translation (8.99% syn vectors, 0% pass@1), but 5-slice retention drops to 65.00% (-21.67 pp, Hebrew collapses 91.7%→50.0%).",
+    },
+    {
+      idx: 7,
+      id: "7_myron_full_chained",
+      short: "7 · myron Chained",
+      family: "myron",
+      color: "#7df1bf",
+      oom: false,
+      vram: 77.285,
+      timeS: 5344.74,
+      tokS: null,
+      devMc: 16.67,
+      devSyn: 0.0,
+      devTr: 33.33,
+      devKnow: 86.67,
+      testTr: 29.17,
+      testVec: 6.47,
+      tttScore: 0.0,
+      testKnow: 85.0,
+      strictFmtDev: 75.0,
+      note: "myron Chained (594B Top-128 KD → Mid-CoT Nudge+SMPO [6 pairs] → OnlineGrpoRecipe DAPO + 0G 30.0-softcapped Ref-KL): 29.17% translation, 85.00% 5-slice retention (+20.0 pp vs TRL GRPO), 100.0% Hebrew on dev & test (+50 pp vs TRL GRPO), and 0.0 bf16 zero-myron PEFT err (limit: 0% raw-hex syn pass@1).",
+    },
+  ];
+
   function renderDogfoodSvg() {
     const svg = document.getElementById("dogfood-svg");
     if (!svg) return;
 
+    const isInkling = state.dfmodel === "inkling2_mini";
     const isGemma = state.dfmodel === "gemma3_12b";
-    const arms = isGemma ? SLICE10_ARMS : SLICE8_ARMS;
+    const arms = isInkling ? SLICE11_ARMS : isGemma ? SLICE10_ARMS : SLICE8_ARMS;
     const mode = state.dfview;
     const sel = arms[state.dfarm] || arms[7];
     let out = "";
 
     const titleEl = document.getElementById("dogfood-plate-title");
     if (titleEl) {
-      titleEl.textContent = isGemma
-        ? "8-Arm Head-to-Head · Gemma-3 12B VLM (262K) vs TRL 1.20.0"
-        : "8-Arm Head-to-Head · Qwen3-1.7B (152K) vs TRL 1.20.0";
+      titleEl.textContent = isInkling
+        ? "8-Arm Head-to-Head · Inkling-2-Mini 26.4B Looped MoE (200K) vs TRL 1.20.0"
+        : isGemma
+          ? "8-Arm Head-to-Head · Gemma-3 12B VLM (262K) vs TRL 1.20.0"
+          : "8-Arm Head-to-Head · Qwen3-1.7B (152K) vs TRL 1.20.0";
     }
     const badgeEl = document.getElementById("dogfood-hw-badge");
     if (badgeEl) {
@@ -1261,8 +1438,8 @@
 
     if (mode === "resources") {
       const trained = arms.filter((a) => a.idx > 0);
-      const maxVram = isGemma ? 78.0 : 14.5;
-      const maxTime = isGemma ? 1950 : 1600;
+      const maxVram = isInkling ? 95.0 : isGemma ? 78.0 : 14.5;
+      const maxTime = isInkling ? 5500 : isGemma ? 1950 : 1600;
       const xV0 = 148;
       const wV = 180;
       const xT0 = 404;
@@ -1300,12 +1477,12 @@
       const yT = 24;
       const yB = 246;
       const yPlotB = 232;
-      const xMin = isGemma ? 40 : 10;
-      const xSpan = isGemma ? 35 : 65;
-      const xTicks = isGemma ? [45, 52, 60, 67, 74] : [15, 30, 45, 60, 75];
+      const xMin = isInkling ? 55 : isGemma ? 40 : 10;
+      const xSpan = isInkling ? 38 : isGemma ? 35 : 65;
+      const xTicks = isInkling ? [58, 66, 74, 82, 90] : isGemma ? [45, 52, 60, 67, 74] : [15, 30, 45, 60, 75];
       const xOf = (kn) => xL + (Math.max(xMin, Math.min(xMin + xSpan, kn)) - xMin) / xSpan * (xR - xL);
-      const yMax = isGemma && !isDev ? 18 : 15;
-      const yTicks = isGemma && !isDev ? [0, 4, 8, 12, 17] : [0, 4, 8, 12, 15];
+      const yMax = isInkling ? (isDev ? 20 : 50) : isGemma && !isDev ? 18 : 15;
+      const yTicks = isInkling ? (isDev ? [0, 5, 10, 15, 20] : [0, 12, 24, 36, 48]) : isGemma && !isDev ? [0, 4, 8, 12, 17] : [0, 4, 8, 12, 15];
       const yOf = (mc) => yPlotB - (Math.max(0, Math.min(yMax, mc)) / yMax) * (yPlotB - yT);
 
       xTicks.forEach((kx) => {
@@ -1324,20 +1501,47 @@
       });
 
       const p0 = arms[0];
+      const p3 = arms[3];
       const p5 = arms[5];
       const p7 = arms[7];
       const getXY = (a) => [
         xOf(isDev ? a.devKnow : a.testKnow),
         yOf(isDev ? a.devMc : a.testTr),
       ];
+      const [x3, y3] = getXY(p3);
       const [x5, y5] = getXY(p5);
       const [x7, y7] = getXY(p7);
       const [x0, y0] = getXY(p0);
+      const chainPts = isInkling
+        ? `${x0.toFixed(1)},${y0.toFixed(1)} ${x5.toFixed(1)},${y5.toFixed(1)} ${x7.toFixed(1)},${y7.toFixed(1)} ${x3.toFixed(1)},${y3.toFixed(1)}`
+        : `${x0.toFixed(1)},${y0.toFixed(1)} ${x5.toFixed(1)},${y5.toFixed(1)} ${x7.toFixed(1)},${y7.toFixed(1)}`;
       out += `
-        <polyline points="${x0.toFixed(1)},${y0.toFixed(1)} ${x5.toFixed(1)},${y5.toFixed(1)} ${x7.toFixed(1)},${y7.toFixed(1)}" fill="none" stroke="#53cbb8" stroke-width="1.6" stroke-dasharray="4 3"/>
+        <polyline points="${chainPts}" fill="none" stroke="#53cbb8" stroke-width="1.6" stroke-dasharray="4 3"/>
       `;
 
-      const labelOffsets = isGemma
+      const labelOffsets = isInkling
+        ? isDev
+          ? {
+              0: [-8, -10, "end"],
+              1: [-9, 13, "end"],
+              2: [9, -9, "start"],
+              3: [-9, -8, "end"],
+              4: [9, -8, "start"],
+              5: [9, 5, "start"],
+              6: [9, 13, "start"],
+              7: [-9, -9, "end"],
+            }
+          : {
+              0: [-8, -10, "end"],
+              1: [9, 4, "start"],
+              2: [9, -9, "start"],
+              3: [-9, -8, "end"],
+              4: [9, -8, "start"],
+              5: [9, 5, "start"],
+              6: [9, 13, "start"],
+              7: [-9, 13, "end"],
+            }
+        : isGemma
         ? isDev
           ? {
               0: [0, -12, "middle"],
@@ -1394,8 +1598,9 @@
         `;
       });
 
+      const sliceLabel = isInkling ? "5-Slice (4 General + Hebrew)" : "4-Slice";
       out += `
-        <text x="${(xL + xR) / 2}" y="284" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">${isDev ? "Dev Held-Out 4-Slice Non-Saturated Knowledge Retention (%)" : "Unseen Test Held-Out 4-Slice Knowledge Retention (%)"}</text>
+        <text x="${(xL + xR) / 2}" y="284" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">${isDev ? `Dev Held-Out ${sliceLabel} Knowledge Retention (%)` : `Unseen Test Held-Out ${sliceLabel} Knowledge Retention (%)`}</text>
         <text x="15" y="${(yT + yB) / 2}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11" transform="rotate(-90 15 ${(yT + yB) / 2})">${isDev ? "Dev Silicon MC Pass (%)" : "Test x86-64 Translation (%)"}</text>
       `;
     }
@@ -1547,6 +1752,17 @@ class AuditReceipt:
     },
     {
       group: "Core Protocol & Contracts",
+      path: "contracts/data_governance.py",
+      tag: "Drive & Lineage",
+      summary: "Thinking-format & EPHEMERAL-DISTILL marking, NEVER-TRAIN inheritance, explicit-file row guards, bidirectional rclone Drive sealing, sibling-staged restore, and disk-ceiling cleanup.",
+      code: `# CLI: myron data inspect | mark | verify | seal --remote drive:ml-library --purge-local | restore | clean
+assert_trainable_input(path)        # Scans explicit regular files (.jsonl/.rows/.json/.txt/no-ext) & ancestor markers
+seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 1-way + 2-way check -> METADATA.tar.zst`,
+      invariants: "84/84 export/rclone/collision checks + 12/12 + 63/63 filename-form checks; failed restore preserves intact stub.",
+      provenance: "Hardened across Layby & speech dogfood audits on real training-library nested MANIFEST exports.",
+    },
+    {
+      group: "Core Protocol & Contracts",
       path: "contracts/shard_format.py",
       tag: "Unified I/O",
       summary: "Safetensors shard contract for packed tokens, bit-packed Top-K teacher logprobs, and multi-layer/GDN states.",
@@ -1590,13 +1806,13 @@ class AuditReceipt:
       group: "Native Execution Backends",
       path: "backends/torch_cuda/runner.py",
       tag: "CUDA Loop",
-      summary: "Time-boxed DDP/FSDP2/TP outer loop with Length-Matched DP shuffling, fp32 master weights, and atomic resume.",
+      summary: "Time-boxed DDP outer loop with atomic fsync+replace checkpoints, resume_identity(), opt-in Fp32Master, strict optimizer/mode/finite/per-rank-RNG guards, and probe_backward.",
       code: `def run_cuda_stage(cfg: RunConfig, recipe: TaskRecipe) -> StageReceipt:
-    # 1. Pre-CUDA 32-worker tokenization + Length-Matched DP Group Sampler (0ms straggler)
-    # 2. Selective torch.compile(dynamic=True) preserving clean state_dict keys
-    # 3. Multi-tier AdamW / Muon + async CPU EMA + --deadline-min slot checkpointing`,
-      invariants: "Bit-exact RNG/optimizer resume across preempted slots; zero rank-skew bubbles on 4K–32K sequences.",
-      provenance: "Combines train_qwen4_tether_vllm.py + train_dual_state_cached_ddp.py.",
+    # 1. Atomic per-file fsync + os.replace checkpoints + optional recipe.resume_identity() cursor hash
+    # 2. Opt-in torch_strict_optimizer_resume, torch_preserve_module_modes, finite_update & per-rank RNG
+    # 3. 1-indexed cosine + 0.356 ms device FP32 lerp_ EMA (linear/uniform) or zero-VRAM CpuEmaTracker`,
+      invariants: "Preserves prior checkpoint bytes on ENOSPC/fault; rejects shuffled streams, rank drift & nonfinite norms before step.",
+      provenance: "Combines train_qwen4_tether_vllm.py + GB10/Gloo multi-worker fault-injection dogfooding.",
     },
     {
       group: "Native Execution Backends",
@@ -1734,6 +1950,17 @@ class AuditReceipt:
 # compute_verifiable_asr_reward: 1 - WER + Hebrish dual-script bonus - bleed/loop penalty.`,
       invariants: "648.8k mel frames/s in 0.68 GiB VRAM on RTX 4090; zero NeMo container dependency.",
       provenance: "Generalizes train_nemotron35_asr.py + train_qwen3_asr.py + train_qwen3_asr_rl.py.",
+    },
+    {
+      group: "Weight Ops & Recipes",
+      path: "recipes/asr_transducer.py",
+      tag: "Bounded RNN-T",
+      summary: "Intra-utterance bounded RNN-T projection with fp32 feature grad accumulation, Triton edge/FP64 wavefront kernels, pooled microbatch scales, and torch-free NumPy beam search.",
+      code: `loss = asr_transducer_loss(enc, pred, joiner, targets, enc_lens, tgt_lens,
+    accumulate_feature_grads_fp32=True, edge_backend="triton", alignment_backend="triton")
+cands = asr_transducer_beam_search(frames, step_fn, blank_id=0, beam_size=4, max_symbols_per_frame=10)`,
+      invariants: "770 → 52 MB synthetic GB10 joint VRAM; 2e-16 pooled microbatch grad parity; 1.78e-15 NumPy beam parity (fixed tile width).",
+      provenance: "Verified on synthetic tensors across NVIDIA GB10 CUDA 13.0 and native CPU/MLX.",
     },
     {
       group: "Autonomous Fleet & Sealing",
@@ -1918,6 +2145,14 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "VLM .language_model scoping + exclude_modules, multi-token </think> matching, eval_cot_stub, template-safe run_leak_audit, post-EOS/DAPO RL, split-GPU vLLM rollout sync, SVG + 5-README suite.",
       gate: "PASSED on 2× A100-SXM4-40GB (65.5M matched LoRA params): 1,006.1× 27B Top-128 shards in 26.22 GiB/rank @ 1,563 tok/s where TRL DistillationTrainer OOMs at 74.79 GiB (step 0); 0.0 bf16 zero-myron PEFT err; 66.67% unseen test retention (+18.75 pp vs Base).",
     },
+    {
+      id: 11,
+      status: "SHIPPED",
+      short: "11 · Inkling-2 Looped MoE",
+      title: "Slice 11 [MEASURED & SHIPPED] — Inkling-2-Mini (26.4B Looped MoE, 200K, softcap=30) + drinkme 594B Teacher, Governance & Speech Hardening",
+      ships: "30.0-softcapped giant-vocab kernels, Thin-QR SVD anchored WiSE-FT, grouped_mm + Triton sconv, hybrid-cache RL rollouts, myron data seal/restore/clean, atomic runner guards & bounded RNN-T/beam primitives.",
+      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 881+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms).",
+    },
   ];
 
   function renderSlicesSvg() {
@@ -1939,6 +2174,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
         ["Qwen3-1.7B", "vs TRL 1.20"],
         ["Turnkey CLI,", "PEFT & 2×DDP"],
         ["Gemma-3 12B", "262K VLM"],
+        ["Inkling-2 26B", "594B MoE + Gov"],
       ][idx];
       const shipped = s.status === "SHIPPED";
       const isNext = s.status === "NEXT";

@@ -54,11 +54,15 @@ def load_jsonl_rows(path_or_rows: str | Path | Sequence[Mapping[str, Any]]) -> l
     """Read JSONL file or copy in-memory sequence of dict rows."""
     if isinstance(path_or_rows, (str, Path)):
         p = Path(path_or_rows)
-        return [
-            json.loads(line)
-            for line in p.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        rows: list[dict[str, Any]] = []
+        for line_no, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, Mapping):
+                raise ValueError(f"{p}:{line_no}: expected JSON object")
+            rows.append(dict(obj))
+        return rows
     return [dict(r) for r in path_or_rows]
 
 

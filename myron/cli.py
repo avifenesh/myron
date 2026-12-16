@@ -71,6 +71,8 @@ def train_causal_lm(
     wise_ft_mlp_alpha: float | None = None,
     mark_shards_used: bool = True,
     clean_used_shards: bool = False,
+    audit_shingle_k: int = 12,
+    audit_field: str | None = None,
     dtype: torch.dtype = torch.bfloat16,
     gradient_checkpointing: bool = True,
     seed: int = 42,
@@ -100,7 +102,12 @@ def train_causal_lm(
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
     if eval_jsonl is not None and train_jsonl is not None and isinstance(train_jsonl, (str, Path)) and isinstance(eval_jsonl, (str, Path)):
-        audit = run_leak_audit([train_jsonl], [eval_jsonl])
+        audit = run_leak_audit(
+            [train_jsonl],
+            [eval_jsonl],
+            shingle_k=int(audit_shingle_k),
+            audit_field=(audit_field or None),
+        )
         if not audit.passed:
             raise RuntimeError(
                 f"Pre-flight LeakageGuard blocked training: exact_hits={audit.exact_text_hits}, "
@@ -357,6 +364,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         wise_ft_mlp_alpha=args.wise_ft_mlp,
         mark_shards_used=not args.keep_shards_unmarked,
         clean_used_shards=args.clean_used_shards,
+        audit_shingle_k=args.audit_shingle_k,
+        audit_field=(args.audit_field or None),
         dtype=dt,
         gradient_checkpointing=not args.no_grad_ckpt,
         seed=args.seed,
@@ -644,6 +653,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--wise-ft-mlp", type=float, default=None, help="Optional post-train exact linear lora_wise_ft MLP alpha")
     p_tr.add_argument("--keep-shards-unmarked", action="store_true", help="Do not mark EPHEMERAL-DISTILL shards consumed on completion")
     p_tr.add_argument("--clean-used-shards", action="store_true", help="Purge consumed EPHEMERAL-DISTILL shard binaries immediately after training")
+    p_tr.add_argument("--audit-shingle-k", type=int, default=12, help="Word-shingle length for pre-flight eval leakage audit")
+    p_tr.add_argument("--audit-field", default="", help="Optional semantic content field for pre-flight eval leakage audit")
     p_tr.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     p_tr.add_argument("--no-grad-ckpt", action="store_true")
     p_tr.add_argument("--seed", type=int, default=42)

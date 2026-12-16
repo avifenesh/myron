@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 412" width="960" height="412" role="img" aria-label="Three-strata Myron architecture: Layer 0 shared contracts, Layer 1 PyTorch CUDA and Apple MLX runners, the five-hook TaskRecipe protocol bus, and Layer 2 composable post-training recipes">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 412" width="960" height="412" role="img" aria-label="Three-strata Myron architecture: Layer 0 shared contracts and data governance, Layer 1 PyTorch CUDA and Apple MLX runners, the five-hook TaskRecipe protocol bus, and Layer 2 composable post-training and speech recipes">
   <rect x="0" y="0" width="960" height="412" rx="10" fill="#0d262f"/>
   <rect x="1" y="1" width="958" height="410" rx="9.5" fill="none" stroke="#2c4a53" stroke-width="1.2"/>
 
   <!-- LAYER 0 -->
   <rect x="20" y="18" width="920" height="86" rx="7" fill="#112f3a" stroke="#2c4d57" stroke-width="1"/>
-  <text x="36" y="38" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 0 · SHARED DATA, SAFETY &amp; PROMOTION CONTRACTS (PURE PYTHON + SAFETENSORS)</text>
+  <text x="36" y="38" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 0 · SHARED DATA GOVERNANCE, SAFETY &amp; PROMOTION CONTRACTS (PURE PYTHON + SAFETENSORS)</text>
 
   <g transform="translate(36, 48)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
     <rect x="0" y="0" width="168" height="44" rx="5" fill="#163c49" stroke="#458a82" stroke-width="1"/>
@@ -24,8 +24,8 @@
     <text x="552" y="34" fill="#a8cacf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.2">Per-slice Pareto guard</text>
 
     <rect x="720" y="0" width="168" height="44" rx="5" fill="#163c49" stroke="#458a82" stroke-width="1"/>
-    <text x="732" y="18" fill="#ffffff" font-size="11.5" font-weight="600">PEFT &amp; Library Seal</text>
-    <text x="732" y="34" fill="#a8cacf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.2">0-dep PEFT · SHA-256</text>
+    <text x="732" y="18" fill="#ffffff" font-size="11.5" font-weight="600">DataGovernance</text>
+    <text x="732" y="34" fill="#a8cacf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.0">NEVER-TRAIN · Drive · PEFT</text>
   </g>
 
   <!-- Connectors L0 -> L1 -->
@@ -34,24 +34,24 @@
 
   <!-- LAYER 1A CUDA -->
   <rect x="20" y="122" width="574" height="126" rx="7" fill="#112f3a" stroke="#439987" stroke-width="1.2"/>
-  <text x="36" y="142" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1A · backends/torch_cuda (BLACKWELL · HOPPER · AMPERE · ADA)</text>
+  <text x="36" y="142" fill="#9ce9cd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1A · backends/torch_cuda (BLACKWELL · HOPPER · AMPERE · ADA · GB10)</text>
 
   <g transform="translate(36, 152)">
     <rect x="0" y="0" width="264" height="38" rx="5" fill="#163c49" stroke="#356570" stroke-width="1"/>
-    <text x="12" y="16" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.4" font-weight="600">Zero-Wrapper torchrun DDP &amp; Samplers</text>
-    <text x="12" y="30" fill="#9ec6cc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">Coalesced fp32 all_reduce · 96.8% 2×A100</text>
+    <text x="12" y="16" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.3" font-weight="600">Atomic Runner, Guards &amp; torchrun DDP</text>
+    <text x="12" y="30" fill="#9ec6cc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0">fsync resume · rank RNG · finite · 96.8% DDP</text>
 
     <rect x="278" y="0" width="264" height="38" rx="5" fill="#163c49" stroke="#7df1bf" stroke-width="1.2"/>
-    <text x="290" y="16" fill="#7df1bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.4" font-weight="600">Giant-Vocab Tiled Kernels (128K–262K)</text>
-    <text x="290" y="30" fill="#c7e8e2" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">chunked_head · shortlist_kl · uld · rnnt</text>
+    <text x="290" y="16" fill="#7df1bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.3" font-weight="600">Softcapped Giant-Vocab Kernels (262K)</text>
+    <text x="290" y="30" fill="#c7e8e2" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0">chunked_head · shortlist_kl · uld · triton rnnt</text>
 
     <rect x="0" y="46" width="264" height="38" rx="5" fill="#163c49" stroke="#356570" stroke-width="1"/>
-    <text x="12" y="62" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.4" font-weight="600">fp32 Master Adapters &amp; Weight Ops</text>
-    <text x="12" y="76" fill="#9ec6cc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">LoRA · RsLoRA · DoRA · Sidecar · WiSE-FT</text>
+    <text x="12" y="62" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.3" font-weight="600">fp32 Master Adapters &amp; SVD WiSE-FT</text>
+    <text x="12" y="76" fill="#9ec6cc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0">LoRA · RsLoRA · DoRA · Fp32Master · EMA</text>
 
     <rect x="278" y="46" width="264" height="38" rx="5" fill="#163c49" stroke="#356570" stroke-width="1"/>
-    <text x="290" y="62" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.4" font-weight="600">Split-GPU Rollout &amp; 19.7 ms Delta Sync</text>
-    <text x="290" y="76" fill="#9ec6cc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">Live vLLM / SGLang LoRA push · 0G Ref-KL</text>
+    <text x="290" y="62" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.3" font-weight="600">Split-GPU Rollout &amp; Backward Probe</text>
+    <text x="290" y="76" fill="#9ec6cc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.0">19.7 ms vLLM LoRA push · 0G Ref-KL · probe</text>
   </g>
 
   <!-- LAYER 1B MLX -->
@@ -60,12 +60,12 @@
 
   <g transform="translate(624, 152)">
     <rect x="0" y="0" width="300" height="38" rx="5" fill="#163c49" stroke="#6d5845" stroke-width="1"/>
-    <text x="12" y="16" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.4" font-weight="600">fp32 Master over Quantized oMLX Targets</text>
+    <text x="12" y="16" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.3" font-weight="600">fp32 Master over Quantized oMLX Targets</text>
     <text x="12" y="30" fill="#e5c8ae" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">Borrowed 4/8-bit head · lockf · memguard</text>
 
     <rect x="0" y="46" width="300" height="38" rx="5" fill="#163c49" stroke="#6d5845" stroke-width="1"/>
-    <text x="12" y="62" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.4" font-weight="600">Zero-KV Drafter Bridge &amp; uint32 Guard</text>
-    <text x="12" y="76" fill="#e5c8ae" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">0.0 tau parity vs CUDA · safetensors out</text>
+    <text x="12" y="62" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.3" font-weight="600">Zero-KV Drafter &amp; NumPy RNN-T Beam</text>
+    <text x="12" y="76" fill="#e5c8ae" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.1">0.0 tau parity · torch-free RNN-T logp/search</text>
   </g>
 
   <!-- Connectors L1 -> Bus -->
@@ -74,8 +74,8 @@
 
   <!-- PROTOCOL BUS -->
   <rect x="20" y="264" width="920" height="34" rx="6" fill="#174452" stroke="#7df1bf" stroke-width="1.5"/>
-  <text x="480" y="285" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600">
-    TaskRecipe Protocol  ·  build_state()  ·  build_data()  ·  parity_gate()  ·  forward_and_loss()  ·  evaluate_slice()
+  <text x="480" y="285" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.9" font-weight="600">
+    TaskRecipe Protocol · build_state() · build_data() · parity_gate() · forward_and_loss() · evaluate_slice() · resume_identity()
   </text>
 
   <!-- LAYER 2 RECIPES -->
@@ -100,8 +100,8 @@
     <text x="461" y="33" fill="#c7e0e4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="9.8">Zero-KV Speculative</text>
 
     <rect x="602" y="0" width="136" height="42" rx="5" fill="#163c49" stroke="#458a82" stroke-width="1"/>
-    <text x="612" y="17" fill="#7df1bf" font-size="10.8" font-weight="600">audio_mm.py</text>
-    <text x="612" y="33" fill="#c7e0e4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="9.8">INT32 RNNT · VLM</text>
+    <text x="612" y="17" fill="#7df1bf" font-size="10.8" font-weight="600">asr_*.py</text>
+    <text x="612" y="33" fill="#c7e0e4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="9.6">RNNT · N-Best · Beam</text>
 
     <rect x="747" y="0" width="141" height="42" rx="5" fill="#163c49" stroke="#ffba83" stroke-width="1"/>
     <text x="757" y="17" fill="#ffba83" font-size="10.8" font-weight="600">harvester.py</text>

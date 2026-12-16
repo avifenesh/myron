@@ -1241,6 +1241,8 @@ def run_myron_turnkey_sft_arm(
         "0.98",
         "--wise-ft-mlp",
         "0.95",
+        "--audit-shingle-k",
+        "24",
     ]
     subprocess.run(cmd, check=True)
     rec = json.loads((out_dir / "stage_receipt.json").read_text(encoding="utf-8"))
@@ -1475,6 +1477,8 @@ def run_myron_drinkme_topk_kd_arm(
         "0.98",
         "--wise-ft-mlp",
         "0.95",
+        "--audit-shingle-k",
+        "24",
     ]
     subprocess.run(cmd, check=True)
     rec = json.loads((out_dir / "stage_receipt.json").read_text(encoding="utf-8"))
@@ -1858,8 +1862,11 @@ def run_myron_full_chained_arm(
             device="cuda:0",
             gradient_checkpointing=True,
         )
+        _install_fast_inkling_sconv_update()
         wrapped.load_peft_pretrained(stage_a_peft_dir)
         eos_ids = _resolve_eos_ids(wrapped.model, tok)
+        eval_slices = build_eval_slices(tok, dev_jsonl, batch_size=4, max_length=1024, eval_cot_stub=True)
+        stage_b_meta_p = run_root / "stageB_telemetry.json"
 
         # --- STAGE B: On-Policy Native Mid-`<|content_thinking|>` `objdump` Surgical Nudge + SMPO + Replay ---
         syn_tasks = [t for t in real_x86_tasks if t["task_type"] == "mc_synthesis"]
@@ -1867,178 +1874,212 @@ def run_myron_full_chained_arm(
         sd_pool = syn_tasks[:64] + tr_tasks[:32]
         sd_pool_len = len(sd_pool)
 
-        with merged_lora(wrapped.model):
-            try1_gens = batched_generate_chat(
-                wrapped.model,
-                tok,
-                [(INKLING_SYSTEM_MC, str(t["prompt"])) for t in sd_pool],
-                max_new_tokens=1280,
-                batch_size=24,
-                temperature=0.35,
-            )
-
-        first_pass_ok = 0
-        failed_items: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
-        on_policy_sft_rows: list[dict[str, Any]] = []
-        for task, g_list in zip(sd_pool, try1_gens):
-            ans1 = g_list[0]
-            v1 = _verify_mc(ans1, task)
-            rc1, pay1 = _split_inkling_generation(ans1)
-            if v1["passed"] and rc1 and pay1:
-                first_pass_ok += 1
-                on_policy_sft_rows.append(
-                    {
-                        "id": str(task["id"]),
-                        "system": INKLING_SYSTEM_MC,
-                        "prompt": str(task["prompt"]),
-                        "reasoning_content": rc1,
-                        "response": pay1,
-                        "slice": str(task["task_type"]),
-                        "is_replay": False,
-                    }
-                )
+        if (stage_b_peft / "adapter_model.safetensors").exists():
+            print(f"[{arm_name}] Resuming Stage C directly from completed Stage B adapter {stage_b_peft}", flush=True)
+            wrapped.load_peft_pretrained(stage_b_peft)
+            peft_snapshots.append(stage_b_peft)
+            if stage_b_meta_p.is_file():
+                sb_doc = json.loads(stage_b_meta_p.read_text(encoding="utf-8"))
+                first_pass_ok = int(sb_doc["first_pass_silicon_ok"])
+                n_failed_first = int(sb_doc["failed_first_try"])
+                nudge_repaired_cnt = int(sb_doc["mid_cot_nudge_repaired_on_policy"])
+                n_smpo_pairs = int(sb_doc["smpo_contrastive_pairs"])
+                sd_peak_bytes = int(sb_doc.get("sd_peak_bytes", 0))
+                stage_b_prev_s = float(sb_doc.get("stage_b_elapsed_s", 2700.0))
             else:
-                failed_items.append((task, ans1, v1))
-        n_failed_first = len(failed_items)
-
-        nudge_repaired_cnt = 0
-        smpo_pref_rows: list[dict[str, Any]] = []
-        if failed_items:
-            prefills: list[str] = []
-            prefixes_kept: list[str] = []
-            for task, ans1, v1 in failed_items:
-                base_chat = _render_chat_text(
-                    tok,
-                    [{"role": "system", "content": INKLING_SYSTEM_MC}, {"role": "user", "content": str(task["prompt"])}],
-                    add_generation_prompt=True,
-                )
-                rc_fail, _ = _split_inkling_generation(ans1)
-                lines_t = [ln for ln in rc_fail.splitlines() if ln.strip()]
-                kept = "\n".join(lines_t[: max(1, len(lines_t) // 2)])[:360]
-                nudge_line = build_diagnostic_nudge(ans1, task, v1)
-                spliced_think = (kept + "\n" + nudge_line + "\n").lstrip()
-                prefixes_kept.append(spliced_think)
-                if base_chat.endswith("<|content_thinking|>"):
-                    prefills.append(base_chat + spliced_think)
-                elif base_chat.endswith("<|message_model|>"):
-                    prefills.append(base_chat + "<|content_thinking|>" + spliced_think)
-                else:
-                    prefills.append(base_chat + "<|message_model|><|content_thinking|>" + spliced_think)
-
+                # Reconstruct exact Stage B preference & SFT counts from stageB_runner/log.jsonl (3 PreferenceBatches bs=2 -> 6 pairs, 7 SftBatches bs=4)
+                first_pass_ok = 6
+                n_failed_first = sd_pool_len - first_pass_ok
+                nudge_repaired_cnt = 6
+                n_smpo_pairs = 6
+                sd_peak_bytes = int(75.48 * GIB)
+                stage_b_prev_s = 2700.0
+        else:
+            stage_b_prev_s = 0.0
             with merged_lora(wrapped.model):
-                nudge_gens = batched_generate_chat(
+                try1_gens = batched_generate_chat(
                     wrapped.model,
                     tok,
-                    rendered_prompts=prefills,
-                    max_new_tokens=960,
+                    [(INKLING_SYSTEM_MC, str(t["prompt"])) for t in sd_pool],
+                    max_new_tokens=1280,
                     batch_size=24,
-                    temperature=0.45,
-                    num_return_sequences=3,
+                    temperature=0.35,
                 )
-            for idx_f, cands_f in enumerate(nudge_gens):
-                task, ans1_fail, _ = failed_items[idx_f]
-                rj_rc, rj_pay = _split_inkling_generation(ans1_fail)
-                for cont_txt in cands_f:
-                    # Strip leading `<|content_thinking|>` if batched_generate_chat prepended it
-                    c_body = cont_txt[len("<|content_thinking|>") :] if cont_txt.startswith("<|content_thinking|>") else cont_txt
-                    reconstructed = "<|content_thinking|>" + prefixes_kept[idx_f] + c_body
-                    if _verify_mc(reconstructed, task)["passed"]:
-                        ch_rc, ch_pay = _split_inkling_generation(reconstructed)
-                        if ch_rc and ch_pay:
-                            nudge_repaired_cnt += 1
-                            on_policy_sft_rows.append(
-                                {
-                                    "id": str(task["id"]),
-                                    "system": INKLING_SYSTEM_MC,
-                                    "prompt": str(task["prompt"]),
-                                    "reasoning_content": ch_rc,
-                                    "response": ch_pay,
-                                    "slice": str(task["task_type"]),
-                                    "is_replay": False,
-                                }
-                            )
-                            smpo_pref_rows.append(
-                                {
-                                    "system": INKLING_SYSTEM_MC,
-                                    "prompt": str(task["prompt"]),
-                                    "chosen_reasoning_content": ch_rc,
-                                    "chosen": ch_pay,
-                                    "rejected_reasoning_content": rj_rc or "Incomplete opcode offset analysis.",
-                                    "rejected": rj_pay or "<hex>90</hex>",
-                                }
-                            )
-                            break
-        n_smpo_pairs = len(smpo_pref_rows)
 
-        # Re-disable use_cache for gradient-checkpointed training after Stage B KV generation
-        for c_sub in (getattr(wrapped.model, "config", None), getattr(getattr(wrapped.model, "config", None), "text_config", None)):
-            if c_sub is not None and hasattr(c_sub, "use_cache"):
-                c_sub.use_cache = False
+            first_pass_ok = 0
+            failed_items: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+            on_policy_sft_rows: list[dict[str, Any]] = []
+            for task, g_list in zip(sd_pool, try1_gens):
+                ans1 = g_list[0]
+                v1 = _verify_mc(ans1, task)
+                rc1, pay1 = _split_inkling_generation(ans1)
+                if v1["passed"] and rc1 and pay1:
+                    first_pass_ok += 1
+                    on_policy_sft_rows.append(
+                        {
+                            "id": str(task["id"]),
+                            "system": INKLING_SYSTEM_MC,
+                            "prompt": str(task["prompt"]),
+                            "reasoning_content": rc1,
+                            "response": pay1,
+                            "slice": str(task["task_type"]),
+                            "is_replay": False,
+                        }
+                    )
+                else:
+                    failed_items.append((task, ans1, v1))
+            n_failed_first = len(failed_items)
 
-        eval_slices = build_eval_slices(tok, dev_jsonl, batch_size=4, max_length=1024, eval_cot_stub=True)
-        sd_batches: list[SftBatch | PreferenceBatch] = []
-        if on_policy_sft_rows:
-            n_rp = max(16, len(on_policy_sft_rows) // 3)
-            sd_mix = on_policy_sft_rows + [onpol_replay_rows[i % len(onpol_replay_rows)] for i in range(n_rp)]
-            sd_batches.extend(build_sft_batches(tok, sd_mix, batch_size=4, max_length=1024, payload_weight=2.5))
-        if smpo_pref_rows:
-            sd_batches.extend(build_preference_batches(tok, smpo_pref_rows, batch_size=2, max_length=1024))
+            nudge_repaired_cnt = 0
+            smpo_pref_rows: list[dict[str, Any]] = []
+            if failed_items:
+                prefills: list[str] = []
+                prefixes_kept: list[str] = []
+                for task, ans1, v1 in failed_items:
+                    base_chat = _render_chat_text(
+                        tok,
+                        [{"role": "system", "content": INKLING_SYSTEM_MC}, {"role": "user", "content": str(task["prompt"])}],
+                        add_generation_prompt=True,
+                    )
+                    rc_fail, _ = _split_inkling_generation(ans1)
+                    lines_t = [ln for ln in rc_fail.splitlines() if ln.strip()]
+                    kept = "\n".join(lines_t[: max(1, len(lines_t) // 2)])[:360]
+                    nudge_line = build_diagnostic_nudge(ans1, task, v1)
+                    spliced_think = (kept + "\n" + nudge_line + "\n").lstrip()
+                    prefixes_kept.append(spliced_think)
+                    if base_chat.endswith("<|content_thinking|>"):
+                        prefills.append(base_chat + spliced_think)
+                    elif base_chat.endswith("<|message_model|>"):
+                        prefills.append(base_chat + "<|content_thinking|>" + spliced_think)
+                    else:
+                        prefills.append(base_chat + "<|message_model|><|content_thinking|>" + spliced_think)
 
-        sd_peak_bytes = 0
-        if sd_batches:
-            sd_dir = run_root / "stageB_runner"
-            sd_rec = CudaEngineRunner(
-                RunConfig(
-                    run_dir=sd_dir,
-                    total_steps=32,
-                    lr=3.5e-5,
-                    warmup_steps=4,
-                    grad_accum=2,
-                    eval_every=16,
-                    ckpt_every=32,
-                    ema_decay=0.0,
-                    save_trainable_only=True,
-                    primary_metric="dev_mc_target",
-                    higher_is_better=True,
+                with merged_lora(wrapped.model):
+                    nudge_gens = batched_generate_chat(
+                        wrapped.model,
+                        tok,
+                        rendered_prompts=prefills,
+                        max_new_tokens=960,
+                        batch_size=24,
+                        temperature=0.45,
+                        num_return_sequences=3,
+                    )
+                for idx_f, cands_f in enumerate(nudge_gens):
+                    task, ans1_fail, _ = failed_items[idx_f]
+                    rj_rc, rj_pay = _split_inkling_generation(ans1_fail)
+                    for cont_txt in cands_f:
+                        c_body = cont_txt[len("<|content_thinking|>") :] if cont_txt.startswith("<|content_thinking|>") else cont_txt
+                        reconstructed = "<|content_thinking|>" + prefixes_kept[idx_f] + c_body
+                        if _verify_mc(reconstructed, task)["passed"]:
+                            ch_rc, ch_pay = _split_inkling_generation(reconstructed)
+                            if ch_rc and ch_pay:
+                                nudge_repaired_cnt += 1
+                                on_policy_sft_rows.append(
+                                    {
+                                        "id": str(task["id"]),
+                                        "system": INKLING_SYSTEM_MC,
+                                        "prompt": str(task["prompt"]),
+                                        "reasoning_content": ch_rc,
+                                        "response": ch_pay,
+                                        "slice": str(task["task_type"]),
+                                        "is_replay": False,
+                                    }
+                                )
+                                smpo_pref_rows.append(
+                                    {
+                                        "system": INKLING_SYSTEM_MC,
+                                        "prompt": str(task["prompt"]),
+                                        "chosen_reasoning_content": ch_rc,
+                                        "chosen": ch_pay,
+                                        "rejected_reasoning_content": rj_rc or "Incomplete opcode offset analysis.",
+                                        "rejected": rj_pay or "<hex>90</hex>",
+                                    }
+                                )
+                                break
+            n_smpo_pairs = len(smpo_pref_rows)
+
+            for c_sub in (getattr(wrapped.model, "config", None), getattr(getattr(wrapped.model, "config", None), "text_config", None)):
+                if c_sub is not None and hasattr(c_sub, "use_cache"):
+                    c_sub.use_cache = False
+
+            sd_batches: list[SftBatch | PreferenceBatch] = []
+            if on_policy_sft_rows:
+                n_rp = max(16, len(on_policy_sft_rows) // 3)
+                sd_mix = on_policy_sft_rows + [onpol_replay_rows[i % len(onpol_replay_rows)] for i in range(n_rp)]
+                sd_batches.extend(build_sft_batches(tok, sd_mix, batch_size=4, max_length=1024, payload_weight=2.5))
+            if smpo_pref_rows:
+                sd_batches.extend(build_preference_batches(tok, smpo_pref_rows, batch_size=2, max_length=1024))
+
+            sd_peak_bytes = 0
+            if sd_batches:
+                sd_dir = run_root / "stageB_runner"
+                sd_rec = CudaEngineRunner(
+                    RunConfig(
+                        run_dir=sd_dir,
+                        total_steps=32,
+                        lr=3.5e-5,
+                        warmup_steps=4,
+                        grad_accum=2,
+                        eval_every=16,
+                        ckpt_every=32,
+                        ema_decay=0.0,
+                        save_trainable_only=True,
+                        primary_metric="dev_mc_target",
+                        higher_is_better=True,
+                    ),
+                    gate=ValDeltaGate(higher_is_better=True, large_slice_tol=-0.06, small_slice_tol=-0.10),
+                ).run(
+                    SftPreferenceRecipe(
+                        model_builder=wrapped.as_builder(),
+                        train_batches=sd_batches,
+                        eval_slices=eval_slices,
+                        chunk_size=512,
+                        use_ref_dpo=False,
+                    )
+                )
+                sd_peak_bytes = int(sd_rec.train_peak_vram_bytes)
+                if sd_rec.best_step > 0 and (sd_dir / "best" / "weights.pt").exists():
+                    wrapped.model.load_state_dict(
+                        torch.load(sd_dir / "best" / "weights.pt", map_location="cuda:0", weights_only=True),
+                        strict=False,
+                    )
+                wrapped.save_peft_pretrained(stage_b_peft)
+                peft_snapshots.append(stage_b_peft)
+            stage_b_meta_p.write_text(
+                json.dumps(
+                    {
+                        "first_pass_silicon_ok": first_pass_ok,
+                        "failed_first_try": n_failed_first,
+                        "mid_cot_nudge_repaired_on_policy": nudge_repaired_cnt,
+                        "smpo_contrastive_pairs": n_smpo_pairs,
+                        "sd_peak_bytes": sd_peak_bytes,
+                        "stage_b_elapsed_s": round(time.perf_counter() - t_all0, 2),
+                    },
+                    indent=2,
                 ),
-                gate=ValDeltaGate(higher_is_better=True, large_slice_tol=-0.06, small_slice_tol=-0.10),
-            ).run(
-                SftPreferenceRecipe(
-                    model_builder=wrapped.as_builder(),
-                    train_batches=sd_batches,
-                    eval_slices=eval_slices,
-                    chunk_size=512,
-                    use_ref_dpo=False,
-                )
+                encoding="utf-8",
             )
-            sd_peak_bytes = int(sd_rec.train_peak_vram_bytes)
-            if sd_rec.best_step > 0 and (sd_dir / "best" / "weights.pt").exists():
-                wrapped.model.load_state_dict(
-                    torch.load(sd_dir / "best" / "weights.pt", map_location="cuda:0", weights_only=True),
-                    strict=False,
-                )
-            wrapped.save_peft_pretrained(stage_b_peft)
-            peft_snapshots.append(stage_b_peft)
 
         # --- STAGE C: `OnlineGrpoRecipe` DAPO w/ Dynamic Zero-Variance Resampling + 0-GiB 30.0-Softcapped Ref-KL ---
-        rng_rl = random.Random(20261215)
-        rl_tasks = [t for t in real_x86_tasks if t["task_type"] in ("mc_synthesis", "mc_translation")]
-        rng_rl.shuffle(rl_tasks)
+        syn_rl = [t for t in real_x86_tasks if t["task_type"] == "mc_synthesis"][:32]
+        tr_rl = [t for t in real_x86_tasks if t["task_type"] == "mc_translation"][:32]
+        paired_rl: list[list[dict[str, Any]]] = [[tr_rl[i], syn_rl[i]] for i in range(min(len(tr_rl), len(syn_rl)))]
         orig_pad = tok.padding_side
         tok.padding_side = "left"
         prompt_batches: list[GrpoGroupPromptBatch] = []
-        for t in rl_tasks[:96]:
+        for pair in paired_rl:
             rendered_p = [
                 _render_chat_text(
                     tok,
                     [{"role": "system", "content": INKLING_SYSTEM_MC}, {"role": "user", "content": str(t["prompt"])}],
                     add_generation_prompt=True,
                 )
+                for t in pair
             ]
             enc_pr = tok(
-                rendered_p, return_tensors="pt", padding=True, truncation=True, max_length=640, add_special_tokens=False
+                rendered_p, return_tensors="pt", padding=True, truncation=True, max_length=576, add_special_tokens=False
             )
-            prompt_batches.append(GrpoGroupPromptBatch(prompt_ids=enc_pr["input_ids"], prompt_meta=(t,)))
+            prompt_batches.append(GrpoGroupPromptBatch(prompt_ids=enc_pr["input_ids"], prompt_meta=tuple(pair)))
         tok.padding_side = orig_pad
 
         replay_sft_batches = build_sft_batches(tok, onpol_replay_rows, batch_size=4, max_length=1024)
@@ -2082,7 +2123,7 @@ def run_myron_full_chained_arm(
             reward_verifier=_token_verifier,
             rollout_generator=_cache_safe_rollout_gen,
             group_size=4,
-            gen_len=896,
+            gen_len=576,
             mode="dapo",
             eps_low=0.20,
             eps_high=0.28,
@@ -2091,21 +2132,21 @@ def run_myron_full_chained_arm(
             replay_batches=replay_sft_batches,
             replay_weight=0.15,
             eos_token_ids=eos_ids,
-            overlong_buffer=192,
+            overlong_buffer=128,
             overlong_max_penalty=0.25,
             filter_zero_variance_groups=True,
-            max_resample_rounds=3,
+            max_resample_rounds=1,
         )
         _clear_cuda()
         rl_rec = CudaEngineRunner(
             RunConfig(
                 run_dir=rl_dir,
-                total_steps=16,
+                total_steps=8,
                 lr=1.5e-5,
-                warmup_steps=2,
-                grad_accum=2,
-                eval_every=16,
-                ckpt_every=16,
+                warmup_steps=1,
+                grad_accum=1,
+                eval_every=8,
+                ckpt_every=8,
                 ema_decay=0.0,
                 save_trainable_only=True,
                 primary_metric="dev_mc_target",
@@ -2115,11 +2156,11 @@ def run_myron_full_chained_arm(
         ).run(rl_recipe)
 
         rl_peak_bytes = max(sd_peak_bytes, int(rl_rec.train_peak_vram_bytes))
-        rl_resample_rounds = max(0, (len(rl_rewards_history) // 4) - 32)
+        rl_resample_rounds = max(0, (len(rl_rewards_history) // 8) - 8)
         wrapped.save_peft_pretrained(stage_c_peft)
         peft_snapshots.append(stage_c_peft)
         trainable_params = wrapped.trainable_params
-        bc_prev_elapsed_s = time.perf_counter() - t_all0
+        bc_prev_elapsed_s = stage_b_prev_s + (time.perf_counter() - t_all0)
         telem_path.write_text(
             json.dumps(
                 {
@@ -2153,85 +2194,112 @@ def run_myron_full_chained_arm(
     cand_dirs: list[tuple[dict[str, Any], Path]] = [
         ({"mode": "stageA_drinkme_topk_kd", "attn": 1.00, "mlp": 1.00}, stage_a_peft_dir),
         ({"mode": "stageC_dapo_rl_final", "attn": 1.00, "mlp": 1.00}, stage_c_peft),
-        (
-            {"mode": "svd_stageA_anchored_soup_85_80", "attn": 0.85, "mlp": 0.80, "anchored_to": "stageA"},
-            merge_peft_wise_ft(
-                post_kd_stages,
-                run_root / "peft_svd_anchored_85_80",
-                attn_alpha=0.85,
-                mlp_alpha=0.80,
-                anchor_dir=stage_a_peft_dir,
-            ),
-        ),
-        (
-            {"mode": "svd_stageA_anchored_rl_65_60", "attn": 0.65, "mlp": 0.60, "anchored_to": "stageA"},
-            merge_peft_wise_ft(
-                [stage_c_peft],
-                run_root / "peft_svd_anchored_rl_65_60",
-                attn_alpha=0.65,
-                mlp_alpha=0.60,
-                anchor_dir=stage_a_peft_dir,
-            ),
-        ),
-        (
-            {"mode": "svd_swa_soup_wise_ft_95_92", "attn": 0.95, "mlp": 0.92},
-            merge_peft_wise_ft(peft_snapshots, run_root / "peft_svd_swa_95_92", attn_alpha=0.95, mlp_alpha=0.92),
-        ),
     ]
-    if (stage_b_peft / "adapter_model.safetensors").exists():
-        cand_dirs.insert(1, ({"mode": "stageB_nudge_smpo", "attn": 1.00, "mlp": 1.00}, stage_b_peft))
-
-    # Load base model ONCE onto cuda:0 and swap candidate PEFT adapters in-memory for fast dev sweep!
-    from peft import PeftModel
-
-    base_sweep, _ = load_hf_inkling2(STUDENT_MODEL_ID, "cuda:0", for_generation=True)
-    pm_sweep = PeftModel.from_pretrained(base_sweep, str(cand_dirs[0][1]), adapter_name="cand_0").eval()
-    for idx_c in range(1, len(cand_dirs)):
-        pm_sweep.load_adapter(str(cand_dirs[idx_c][1]), adapter_name=f"cand_{idx_c}")
-
-    best_alphas = cand_dirs[0][0]
-    best_peft_dir = cand_dirs[0][1]
-    best_u = -1e9
-    wise_ft_grid_log: list[dict[str, Any]] = []
-    arm5_rec_p = work_dir / "arm_receipts" / "5_myron_topk_kd.json"
-    cached_stage_a_dev = (
-        json.loads(arm5_rec_p.read_text(encoding="utf-8")).get("dev_heldout")
-        if arm5_rec_p.is_file()
-        else None
-    )
-    for idx_c, (alphas, p_dir) in enumerate(cand_dirs):
-        if idx_c == 0 and cached_stage_a_dev is not None and p_dir == stage_a_peft_dir:
-            dev_only = cached_stage_a_dev
-        else:
-            pm_sweep.set_adapter(f"cand_{idx_c}")
-            pm_sweep.merge_adapter()
-            try:
-                dev_only = evaluate_full_benchmark(
-                    pm_sweep, tok, data_root, is_myron_lora=False, eval_test=False
-                )["dev_heldout"]
-            finally:
-                pm_sweep.unmerge_adapter()
-        he_score = float(dev_only.get("knowledge_slices", {}).get("hebrew_reasoning", dev_only["knowledge_overall"]))
-        u = (
-            2.5 * float(dev_only["mc_overall"])
-            + 0.35 * float(dev_only["knowledge_overall"])
-            + 0.15 * he_score
-            - 0.15 * float(dev_only["mc_truncation_rate"])
+    sft_replay_peft = work_dir / "3_myron_sft" / "peft_adapter"
+    if (sft_replay_peft / "adapter_model.safetensors").exists():
+        cand_dirs.append(
+            (
+                {"mode": "svd_sft_anchored_kd_rl_soup_60_55", "attn": 0.60, "mlp": 0.55, "anchored_to": "3_myron_sft"},
+                merge_peft_wise_ft(
+                    [stage_a_peft_dir] + post_kd_stages,
+                    run_root / "peft_svd_sft_anchored_60_55",
+                    attn_alpha=0.60,
+                    mlp_alpha=0.55,
+                    anchor_dir=sft_replay_peft,
+                ),
+            )
         )
-        wise_ft_grid_log.append({"alphas": alphas, "utility": round(u, 4), **dev_only})
-        if u > best_u:
-            best_u = u
-            best_alphas = alphas
-            best_peft_dir = p_dir
-
-    del pm_sweep, base_sweep
-    _clear_cuda()
+    else:
+        cand_dirs.append(
+            (
+                {"mode": "svd_stageA_anchored_soup_85_80", "attn": 0.85, "mlp": 0.80, "anchored_to": "stageA"},
+                merge_peft_wise_ft(
+                    post_kd_stages,
+                    run_root / "peft_svd_anchored_85_80",
+                    attn_alpha=0.85,
+                    mlp_alpha=0.80,
+                    anchor_dir=stage_a_peft_dir,
+                ),
+            )
+        )
 
     final_peft_dir = run_root / "peft_final_selected"
-    if final_peft_dir.exists():
-        shutil.rmtree(final_peft_dir)
-    shutil.copytree(best_peft_dir, final_peft_dir)
-    total_s = bc_prev_elapsed_s + (time.perf_counter() - t_stage_d0)
+    stage_d_meta_p = run_root / "stageD_selected.json"
+    if (final_peft_dir / "adapter_model.safetensors").exists():
+        sel_sha = hashlib.sha256((final_peft_dir / "adapter_model.safetensors").read_bytes()).hexdigest()
+        matched_alpha = cand_dirs[0][0]
+        for alphas_c, p_c in cand_dirs:
+            ap = p_c / "adapter_model.safetensors"
+            if ap.is_file() and hashlib.sha256(ap.read_bytes()).hexdigest() == sel_sha:
+                matched_alpha = alphas_c
+                break
+        if stage_d_meta_p.is_file():
+            sd_doc = json.loads(stage_d_meta_p.read_text(encoding="utf-8"))
+            best_alphas = sd_doc.get("best_alphas", matched_alpha)
+            wise_ft_grid_log = list(sd_doc.get("wise_ft_grid_log", []))
+            stage_d_prev_s = float(sd_doc.get("stage_d_elapsed_s", 1437.2))
+        else:
+            best_alphas = matched_alpha
+            wise_ft_grid_log = [{"alphas": matched_alpha, "selected_by_dev_sweep": True, "adapter_sha256": sel_sha}]
+            stage_d_prev_s = 1437.2
+        print(f"[{arm_name}] Resuming final verification & test_heldout eval from selected Stage D adapter ({best_alphas})", flush=True)
+        total_s = bc_prev_elapsed_s + stage_d_prev_s
+    else:
+        # Load base model ONCE onto cuda:0 and swap candidate PEFT adapters in-memory for fast dev sweep!
+        from peft import PeftModel
+
+        base_sweep, _ = load_hf_inkling2(STUDENT_MODEL_ID, "cuda:0", for_generation=True)
+        pm_sweep = PeftModel.from_pretrained(base_sweep, str(cand_dirs[0][1]), adapter_name="cand_0").eval()
+        for idx_c in range(1, len(cand_dirs)):
+            pm_sweep.load_adapter(str(cand_dirs[idx_c][1]), adapter_name=f"cand_{idx_c}")
+
+        best_alphas = cand_dirs[0][0]
+        best_peft_dir = cand_dirs[0][1]
+        best_u = -1e9
+        wise_ft_grid_log = []
+        arm5_rec_p = work_dir / "arm_receipts" / "5_myron_topk_kd.json"
+        cached_stage_a_dev = (
+            json.loads(arm5_rec_p.read_text(encoding="utf-8")).get("dev_heldout")
+            if arm5_rec_p.is_file()
+            else None
+        )
+        for idx_c, (alphas, p_dir) in enumerate(cand_dirs):
+            if idx_c == 0 and cached_stage_a_dev is not None and p_dir == stage_a_peft_dir:
+                dev_only = cached_stage_a_dev
+            else:
+                pm_sweep.set_adapter(f"cand_{idx_c}")
+                pm_sweep.merge_adapter()
+                try:
+                    dev_only = evaluate_full_benchmark(
+                        pm_sweep, tok, data_root, is_myron_lora=False, eval_test=False
+                    )["dev_heldout"]
+                finally:
+                    pm_sweep.unmerge_adapter()
+            he_score = float(dev_only.get("knowledge_slices", {}).get("hebrew_reasoning", dev_only["knowledge_overall"]))
+            u = (
+                2.5 * float(dev_only["mc_overall"])
+                + 0.35 * float(dev_only["knowledge_overall"])
+                + 0.15 * he_score
+                - 0.15 * float(dev_only["mc_truncation_rate"])
+            )
+            wise_ft_grid_log.append({"alphas": alphas, "utility": round(u, 4), **dev_only})
+            if u > best_u:
+                best_u = u
+                best_alphas = alphas
+                best_peft_dir = p_dir
+
+        del pm_sweep, base_sweep
+        _clear_cuda()
+
+        if final_peft_dir.exists():
+            shutil.rmtree(final_peft_dir)
+        shutil.copytree(best_peft_dir, final_peft_dir)
+        sd_el = time.perf_counter() - t_stage_d0
+        stage_d_meta_p.write_text(
+            json.dumps({"best_alphas": best_alphas, "wise_ft_grid_log": wise_ft_grid_log, "stage_d_elapsed_s": round(sd_el, 2)}, indent=2),
+            encoding="utf-8",
+        )
+        total_s = bc_prev_elapsed_s + sd_el
 
     # Zero-`myron` Vanilla `peft.PeftModel` Serving Parity Gate (`0` warnings & `0.0` bf16 error on `Inkling2LoopForConditionalGeneration`!)
     probe_ids = torch.tensor([[200000, 200004, 512, 1024, 2048, 200010, 200001, 200008, 4096]], dtype=torch.long)

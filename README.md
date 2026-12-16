@@ -16,8 +16,8 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 Four design choices distinguish `myron` from monolithic CausalLM wrappers:
 
-1. **Tiled giant-vocabulary heads (`128K–262K` tokens):** [`myron/hf.py`](myron/hf.py) splits `(backbone_fn, lm_head_weight)` automatically across CausalLM and multimodal VLM checkpoints (verifying `0.0` split forward error before step 1) and streams CE, Top-$K$ tail-mass KL, Hybrid ULD, SMPO/DPO, and RL logprobs through a reusable `[C, V]` tile buffer with zero `[N, V]` autograd graph.
-2. **Decoupled `0 GiB`-teacher white-box distillation:** [`ShardFormat`](myron/contracts/shard_format.py) bit-packs `uint24` token IDs, error-diffused `int8` logprobs, and exact `fp16` residual tail mass (`583×–1,006×` smaller than `fp16` logits). The teacher is unloaded before student training begins, while selective per-token `token_alpha_kl` supervises `<think>`, post-`</think>` answers, and replay slices at independent KL strengths.
+1. **Tiled & softcapped giant-vocabulary heads (`128K–262K` tokens):** [`myron/hf.py`](myron/hf.py) splits `(backbone_fn, lm_head_weight)` automatically across CausalLM, multimodal VLM, and looped sparse MoE checkpoints (`experts_implementation="auto"`, `final_logit_softcapping`, verifying `0.0` split forward error before step 1) and streams CE, Top-$K$ tail-mass KL, Hybrid ULD, SMPO/DPO, and RL logprobs through a reusable `[C, V]` tile buffer with zero `[N, V]` autograd graph.
+2. **Decoupled `0 GiB`-teacher white-box distillation:** [`ShardFormat`](myron/contracts/shard_format.py) bit-packs `uint24` token IDs, error-diffused `int8` logprobs, and exact `fp16` residual tail mass (`583×–1,006×` smaller than `fp16` logits)—enabling single-GPU `594B → 26.4B` white-box distillation (`+744 KiB` teacher VRAM) where co-resident two-model distillation OOMs. The teacher is unloaded before student training begins, while selective per-token `token_alpha_kl` supervises `<think>` / `<|content_thinking|>`, post-CoT answers, and replay slices at independent KL strengths.
 3. **Strict data governance, held-out defense & linear adapter geometry:** Pre-flight [`LeakageGuard`](myron/contracts/leak_guard.py) and [`data_governance`](myron/contracts/data_governance.py) block `12`-gram text, `24`-byte binary, PCM16 audio, and `NEVER-TRAIN.txt` / `SEALED_ON_DRIVE.txt` leaks; stamp SHA-256 `MANIFEST.json` + `shard_manifest.json` lineage (`thinking` traces, `EPHEMERAL-DISTILL.txt` teacher shards, secret scans); verify `rclone check --one-way` + bidirectional parity before purging local payloads to compressed `METADATA.tar.zst` stubs; and combine On-Policy Base-Student Self-Replay, [`ValDeltaGate`](myron/contracts/val_delta.py), and Thin-QR SVD stage-anchored [`merge_peft_wise_ft`](myron/hf.py).
 4. **Zero-wrapper `torchrun` DDP & zero-dependency serving:** [`DistContext`](myron/backends/torch_cuda/dist.py) synchronizes unwrapped models via a single coalesced `fp32` `all_reduce` per step (`0.0` rank drift, full multi-forward `SMPO`/`GSPO` compatibility). Exported `PEFT` directories include automatic VLM `exclude_modules` (`vision_tower`, `multi_modal_projector`) and achieve `0.0` same-dtype `bf16` and `fp32` logit error in vanilla `peft.PeftModel`.
 
@@ -29,9 +29,26 @@ Four design choices distinguish `myron` from monolithic CausalLM wrappers:
   <img src="docs/assets/myron-benchmarks.svg" alt="myron empirical benchmarks across Qwen3-1.7B and Gemma-3 12B/27B vs HuggingFace TRL 1.20.0" width="100%">
 </p>
 
-Every number below is backed by a committed JSON hardware receipt in [`benchmarks/receipts/`](benchmarks/README.md) across **Blackwell SM120** (`RTX PRO 6000 96 GB`), **Ampere SM80** (`2× A100-SXM4-40GB`), and **Ada SM89** (`RTX 4090 24 GB`).
+Every number below is backed by a committed JSON hardware receipt in [`benchmarks/receipts/`](benchmarks/README.md) across **Blackwell SM120** (`RTX PRO 6000 96 GB`), **Ampere SM80** (`2× A100-SXM4-40GB`), **Ada SM89** (`RTX 4090 24 GB`), and **Blackwell GB10**.
 
-### 1. Cross-Family Campaign A — Google `Gemma-3 12B-IT` VLM (`V = 262,208`, `2× A100-40GB`)
+### 1. Cross-Family Campaign A — `Inkling-2-Mini` `26.4B` Looped MoE (`V = 200,058`, `softcap = 30.0`, `RTX PRO 6000 Blackwell`)
+
+Matched `9,781,248` language-trunk LoRA parameters (`r = 16, alpha = 32`, `vision_tower` / `mtp` / `router` excluded, `24` physical blocks with core layers `6–17` looped `3×` = `48` visits), distilling **`594B` `Inkling-2-Small`** quantized via `drinkme` (`4.14 bpw` EXL3, `0.0113` KL nats, `96.62%` top-1 agreement; [`slice11_drinkme_inkling2_small_teacher.json`](benchmarks/receipts/slice11_drinkme_inkling2_small_teacher.json)) on `3,933` `gcc`/`objdump` `x86-64` tasks + 5-slice English & Hebrew retention ([`slice11_inkling2_mini_vs_trl_cuda.json`](benchmarks/receipts/slice11_inkling2_mini_vs_trl_cuda.json)):
+
+| Arm (`1× RTX PRO 6000 Blackwell 95 GiB`) | Peak VRAM | Train Time (`tok/s`) | Test Trans (`C-eq`) | Test 5-Slice Retention (`cs` / `he` / `logic` / `math` / `fmt`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `0 · Untrained Inkling-2-Mini (26.4B)` | — | — | `0.0%` (`100%` trunc) | `86.7%` (`75.0 / 91.7 / 66.7 / 100 / 100%`) |
+| `1 · TRL 1.20 SFTTrainer (no replay, 200 steps)` | `60.42 GiB` | `1,214.1 s` (`729/s`) | **`45.8%`** (`45.8%`) | `75.0%` (`58.3 / 83.3 / 66.7 / 91.7 / 75.0%` · `-11.7 pp`) |
+| `2 · TRL 1.20 SFTTrainer (+unweighted replay)` | `60.42 GiB` | `1,200.8 s` (`718/s`) | `29.2%` (`25.0%`) | `61.7%` (`41.7 / 58.3 / 33.3 / 83.3 / 91.7%` · `-25.0 pp`) |
+| **`3 · myron SFT (200K softcap CE + Self-Replay + WiSE-FT)`** | `61.36 GiB` | **`1,021.3 s` (`844/s`, `1.18×`)** | `37.5%` (`37.5%`) | **`88.3%` (`66.7 / 91.7 / 83.3 / 100 / 100%` · `+1.7 pp`)** |
+| `4 · TRL 1.20 DistillationTrainer (live 594B → 26.4B)` | `87.24 GiB` | **CUDA OOM (`1,144 GiB` req)** | OOM | OOM (`594B` BF16 teacher exceeds `95 GiB` GPU) |
+| **`5 · myron Top-128 KD (768× drinkme 594B shards, 0G teacher)`** | **`61.36 GiB` (`+744 KiB`)** | **`1,069.6 s`** | `29.2%` (`29.2%`) | `73.3%` (`83.3 / 91.7 / 91.7 / 100 / 0.0%` · `logic +25 pp`) |
+| `6 · TRL 1.20 GRPOTrainer (16 silicon RL steps)` | `61.43 GiB` | `1,228.7 s` | `29.2%` (`25.0%`) | `65.0%` (`50.0 / 50.0 / 66.7 / 83.3 / 75.0%` · `-21.7 pp`) |
+| **`7 · myron Chained (KD → Nudge+SMPO → DAPO + 0G Ref-KL)`** | `77.29 GiB` | `5,344.7 s` (B+C+D) | `29.2%` (`29.2%`) | **`85.0%` (`66.7 / 100 / 75.0 / 100 / 83.3%` · `+20.0 pp` vs TRL RL)** |
+
+**Measured limit on looped sparse MoE:** Target-only `TRL SFTTrainer` (`Arm 1`) reached higher unseen binary-to-C translation (`45.8%` vs `37.5%` in `Arm 3` and `29.2%` in replay/KD/RL arms) at the cost of `-11.7 pp` forgetting, and across all `200`-step rank-`16` attention/gate-only LoRA arms (`9.78M / 26.4B = 0.037%`, no routed-expert LoRA) on `Inkling-2-Mini`'s `3×`-looped core, unseen 20-vector raw-hex `x86-64` synthesis `pass@1` (`0.0%`, up to `6.5%–9.0%` partial vectors) and binary Tic-Tac-Toe (`0.0%` `pass@5`) remained at `0.0%`.
+
+### 2. Cross-Family Campaign B — Google `Gemma-3 12B-IT` VLM (`V = 262,208`, `2× A100-40GB`)
 
 Matched `65,470,464` language-trunk `all-linear` LoRA parameters (`r = 16, alpha = 32`, `vision_tower` excluded), distilling `Gemma-3 27B-IT` (`27.4B`, `V = 262,208`) + silicon-verified `qwen4-max` `x86-64` traces ([`slice10_gemma3_12b_vs_trl_cuda.json`](benchmarks/receipts/slice10_gemma3_12b_vs_trl_cuda.json)):
 
@@ -45,7 +62,7 @@ Matched `65,470,464` language-trunk `all-linear` LoRA parameters (`r = 16, alpha
 | `6 · TRL 1.20 GRPOTrainer (12 silicon RL steps)` | `27.90 GiB` | `1,897.9 s` (`31.6 m`) | `12.5%` | `68.8%` | `52.1%` (`33.3 / 33.3 / 66.7 / 75.0%`) |
 | **`7 · myron Chained (KD → Nudge+SMPO → Split-GPU vLLM+GSPO → SWA WiSE-FT)`** | **`27.55 GiB`** | **`970.1 s` train (`1,483s` w/ sweep)** | **`8.3%` (`12.5%` soup)** | `60.4%` | **`66.7%` (`66.7 / 75.0 / 91.7 / 33.3%` · `+18.8 pp`)** |
 
-### 2. Cross-Family Campaign B — `Qwen/Qwen3-1.7B` (`V = 151,936`, `RTX PRO 6000 Blackwell`)
+### 3. Cross-Family Campaign C — `Qwen/Qwen3-1.7B` (`V = 151,936`, `RTX PRO 6000 Blackwell`)
 
 Matched `17,432,576` `all-linear` LoRA parameters (`r = 16, alpha = 32`), distilling `Qwen/Qwen3-4B` + `qwen4-max` `x86-64` traces ([`slice8_qwen_vs_trl_cuda.json`](benchmarks/receipts/slice8_qwen_vs_trl_cuda.json)):
 
@@ -56,7 +73,7 @@ Matched `17,432,576` `all-linear` LoRA parameters (`r = 16, alpha = 32`), distil
 | **Chained Self-Distill + Silicon RL** | `5.456 GiB` · `849.3 s` · `0.0%` raw-hex synthesis | **`6.130 GiB` · `12.5%` dev MC · `8.3%` raw-hex `pass@1`** | **Unlocks 20-vector `PROT_EXEC` synthesis · `3.4×` test vec** |
 | **Teacher Harvesting (`24` x86-64 tasks)** | `169.1 s` · `3.7%` Roofline · `3.67×` token waste | **`38.4 s` · `62.4%` Roofline · `1.04×` token waste** | **`4.41×` faster · `<0.5s` live `control.json` steering** |
 
-### 3. Non-CausalLM & Kernel Roofline Proofs
+### 4. Non-CausalLM & Kernel Roofline Proofs
 
 | Workload & Hardware | Baseline Failure Mode | `myron` Measured Result | Receipt |
 | :--- | :--- | :--- | :--- |
@@ -213,6 +230,6 @@ myron data clean runs/ --ceiling-gib 120 --include-intermediate-ckpts --apply
 | [`benchmarks/`](benchmarks/README.md) | Multi-architecture CUDA benchmark scripts (`Blackwell SM120`, `Ampere SM80`, `Ada SM89`, `GB10`) and SHA-256-verified JSON hardware receipts. |
 | [`experiments/qwen_machine_code/`](experiments/qwen_machine_code/README.md) | Cross-family raw `x86-64` System V machine-code specialization benchmark, `PROT_EXEC` `mmap` silicon harness, 200-game Tic-Tac-Toe referee, and 8-arm cross-family campaigns (`Qwen3-1.7B`, `Gemma-3 12B`, `Inkling-2-Mini`) against `TRL 1.20.0`. |
 | [`web/`](web/README.md) | Self-contained interactive architecture and empirical data-visualization monograph (`python3 -m http.server 8765 -d web`). |
-| [`tests/`](tests/) | Deterministic CPU/GPU unit, contract, data-governance, shingling, VLM/MoE `PEFT` interop, atomic restart, ASR distillation/ranking, harvester control, and analytical gradient-parity test suite (`250+ passed`). |
+| [`tests/`](tests/) | Deterministic CPU/GPU unit, contract, data-governance, shingling, VLM/MoE `PEFT` interop, atomic restart, ASR distillation/transducer/beam-search, harvester control, and analytical gradient-parity test suite (`880+ passed`). |
 | [`PLAN.md`](PLAN.md) | Ordered 11-slice continuous delivery plan and hard pass/kill verification gates. |
 | [`JOURNAL.md`](JOURNAL.md) | Chronological engineering lab notebook documenting SOTA baselines, mathematical & kernel catches, and hardware receipts. |

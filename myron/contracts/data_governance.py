@@ -242,8 +242,12 @@ def _row_is_held_out(row: Mapping[str, Any]) -> bool:
 
 def _row_files(root: Path, *, trainable: bool = False) -> Iterator[Path]:
     """Discover line-delimited records in a file or a nested library payload."""
-    if root.is_file():
-        if root.suffix.lower() in _ROW_SUFFIXES or root.resolve().suffix.lower() in _ROW_SUFFIXES:
+    if not root.is_dir():
+        if not root.is_file():
+            if trainable:
+                raise ValueError(f"Expected a regular row file: {root}")
+            return
+        if trainable or root.suffix.lower() in _ROW_SUFFIXES or root.resolve().suffix.lower() in _ROW_SUFFIXES:
             yield root
         return
 
@@ -840,7 +844,14 @@ def mark_asset(
         "provenance": prov_meta,
     }
     if extra_metadata:
-        meta.update(dict(extra_metadata))
+        for k, v in dict(extra_metadata).items():
+            if k in ("rows", "thinking", "distillation", "provenance") and isinstance(meta.get(k), dict):
+                if isinstance(v, Mapping):
+                    meta[k].update(dict(v))
+                else:
+                    meta[k][f"{k}_note"] = v
+            else:
+                meta[k] = v
 
     if write_readme:
         readme_txt = _render_asset_readme(

@@ -386,7 +386,7 @@
     <section id="dogfood" class="section-block">
       <h2>Cross-Family Machine-Code Specialization Against TRL 1.20</h2>
       <p>
-        Kernel microbenchmarks prove memory ceilings, not end-to-end training hygiene. We therefore ran two matched 8-arm post-training campaigns specializing in raw 64-bit <code>x86-64</code> Linux System V ABI hexadecimal <code>.text</code> machine code executed directly in <code>PROT_EXEC</code> silicon memory: <strong>Google <code>Gemma-3 12B-IT</code></strong> (<code>V = 262,208</code> multimodal VLM, <code>65,470,464</code> matched LoRA parameters across <code>2× A100-SXM4-40GB</code>, distilled from <code>Gemma-3 27B-IT</code> + <code>qwen4-max</code>) and <strong><code>Qwen/Qwen3-1.7B</code></strong> (<code>V = 151,936</code>, <code>17,432,576</code> matched LoRA parameters on <code>RTX PRO 6000 Blackwell</code>, distilled from <code>Qwen3-4B</code> + <code>qwen4-max</code>), evaluated alongside four non-saturated general-knowledge slices protected by <code>NEVER-TRAIN.txt</code> and <code>LeakageGuard</code>.
+        Kernel microbenchmarks prove memory ceilings, not end-to-end training hygiene. We therefore ran three matched 8-arm post-training campaigns specializing in raw 64-bit <code>x86-64</code> Linux System V ABI hexadecimal <code>.text</code> machine code executed directly in <code>PROT_EXEC</code> silicon memory across three architecture classes: <strong>ThinkingMachines <code>Inkling-2-Mini</code></strong> (<code>26.4B</code> looped sparse MoE, <code>V = 200,058</code>, <code>softcap = 30.0</code>, <code>9,781,248</code> matched LoRA parameters on <code>RTX PRO 6000 Blackwell</code>, distilled from <code>drinkme</code>-quantized <code>594B</code> <code>Inkling-2-Small</code> on <code>3,933</code> real <code>gcc</code>/<code>objdump</code> functions + 5-slice English &amp; Hebrew retention), <strong>Google <code>Gemma-3 12B-IT</code></strong> (<code>V = 262,208</code> multimodal VLM, <code>65,470,464</code> matched LoRA parameters across <code>2× A100-SXM4-40GB</code>, distilled from <code>Gemma-3 27B-IT</code> + <code>qwen4-max</code>), and <strong><code>Qwen/Qwen3-1.7B</code></strong> (<code>V = 151,936</code> dense CausalLM, <code>17,432,576</code> matched LoRA parameters on <code>RTX PRO 6000 Blackwell</code>, distilled from <code>Qwen3-4B</code> + <code>qwen4-max</code>), protected by <code>NEVER-TRAIN.txt</code>, <code>LeakageGuard</code>, and <code>data_governance</code>.
       </p>
 
       <div class="two-plate">
@@ -401,7 +401,8 @@
 
           <div class="plate-controls">
             <div class="seg-group" role="group" aria-label="Model family campaign">
-              <button type="button" class="seg-btn" data-dfmodel-btn="gemma3_12b" aria-pressed="true">Gemma-3 12B · 262K VLM</button>
+              <button type="button" class="seg-btn" data-dfmodel-btn="inkling2_mini" aria-pressed="true">Inkling-2-Mini · 200K MoE</button>
+              <button type="button" class="seg-btn" data-dfmodel-btn="gemma3_12b" aria-pressed="false">Gemma-3 12B · 262K VLM</button>
               <button type="button" class="seg-btn" data-dfmodel-btn="qwen3_1_7b" aria-pressed="false">Qwen3-1.7B · 152K</button>
             </div>
             <div class="seg-group" role="group" aria-label="Head-to-head view mode">
@@ -429,7 +430,7 @@
               <strong id="df-ro-mc"></strong>
             </div>
             <div class="readout-cell">
-              <span>4-Slice Retention</span>
+              <span>Held-Out Retention</span>
               <strong id="df-ro-know"></strong>
             </div>
           </div>
@@ -482,7 +483,7 @@
     <section id="blueprint" class="section-block">
       <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
       <p>
-        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in ten consecutive vertical slices—from core contracts and kernels through dual cross-family 8-arm campaigns (<code>Qwen3-1.7B</code> <code>152K</code> and <code>Gemma-3 12B / 27B</code> <code>262K</code> VLM) against <code>TRL 1.20.0</code>. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in eleven consecutive vertical slices—from core contracts, data governance, and dual runners through three cross-family 8-arm campaigns (<code>Qwen3-1.7B</code> <code>152K</code>, <code>Gemma-3 12B / 27B</code> <code>262K</code> VLM, and <code>Inkling-2-Mini 26.4B / 594B</code> <code>200K</code> looped MoE) against <code>TRL 1.20.0</code>. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
       </p>
 
       <div class="explorer-shell">
@@ -513,12 +514,12 @@
       <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
       <figure class="plate" style="margin-top:14px;">
         <div class="plate-top">
-          <span class="plate-meta">10 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <span class="plate-meta">11 Vertical Slices · Click Any Slice to Inspect Its Pass/Kill Gate</span>
           <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
         </div>
 
         <div class="svg-scroll">
-          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1250 94" role="img" aria-label="Ten sequential delivery slices from core contracts and dual runners through Qwen3-1.7B, turnkey CLI/PEFT/2xDDP, and cross-family Gemma-3 12B/27B VLM verification."></svg>
+          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1374 94" role="img" aria-label="Eleven sequential delivery slices from core contracts and dual runners through Qwen3-1.7B, turnkey CLI/PEFT/2xDDP, Gemma-3 12B/27B VLM, and Inkling-2-Mini 26.4B / 594B looped sparse MoE verification."></svg>
         </div>
 
         <div class="slice-detail" aria-live="polite">
@@ -626,6 +627,27 @@
               <td><code>f96d1a8f5e42...</code></td>
             </tr>
             <tr>
+              <td><a href="#slice11-inkling2"><code>slice11_drinkme_inkling2_small_teacher.json</code></a></td>
+              <td class="col-ours">4× RTX PRO 6000 Blackwell (SM120)</td>
+              <td><code>94.97 GiB × 4</code></td>
+              <td><code>drinkme</code> <code>4.1448 bpw</code> EXL3 streaming over <code>18,432</code> softcapped-SwiGLU experts of <code>594B</code> <code>Inkling-2-Small</code>: <strong><code>0.01129</code> KL nats · <code>96.62%</code> top-1 · <code>91.85%</code> top-128 overlap</strong> · <code>313</code> shards (<code>559.9 MiB = 767.8×</code>)</td>
+              <td><code>5fa47fbdf9cc...</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice11-inkling2"><code>slice11_inkling2_mini_vs_trl_cuda.json</code></a></td>
+              <td class="col-ours">RTX PRO 6000 Blackwell (SM120)</td>
+              <td><code>94.97 GiB</code></td>
+              <td>8-arm <code>Inkling-2-Mini</code> (<code>26.4B</code> looped MoE, <code>V = 200,058</code>, <code>softcap = 30</code>): <strong><code>594B</code> KD in <code>61.36 GiB</code> (<code>+744 KiB</code> teacher) vs TRL <code>87.24 GiB</code> OOM · <code>88.3%</code> SFT (<code>1.18×</code>) &amp; <code>85.0%</code> Chained (<code>100%</code> He) retention · <code>0.0</code> bf16 PEFT err</strong> (limit: <code>0%</code> raw-hex syn)</td>
+              <td><code>bab03ab76383...</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice11-inkling2"><code>asr_*</code> &amp; runner guards (28 receipts)</a></td>
+              <td class="col-ours">NVIDIA GB10 &amp; Apple M-series</td>
+              <td>Synthetic only</td>
+              <td>Atomic <code>fsync</code> restart &amp; <code>57 µs</code> stream hash · <code>0.356 ms</code> device EMA · strict 655-tensor optimizer bind · finite/mode/per-rank RNG guards · bounded RNN-T + Triton FP64 wavefront · NumPy beam search (<code>1.78e-15</code> err)</td>
+              <td><code>bd3315e5110e...</code></td>
+            </tr>
+            <tr>
               <td><a href="#layby-audit"><code>layby_contracts.json</code></a></td>
               <td class="col-ours">Core Ultra 9 275HX</td>
               <td>CPU only</td>
@@ -644,6 +666,18 @@
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="slice11-inkling2">
+          <div class="journal-meta">
+            <span>2026-12-16 · Entry 011 · Slice 11 Shipped on RTX PRO 6000 Blackwell: Inkling-2-Mini (26.4B Looped MoE, V = 200,058, softcap = 30.0) + drinkme 594B Teacher, Data Governance &amp; Runner/Speech Hardening</span>
+            <span>Receipt SHA-256: <code>bab03ab76383...</code></span>
+          </div>
+          <p>
+            <strong>Single-GPU <code>594B → 26.4B</code> White-Box Distillation &amp; Bilingual Retention:</strong> Quantizing <code>thinkingmachines/Inkling-2-Small</code> (<code>594B</code>, <code>18,432</code> softcapped-SwiGLU experts) with <code>drinkme</code> at <code>4.1448 bpw</code> EXL3 achieved <code>0.01129</code> KL nats and <code>96.62%</code> top-1 agreement against the natural reference, exporting <code>313</code> Top-128 shards (<code>559.91 MiB = 767.82×</code> compression). On a single <code>94.97 GiB</code> RTX PRO 6000 Blackwell (<code>9,781,248</code> matched language-trunk LoRA params, <code>grouped_mm</code> <code>44.2×</code> decode / <code>33.8×</code> train + 1-kernel Triton <code>sconv</code> <code>2.7×</code>), <code>TRL 1.20 DistillationTrainer</code> failed with <strong><code>87.24 GiB</code> CUDA OOM</strong> (<code>1,143.6 GiB</code> BF16 weights required), whereas <code>5_myron_topk_kd</code> trained in <strong><code>61.356 GiB</code> (<code>+744 KiB</code> over student-only SFT)</strong> and lifted <code>logic_quant</code> <code>66.7% → 91.7%</code> (<code>+25.0 pp</code>) and <code>cs_systems</code> <code>75.0% → 83.3%</code>. <code>3_myron_sft</code> ran <strong><code>1.18×</code> faster (<code>844</code> vs <code>718–729 tok/s</code>)</strong> with <strong><code>88.33%</code> 5-slice retention (<code>+26.66 pp</code> over matched-replay TRL)</strong> and <strong><code>37.50%</code> unseen binary-to-C translation</strong>, while <code>7_myron_full_chained</code> reached <strong><code>85.00%</code> retention (<code>+20.00 pp</code> over TRL GRPO)</strong>, <strong><code>100.0%</code> held-out Hebrew reasoning (<code>+50.00 pp</code> over TRL GRPO)</strong>, and <strong><code>0.0</code> same-dtype <code>bf16</code> logit error</strong> in zero-<code>myron</code> <code>peft.PeftModel</code>.
+          </p>
+          <p>
+            <strong>Where Rank-16 Looped-MoE LoRA Broke Down, Plus Strict Governance &amp; Synthetic Runner/Speech Proofs:</strong> Target-only <code>1_trl_sft_no_replay</code> reached higher unseen binary-to-C translation (<code>45.83%</code> vs <code>37.50%</code>) at the cost of <code>-11.67 pp</code> forgetting, and across all <code>200</code>-step <code>r = 16</code> attention/gate-only LoRA arms (<code>0.037%</code> of <code>26.4B</code>, zero routed-expert LoRA) on <code>Inkling-2-Mini</code>'s <code>3×</code>-looped core, unseen 20-vector raw-hex synthesis <code>pass@1</code> (<code>0.0%</code>, up to <code>6.5%–9.0%</code> partial vectors) and binary Tic-Tac-Toe <code>pass@5</code> remained <code>0.0%</code>. In parallel, <code>myron data</code> sealed bidirectional-verified Drive stubs and explicit regular-file row guards (<code>84/84</code> + <code>12/12</code> + <code>63/63</code> checks), while <code>CudaEngineRunner</code> and <code>asr_*</code> added atomic <code>fsync</code> checkpoints, strict optimizer/mode/finite/per-rank-RNG guards, optimizer-free <code>probe_backward</code>, bounded Triton RNN-T, and <code>torch</code>-free NumPy beam search (<code>881+</code> tests passing; fixed-width parity on synthetic fixtures only).
+          </p>
+        </article>
         <article class="journal-entry" id="layby-audit">
           <div class="journal-meta">
             <span>15 December 2026 · Slice 1 · Layby</span>
