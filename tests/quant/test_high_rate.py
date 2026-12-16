@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from itertools import pairwise
 
 import pytest
 
@@ -101,7 +102,7 @@ def test_k8_and_bandwidth_anchors_survive_the_memory_cliff():
     # K8 heads used to be strictly dominated by K7 on both cost and error.
     heads = [evaluate_recipe(replace(recipe, head_k=k), SPARK, QWEN) for k in (6, 7, 8, 16)]
     assert all(a.head_embed_gib_per_rank < b.head_embed_gib_per_rank and a.est_kl_proxy > b.est_kl_proxy
-               for a, b in zip(heads, heads[1:]))
+               for a, b in pairwise(heads))
 
 
 def test_mixed_expert_k8_is_grouped_only_where_needed():
@@ -109,7 +110,8 @@ def test_mixed_expert_k8_is_grouped_only_where_needed():
     model = replace(QWEN, num_layers=2, num_routed_experts=8)
     recipe = seed_candidates_for_door(door, model)[-1]
     pairs = {0: [2, 3] * 4, 1: [6, 7, 8, 8] * 2}
-    recipe = replace(recipe, per_layer_k=pairs, per_layer_k_down=pairs)
+    recipe = replace(recipe, allowed_k_grid=(2, 3, 6, 7, 8), allowed_2d_pairs=None,
+                     per_layer_k=pairs, per_layer_k_down=pairs)
     a = evaluate_recipe(recipe, door, model)
     b = evaluate_recipe(recipe, replace(door, launch_overhead_us_per_k_bucket=0), model)
     assert a.est_decode_m1_ms - b.est_decode_m1_ms == pytest.approx(2 * door.launch_overhead_us_per_k_bucket / 1000)
@@ -129,7 +131,7 @@ def test_mixed_expert_k8_is_grouped_only_where_needed():
 
 def test_plan_requires_exact_layer_expert_and_draft_coverage():
     model = replace(QWEN, num_layers=1, num_routed_experts=2)
-    r = replace(seed_candidates_for_door(SPARK, model)[0], per_layer_k={0: [3.5, 8]})
+    r = replace(seed_candidates_for_door(SPARK, model)[0], allowed_k_grid=(3.5, 8), per_layer_k={0: [3.5, 8]})
     with pytest.raises(ValueError, match="stored code rate 5.75"):
         export_exl3_moe_plan(r, model)
     r = replace(r, routed_target_bpw=5.75)

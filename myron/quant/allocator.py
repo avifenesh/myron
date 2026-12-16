@@ -352,11 +352,21 @@ def distortion_table(
 
 def expert_importance(recipe, alpha, row, n):
     """Use the same proxy across candidates, regardless of which floors bind."""
-    gamma = 1.0 if recipe.alpha_temper_gamma is None else _nonnegative(recipe.alpha_temper_gamma)
+    gamma = sensitivity_exponent(recipe, None, layerwise=False)
     scale = max(_nonnegative(alpha), 1e-12) ** gamma
     if row is None:
         return [scale / n] * n
     return [scale * (mass / row.tokens) for mass in row.tshare]
+
+
+def sensitivity_exponent(recipe, model, *, layerwise):
+    """The sampling budget must not redefine the price of an identical bank."""
+    if recipe.alpha_temper_gamma is not None:
+        gamma = _nonnegative(recipe.alpha_temper_gamma)
+        if gamma > 1:
+            raise ValueError("alpha exponent must be between 0 and 1")
+        return gamma
+    return model.layer_alpha_gamma if layerwise else 1.0
 
 
 def _expert_floors(recipe, model, stats, alpha):
@@ -406,6 +416,60 @@ def expert_floor_error(recipe, model, stats, alpha, gu, down):
     return None
 
 
+def projection_grid(recipe, *, layerwise):
+    """Filter individual projections before pricing, tie breaking or hull pruning."""
+    raw = recipe.allowed_2d_pairs
+    if raw is None:
+        raw = [(k, k) for k in recipe.allowed_k_grid]
+    if not raw:
+        raise ValueError("empty projection rate grid")
+    for g, d in raw:
+        k_to_char(g)
+        k_to_char(d)
+    gu = 1 if recipe.min_gate_up_k is None else _nonnegative(recipe.min_gate_up_k)
+    down = 1 if recipe.min_down_k is None else _nonnegative(recipe.min_down_k)
+    if not (1 <= gu <= 8 and 1 <= down <= 8):
+        raise ValueError("projection floors must be between 1 and 8")
+    pairs = [(g, d) for g, d in raw if g >= gu and d >= down]
+    if not pairs:
+        raise LayerBudgetError(f"no projection pair meets gate/up >= {gu:g} and down >= {down:g}")
+    if not layerwise:
+        if recipe.max_layer_bpw_drop is not None:
+            raise ValueError("max_layer_bpw_drop requires whole-layer allocation")
+        return pairs
+    target = _nonnegative(recipe.routed_target_bpw)
+    drop = recipe.max_layer_bpw_drop
+    if drop is not None:
+        minimum = target - _nonnegative(drop)
+        pairs = [p for p in pairs if pair_bpw(*p) >= minimum]
+        if not pairs:
+            raise LayerBudgetError(f"no projection pair meets mandatory layer floor {minimum:g}")
+    elif target >= 3.55:
+        # Automatic mean-rate guard only when the legal grid can represent it.
+        minimum = target - (0.68 if target >= 4.50 else 0.50)
+        guarded = [p for p in pairs if pair_bpw(*p) >= minimum]
+        if any(pair_bpw(*p) <= target for p in guarded):
+            pairs = guarded
+    return pairs
+
+
+def projection_error(recipe, model, gu, down, *, layerwise):
+    """Recheck caller-supplied banks before scoring and export."""
+    try:
+        legal = set(projection_grid(recipe, layerwise=layerwise))
+    except LayerBudgetError as exc:
+        return str(exc)
+    taps = set(model.drafter_reads_layers) if recipe.include_drafter else set()
+    tap_floor = _nonnegative(recipe.drafter_Tap_min_k) if taps else 0
+    for l in range(model.num_layers):
+        used = set(zip(gu[l], down[l], strict=True))
+        if not used <= legal:
+            return f"layer {l} projection {min(used - legal)} outside the allowed grid or below a floor"
+        if l in taps and any(pair_bpw(*p) < tap_floor for p in used):
+            return f"layer {l} below mandatory drafter tap floor {tap_floor:g} bpw"
+    return None
+
+
 def allocate_routed_experts_2d(
     recipe: CandidateRecipe,
     model: ModelSpec,
@@ -416,13 +480,7 @@ def allocate_routed_experts_2d(
 ) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
     """Price upgrades on a separate convex hull for each mandatory expert floor."""
     validate_routing_counts(stats, model)
-    raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
-    if not raw_pairs:
-        raise ValueError("CandidateRecipe has neither allowed_2d_pairs nor allowed_k_grid")
-
-    for gu, down in raw_pairs:
-        k_to_char(gu)
-        k_to_char(down)
+    raw_pairs = projection_grid(recipe, layerwise=False)
     tbl = distortion_table(recipe, raw_pairs, eps_2d, eps_table)
     if any(not isfinite(tbl[p]) or tbl[p] < 0 for p in raw_pairs):
         raise ValueError("invalid expert distortion")
@@ -652,6 +710,9 @@ def export_exl3_moe_plan(
         if reason := exl3_bank_error(door, model):
             raise ValueError(reason)
 
+    layerwise = (door.expert_granularity == "per_layer_2d" if door else
+                 bool(recipe.max_layer_bpw_drop is not None or
+                      (model.block_draft and model.block_draft.executor == "memra")))
     layers_dict = {}
     hist_2d: Dict[str, int] = {}
     units = 0
@@ -666,8 +727,8 @@ def export_exl3_moe_plan(
         groups = len(set(zip(k_str, kd_str, strict=True)))
         if groups > MAX_K_GROUPS:
             raise ValueError(f"EXL3 layer {l} exceeds MAX_K_GROUPS={MAX_K_GROUPS}")
-        if door and door.expert_granularity == "per_layer_2d" and groups != 1:
-            raise ValueError(f"EXL3 layer {l} requires uniform projection rates on {door.id}")
+        if layerwise and groups != 1:
+            raise ValueError(f"EXL3 layer {l} requires uniform projection rates")
         entry = {"k": k_str}
         if kd_str != k_str:
             entry["k_down"] = kd_str
@@ -690,10 +751,12 @@ def export_exl3_moe_plan(
         raise ValueError(reason)
     if reason := decode_limit_error(recipe, dec_bpw):
         raise ValueError(reason)
-    if (door and door.expert_granularity == "per_expert") or (door is None and stats is not None):
+    if not layerwise and (door or stats is not None):
         alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
         if reason := expert_floor_error(recipe, model, stats, alpha, k_gu_map, k_d_map):
             raise ValueError(reason)
+    if reason := projection_error(recipe, model, k_gu_map, k_d_map, layerwise=layerwise):
+        raise ValueError(reason)
     params_one = model.single_expert_params
     # vllm_exl3_moe: per-rank intermediate slices, replicated hidden vectors.
     ov_bits_one = 3 * (2 * model.hidden_size + model.moe_interm_size) * 16
@@ -881,12 +944,10 @@ def _layer_path(options, counts, target, decode):
     return _traffic_path(exact, counts, capacity, cap, (loss, used))
 
 
-def layer_importance(recipe, alpha, stats):
+def layer_importance(recipe, alpha, stats, *, model=None):
     """Shared whole-layer proxy weight for candidate selection and ledger scoring."""
-    gamma = recipe.alpha_temper_gamma
-    if gamma is None:
-        gamma = 0.22 if recipe.routed_target_bpw >= 3.55 else 1.0
-    value = max(alpha, 1e-12) ** _nonnegative(gamma)
+    gamma = sensitivity_exponent(recipe, model, layerwise=model is not None)
+    value = max(alpha, 1e-12) ** gamma
     if stats is not None:
         mass = fsum(stats.tshare)
         ratio = fsum(stats.decision_share) / max(mass, 1e-12)
@@ -908,23 +969,9 @@ def allocate_routed_layers_2d(
     the layer's floor, with separate storage and observed traffic budgets.
     """
     validate_routing_counts(stats, model)
-    raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
-    if not raw_pairs:
-        raise ValueError("empty layer rate grid")
-    for gu, down in raw_pairs:
-        k_to_char(gu)
-        k_to_char(down)
+    raw_pairs = projection_grid(recipe, layerwise=True)
     target = _nonnegative(recipe.routed_target_bpw)
     cap = _nonnegative(recipe.decode_bpw_cap)
-    max_drop = recipe.max_layer_bpw_drop
-    if max_drop is None and target >= 3.55:
-        # Keep the high-rate cliff guard when the grid can represent it.
-        max_drop = 0.68 if target >= 4.50 else 0.50
-    if max_drop is not None:
-        minimum = target - _nonnegative(max_drop)
-        guarded = [p for p in raw_pairs if pair_bpw(*p) >= minimum]
-        if recipe.max_layer_bpw_drop is not None or any(pair_bpw(*p) <= target for p in guarded):
-            raw_pairs = guarded
     tbl = distortion_table(recipe, raw_pairs, eps_2d, eps_table)
     # Identical code payload also means identical traffic within a layer.
     # Resolve equal-error ties independently of the input's iteration order.
@@ -936,7 +983,7 @@ def allocate_routed_layers_2d(
     for l in range(model.num_layers):
         st = stats[l]
         counts.append(sum(st.counts))
-        importance = layer_importance(recipe, raw_alpha[l], st)
+        importance = layer_importance(recipe, raw_alpha[l], st, model=model)
         tap = recipe.include_drafter and l in model.drafter_reads_layers
         floor = _nonnegative(recipe.drafter_Tap_min_k) if tap else 0
         row = []

@@ -76,7 +76,8 @@ def test_limits_never_expand_device_or_host_capacity():
 @pytest.mark.parametrize("bad", [
     {"max_routed_bpw": math.nan}, {"max_decode_bpw": 0}, {"max_kl_proxy": -1},
     {"max_host_gib": True}, {"max_resident_gib": math.inf}, {"max_decode_bpw": 8.5},
-    {"min_est_tok_s": 0}, {"objective": "unknown"},
+    {"min_est_tok_s": 0}, {"objective": "unknown"}, {"min_gate_up_k": .5},
+    {"min_down_k": 8.5}, {"min_gate_up_k": False}, {"min_down_k": math.nan},
 ])
 def test_invalid_limits_are_rejected(bad):
     with pytest.raises(ValueError):
@@ -116,6 +117,100 @@ def test_both_limits_survive_recursive_refinement(objective):
         assert chosen.est_tok_s_with_spec == max(l.est_tok_s_with_spec for l in feasible)
     else:
         assert chosen.recipe_name == result.rounds[-1].best_balanced_name
+
+
+@pytest.mark.parametrize("gu,down", [(4, 3), (3.5, 3), (3, 5)])
+def test_exact_projection_floor_endpoint_is_a_candidate(gu, down):
+    target = (2 * gu + down) / 3
+    limits = Constraints(min_gate_up_k=gu, min_down_k=down, max_routed_bpw=target, max_decode_bpw=target)
+    door = replace(DOORS["rtx5090-32g"], executor="memra", verify_tokens=1)
+    solver = RecursiveQuantSolver(door, QWEN, constraints=limits)
+    result = solver.solve(2)
+    assert result.recommended
+    for rec, ledger in result.pareto_frontier:
+        assert ledger.routed_code_bpw == ledger.decode_code_bpw == target
+        assert all(set(row) == {gu} for row in rec.per_layer_k.values())
+        assert all(set(row) == {down} for row in rec.per_layer_k_down.values())
+        export_exl3_moe_plan(rec, QWEN, solver.stats, solver.alpha, door=door)
+    below = replace(limits, max_routed_bpw=math.nextafter(target, 0))
+    assert not RecursiveQuantSolver(door, QWEN, constraints=below).solve(1).recommended
+
+
+@pytest.mark.parametrize("door", [ADA, PAIR])
+def test_filter_projections_before_breaking_equal_payload_ties(door):
+    # Either pair costs exactly four bpw. The cheaper distortion is forbidden.
+    rates = {(3.5, 5): .0003, (4, 4): .0006}
+    rec = replace(expert_seed(), allowed_2d_pairs=tuple(rates), routed_target_bpw=4, decode_bpw_cap=4)
+    for field, floor, want in (("min_gate_up_k", 3.51, (4, 4)), ("min_down_k", 4.01, (3.5, 5))):
+        limits = Constraints(**{field: floor})
+        solver = RecursiveQuantSolver(door, SMALL, eps_2d=rates, constraints=limits)
+        plan, ledger = solver._eval_one(rec)
+        assert ledger.feasible and ledger.routed_code_bpw == 4
+        assert set(zip(plan.per_layer_k[0], plan.per_layer_k_down[0], strict=True)) == {want}
+        bad = next(p for p in rates if p != want)
+        forged = replace(plan, per_layer_k={0: [bad[0]] * 8}, per_layer_k_down={0: [bad[1]] * 8})
+        assert not evaluate_recipe(forged, door, SMALL, solver.stats).feasible
+        with pytest.raises(ValueError, match="projection"):
+            export_exl3_moe_plan(forged, SMALL, solver.stats, door=door)
+        stricter = replace(rec, min_gate_up_k=4, min_down_k=5)
+        assert not solver._eval_one(stricter)[1].feasible
+
+
+def test_down_floor_preserves_an_upgrade_for_protected_experts():
+    # The low-rate staircase used to end at (5, 5). Simply dropping all
+    # entries with down < 6 would leave no legal high-energy upgrade.
+    model = replace(SMALL, num_routed_experts=16)
+    stats = {0: ExpertLayerStats(0, 2, [1]*16, [50] + [1]*15, [1]*16, [1]*16)}
+    limits = Constraints(min_gate_up_k=2, min_down_k=5.1, max_routed_bpw=3.5)
+    solver = RecursiveQuantSolver(PAIR, model, stats, constraints=limits)
+    recipe = next(r for r in seed_candidates_for_door(PAIR, model, constraints=limits)
+                  if r.allowed_2d_pairs and r.routed_target_bpw >= 3.5 and not r.rtaq_top_fraction)
+    plan, ledger = solver._eval_one(recipe)
+    assert ledger.feasible and ledger.routed_code_bpw <= 3.5
+    assert plan.per_layer_k[0][0] >= 4.5 and min(plan.per_layer_k_down[0]) >= 6
+    assert min(plan.per_layer_k[0]) == 2
+    export_exl3_moe_plan(plan, model, stats, door=PAIR)
+
+
+def test_add_a_low_endpoint_without_losing_a_high_group_on_a_roomy_door():
+    limits = Constraints(min_gate_up_k=3.5, min_down_k=3)
+    seeds = [r for r in seed_candidates_for_door(PAIR, QWEN, constraints=limits) if r.allowed_2d_pairs]
+    original = next(r.allowed_2d_pairs for r in seed_candidates_for_door(PAIR, QWEN) if r.allowed_2d_pairs)
+    assert len(original) == 8 and all(len(r.allowed_2d_pairs) <= 8 for r in seeds)
+    assert any(r.allowed_2d_pairs == original for r in seeds)
+    low = next(r.allowed_2d_pairs for r in seeds if r.routed_target_bpw == 10/3)
+    assert low[0] == (3.5, 3) and low[-1] == (8, 8)
+
+
+def test_one_floor_does_not_impose_an_unrequested_minimum_on_the_other_axis():
+    limits = Constraints(min_down_k=4, max_routed_bpw=2)
+    stats = {0: ExpertLayerStats(0, 1, [1]*8, [1]*8, [.01]*8, [.01]*8)}
+    solver = RecursiveQuantSolver(PAIR, SMALL, stats, constraints=limits)
+    result = solver.solve(1)
+    assert result.recommended
+    rec, ledger = result.recommended
+    assert ledger.routed_code_bpw == 2 and rec.per_layer_k[0] == [1]*8 and rec.per_layer_k_down[0] == [4]*8
+    export_exl3_moe_plan(rec, SMALL, stats, door=PAIR)
+
+
+def test_cli_matrix_floors_gamma_and_failed_retry(tmp_path, capsys):
+    path = tmp_path / "allocation.json"
+    args = ["solve", "--model", QWEN.id, "--door", ADA.id, "--memra", "--rounds", "1",
+            "--max-routed-bpw", "3.55", "--min-gate-up-k", "3.5", "--alpha-gamma", "0", "-o", str(path)]
+    assert main(args) == 0
+    saved = path.read_bytes()
+    data = json.loads(saved)
+    assert data["recipe"]["alpha_temper_gamma"] == 0
+    assert data["recipe"]["min_gate_up_k"] == data["constraints"]["min_gate_up_k"] == 3.5
+    assert all(min(row["k"]) >= 3.5 for row in data["layers"].values())
+    assert main(args + ["--min-down-k", "4"]) == 1
+    err = capsys.readouterr().err
+    assert "No feasible plan" in err and path.read_bytes() == saved
+    assert "gate/up K3.5, down K4" in err and "3.6666666666666665 code bpw" in err and "stored 3.55" in err
+    for flags in (["--alpha-gamma", "nan"], ["--alpha-gamma", "-1"], ["--min-down-k", "0"]):
+        with pytest.raises(SystemExit) as exc:
+            main(args + flags)
+        assert exc.value.code == 2 and path.read_bytes() == saved
 
 
 def test_cli_separates_reserved_memory_and_never_replaces_a_plan_on_failure(tmp_path, capsys):

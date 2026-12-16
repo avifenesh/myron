@@ -22,7 +22,7 @@ from drinkme.allocator import (
     synthetic_calibration_stats,
 )
 from drinkme.doors import DOORS, MODELS
-from drinkme.solver import RecursiveQuantSolver, seed_candidates_for_door
+from drinkme.solver import RecursiveQuantSolver, mark_pareto, seed_candidates_for_door
 
 RESULTS = Path(__file__).resolve().parents[1] / "results"
 BASE = "ef445a6efc7dc6f9cc220d18c33f8840c2c18c29"
@@ -85,7 +85,12 @@ def price(plan, rec, solver):
 def compare(solver, previous, old):
     rows = {}
     same, extra = [], []
+    historical = []
     for rec in seed_candidates_for_door(solver.door, MODEL):
+        # Reproduce the original study's per-candidate pricing, including
+        # the old change of exponent. New solves use one fixed exponent.
+        rec = replace(rec, alpha_temper_gamma=.22 if rec.routed_target_bpw >= 3.55 else 1.)
+        historical.append(solver._eval_one(rec))
         if not rec.allowed_2d_pairs:
             continue
         greedy = code(old, rec, solver) if old else previous[rec.name]["greedy"]
@@ -107,12 +112,12 @@ def compare(solver, previous, old):
         rows[rec.name] = {"greedy": greedy, "discrete": discrete, "matched": fixed,
                           "units": [units, new_units, matched_units],
                           "loss": [round(v, 13) for v in (loss, new_loss, matched_loss)]}
-    result = solver.solve(max_rounds=1)
-    recommended = result.recommended[0]
-    for rec, ledger in result.pareto_frontier:
+    frontier = mark_pareto(historical)
+    recommended = solver._pick_balanced(frontier)[0]
+    for rec, ledger in frontier:
         export_exl3_moe_plan(rec, MODEL, solver.stats, door=solver.door)
         check(ledger.feasible, "infeasible frontier")
-    return dict(rows=rows, frontier=len(result.pareto_frontier), pick=recommended.name,
+    return dict(rows=rows, frontier=len(frontier), pick=recommended.name,
                 same_bytes=len(same), extra_unit=len(extra),
                 max_same_pct=round(max(same, default=0), 8), max_extra_pct=round(max(extra, default=0), 8))
 

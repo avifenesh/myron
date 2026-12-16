@@ -334,5 +334,7 @@ MODELS: Dict[str, ModelSpec] = {
         drafter_reads_layers=(39,),
         kv_bytes_per_token_fp8=13_520,
         lookup_table_mode="cpu_ram",
+        # Fixed across all candidate budgets, including speed-oriented seeds.
+        layer_alpha_gamma=0.22,
     ),
 }

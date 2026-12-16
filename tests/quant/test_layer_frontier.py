@@ -104,6 +104,45 @@ def test_proxy_honors_pass0_mass_per_token_and_decision_weight_in_both_direction
         assert ledger.routed_gib_per_rank == other.routed_gib_per_rank
 
 
+def test_identical_banks_have_one_price_across_the_old_exponent_boundary():
+    model, stats = fixture([7, 8])
+    alpha = {0: .02, 1: .3}
+    rec = replace(BASE, allowed_2d_pairs=((3.5, 3.5),), decode_bpw_cap=3.5, head_k=6, dense_k=8)
+    rates = (math.nextafter(3.55, 0), 3.55, 3.60)
+    values = []
+    for gamma in (None, 1.0, 0.0):
+        solver = RecursiveQuantSolver(DOOR, model, stats, alpha, alpha_temper_gamma=gamma)
+        rows = [solver._eval_one(replace(rec, routed_target_bpw=t)) for t in rates]
+        assert len({l.est_kl_proxy for _, l in rows}) == len({l.routed_code_bpw for _, l in rows}) == 1
+        assert all(r.alpha_temper_gamma == (model.layer_alpha_gamma if gamma is None else gamma)
+                   for r, _ in rows)
+        values.append(rows[0][1].est_kl_proxy)
+    assert values[1] < values[0] < values[2]
+    tight = replace(DOOR, max_kl_nats=(values[0] + values[1]) / 2)
+    solver = RecursiveQuantSolver(tight, model, stats, alpha)
+    assert all(not solver._eval_one(replace(rec, routed_target_bpw=t))[1].feasible for t in rates)
+
+
+@pytest.mark.parametrize("fault", ["grid", "tap", "drop", "automatic"])
+def test_caller_supplied_layer_bank_cannot_bypass_constraints(fault):
+    model, stats = fixture([10, 10], taps=(1,))
+    rec = replace(BASE, allowed_2d_pairs=((3, 3), (3.5, 3.5), (4, 4)), routed_target_bpw=3.5,
+                  decode_bpw_cap=3.5, include_drafter=False, per_layer_k={0: [4]*8, 1: [3]*8})
+    assert evaluate_recipe(rec, DOOR, model, stats).feasible
+    export_exl3_moe_plan(rec, model, stats, door=DOOR)
+    if fault == "grid":
+        bad = replace(rec, allowed_2d_pairs=((3.5, 3.5), (4, 4)))
+    elif fault == "tap":
+        bad = replace(rec, include_drafter=True, drafter_Tap_min_k=3.5)
+    elif fault == "drop":
+        bad = replace(rec, max_layer_bpw_drop=.25)
+    else:
+        bad = replace(rec, routed_target_bpw=3.55)
+    assert not evaluate_recipe(bad, DOOR, model, stats).feasible
+    with pytest.raises(ValueError, match="floor"):
+        export_exl3_moe_plan(bad, model, stats, door=DOOR)
+
+
 def test_auto_guard_falls_back_on_sparse_grids_but_explicit_floor_is_mandatory():
     model, stats = fixture([1, 1])
     recipe = replace(BASE, allowed_2d_pairs=None, allowed_k_grid=(4, 5), routed_target_bpw=4.9, decode_bpw_cap=0)

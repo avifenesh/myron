@@ -46,6 +46,8 @@ Open `plan.json` and look at `ledger` for the memory breakdown and `layers` for 
 
 To spend at most 20 GiB per rank and choose the lowest estimated distortion that fits, add `--max-resident-gib 20 --objective quality`. Use `--objective speed` to favor estimated decode throughput. The default is `balanced`. You can also [limit host memory, stored bits and decode traffic](docs/execution.md#set-your-own-limits). `ledger.budget_remaining_gib_per_rank` shows how much you can still spend after reservations.
 
+To keep every routed gate and up matrix at K3.5 or higher, add `--min-gate-up-k 3.5`. Set down separately with `--min-down-k 4`. Together those [minimums require at least 3⅔ code bpw](docs/layer-frontier.md#matrix-minimums-and-layer-averages). A limit on average bits alone can still leave individual matrices at K3.
+
 The EXL3 search covers rates through K8. The fastest estimated plan can use fewer bits than the largest one that fits. `effective_routed_bpw` includes the sign planes; the compact plan reports code bits alone. The CLI exits with status 1 if no plan fits and 2 for invalid inputs. It replaces the output file only after a successful solve.
 
 For Qwen4, [plan a Memra request](docs/execution.md) with a specific cache capacity and sequence count, or inspect an existing MLX checkpoint on Apple Silicon. For eight-bit MLX weights, [compare the encoders](docs/w8.md) before choosing one. The result changes with the model, precision and execution phase.
