@@ -147,6 +147,8 @@ At that position the gap grew by 4.110812 nats. Changing the candidate states fi
 
 That same position supplied 86.79% of the net *change* in the gap. Across all windows the change was .004625 [−.003550, .015326]. Averaging the two orders gave .002561 [−.003676, .010372] for the candidate states and .002064 [−.001433, .006018] for the reference. None of those intervals rules out zero. At the selected position both cached packs disagreed with the dense argmax and refit lost 5.226421 nats of label likelihood relative to oMLX. Across all 1,024 cached predictions the refit minus oMLX NLL difference was −.003578 [−.025008, .016550].
 
+I followed both paths through [all 40 BF16 layers](qwen4-phase.md). With identical inputs to each expert block, two top-eight sets changed. When each path propagated its own residuals, 8,483 changed. Both counts cover the same 40,960 token-layer pairs.
+
 ## Replay the results
 
 From the repository root or an unpacked source distribution, use Python 3.10+ and NumPy. The [report](../scripts/report_w8_refit.py) checks the [input hashes](../results/w8-refit-manifest.json), calibration and evaluation splits, frozen model identities, reload records and overlapping controls. It computes the paired differences from the per-window and per-question records. It does not require a GPU or download weights.
