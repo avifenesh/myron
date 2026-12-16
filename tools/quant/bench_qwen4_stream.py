@@ -38,7 +38,7 @@ TOKENIZER_SHA = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262
 DATA_SHA = "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91"
 TRAIN_SHA = "e83889baabc497075506f91975be5fac0d45c5290b6b20582c8cd1e853d0c9f7"
 ARMS = ("bf16", "stock64", "assign64", "grid64", "grid128", "moment64", "stock128", "mxfp8",
-        "moment128", "oqfit64")
+        "moment128", "oqfit64", "refit64")
 
 
 def check(cond, message):
@@ -306,6 +306,7 @@ def finish(src, model, states, seqs, args):
     head = loaded(model.lm_head, params, "lm_head.")
     src.verify_final()
     results = {}
+    tails = {a: [] for a in args.arms}
     for mode, n in (("prefill", args.windows), ("decode", args.cached)):
         if not n:
             continue
@@ -326,6 +327,8 @@ def finish(src, model, states, seqs, args):
                 values = score(ref, predict(arm), labels)
                 check(np.all(np.isfinite(values)), "nonfinite output")
                 samples[arm].append(values)
+                if mode == "prefill" and "refit64" in args.arms and i < args.cached:
+                    tails[arm].append(values[-64:].mean(axis=0).tolist())
         results[mode] = {}
         for arm, windows_ in samples.items():
             flat = np.concatenate(windows_)
@@ -335,6 +338,8 @@ def finish(src, model, states, seqs, args):
                                       windows=np.stack(windows_).mean(axis=1).tolist())
             print(mode, arm, len(flat), avg, flush=True)
         check(results[mode]["bf16"]["kl"] == 0, "dense self-KL")
+    if tails["bf16"]:
+        results["tail"] = tails
     src.verify_final()
     return results
 
@@ -381,7 +386,7 @@ def main():
     seqs, meta = windows(args.data, "test", tokenizer, args.windows, 257)
     check(meta["source_sha256"] == DATA_SHA, "expected pinned test data")
     train = train_meta = None
-    if any(a.startswith(("moment", "oqfit")) for a in args.arms):
+    if any(a.startswith(("moment", "oqfit", "refit")) for a in args.arms):
         train, train_meta = windows(args.data, "train", tokenizer, 8, 256)
         check(train_meta["source_sha256"] == TRAIN_SHA, "expected pinned train data")
         check(len({x.tobytes() for x in [*train, *seqs[:, :-1]]}) == len(train) + len(seqs),

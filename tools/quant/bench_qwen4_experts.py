@@ -39,10 +39,11 @@ def make_bank(source, arm, importance=None):
         g = 32 if arm == "mxfp8" else (128 if arm.endswith("128") else 64)
         for proj in PROJS:
             q = bank[proj].to_quantized(group_size=g, bits=8, mode=mode)
-            if arm.startswith(("grid", "assign", "moment")):
-                weights = importance[proj] if arm.startswith("moment") else None
+            if arm.startswith(("grid", "assign", "moment", "refit")):
+                weights = importance[proj] if arm.startswith(("moment", "refit")) else None
                 q.weight, q.scales, q.biases = quantize_affine8(
-                    source[proj], g, search=not arm.startswith("assign"), importance=weights)
+                    source[proj], g, search=not arm.startswith("assign"), importance=weights,
+                    refit=arm.startswith("refit"))
             elif arm == "oqfit64":
                 from omlx.oq import _weighted_affine_quantize
                 parts = []
