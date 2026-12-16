@@ -1,0 +1,230 @@
+{
+  "compared": 1392,
+  "cuda": null,
+  "device": "cpu",
+  "gradient_relative_l2": 1.3851739205683415e-16,
+  "groups": [
+    {
+      "indices": [
+        2,
+        7
+      ],
+      "lengths": [
+        [
+          2,
+          1
+        ],
+        [
+          3,
+          2
+        ]
+      ],
+      "max_frames": 3,
+      "max_targets": 2,
+      "padded_logits": 234,
+      "singleton_exception": false
+    },
+    {
+      "indices": [
+        0,
+        5
+      ],
+      "lengths": [
+        [
+          4,
+          2
+        ],
+        [
+          5,
+          2
+        ]
+      ],
+      "max_frames": 5,
+      "max_targets": 2,
+      "padded_logits": 390,
+      "singleton_exception": false
+    },
+    {
+      "indices": [
+        3
+      ],
+      "lengths": [
+        [
+          7,
+          3
+        ]
+      ],
+      "max_frames": 7,
+      "max_targets": 3,
+      "padded_logits": 364,
+      "singleton_exception": false
+    },
+    {
+      "indices": [
+        4
+      ],
+      "lengths": [
+        [
+          14,
+          8
+        ]
+      ],
+      "max_frames": 14,
+      "max_targets": 8,
+      "padded_logits": 1638,
+      "singleton_exception": true
+    },
+    {
+      "indices": [
+        1,
+        6
+      ],
+      "lengths": [
+        [
+          9,
+          0
+        ],
+        [
+          3,
+          0
+        ]
+      ],
+      "max_frames": 9,
+      "max_targets": 0,
+      "padded_logits": 234,
+      "singleton_exception": false
+    }
+  ],
+  "hardware": "arm64",
+  "loss_gap": 0.0,
+  "median": {
+    "planned": {
+      "elapsed_ms": 4.405437037348747,
+      "extra_peak_bytes": null
+    },
+    "pooled": {
+      "elapsed_ms": 2.535603940486908,
+      "extra_peak_bytes": null
+    }
+  },
+  "optimizer_steps": 0,
+  "order": [
+    "pooled",
+    "planned",
+    "planned",
+    "pooled",
+    "planned",
+    "pooled",
+    "pooled",
+    "planned"
+  ],
+  "overflow_rejected": true,
+  "plan_id": "d35d9fd70fc6e7bd911a7c2c1266296c89b9c64d876b156e8a42b3efe5b40869",
+  "rows": [
+    [
+      4,
+      2
+    ],
+    [
+      9,
+      0
+    ],
+    [
+      2,
+      1
+    ],
+    [
+      7,
+      3
+    ],
+    [
+      14,
+      8
+    ],
+    [
+      5,
+      2
+    ],
+    [
+      3,
+      0
+    ],
+    [
+      3,
+      2
+    ]
+  ],
+  "scales": [
+    0.8116883116883117,
+    1.0822510822510822,
+    0.8116883116883117,
+    2.1645021645021645,
+    0.12987012987012989
+  ],
+  "single_limit": 1638,
+  "target": 416,
+  "torch": "2.15.0",
+  "trials": {
+    "planned": [
+      {
+        "elapsed_ms": 4.371915943920612,
+        "extra_peak_bytes": null,
+        "joint_calls": 24,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      },
+      {
+        "elapsed_ms": 4.249125020578504,
+        "extra_peak_bytes": null,
+        "joint_calls": 24,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      },
+      {
+        "elapsed_ms": 4.796665860339999,
+        "extra_peak_bytes": null,
+        "joint_calls": 24,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      },
+      {
+        "elapsed_ms": 4.438958130776882,
+        "extra_peak_bytes": null,
+        "joint_calls": 24,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      }
+    ],
+    "pooled": [
+      {
+        "elapsed_ms": 2.594499848783016,
+        "extra_peak_bytes": null,
+        "joint_calls": 18,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      },
+      {
+        "elapsed_ms": 2.7116250712424517,
+        "extra_peak_bytes": null,
+        "joint_calls": 18,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      },
+      {
+        "elapsed_ms": 2.4767080321907997,
+        "extra_peak_bytes": null,
+        "joint_calls": 18,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      },
+      {
+        "elapsed_ms": 2.4750418961048126,
+        "extra_peak_bytes": null,
+        "joint_calls": 18,
+        "loss": 7.433445208717992,
+        "max_call_logits": 312
+      }
+    ]
+  },
+  "vocab_size": 13
+}
