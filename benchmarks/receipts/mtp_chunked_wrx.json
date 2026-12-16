@@ -1,0 +1,72 @@
+{
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "dtype": "torch.bfloat16",
+  "H": 2560,
+  "V": 151936,
+  "tile": 512,
+  "seed": 691,
+  "legacy_1": {
+    "rows": 16384,
+    "valid": 16384,
+    "seconds": 0.22985783033072948,
+    "projected_valid_tokens_per_s": 71278.84212787524,
+    "peak_allocated_GiB": 11.102295398712158,
+    "incremental_GiB": 10.29937744140625
+  },
+  "chunked_1": {
+    "rows": 16384,
+    "valid": 16384,
+    "seconds": 0.2807027673504005,
+    "projected_valid_tokens_per_s": 58367.78936898722,
+    "peak_allocated_GiB": 1.6841001510620117,
+    "incremental_GiB": 0.8811821937561035
+  },
+  "parity_1": {
+    "lp_max_abs": 0.0,
+    "dh_max_abs": 0.0,
+    "dh_relative_l2": 0.0
+  },
+  "legacy_0.625": {
+    "rows": 16384,
+    "valid": 10240,
+    "seconds": 0.22694491998602948,
+    "projected_valid_tokens_per_s": 45121.08048345107,
+    "peak_allocated_GiB": 11.102295398712158,
+    "incremental_GiB": 10.29937744140625
+  },
+  "chunked_0.625": {
+    "rows": 16384,
+    "valid": 10240,
+    "seconds": 0.17455123434774578,
+    "projected_valid_tokens_per_s": 58664.72407522247,
+    "peak_allocated_GiB": 1.6546659469604492,
+    "incremental_GiB": 0.851747989654541
+  },
+  "parity_0.625": {
+    "lp_max_abs": 0.0,
+    "dh_max_abs": 0.0,
+    "dh_relative_l2": 0.0
+  },
+  "synthetic_train": {
+    "trunk": "tiny synthetic, no pretrained weights",
+    "batch": 16,
+    "horizons": 4,
+    "candidates": 4,
+    "length": 512,
+    "authors": 18,
+    "rank": 24,
+    "losses": [
+      13.2969970703125,
+      12.184614181518555,
+      10.9630126953125
+    ],
+    "step_seconds": [
+      3.2125276760198176,
+      2.9595433459617198,
+      2.9903717229608446
+    ],
+    "peak_GiB": 38.083094120025635
+  }
+}

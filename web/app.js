@@ -1971,7 +1971,7 @@ cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_
       summary: "Disentangled authorship & multi-voice attribution recipes: MultiDepthSpanReadout + OrthogonalSignatureHead, K-voice RoutedAuthorCausalLM, and FP32-master sequential t+1..t+4 RoutedMTPRecipe.",
       code: `# 1. OrthogonalSignatureClassifier: u_sig ⊥ u_prompt + Sub-Center ArcFace + SupCon + damped Sinkhorn
 # 2. RoutedAuthorCausalLM & RoutedMTPRecipe: K virtual prefixes + FP32 routed-B bmm LoRA + t+1..t+4 MTP verifier`,
-      invariants: "Initial cross-Gram penalty < 1e-6; equal-prior centered multi-voice Bayes scoring & prompt-similarity repulsion.",
+      invariants: "Initial cross-Gram penalty < 1e-6; MTP chunked_token_logprobs cuts 16K-tok 152K-vocab VRAM 11.10 → 1.68 GiB (0.0 dh err).",
       provenance: "Dogfooded across encoder and embedding backbones over 4-GPU torchrun DDP.",
     },
     {
