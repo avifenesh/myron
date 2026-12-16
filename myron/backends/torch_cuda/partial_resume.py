@@ -48,6 +48,31 @@ def _digest(value: Tensor, name: str, *, checksum: bool) -> str | None:
     return digest.hexdigest() if digest is not None else None
 
 
+def _quant_state_digest(qs: Any, name: str) -> dict[str, Any]:
+    """Bind external quantization metadata (e.g. bitsandbytes NF4/FP4 QuantState + double-quant state2)."""
+    absmax = getattr(qs, "absmax", None)
+    code = getattr(qs, "code", None)
+    if not isinstance(absmax, Tensor):
+        raise TypeError(f"Malformed quant_state absmax on checkpoint tensor: {name}")
+    payload: dict[str, Any] = {
+        "quant_type": str(getattr(qs, "quant_type", "") or ""),
+        "blocksize": int(getattr(qs, "blocksize", 0) or 0),
+        "shape": [int(d) for d in (getattr(qs, "shape", None) or ())],
+        "dtype": str(getattr(qs, "dtype", "") or ""),
+        "absmax": _digest(absmax, f"{name}.absmax", checksum=True),
+        "code": _digest(code, f"{name}.code", checksum=True) if isinstance(code, Tensor) else None,
+    }
+    offset = getattr(qs, "offset", None)
+    if isinstance(offset, Tensor):
+        payload["offset"] = _digest(offset, f"{name}.offset", checksum=True)
+    elif offset is not None:
+        payload["offset_val"] = float(offset)
+    state2 = getattr(qs, "state2", None)
+    if state2 is not None:
+        payload["state2"] = _quant_state_digest(state2, f"{name}.state2")
+    return payload
+
+
 def _check_tensor(t: Any, name: str) -> None:
     if (
         not isinstance(t, Tensor)
@@ -113,6 +138,11 @@ class PartialResume:
         state = model.state_dict(keep_vars=True)
         if not params.keys() <= state.keys():
             raise ValueError("Checkpoint must expose all registered parameters")
+        quant_owners = {
+            f"{p_name}.": p_name
+            for p_name, p_val in params.items()
+            if not p_val.requires_grad and getattr(p_val, "quant_state", None) is not None
+        }
         omitted = False
         fields = {}
         records = []
@@ -128,6 +158,20 @@ class PartialResume:
                 # Nonpersistent buffers do not have a state_dict entry.
                 kind = "buffer"
                 registered = buffers[name]
+            elif trainable_only and any(name.startswith(pref) for pref in quant_owners):
+                _check_tensor(value, name)
+                omitted = True
+                records.append(
+                    (
+                        name,
+                        "quant_meta",
+                        name,
+                        list(value.shape),
+                        str(value.dtype),
+                        _digest(value, name, checksum=True),
+                    )
+                )
+                continue
             else:
                 raise ValueError(f"Unsupported checkpoint state: {name}")
             _check_tensor(value, name)
@@ -144,12 +188,26 @@ class PartialResume:
                 stop = start + _byte_span(value, name, save)
                 ranges.setdefault(value.device, []).append((start, stop, save, name))
             checksum = None
+            qs = getattr(value, "quant_state", None)
             if save:
+                if qs is not None:
+                    raise ValueError(
+                        f"Quantized parameter with external quant_state cannot be saved as mutable state: {name}"
+                    )
                 fields[name] = _Field(tuple(value.shape), value.dtype, leader)
             else:
                 omitted = True
                 if name == leader:
-                    checksum = _digest(value, name, checksum=True)
+                    raw_sum = _digest(value, name, checksum=True)
+                    if qs is not None:
+                        q_meta = json.dumps(
+                            (raw_sum, _quant_state_digest(qs, name)),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode()
+                        checksum = hashlib.sha256(q_meta).hexdigest()
+                    else:
+                        checksum = raw_sum
             records.append((name, kind, leader, list(value.shape), str(value.dtype), checksum))
         for group in ranges.values():
             _check_ranges(group)

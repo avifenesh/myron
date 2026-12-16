@@ -26,6 +26,7 @@ class SignatureBatching:
     min_saved_fraction: float = 0.15
     backbone_bf16: bool = False
     packed_qwen3: bool = False
+    packed_varlen: bool = False
 
     def __post_init__(self) -> None:
         for key in ("max_chunks", "min_rows", "alignment"):
@@ -36,15 +37,20 @@ class SignatureBatching:
             raise ValueError("backbone_bf16 must be a bool")
         if type(self.packed_qwen3) is not bool or (self.packed_qwen3 and self.max_chunks != 1):
             raise ValueError("packed_qwen3 must be boolean and requires max_chunks=1")
+        if type(self.packed_varlen) is not bool or (
+            self.packed_varlen and (self.max_chunks != 1 or self.packed_qwen3)
+        ):
+            raise ValueError("packed_varlen must be boolean and requires max_chunks=1 and packed_qwen3=False")
         s = self.min_saved_fraction
         if type(s) not in (float, int) or not 0 <= s < 1 or not math.isfinite(s):
             raise ValueError("min_saved_fraction must lie in [0, 1)")
 
     def identity(self) -> str:
-        return (
+        base = (
             f"signature-batching-v1/{self.max_chunks}/{self.min_rows}/{self.alignment}/"
             f"{float(self.min_saved_fraction).hex()}/{int(self.backbone_bf16)}/{int(self.packed_qwen3)}"
         )
+        return f"{base}/pv1" if self.packed_varlen else base
 
 
 @dataclass(frozen=True)

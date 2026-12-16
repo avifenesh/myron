@@ -202,11 +202,15 @@ class OrthogonalSignatureClassifier(nn.Module):
         dropout: float = 0.10,
         *,
         training_batching: SignatureBatching | None = None,
+        selective_hidden_states: bool = False,
     ) -> None:
         super().__init__()
         if training_batching is not None and not isinstance(training_batching, SignatureBatching):
             raise TypeError("training_batching must be a SignatureBatching policy")
+        if type(selective_hidden_states) is not bool:
+            raise TypeError("selective_hidden_states must be a bool")
         self.training_batching = training_batching
+        self.selective_hidden_states = selective_hidden_states
         self.backbone = backbone
         self.readout = MultiDepthSpanReadout(
             hidden_size=hidden_size,
@@ -224,6 +228,12 @@ class OrthogonalSignatureClassifier(nn.Module):
         )
 
     def _hidden(self, input_ids: Tensor, attention_mask: Tensor) -> Sequence[Tensor]:
+        if self.selective_hidden_states:
+            from myron.recipes.signature_varlen import selective_trunk_states
+
+            return selective_trunk_states(
+                self.backbone, input_ids, attention_mask, tuple(self.readout.depths)
+            )
         return self.backbone(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -232,6 +242,9 @@ class OrthogonalSignatureClassifier(nn.Module):
         ).hidden_states
 
     def forward(self, input_ids: Tensor, attention_mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        stale = getattr(self.backbone, "_myron_varlen_cleanup", None)
+        if callable(stale):
+            stale()
         policy = self.training_batching if self.training else None
         if policy is None:
             return self.head(self.readout(self._hidden(input_ids, attention_mask), attention_mask))
@@ -247,7 +260,17 @@ class OrthogonalSignatureClassifier(nn.Module):
         with torch.autocast(device_type, dtype=torch.bfloat16) if amp else nullcontext():
             if not chunks:
                 hidden = None
-                if policy.packed_qwen3:
+                if policy.packed_varlen:
+                    from myron.recipes.signature_varlen import packed_varlen_states
+
+                    hidden = packed_varlen_states(
+                        self.backbone,
+                        input_ids,
+                        attention_mask,
+                        tuple(self.readout.depths),
+                        policy.min_saved_fraction,
+                    )
+                elif policy.packed_qwen3:
                     from myron.recipes.signature_varlen import packed_qwen3_states
 
                     hidden = packed_qwen3_states(
@@ -604,15 +627,22 @@ class OrthogonalSignatureRecipe:
         all_uprompt: list[np.ndarray] = []
         all_y: list[np.ndarray] = []
 
-        for b in batches:
-            cos_sim, _, u_prompt = m(
-                b.input_ids.to(dev, non_blocking=True),
-                b.attention_mask.to(dev, non_blocking=True),
-            )
-            logits18 = (cos_sim[:, :n_tgt].float() * scale).cpu().numpy()
-            all_logits18.append(logits18)
-            all_uprompt.append(u_prompt.float().cpu().numpy())
-            all_y.append(b.labels.cpu().numpy())
+        was_train = m.training
+        m.eval()
+        try:
+            with torch.no_grad():
+                for b in batches:
+                    cos_sim, _, u_prompt = m(
+                        b.input_ids.to(dev, non_blocking=True),
+                        b.attention_mask.to(dev, non_blocking=True),
+                    )
+                    logits18 = (cos_sim[:, :n_tgt].float() * scale).detach().cpu().numpy()
+                    all_logits18.append(logits18)
+                    all_uprompt.append(u_prompt.float().detach().cpu().numpy())
+                    all_y.append(b.labels.detach().cpu().numpy())
+        finally:
+            if was_train:
+                m.train()
 
         if not all_logits18:
             return SliceMetric(score=0.0, count=0)

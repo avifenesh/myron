@@ -1966,6 +1966,17 @@ cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_
     },
     {
       group: "Weight Ops & Recipes",
+      path: "adapters/moe_qlora.py",
+      tag: "3D-MoE QLoRA",
+      summary: "Streaming meta-skeleton 4-bit NF4 double-quantization for 2D projections and 3D sparse-MoE expert banks, paired with checkpointed packed_varlen and OrthogonalSignatureHead.",
+      code: `clf = load_hf_signature_classifier("allenai/OLMoE-1B-7B-0125", num_classes=18, load_in_4bit=True, lora_r=16)
+# Stream-quantizes v4/v5 3D experts (gate_up_proj, down_proj) in <1 GiB host RAM; coalesced argsort/bincount routing
+# Checkpointed zero-pad packed_varlen_states + 6-depth selective_trunk_states + PartialResume quant_state digest.`,
+      invariants: "L4 22.04 GiB: Qwen3-Embedding-4B 2.80–3.05× faster (15.03→6.78 GiB); OLMoE-1B-7B 8.01 GiB (HF PEFT OOMs at load); A100 Qwen3-30B-A3B 26.10 GiB; 0.0 CUDA restart diff.",
+      provenance: "Verified on physical NVIDIA L4 (22.04 GiB) and A100-SXM4-40GB (torch 2.15.0+cu132, transformers 5.27.1, peft 0.22.0, bnb 0.51.0).",
+    },
+    {
+      group: "Weight Ops & Recipes",
       path: "recipes/orthogonal_signature.py",
       tag: "Sig ⊥ Prompt",
       summary: "Disentangled authorship & multi-voice attribution recipes: MultiDepthSpanReadout + OrthogonalSignatureHead, K-voice RoutedAuthorCausalLM, and FP32-master sequential t+1..t+4 RoutedMTPRecipe.",
@@ -2090,8 +2101,8 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       status: "SHIPPED",
       short: "2 · LoRA/Sidecar & WiSE-FT",
       title: "Slice 2 [MEASURED & SHIPPED] — 248K Fused Kernels, DoRA/DeltaSidecar, SMPO & WiSE-FT",
-      ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA, zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT, train-style.",
-      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. A100 40 GB: Qwen3.8 and Qwen4 trained at 2,048 tokens. Both restored identical logits at 512. Qwen4 W4 on GB10 exceeded 22.5 GiB at 2,048.",
+      ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA/QDoRA, moe_qlora.py (3D-MoE NF4 + checkpointed packed_varlen), zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT, train-style.",
+      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. L4 22.04 GiB & A100 40 GB: Qwen3-Embedding-4B 2.80–3.05× (L4) & 1.37–2.76× (A100) faster in 6.78 GiB; OLMoE-1B-7B 8.01 GiB on L4 (HF PEFT OOMs); A100 Qwen3-30B-A3B NF4 (26.10 GiB) plus drinkme W8 Qwen3.8-27B & Qwen4-35B-A3B up to 2,048 tokens.",
     },
     {
       id: 3,

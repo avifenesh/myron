@@ -1,0 +1,592 @@
+{
+  "benchmark": "single_gpu_moe_qlora_stylistic_classification_18way",
+  "bitsandbytes": "0.51.0",
+  "cuda": "13.2",
+  "device": "NVIDIA L4",
+  "device_total_gib": 22.036,
+  "host_ram_gib": 36.0,
+  "models": {
+    "olmoe_1b_7b": {
+      "arch_kind": "sparse_moe_7b_64e_top8",
+      "arms": {
+        "hf_peft_qlora16_seqcls": {
+          "loaded": false,
+          "reason": "CUDA out of memory. Tried to allocate 1024.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 465.12 MiB is free. Process 1 has 21.57 GiB memory in use. Of the allocated memory 18.52 GiB is allocated by PyTorch, and 2.81 GiB is reserv",
+          "regimes": {}
+        },
+        "myron_bf16_lora16_packed_varlen": {
+          "fp32_master_adapters_and_head": true,
+          "load_seconds": 6.16,
+          "loaded": true,
+          "quantized_uint8_gib": 0.0,
+          "regimes": {
+            "skewed_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 4610.099,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 1777.0,
+              "peak_gib": 15.929,
+              "rows_per_s": 1.74,
+              "samples_ms": [
+                4580.065,
+                4876.15,
+                4524.957,
+                4864.427,
+                4610.099
+              ],
+              "skew": true,
+              "valid_tokens": 4184,
+              "valid_tokens_per_s": 907.6,
+              "width": 1024
+            },
+            "skewed_2048": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 5890.965,
+              "padded_tokens": 16384,
+              "padded_tokens_per_s": 2781.2,
+              "peak_gib": 17.293,
+              "rows_per_s": 1.36,
+              "samples_ms": [
+                5890.965,
+                6187.77,
+                5874.991,
+                6153.239,
+                5867.687
+              ],
+              "skew": true,
+              "valid_tokens": 8373,
+              "valid_tokens_per_s": 1421.3,
+              "width": 2048
+            },
+            "skewed_512": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 4182.532,
+              "padded_tokens": 4096,
+              "padded_tokens_per_s": 979.3,
+              "peak_gib": 15.349,
+              "rows_per_s": 1.91,
+              "samples_ms": [
+                4039.755,
+                4411.518,
+                4097.175,
+                4491.183,
+                4182.532
+              ],
+              "skew": true,
+              "valid_tokens": 2091,
+              "valid_tokens_per_s": 499.9,
+              "width": 512
+            },
+            "uniform_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 5868.724,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 1395.9,
+              "peak_gib": 17.18,
+              "rows_per_s": 1.36,
+              "samples_ms": [
+                5747.122,
+                6162.537,
+                5748.933,
+                6055.87,
+                5868.724
+              ],
+              "skew": false,
+              "valid_tokens": 8192,
+              "valid_tokens_per_s": 1395.9,
+              "width": 1024
+            }
+          },
+          "static_gib": 13.211,
+          "trainable_params": 138019329,
+          "unquantized_frozen_float_gib": 12.696
+        },
+        "myron_qlora16_packed_varlen": {
+          "fp32_master_adapters_and_head": true,
+          "load_seconds": 8.89,
+          "loaded": true,
+          "quantized_uint8_gib": 3.219,
+          "regimes": {
+            "skewed_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 6087.946,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 1345.6,
+              "peak_gib": 6.661,
+              "rows_per_s": 1.31,
+              "samples_ms": [
+                6050.344,
+                6246.636,
+                6087.946,
+                6249.655,
+                6004.417
+              ],
+              "skew": true,
+              "valid_tokens": 4184,
+              "valid_tokens_per_s": 687.3,
+              "width": 1024
+            },
+            "skewed_2048": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 7371.564,
+              "padded_tokens": 16384,
+              "padded_tokens_per_s": 2222.6,
+              "peak_gib": 8.01,
+              "rows_per_s": 1.09,
+              "samples_ms": [
+                7371.564,
+                7637.023,
+                7350.409,
+                7577.953,
+                7320.357
+              ],
+              "skew": true,
+              "valid_tokens": 8373,
+              "valid_tokens_per_s": 1135.9,
+              "width": 2048
+            },
+            "skewed_512": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 5583.18,
+              "padded_tokens": 4096,
+              "padded_tokens_per_s": 733.6,
+              "peak_gib": 6.087,
+              "rows_per_s": 1.43,
+              "samples_ms": [
+                5583.18,
+                5573.563,
+                5771.29,
+                5528.21,
+                5814.101
+              ],
+              "skew": true,
+              "valid_tokens": 2091,
+              "valid_tokens_per_s": 374.5,
+              "width": 512
+            },
+            "uniform_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 7286.542,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 1124.3,
+              "peak_gib": 7.907,
+              "rows_per_s": 1.1,
+              "samples_ms": [
+                7265.35,
+                7580.488,
+                7286.542,
+                7581.884,
+                7160.113
+              ],
+              "skew": false,
+              "valid_tokens": 8192,
+              "valid_tokens_per_s": 1124.3,
+              "width": 1024
+            }
+          },
+          "static_gib": 3.936,
+          "trainable_params": 138019329,
+          "unquantized_frozen_float_gib": 0.198
+        }
+      },
+      "batch_size": 8,
+      "comparisons": {
+        "skewed_1024": {
+          "myron_qlora16_fits_where_hf_peft_failed": true
+        },
+        "skewed_2048": {
+          "myron_qlora16_fits_where_hf_peft_failed": true
+        },
+        "skewed_512": {
+          "myron_qlora16_fits_where_hf_peft_failed": true
+        },
+        "uniform_1024": {
+          "myron_qlora16_fits_where_hf_peft_failed": true
+        }
+      },
+      "repo": "allenai/OLMoE-1B-7B-0125",
+      "revision": "9b0c1aa87e34a20052389dce1f0cf01da783f654"
+    },
+    "qwen3_30b_a3b": {
+      "arch_kind": "sparse_moe_30b_128e_top8",
+      "arms": {
+        "hf_peft_qlora16_seqcls": {
+          "loaded": false,
+          "reason": "Transformers BitsAndBytesConfig leaves 3D MoE experts in BF16 (54.00 GiB > available 22.04 GiB)",
+          "regimes": {},
+          "unquantized_3d_experts_bf16_gib": 54.0
+        },
+        "myron_qlora16_packed_varlen": {
+          "fp32_master_adapters_and_head": true,
+          "load_seconds": 326.72,
+          "loaded": true,
+          "quantized_uint8_gib": 14.344,
+          "regimes": {
+            "skewed_1024": {
+              "batch_size": 4,
+              "fits": false,
+              "reason": "CUDA out of memory. Tried to allocate 20.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 5.12 MiB is free. Process 1 has 22.02 GiB memory in use. Of the allocated memory 21.46 GiB is allocate",
+              "skew": true,
+              "width": 1024
+            },
+            "skewed_2048": {
+              "batch_size": 4,
+              "fits": false,
+              "reason": "CUDA out of memory. Tried to allocate 16.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 5.12 MiB is free. Process 1 has 22.02 GiB memory in use. Of the allocated memory 21.35 GiB is allocate",
+              "skew": true,
+              "width": 2048
+            },
+            "skewed_512": {
+              "batch_size": 4,
+              "fits": false,
+              "reason": "CUDA out of memory. Tried to allocate 16.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 9.12 MiB is free. Process 1 has 22.02 GiB memory in use. Of the allocated memory 21.36 GiB is allocate",
+              "skew": true,
+              "width": 512
+            },
+            "uniform_1024": {
+              "batch_size": 4,
+              "fits": false,
+              "reason": "CUDA out of memory. Tried to allocate 16.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 17.12 MiB is free. Process 1 has 22.01 GiB memory in use. Of the allocated memory 21.33 GiB is allocat",
+              "skew": false,
+              "width": 1024
+            }
+          },
+          "static_gib": 17.428,
+          "trainable_params": 658899457,
+          "unquantized_frozen_float_gib": 0.61
+        }
+      },
+      "batch_size": 4,
+      "comparisons": {},
+      "repo": "Qwen/Qwen3-30B-A3B-Base",
+      "revision": "1b75feb79f60b8dc6c5bc769a898c206a1c6a4f9"
+    },
+    "qwen3_embedding_4b": {
+      "arch_kind": "dense_4b",
+      "arms": {
+        "hf_peft_qlora16_seqcls": {
+          "auto_model_for_seqcls_supported": true,
+          "load_seconds": 23.09,
+          "loaded": true,
+          "quantized_uint8_gib": 1.692,
+          "regimes": {
+            "skewed_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 11517.709,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 711.3,
+              "peak_gib": 9.289,
+              "rows_per_s": 0.69,
+              "samples_ms": [
+                11493.77,
+                11508.528,
+                11517.709,
+                11549.36,
+                11556.513
+              ],
+              "skew": true,
+              "valid_tokens": 4184,
+              "valid_tokens_per_s": 363.3,
+              "width": 1024
+            },
+            "skewed_2048": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 26058.407,
+              "padded_tokens": 16384,
+              "padded_tokens_per_s": 628.7,
+              "peak_gib": 15.029,
+              "rows_per_s": 0.31,
+              "samples_ms": [
+                26058.407,
+                26052.68,
+                26069.746,
+                26012.116,
+                26068.071
+              ],
+              "skew": true,
+              "valid_tokens": 8373,
+              "valid_tokens_per_s": 321.3,
+              "width": 2048
+            },
+            "skewed_512": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 5347.914,
+              "padded_tokens": 4096,
+              "padded_tokens_per_s": 765.9,
+              "peak_gib": 6.437,
+              "rows_per_s": 1.5,
+              "samples_ms": [
+                5341.275,
+                5347.914,
+                5354.159,
+                5350.995,
+                5331.983
+              ],
+              "skew": true,
+              "valid_tokens": 2091,
+              "valid_tokens_per_s": 391.0,
+              "width": 512
+            },
+            "uniform_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 10111.143,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 810.2,
+              "peak_gib": 9.172,
+              "rows_per_s": 0.79,
+              "samples_ms": [
+                10113.394,
+                10113.294,
+                10111.143,
+                10101.785,
+                10107.194
+              ],
+              "skew": false,
+              "valid_tokens": 8192,
+              "valid_tokens_per_s": 810.2,
+              "width": 1024
+            }
+          },
+          "static_gib": 3.34,
+          "trainable_params": 33076224,
+          "unquantized_frozen_float_gib": 1.447
+        },
+        "myron_bf16_lora16_packed_varlen": {
+          "fp32_master_adapters_and_head": true,
+          "load_seconds": 2.54,
+          "loaded": true,
+          "quantized_uint8_gib": 0.0,
+          "regimes": {
+            "skewed_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 3981.233,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 2057.7,
+              "peak_gib": 10.026,
+              "rows_per_s": 2.01,
+              "samples_ms": [
+                3983.388,
+                3981.009,
+                3986.528,
+                3981.233,
+                3977.683
+              ],
+              "skew": true,
+              "valid_tokens": 4184,
+              "valid_tokens_per_s": 1050.9,
+              "width": 1024
+            },
+            "skewed_2048": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 8411.425,
+              "padded_tokens": 16384,
+              "padded_tokens_per_s": 1947.8,
+              "peak_gib": 11.828,
+              "rows_per_s": 0.95,
+              "samples_ms": [
+                8411.425,
+                8418.365,
+                8408.291,
+                8407.198,
+                8413.491
+              ],
+              "skew": true,
+              "valid_tokens": 8373,
+              "valid_tokens_per_s": 995.4,
+              "width": 2048
+            },
+            "skewed_512": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 1774.937,
+              "padded_tokens": 4096,
+              "padded_tokens_per_s": 2307.7,
+              "peak_gib": 9.129,
+              "rows_per_s": 4.51,
+              "samples_ms": [
+                1771.825,
+                1770.956,
+                1776.226,
+                1774.937,
+                1777.496
+              ],
+              "skew": true,
+              "valid_tokens": 2091,
+              "valid_tokens_per_s": 1178.1,
+              "width": 512
+            },
+            "uniform_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 8153.442,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 1004.7,
+              "peak_gib": 11.701,
+              "rows_per_s": 0.98,
+              "samples_ms": [
+                8153.442,
+                8155.661,
+                8161.661,
+                8129.045,
+                8125.791
+              ],
+              "skew": false,
+              "valid_tokens": 8192,
+              "valid_tokens_per_s": 1004.7,
+              "width": 1024
+            }
+          },
+          "static_gib": 7.744,
+          "trainable_params": 53357569,
+          "unquantized_frozen_float_gib": 7.491
+        },
+        "myron_qlora16_packed_varlen": {
+          "fp32_master_adapters_and_head": true,
+          "load_seconds": 34.11,
+          "loaded": true,
+          "quantized_uint8_gib": 1.692,
+          "regimes": {
+            "skewed_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 4115.717,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 1990.4,
+              "peak_gib": 4.977,
+              "rows_per_s": 1.94,
+              "samples_ms": [
+                4139.426,
+                4115.717,
+                4131.486,
+                4112.349,
+                4099.942
+              ],
+              "skew": true,
+              "valid_tokens": 4184,
+              "valid_tokens_per_s": 1016.6,
+              "width": 1024
+            },
+            "skewed_2048": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 8531.237,
+              "padded_tokens": 16384,
+              "padded_tokens_per_s": 1920.5,
+              "peak_gib": 6.776,
+              "rows_per_s": 0.94,
+              "samples_ms": [
+                8519.614,
+                8512.02,
+                8531.237,
+                8539.366,
+                8563.153
+              ],
+              "skew": true,
+              "valid_tokens": 8373,
+              "valid_tokens_per_s": 981.5,
+              "width": 2048
+            },
+            "skewed_512": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 1890.45,
+              "padded_tokens": 4096,
+              "padded_tokens_per_s": 2166.7,
+              "peak_gib": 4.08,
+              "rows_per_s": 4.23,
+              "samples_ms": [
+                1882.064,
+                1890.45,
+                1890.532,
+                1889.677,
+                1892.151
+              ],
+              "skew": true,
+              "valid_tokens": 2091,
+              "valid_tokens_per_s": 1106.1,
+              "width": 512
+            },
+            "uniform_1024": {
+              "batch_size": 8,
+              "fits": true,
+              "median_ms": 8251.07,
+              "padded_tokens": 8192,
+              "padded_tokens_per_s": 992.8,
+              "peak_gib": 6.653,
+              "rows_per_s": 0.97,
+              "samples_ms": [
+                8272.671,
+                8258.117,
+                8251.07,
+                8242.271,
+                8234.165
+              ],
+              "skew": false,
+              "valid_tokens": 8192,
+              "valid_tokens_per_s": 992.8,
+              "width": 1024
+            }
+          },
+          "static_gib": 2.695,
+          "trainable_params": 53357569,
+          "unquantized_frozen_float_gib": 0.724
+        }
+      },
+      "batch_size": 8,
+      "comparisons": {
+        "skewed_1024": {
+          "myron_qlora16_vs_hf_peft_speedup": 2.798,
+          "peak_gib_delta": -4.312
+        },
+        "skewed_2048": {
+          "myron_qlora16_vs_hf_peft_speedup": 3.054,
+          "peak_gib_delta": -8.253
+        },
+        "skewed_512": {
+          "myron_qlora16_vs_hf_peft_speedup": 2.829,
+          "peak_gib_delta": -2.357
+        },
+        "uniform_1024": {
+          "myron_qlora16_vs_hf_peft_speedup": 1.225,
+          "peak_gib_delta": -2.519
+        }
+      },
+      "repo": "Qwen/Qwen3-Embedding-4B",
+      "revision": "5cf2132abc99cad020ac570b19d031efec650f2b"
+    }
+  },
+  "notes": "Synthetic token IDs only (zero private data). Zero-LR AdamW timed across forward, loss, backward, gradient clipping, and fused AdamW step after warmup. Prompt-confound probe uses synthetic token motifs only.",
+  "numpy": "2.5.5",
+  "peft": "0.22.0",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.41",
+  "python": "3.13.5",
+  "stylistic_and_resume_gate": {
+    "backbone": "allenai/OLMoE-1B-7B-0125",
+    "batch_size": 36,
+    "hf_peft_qlora16_last_token_seqcls_swapped_ba": null,
+    "hf_peft_qlora16_oom_reason": "CUDA out of memory. Tried to allocate 1024.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 493.12 MiB is free. Process 1 has 21.55 GiB memory in use. Of the allocated memory 18.52 GiB is allocated by PyTorch, an",
+    "myron_qlora16_multidepth_ortho_swapped_ba_ortho_dp": 0.99306,
+    "myron_qlora16_multidepth_ortho_swapped_ba_raw": 0.99306,
+    "myron_qlora16_multidepth_ortho_swapped_ba_sinkhorn": 0.99306,
+    "steps": 24,
+    "strict_partial_qlora_checkpoint_mib": 1579.776,
+    "strict_partial_qlora_cuda_restart_2plus2_max_param_diff": 0.0,
+    "task": "Synthetic 18-author stylistic classification under 85% prompt-shortcut confound, evaluated on prompt-swapped test split"
+  },
+  "torch": "2.15.0+cu132",
+  "transformers": "5.27.1"
+}
