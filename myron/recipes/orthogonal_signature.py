@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -14,6 +15,7 @@ from torch import Tensor
 
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.protocol import ParityReport, RunConfig, SliceMetric
+from myron.recipes.signature_batching import SignatureBatching, plan_signature_chunks
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,10 @@ class MultiDepthSpanReadout(nn.Module):
         self.out_dim = hidden_size * (len(self.depths) + 4)
 
     def forward(self, hidden_states: Sequence[Tensor], attention_mask: Tensor) -> Tensor:
+        return self.dropout(self.pool(hidden_states, attention_mask))
+
+    def pool(self, hidden_states: Sequence[Tensor], attention_mask: Tensor) -> Tensor:
+        """Pool each row independently, before the minibatch dropout mask."""
         mask = attention_mask.to(dtype=torch.float32)
         if self.drop_first_token and mask.shape[1] >= 4:
             lengths = mask.sum(dim=1)
@@ -111,7 +117,7 @@ class MultiDepthSpanReadout(nn.Module):
             s_pooled = (top_h * sm.unsqueeze(-1)).sum(dim=1) / sm.sum(dim=1, keepdim=True).clamp_min(1.0)
             parts.append(self.span_norms[s_i](s_pooled))
 
-        return self.dropout(torch.cat(parts, dim=-1))
+        return torch.cat(parts, dim=-1)
 
 
 class OrthogonalSignatureHead(nn.Module):
@@ -194,8 +200,13 @@ class OrthogonalSignatureClassifier(nn.Module):
         sub_centers: int = 3,
         drop_first_token: bool = True,
         dropout: float = 0.10,
+        *,
+        training_batching: SignatureBatching | None = None,
     ) -> None:
         super().__init__()
+        if training_batching is not None and not isinstance(training_batching, SignatureBatching):
+            raise TypeError("training_batching must be a SignatureBatching policy")
+        self.training_batching = training_batching
         self.backbone = backbone
         self.readout = MultiDepthSpanReadout(
             hidden_size=hidden_size,
@@ -212,16 +223,58 @@ class OrthogonalSignatureClassifier(nn.Module):
             sub_centers=sub_centers,
         )
 
-    def forward(self, input_ids: Tensor, attention_mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        out = self.backbone(
+    def _hidden(self, input_ids: Tensor, attention_mask: Tensor) -> Sequence[Tensor]:
+        return self.backbone(
             input_ids=input_ids,
             attention_mask=attention_mask,
             output_hidden_states=True,
             return_dict=True,
-        )
-        hs = out.hidden_states
-        r = self.readout(hs, attention_mask)
-        return self.head(r)
+        ).hidden_states
+
+    def forward(self, input_ids: Tensor, attention_mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        policy = self.training_batching if self.training else None
+        if policy is None:
+            return self.head(self.readout(self._hidden(input_ids, attention_mask), attention_mask))
+        if input_ids.shape != attention_mask.shape or input_ids.ndim != 2:
+            raise ValueError("Signature batching expects [B, T] inputs with a matching attention mask")
+        chunks = plan_signature_chunks(attention_mask, policy)
+        device_type = input_ids.device.type
+        amp = policy.backbone_bf16
+        if amp and device_type not in ("cuda", "cpu"):
+            raise ValueError("Signature BF16 autocast requires CUDA or CPU")
+        # Share the autocast weight cache across chunks, keeping the readout and
+        # all pairwise objectives outside the backbone's reduced precision scope.
+        with torch.autocast(device_type, dtype=torch.bfloat16) if amp else nullcontext():
+            if not chunks:
+                hidden = None
+                if policy.packed_qwen3:
+                    from myron.recipes.signature_varlen import packed_qwen3_states
+
+                    hidden = packed_qwen3_states(
+                        self.backbone, input_ids, attention_mask, tuple(self.readout.depths),
+                        policy.min_saved_fraction,
+                    )
+                if hidden is None:
+                    hidden = self._hidden(input_ids, attention_mask)
+            else:
+                pooled = []
+                permutation = []
+                for chunk in chunks:
+                    rows = torch.tensor(chunk.rows, device=input_ids.device)
+                    mask = attention_mask[:, :chunk.width].index_select(0, rows)
+                    ids = input_ids[:, :chunk.width].index_select(0, rows)
+                    states = self._hidden(ids, mask)
+                    with torch.autocast(device_type, enabled=False) if amp else nullcontext():
+                        pooled.append(self.readout.pool(states, mask))
+                    permutation.extend(chunk.rows)
+        if not chunks:
+            return self.head(self.readout(hidden, attention_mask))
+        inverse = [0] * len(permutation)
+        for i, row in enumerate(permutation):
+            inverse[row] = i
+        restore = torch.tensor(inverse, device=input_ids.device)
+        ordered = torch.cat(pooled, dim=0).index_select(0, restore)
+        return self.head(self.readout.dropout(ordered))
 
 
 def compute_orthogonal_signature_loss(
@@ -474,12 +527,18 @@ class OrthogonalSignatureRecipe:
         self.prompt_repulse_thr = prompt_repulse_thr
         self.prompt_repulse_strength = prompt_repulse_strength
         self._stream_id = stream_id
+        self._batching_identity: str | None = None
 
     def resume_identity(self) -> str:
-        return self._stream_id
+        if self._batching_identity is None:
+            return self._stream_id
+        return f"{self._stream_id}/{self._batching_identity}"
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
-        return self._state_builder(cfg)
+        state = self._state_builder(cfg)
+        policy = getattr(state.model, "training_batching", None)
+        self._batching_identity = policy.identity() if isinstance(policy, SignatureBatching) else None
+        return state
 
     def build_data(
         self, cfg: RunConfig
