@@ -1,0 +1,159 @@
+{
+  "baseline": "dense projection, two comparison counts and FP32 log_softmax",
+  "capability": [
+    12,
+    1
+  ],
+  "cases": [
+    {
+      "bf16_random": {
+        "same_projection_vs_sorted": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 6.117753859058439e-07,
+          "rank_mismatches": 0
+        },
+        "top5_ambiguous": 0,
+        "vs_untiled": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 0.0,
+          "rank_mismatches": 0
+        }
+      },
+      "bf16_random_benchmark": {
+        "dense": {
+          "median_ms": 0.6871705,
+          "peak_extra_bytes": 4425216,
+          "samples_ms": [
+            0.688802,
+            0.690227,
+            0.685186,
+            0.685714,
+            0.685378,
+            0.686882,
+            0.685506,
+            0.687459,
+            0.689234,
+            0.691922
+          ]
+        },
+        "tiled": {
+          "median_ms": 0.900123,
+          "peak_extra_bytes": 4429312,
+          "samples_ms": [
+            0.908306,
+            0.914579,
+            0.901811,
+            0.894675,
+            0.894227,
+            0.889731,
+            0.898435,
+            0.909283,
+            0.897235,
+            0.902851
+          ]
+        }
+      },
+      "bf16_ties": {
+        "same_projection_vs_sorted": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 9.401656555496629e-07,
+          "rank_mismatches": 0
+        },
+        "top5_ambiguous": 1,
+        "vs_untiled": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 0.0,
+          "rank_mismatches": 0
+        }
+      },
+      "positions": 8
+    },
+    {
+      "bf16_random": {
+        "same_projection_vs_sorted": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 7.864114266453726e-07,
+          "rank_mismatches": 0
+        },
+        "top5_ambiguous": 0,
+        "vs_untiled": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 0.0,
+          "rank_mismatches": 0
+        }
+      },
+      "bf16_random_benchmark": {
+        "dense": {
+          "median_ms": 7.760505,
+          "peak_extra_bytes": 283062272,
+          "samples_ms": [
+            7.766969,
+            7.760329,
+            8.184459,
+            8.132698,
+            7.752601,
+            7.760681,
+            7.745593,
+            7.741961,
+            7.755305,
+            8.012426
+          ]
+        },
+        "tiled": {
+          "median_ms": 10.676619,
+          "peak_extra_bytes": 35405312,
+          "samples_ms": [
+            10.667634,
+            10.686786,
+            10.673619,
+            10.680963,
+            10.679619,
+            10.680818,
+            10.667538,
+            10.65981,
+            10.654882,
+            11.128148
+          ]
+        }
+      },
+      "bf16_ties": {
+        "same_projection_vs_sorted": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 1.7865207482259393e-06,
+          "rank_mismatches": 0
+        },
+        "top5_ambiguous": 64,
+        "vs_untiled": {
+          "max_abs_gap": 0.0,
+          "max_abs_log_prob": 0.0,
+          "rank_mismatches": 0
+        }
+      },
+      "positions": 512
+    }
+  ],
+  "cuda": "13.0",
+  "device": "NVIDIA GB10",
+  "fp32_8_ties": {
+    "same_projection_vs_sorted": {
+      "max_abs_gap": 0.0,
+      "max_abs_log_prob": 9.401656555496629e-07,
+      "rank_mismatches": 0
+    },
+    "top5_ambiguous": 1,
+    "vs_untiled": {
+      "max_abs_gap": 0.0,
+      "max_abs_log_prob": 0.0,
+      "rank_mismatches": 0
+    }
+  },
+  "python": "3.12.16",
+  "seed": 121616,
+  "synthetic_only": true,
+  "tile": 64,
+  "timing": "synchronized wall, 3 warmups, 10 alternating pairs, preallocated inputs",
+  "tolerance": 0.0001,
+  "torch": "2.14.1+cu130",
+  "vocab": 50258,
+  "width": 1280
+}
