@@ -1,5 +1,29 @@
 # Qwen classifier measurements
 
+[Open in Colab](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) · [Run the training recipe](../../../experiments/qwen_style/README.md) · [How drinkme stores the weights](https://github.com/avifenesh/drinkme/blob/main/docs/qwen-affine.md)
+
+For one A100 40 GB, start with **Qwen3.8-27B**, 512 tokens, microbatch 1 and rank 16. I trained an 18-class head and LoRA adapters on both models. At 1,024 tokens Qwen3.8 processed 810 training tokens/s and Qwen4 processed 97. Qwen4 also needs 74.35 GiB of local storage, including the 38.15 GiB n-gram table.
+
+| Download the frozen backbone | A100 training log | Peak GiB at 512 / 1,024 / 2,048 | Gradients on step two | Adapter + head reload at 512 |
+| --- | --- | ---: | ---: | --- |
+| [Qwen3.8-27B W8](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA/tree/8f85c81a6b95ae6b51a0ebd925200047b3506e0a) | [28 steps](q38-a100-local-encode.jsonl) | 34.55 / 35.04 / 36.03 | 162/162 | Identical logits |
+| [Qwen4-35B-A3B W8](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA/tree/b418ccb8526aa3d6c6f03d39b5c1555c110275ea) | [15 steps](q4-a100-local-encode.jsonl) | 36.22 / 36.94 / 38.58 | 102/102 | Identical logits |
+
+The training logs cover local encoding, BF16 compute and FP32 adapters. Rates are medians of five timed steps for Qwen3.8 and three for Qwen4, after two warmups per shape. Peak memory is PyTorch allocation. The gradient counts include both LoRA factors and the head, with every gradient finite and nonzero.
+
+## How closely did each download match BF16?
+
+I compared the stored layers with each original model on 36 held-out Gutenberg excerpts, 512 tokens each. Top-1 measures agreement on the next token. Top-k measures the fraction of shared tokens in the two sets. Lower KL is better. These numbers measure quantization error before fine-tuning, not 18-class accuracy.
+
+| Stored weights | Top-1 | Top-5 | Top-10 | Top-128 | KL (nats) | Mean-pooled cosine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3.8](q38-a100.json) | 99.18% | 98.98% | 98.97% | 99.08% | 0.00024133 | 0.999992 |
+| [Qwen4](q4-a100.json) | 92.12% | 91.54% | 91.63% | 91.77% | 0.02566050 | 0.999704 |
+
+Both W8 packs reduced KL on all 36 excerpts versus their lower-memory controls. The fitted W8 grid did not beat min/max W8 on every metric. The comparison ran on an RTX 5090 Laptop. Neither fallback profile has been tested on a physical L4.
+
+## Reading the raw files
+
 The two `*-a100-local-encode.jsonl` logs record real rank-16 training steps, including the two warmups at each shape. They used original shards on the same 40 GB A100. Qwen3.8 ran before the trainer moved into Myron. Qwen4 ran through the Myron benchmark with a BF16 expert input cast and an explicit FLA backward tile. The model weights stay frozen. `exact_reload` refers to resetting and reloading the adapter and head at the first shape.
 
 The Qwen3.8 log includes all 64 layer digests. `q4-a100-fingerprint.jsonl` comes from an earlier load of the same pinned source and encoder, before the Qwen4 forward fix. That attempt stopped on a dtype mismatch. The next backward attempt failed during FLA autotuning. The successful Qwen4 run has its own log. `a100-postsplit-replay.json` checks that the final split reproduces the first layer of each model. `a100-gated-delta.json` checks the Qwen4 tile against FP32 recurrence on two PyTorch versions.
