@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -25,6 +25,42 @@ class RoutedLikelihoodBatch:
     neg_authors: Tensor  # int64[B] hard-negative sibling author in 0..n_authors-1
 
 
+class _FrozenHeadLogprobs(torch.autograd.Function):
+    """Save only the hidden derivative for a frozen, row-independent head.
+
+    For a per-token log-probability the local Jacobian is W[target] - p @ W.
+    Its upstream multiplier (including the sibling margin) arrives in backward.
+    Applied after the GEMM, it can round differently in BF16. First-order only.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden: Tensor, weight: Tensor, bias: Tensor | None, targets: Tensor, tile: int):
+        if weight.requires_grad or (bias is not None and bias.requires_grad):
+            raise ValueError("Precomputed token derivatives require a frozen vocabulary projection")
+        out = torch.empty(len(targets), device=hidden.device, dtype=torch.float32)
+        local = torch.empty_like(hidden)
+        for start in range(0, len(targets), tile):
+            stop = min(start + tile, len(targets))
+            ids = targets[start:stop, None]
+            scores = F.linear(hidden[start:stop], weight, bias)
+            lp = F.log_softmax(scores, dim=-1, dtype=torch.float32)
+            del scores
+            out[start:stop] = lp.gather(1, ids).squeeze(1)
+            # Reuse the FP32 log-probability tile as the derivative of logits.
+            dz = lp.exp_().neg_()
+            dz.scatter_add_(1, ids, torch.ones_like(ids, dtype=dz.dtype))
+            local[start:stop] = dz.to(weight.dtype) @ weight
+            del dz, lp
+        ctx.save_for_backward(local)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad: Tensor):
+        (local,) = ctx.saved_tensors
+        return (grad.float().unsqueeze(1) * local).to(local.dtype), None, None, None, None
+
+
 class RoutedLoRALinear(nn.Module):
     """Shared low-rank down-projection A + per-author routed up-projections B_c via batched bmm."""
 
@@ -35,8 +71,13 @@ class RoutedLoRALinear(nn.Module):
         rank: int = 16,
         alpha: float = 32.0,
         dropout: float = 0.05,
+        *,
+        training_bf16: bool = False,
     ) -> None:
         super().__init__()
+        if type(training_bf16) is not bool:
+            raise TypeError("training_bf16 must be a bool")
+        self.training_bf16 = training_bf16
         self.base = base_linear
         self.base.requires_grad_(False)
         self.in_features = base_linear.in_features
@@ -66,14 +107,25 @@ class RoutedLoRALinear(nn.Module):
         if routes is None:
             return base_out
         # x: [B, T, D_in], routes: [B]
-        low = self.lora_a(self.drop(x.to(self.lora_a.weight.dtype)))  # [B, T, R]
+        if self.training_bf16 and self.training:
+            # Keep FP32 master weights and optimizer slots. Cast after the
+            # shared projection's input has been chosen, before dropout.
+            low = F.linear(self.drop(x.to(torch.bfloat16)), self.lora_a.weight.to(torch.bfloat16))
+        else:
+            low = self.lora_a(self.drop(x.to(self.lora_a.weight.dtype)))  # [B, T, R]
         b_mat = self.lora_b.index_select(0, routes).to(low.dtype)  # [B, R, D_out]
         delta = torch.bmm(low, b_mat) * self.scale  # [B, T, D_out]
         return base_out + delta.to(base_out.dtype)
 
 
 class RoutedAuthorCausalLM(nn.Module):
-    """Causal LM wrapped with 18 continuous virtual author prefixes + shared-A / 18-routed-B LoRA."""
+    """Causal LM with routed adapters and author prefixes.
+
+    Training options retain the FP32 optimizer parameters and ordinary eval
+    path. The standard head saves log-probability tiles, recompute replays the
+    bias-free projection in backward, and precompute saves only the first-order
+    derivative for a frozen projection. Adapter BF16 is an independent opt-in.
+    """
 
     def __init__(
         self,
@@ -92,8 +144,19 @@ class RoutedAuthorCausalLM(nn.Module):
             "down_proj",
         ),
         vocab_tile_tokens: int = 512,
+        *,
+        training_head: str = "standard",
+        adapter_bf16: bool = False,
     ) -> None:
         super().__init__()
+        if training_head not in ("standard", "recompute", "precompute"):
+            raise ValueError("training_head must be standard, recompute or precompute")
+        if type(vocab_tile_tokens) is not int or vocab_tile_tokens <= 0:
+            raise ValueError("vocab_tile_tokens must be a positive integer")
+        if type(adapter_bf16) is not bool:
+            raise TypeError("adapter_bf16 must be a bool")
+        self.training_head = training_head
+        self.adapter_bf16 = adapter_bf16
         self.causal_lm = causal_lm
         self.causal_lm.requires_grad_(False)
         self.n_authors = n_authors
@@ -103,6 +166,8 @@ class RoutedAuthorCausalLM(nn.Module):
         # Locate inner transformer trunk and lm_head
         self.trunk = getattr(causal_lm, "model", causal_lm)
         self.lm_head: nn.Linear = causal_lm.lm_head  # type: ignore[assignment]
+        if training_head == "recompute" and self.lm_head.bias is not None:
+            raise ValueError("Recomputed vocabulary projection requires a bias-free head")
         self.embed_tokens: nn.Embedding = self.trunk.get_input_embeddings()  # type: ignore[assignment]
         hidden_size = self.embed_tokens.embedding_dim
         dev = self.embed_tokens.weight.device
@@ -119,7 +184,9 @@ class RoutedAuthorCausalLM(nn.Module):
         suffix_set = set(target_suffixes)
         for name, mod in list(self.trunk.named_modules()):
             if isinstance(mod, nn.Linear) and name.rsplit(".", 1)[-1] in suffix_set:
-                wrapped = RoutedLoRALinear(mod, n_authors=n_authors, rank=rank, alpha=alpha)
+                wrapped = RoutedLoRALinear(
+                    mod, n_authors=n_authors, rank=rank, alpha=alpha, training_bf16=adapter_bf16
+                )
                 if "." in name:
                     parent_name, attr = name.rsplit(".", 1)
                     parent = self.trunk.get_submodule(parent_name)
@@ -184,17 +251,29 @@ class RoutedAuthorCausalLM(nn.Module):
 
         wt = self.lm_head.weight
         bias = self.lm_head.bias
-        token_lps: list[Tensor] = []
         step = self.vocab_tile_tokens
-        for a in range(0, flat_tgt.shape[0], step):
-            b_end = min(a + step, flat_tgt.shape[0])
-            logits_chunk = F.linear(flat_h[a:b_end], wt, bias).float()  # [chunk, V]
-            lp_chunk = F.log_softmax(logits_chunk, dim=-1).gather(
-                -1, flat_tgt[a:b_end].unsqueeze(1)
-            ).squeeze(1)
-            token_lps.append(lp_chunk)
+        mode = self.training_head if self.training and torch.is_grad_enabled() else "standard"
+        if mode == "precompute" and flat_tgt.numel():
+            all_lps = _FrozenHeadLogprobs.apply(flat_h, wt, bias, flat_tgt, step)
+        elif mode == "recompute" and flat_tgt.numel():
+            from myron.backends.torch_cuda.kernels.chunked_head import (
+                chunked_token_logprobs,
+            )
 
-        all_lps = torch.cat(token_lps, dim=0) if token_lps else torch.zeros((0,), device=dev)
+            if bias is not None:
+                raise ValueError("Recomputed vocabulary projection requires a bias-free head")
+            all_lps = chunked_token_logprobs(flat_h, wt, flat_tgt, chunk_size=step)
+        else:
+            token_lps: list[Tensor] = []
+            for a in range(0, flat_tgt.shape[0], step):
+                b_end = min(a + step, flat_tgt.shape[0])
+                logits_chunk = F.linear(flat_h[a:b_end], wt, bias).float()  # [chunk, V]
+                lp_chunk = F.log_softmax(logits_chunk, dim=-1).gather(
+                    -1, flat_tgt[a:b_end].unsqueeze(1)
+                ).squeeze(1)
+                token_lps.append(lp_chunk)
+
+            all_lps = torch.cat(token_lps, dim=0) if token_lps else torch.zeros((0,), device=dev)
         sum_ll = torch.zeros((B,), device=dev, dtype=torch.float32)
         sum_ll.index_add_(0, row_idx, all_lps)
         counts = valid.float().sum(dim=1).clamp_min(1.0)
@@ -255,12 +334,20 @@ class RoutedLikelihoodRecipe:
         self.margin_gamma = margin_gamma
         self.margin_weight = margin_weight
         self._stream_id = stream_id
+        self._runtime_identity = ""
 
     def resume_identity(self) -> str:
-        return self._stream_id
+        return self._stream_id + self._runtime_identity
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
-        return self._state_builder(cfg)
+        state = self._state_builder(cfg)
+        model = state.model
+        self._runtime_identity = ""
+        if isinstance(model, RoutedAuthorCausalLM) and (model.training_head != "standard" or model.adapter_bf16):
+            self._runtime_identity = (
+                f"/routed-precision-v1/{model.training_head}/{int(model.adapter_bf16)}/{model.vocab_tile_tokens}"
+            )
+        return state
 
     def build_data(
         self, cfg: RunConfig
