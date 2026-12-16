@@ -1968,9 +1968,9 @@ cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_
       group: "Weight Ops & Recipes",
       path: "recipes/orthogonal_signature.py",
       tag: "Sig ⊥ Prompt",
-      summary: "Disentangled authorship & multi-voice attribution recipes: MultiDepthSpanReadout + OrthogonalSignatureHead and K-voice RoutedAuthorCausalLM.",
+      summary: "Disentangled authorship & multi-voice attribution recipes: MultiDepthSpanReadout + OrthogonalSignatureHead, K-voice RoutedAuthorCausalLM, and sequential t+1..t+4 RoutedMtpRecipe.",
       code: `# 1. OrthogonalSignatureClassifier: u_sig ⊥ u_prompt + Sub-Center ArcFace + SupCon + damped Sinkhorn
-# 2. RoutedAuthorCausalLM (routed_likelihood.py): K virtual prefixes + shared-A / routed-B bmm LoRA + tiled LLR`,
+# 2. RoutedAuthorCausalLM & RoutedMtpRecipe: K virtual prefixes + routed-B bmm LoRA + t+1..t+4 MTP verifier`,
       invariants: "Initial cross-Gram penalty < 1e-6; equal-prior centered multi-voice Bayes scoring & prompt-similarity repulsion.",
       provenance: "Dogfooded across encoder and embedding backbones over 4-GPU torchrun DDP.",
     },
