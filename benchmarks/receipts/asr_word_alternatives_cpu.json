@@ -1,0 +1,245 @@
+{
+  "cases": [
+    {
+      "canonical_words": 3,
+      "edits": [
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        3,
+        1
+      ],
+      "elapsed_ms": {
+        "build_and_score": [
+          0.029959,
+          0.029417,
+          0.028042,
+          0.028792,
+          0.027917,
+          0.028417
+        ],
+        "expanded": [
+          0.025166,
+          0.024083,
+          0.024042,
+          0.024,
+          0.023875,
+          0.024
+        ],
+        "reuse": [
+          0.029459,
+          0.028375,
+          0.026917,
+          0.027541,
+          0.027458,
+          0.026875
+        ]
+      },
+      "graph_words": 5,
+      "hypothesis_words": [
+        3,
+        5,
+        4,
+        6,
+        3,
+        5,
+        4,
+        6,
+        0,
+        2
+      ],
+      "median_ms": {
+        "build_and_score": 0.0286045,
+        "expanded": 0.024021,
+        "reuse": 0.0274995
+      },
+      "paths": 2,
+      "spans": 1
+    },
+    {
+      "canonical_words": 9,
+      "edits": [
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        9,
+        1
+      ],
+      "elapsed_ms": {
+        "build_and_score": [
+          0.180333,
+          0.191584,
+          0.1945,
+          0.180208,
+          0.180041,
+          0.178542
+        ],
+        "expanded": [
+          1.270041,
+          1.237542,
+          1.256959,
+          1.287,
+          1.235166,
+          1.231916
+        ],
+        "reuse": [
+          0.177167,
+          0.185667,
+          0.178125,
+          0.188042,
+          0.176916,
+          0.209583
+        ]
+      },
+      "graph_words": 17,
+      "hypothesis_words": [
+        9,
+        11,
+        11,
+        13,
+        11,
+        13,
+        13,
+        15,
+        0,
+        8
+      ],
+      "median_ms": {
+        "build_and_score": 0.1802705,
+        "expanded": 1.2472504999999998,
+        "reuse": 0.181896
+      },
+      "paths": 16,
+      "spans": 4
+    },
+    {
+      "canonical_words": 19,
+      "edits": [
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        19,
+        1
+      ],
+      "elapsed_ms": {
+        "build_and_score": [
+          0.74375,
+          0.731708,
+          0.700083,
+          0.723292,
+          0.764292,
+          0.725041
+        ],
+        "expanded": [
+          162.300334,
+          166.498,
+          161.304792,
+          160.388292,
+          168.944209,
+          168.637959
+        ],
+        "reuse": [
+          0.750875,
+          0.709584,
+          0.69725,
+          0.727917,
+          0.767875,
+          0.711916
+        ]
+      },
+      "graph_words": 37,
+      "hypothesis_words": [
+        19,
+        21,
+        24,
+        26,
+        23,
+        25,
+        28,
+        30,
+        0,
+        18
+      ],
+      "median_ms": {
+        "build_and_score": 0.7283745,
+        "expanded": 164.39916699999998,
+        "reuse": 0.7199165000000001
+      },
+      "paths": 512,
+      "spans": 9
+    },
+    {
+      "canonical_words": 97,
+      "edits": [
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        0,
+        2,
+        97,
+        1
+      ],
+      "elapsed_ms": {
+        "build_and_score": [
+          15.856375,
+          16.048166,
+          16.109792,
+          15.977542,
+          15.934291,
+          16.155416
+        ],
+        "reuse": [
+          16.067458,
+          15.959,
+          15.878625,
+          15.999708,
+          16.416041,
+          16.106458
+        ]
+      },
+      "graph_words": 193,
+      "hypothesis_words": [
+        97,
+        99,
+        121,
+        123,
+        121,
+        123,
+        145,
+        147,
+        0,
+        96
+      ],
+      "median_ms": {
+        "build_and_score": 16.012853999999997,
+        "reuse": 16.033583
+      },
+      "paths": 281474976710656,
+      "spans": 48
+    }
+  ],
+  "expanded": "precomputed paths scored with strict word_edit_count, through nine spans only",
+  "order": "warm-up then six balanced orders per case",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "python": "3.12.16",
+  "task": "generated reference spelling costs on CPU, ten hypotheses per timing",
+  "torch": "2.15.0"
+}

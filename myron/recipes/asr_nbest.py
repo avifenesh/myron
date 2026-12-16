@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
+from myron.asr_word_alternatives import WordAlternatives, WordReference
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.audio_mm import word_edit_count
@@ -161,17 +162,40 @@ def prepare_nbest_batch(
     references: Sequence[str],
     *,
     tokenize: Callable[[str], Sequence[str]] = str.split,
+    reference_alternatives: Sequence[Sequence[WordAlternatives]] | None = None,
     device: str | torch.device = "cpu",
 ) -> NBestBatch:
-    """Attach word costs using exactly the caller's evaluation tokenization."""
+    """Attach word costs using exactly the caller's evaluation tokenization.
+
+    Optionally supply one list of spans per tokenized reference, empty for
+    literal rows. Variants are already tokenized and affect only edit costs.
+    The denominator is always the length of the original tokenized reference.
+    """
+    if reference_alternatives is not None:
+        if isinstance(
+            reference_alternatives, (str, bytes, bytearray)
+        ) or not isinstance(reference_alternatives, Sequence):
+            raise TypeError("expected a sequence of word span lists")
+        if len(reference_alternatives) != len(references):
+            raise ValueError("expected one word span list per reference")
     if len(lists) != len(references):
         raise ValueError("expected one reference per list")
     inputs = prepare_nbest_inputs(lists, device=device)
     ref_words = [tokenize(text) for text in references]
     edits = torch.zeros(inputs.valid.shape, dtype=torch.long)
-    for i, (row, ref) in enumerate(zip(lists, ref_words)):
+    for i, (row, ref) in enumerate(zip(lists, ref_words, strict=True)):
+        network = (
+            WordReference(ref, reference_alternatives[i])
+            if reference_alternatives is not None
+            else None
+        )
         for j, hyp in enumerate(row):
-            edits[i, j] = word_edit_count(ref, tokenize(hyp.text))
+            tokens = tokenize(hyp.text)
+            edits[i, j] = (
+                network.edit_count(tokens)
+                if network is not None
+                else word_edit_count(ref, tokens)
+            )
     lengths = torch.tensor(list(map(len, ref_words)), dtype=torch.long)
     return NBestBatch(inputs, edits.to(device), lengths.to(device))
 
