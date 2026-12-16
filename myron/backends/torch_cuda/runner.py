@@ -82,6 +82,10 @@ def _resume_signature(
         DeviceEmaTracker.validate_floor(cfg.torch_device_ema_floor)
         if cfg.ema_decay != 0:
             raise ValueError("CPU and device EMA are mutually exclusive")
+    if type(cfg.ema_start_step) is not int or cfg.ema_start_step < 0:
+        raise ValueError("ema_start_step must be a non-negative int")
+    if cfg.ema_start_step > 0 and cfg.ema_decay == 0.0 and cfg.torch_device_ema_floor is None:
+        raise ValueError("ema_start_step requires CPU or device EMA")
     hook = getattr(recipe, "resume_identity", None)
     if hook is None:
         if (
@@ -91,6 +95,7 @@ def _resume_signature(
             and not cfg.torch_preserve_module_modes
             and not cfg.torch_require_finite_update
             and not cfg.torch_rank_rng
+            and cfg.ema_start_step == 0
         ):
             return None
         # Bind an explicit update policy even for recipes without a stream fingerprint.
@@ -102,6 +107,8 @@ def _resume_signature(
     # Moving a run or changing when it checkpoints or pauses must remain possible.
     settings = asdict(cfg)
     # Keep existing signed checkpoints readable without re-signing or migrating them.
+    if cfg.ema_start_step == 0:
+        settings.pop("ema_start_step")
     if not cfg.torch_rank_rng:
         settings.pop("torch_rank_rng")
     if not cfg.torch_require_finite_update:
@@ -268,15 +275,30 @@ class CudaEngineRunner:
                 raise ValueError("Cannot resume: invalid checkpoint step or batch cursor")
         if self._optimizer_key is not None:
             verify_optimizer_state(self._optimizer_key, model, optimizer, payload.get("optimizer"))
+        resumed_step = payload.get("step")
+        expected_ema_updates = (
+            max(0, resumed_step - self.cfg.ema_start_step) if type(resumed_step) is int else None
+        )
         if isinstance(ema, DeviceEmaTracker):
-            ema.load_state_dict(payload.get("ema"), expected_updates=payload["step"])
+            ema.load_state_dict(payload.get("ema"), expected_updates=expected_ema_updates)
         elif self.cfg.torch_device_ema_floor is not None:
             # Only the main rank retains the shadow. Every rank must detect corruption.
             params = {name: p for name, p in model.named_parameters() if p.requires_grad}
             DeviceEmaTracker.validated(
-                payload.get("ema"), params, self.cfg.torch_device_ema_floor, payload["step"],
+                payload.get("ema"),
+                params,
+                self.cfg.torch_device_ema_floor,
+                expected_ema_updates,
                 warmup=self.cfg.torch_device_ema_warmup,
             )
+        if isinstance(ema, CpuEmaTracker) and payload.get("ema") is not None:
+            ema.load_state_dict(payload["ema"])
+            if (
+                self._resume_identity is not None
+                and expected_ema_updates is not None
+                and ema.num_updates != expected_ema_updates
+            ):
+                raise ValueError("CPU EMA count must match completed post-start optimizer steps")
         model.load_state_dict(payload["model"], strict=not bool(payload.get("is_partial", False)))
         optimizer.load_state_dict(payload["optimizer"])
         if rng is None:
@@ -291,8 +313,6 @@ class CudaEngineRunner:
         self.gate.best_primary = g["best_primary"]
         self.gate.best_raw_primary = g["best_raw_primary"]
         self.gate.best_step = int(g.get("best_step", 0))
-        if isinstance(ema, CpuEmaTracker) and payload.get("ema") is not None:
-            ema.load_state_dict(payload["ema"])
         return int(payload["step"]), int(payload["batches_consumed"])
 
     def _run_validation(
@@ -593,10 +613,13 @@ class CudaEngineRunner:
                     optimizer.step()
                     if torch.cuda.is_available():
                         train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
-                    if ema is not None:
-                        ema.update(state.model)
-
                     step += 1
+                    if ema is not None:
+                        if step > self.cfg.ema_start_step:
+                            ema.update(state.model)
+                        elif step == self.cfg.ema_start_step and isinstance(ema, CpuEmaTracker):
+                            ema.reset_shadow(state.model)
+
                     last_loss = step_loss
                     if dctx.is_main and log_f is not None:
                         log_f.write(

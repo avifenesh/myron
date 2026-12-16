@@ -50,6 +50,9 @@ class RunConfig:
     # Save each rank's default Python, NumPy, Torch CPU and local CUDA generators.
     # Requires a deterministic data cursor. Private and loader-worker generators are external.
     torch_rank_rng: bool = False
+    # Delay EMA shadow accumulation until completed optimizer step > ema_start_step (0 = step 1).
+    # Setting ema_start_step=warmup_steps avoids averaging early LR-warmup iterates into EMA.
+    ema_start_step: int = 0
 
 
 @dataclass(frozen=True)

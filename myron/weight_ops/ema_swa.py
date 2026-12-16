@@ -166,6 +166,16 @@ class CpuEmaTracker(_EmaSwap):
         }
 
     @torch.no_grad()
+    def reset_shadow(self, module: nn.Module) -> None:
+        """Reseed host FP32 shadow weights from current trainable parameters with num_updates=0."""
+        self.num_updates = 0
+        self.shadow = {
+            name: param.detach().to(device="cpu", dtype=torch.float32).clone()
+            for name, param in module.named_parameters()
+            if param.requires_grad
+        }
+
+    @torch.no_grad()
     def update(self, module: nn.Module) -> None:
         self.num_updates += 1
         # Fast warmup-adjusted decay so zero-initialized LoRA B matrices don't lag early training steps
