@@ -1,0 +1,181 @@
+{
+  "betas": [
+    0.9,
+    0.98
+  ],
+  "clip": 1.0,
+  "cuda": null,
+  "device": "cpu",
+  "equal": true,
+  "fused": false,
+  "hardware": "arm64",
+  "measurements": {
+    "explicit": {
+      "max_increment_bytes": 0,
+      "median_s": 0.0003582080826163292,
+      "peak_bytes": 0,
+      "trials": [
+        {
+          "baseline_bytes": 0,
+          "idle_bytes": 0,
+          "increment_bytes": 0,
+          "peak_bytes": 0,
+          "seconds": 0.0003582080826163292,
+          "warm_peak_bytes": 0
+        },
+        {
+          "baseline_bytes": 0,
+          "idle_bytes": 0,
+          "increment_bytes": 0,
+          "peak_bytes": 0,
+          "seconds": 0.00035337498411536217,
+          "warm_peak_bytes": 0
+        },
+        {
+          "baseline_bytes": 0,
+          "idle_bytes": 0,
+          "increment_bytes": 0,
+          "peak_bytes": 0,
+          "seconds": 0.00037120794877409935,
+          "warm_peak_bytes": 0
+        }
+      ]
+    },
+    "myron": {
+      "max_increment_bytes": 0,
+      "median_s": 0.0003810410853475332,
+      "peak_bytes": 0,
+      "trials": [
+        {
+          "baseline_bytes": 0,
+          "idle_bytes": 0,
+          "increment_bytes": 0,
+          "peak_bytes": 0,
+          "seconds": 0.0003810410853475332,
+          "warm_peak_bytes": 0
+        },
+        {
+          "baseline_bytes": 0,
+          "idle_bytes": 0,
+          "increment_bytes": 0,
+          "peak_bytes": 0,
+          "seconds": 0.0003875410184264183,
+          "warm_peak_bytes": 0
+        },
+        {
+          "baseline_bytes": 0,
+          "idle_bytes": 0,
+          "increment_bytes": 0,
+          "peak_bytes": 0,
+          "seconds": 0.00037812511436641216,
+          "warm_peak_bytes": 0
+        }
+      ]
+    }
+  },
+  "python": "3.12.16",
+  "rate": 1.1e-06,
+  "seed": 151621,
+  "shape": {
+    "rows": [
+      12,
+      16
+    ],
+    "trainable": 16704,
+    "width": 64
+  },
+  "step9": {
+    "compute": "ca52e1bb5da612dd7484ab69779d6bd330fab3709a17e6e320aa505ba6b4b44b",
+    "export_changed": 688,
+    "gradient": "572b5db43d052534d585ae18bc26850e286f5d1839e2191f4f5a60a75817f5c9",
+    "loss": 0.35394740104675293,
+    "master": "d734f6e0f405fe40809ec23239b8d0c1d402f413eae2993157bb6c0bfe1c9f2e",
+    "master_changed": 16704,
+    "norm": 0.5527379512786865,
+    "state": "c470aca34950253b1108320b68e1f09c5e64ad9e62ecda1a0d8d7b5ecfc9eda3"
+  },
+  "torch": "2.15.0",
+  "trace": [
+    {
+      "compute": "46539a81b17330afdb13600d967d7da99e616be07a7e54b8e82ea54e6bf1b089",
+      "export_changed": 138,
+      "gradient": "2bff22ad76890f5a1077046c2431c356dff8ede5a5fd1007921109fddaca8b84",
+      "loss": 0.3539862632751465,
+      "master": "15e718bd1b26076d51352fd4eb243a5cdfe4ae3056224d6573fc81d0ffe82ec6",
+      "master_changed": 16704,
+      "norm": 0.5527280569076538,
+      "state": "a06453a9a94e7f6b3fed92e27f2b679ff2ab75ca444b29756e56c8387c980a36"
+    },
+    {
+      "compute": "a2b7b51e26d77eadf59743f7fdf4bd3ac9de87034b293205abc62e49ddd74d58",
+      "export_changed": 217,
+      "gradient": "c39ac286eb70266f9e6d0ccf21f0eff0f670f2cd3524dcdd7d46e79aef6904af",
+      "loss": 0.3539850413799286,
+      "master": "4ded6e5f63e9e011269294ebf190ffb007cac5a091d28eabaf0402ea3eaaa6a6",
+      "master_changed": 16704,
+      "norm": 0.5527309775352478,
+      "state": "7400924dbbfd16da3513046f0951131c8555e596b741f0c7a643180b25e52545"
+    },
+    {
+      "compute": "e93bd0ca639823a15a5ff7835a9f7368d56f874736028318e9318752cd3f5dce",
+      "export_changed": 217,
+      "gradient": "4c797e66153f1c62c703377d7f67402d8b037f9391e5ce31cc30434625a714c0",
+      "loss": 0.3539797365665436,
+      "master": "f99dcd5dfa2732d25f05b48df23a417f01cc463a1a1ad2285e11bc8f16e3d576",
+      "master_changed": 16704,
+      "norm": 0.5526615977287292,
+      "state": "695bdd6798f7bc80f8ff094681451ec98a82e0d86f231336fb4bffcba58f6a73"
+    },
+    {
+      "compute": "84f8fe54687ba421660e1eee6278e9264d72a04891b6c83bd82ecb0ff2458ff3",
+      "export_changed": 373,
+      "gradient": "8122bb0ede0cd4b3a688f1c9dc69de608368c83be389888b07c9721d477288ee",
+      "loss": 0.3539802134037018,
+      "master": "8b94b2f7b0cd50f0a79938cb3dc6d80b4c2698e977a8ec437d885ece9005243f",
+      "master_changed": 16704,
+      "norm": 0.5526613593101501,
+      "state": "c7d93aa2a4a56f87de60c4eec7ce1505b007603a7a22190a4b015dac285d5eee"
+    },
+    {
+      "compute": "a210f127f9f9d9aca5d301094c3a31a36291aa721fd04cb7fbeb37ef6d666c49",
+      "export_changed": 373,
+      "gradient": "fee13101aa3e7933853fd46d3b265a59fc6323b383399e12d0bb4bbeefc21265",
+      "loss": 0.3539997339248657,
+      "master": "239c9f1893a88c28ec700b5c7dc02242345cb21f5b7e0446d15fee4607461cdd",
+      "master_changed": 16704,
+      "norm": 0.5527347326278687,
+      "state": "99b21ad94e77b79f1fd71144c74811008cfb90d6c4127528dcc7d11b376a0ec6"
+    },
+    {
+      "compute": "691cbfc4f2afc1e47514d9e00eaed115631e0bddaf87ee523c2b52f48437da6b",
+      "export_changed": 373,
+      "gradient": "194dd8f172347d34c2ec5e804f9f96de0c900e776a5f00cd483d422a429500f6",
+      "loss": 0.3540046513080597,
+      "master": "25ee0939b700a15d89a192dd429a6eadf17964a606ce3fc507850783cbdbb855",
+      "master_changed": 16704,
+      "norm": 0.5527535080909729,
+      "state": "a9e4017619c6fcffa0a190512b73ac9dee257ffb475c54fbbad6d4d06d845ee5"
+    },
+    {
+      "compute": "10f2811adba3a1983a9ffc50a66065538b223aede34c5c38c00a48f915d680e9",
+      "export_changed": 687,
+      "gradient": "a810b211b2dfa88241537f2b770842c80b4cad54b923244e489f354d050022d4",
+      "loss": 0.35401591658592224,
+      "master": "98670181c512468741f21a48a68a0114840f1401946cf6a26e308bd3fad8bb7e",
+      "master_changed": 16704,
+      "norm": 0.5528300404548645,
+      "state": "7bbce33634476ba34e3eecd47ed65aef537403401db3d1836020532e10b9c317"
+    },
+    {
+      "compute": "ef011e25aed146561fe498211520a106cd8df98a1147a1bc285a25fe3bf24006",
+      "export_changed": 687,
+      "gradient": "898ef0e25ddadc349efc89e7ec332d4901a5bcbd72db6755130aae9b48a096e8",
+      "loss": 0.3539351224899292,
+      "master": "9a9c0f06aad4c6841779dcc8ee91e1cd242a09cce5d11ae09ecc8c787c573905",
+      "master_changed": 16704,
+      "norm": 0.552713930606842,
+      "state": "387819135edb29efb274eb09424a2671267a1946bb1cf15f29c40f34cde8e44d"
+    }
+  ],
+  "workload": "synthetic BF16 shared projections with FP32 AdamW"
+}

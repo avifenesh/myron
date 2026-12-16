@@ -1,0 +1,181 @@
+{
+  "betas": [
+    0.9,
+    0.98
+  ],
+  "clip": 1.0,
+  "cuda": "13.0",
+  "device": "cuda",
+  "equal": true,
+  "fused": true,
+  "hardware": "NVIDIA GB10",
+  "measurements": {
+    "explicit": {
+      "max_increment_bytes": 23325696,
+      "median_s": 0.003485230030491948,
+      "peak_bytes": 213433856,
+      "trials": [
+        {
+          "baseline_bytes": 190108160,
+          "idle_bytes": 67108864,
+          "increment_bytes": 23325696,
+          "peak_bytes": 213433856,
+          "seconds": 0.003485230030491948,
+          "warm_peak_bytes": 213433856
+        },
+        {
+          "baseline_bytes": 190108160,
+          "idle_bytes": 67108864,
+          "increment_bytes": 23325696,
+          "peak_bytes": 213433856,
+          "seconds": 0.0030420379480347037,
+          "warm_peak_bytes": 213433856
+        },
+        {
+          "baseline_bytes": 190108160,
+          "idle_bytes": 67108864,
+          "increment_bytes": 23325696,
+          "peak_bytes": 213433856,
+          "seconds": 0.0035405249800533056,
+          "warm_peak_bytes": 213433856
+        }
+      ]
+    },
+    "myron": {
+      "max_increment_bytes": 29884416,
+      "median_s": 0.003223779029212892,
+      "peak_bytes": 206872576,
+      "trials": [
+        {
+          "baseline_bytes": 176988160,
+          "idle_bytes": 67108864,
+          "increment_bytes": 29884416,
+          "peak_bytes": 206872576,
+          "seconds": 0.0031548370607197285,
+          "warm_peak_bytes": 206872576
+        },
+        {
+          "baseline_bytes": 176988160,
+          "idle_bytes": 67108864,
+          "increment_bytes": 29884416,
+          "peak_bytes": 206872576,
+          "seconds": 0.003223779029212892,
+          "warm_peak_bytes": 206872576
+        },
+        {
+          "baseline_bytes": 176988160,
+          "idle_bytes": 67108864,
+          "increment_bytes": 29884416,
+          "peak_bytes": 206872576,
+          "seconds": 0.003519565099850297,
+          "warm_peak_bytes": 206872576
+        }
+      ]
+    }
+  },
+  "python": "3.12.16",
+  "rate": 1.1e-06,
+  "seed": 151621,
+  "shape": {
+    "rows": [
+      768,
+      1024
+    ],
+    "trainable": 6560000,
+    "width": 1280
+  },
+  "step9": {
+    "compute": "d24402b78344e80d03d57fd85ddeac74015e471f2cecd9c899e12db2a563635c",
+    "export_changed": 1104584,
+    "gradient": "8e48760bf45d3bab4f2636f2918ae6688753a9f10795506d3cb02c07f7326c68",
+    "loss": 0.35886478424072266,
+    "master": "55c5de57cab1884349645ea715cf883acb565c548caef39fa02c5150f7e35392",
+    "master_changed": 6559998,
+    "norm": 0.7085567712783813,
+    "state": "708cc10a9c405462b54909d2644979ded00828747aca2def3eb865557edb9fd9"
+  },
+  "torch": "2.14.1+cu130",
+  "trace": [
+    {
+      "compute": "b5754fd2dec80d76b577527bfcbfd8453d1c76fb29900773896edc8278096efb",
+      "export_changed": 139461,
+      "gradient": "07233a354d09126cf1d273d271fa1142424121c66faffed20ea5bee260b4d427",
+      "loss": 0.3615221381187439,
+      "master": "f265984b6327bd8a4855f35ca42a7bb5e5361bae9be1f8274cfbad28919e7cbd",
+      "master_changed": 6559482,
+      "norm": 0.7238382697105408,
+      "state": "96cde214262724354f925d2e3b84f8bd054e88eee4277c5c3fc912707ed1e209"
+    },
+    {
+      "compute": "18ba3212c5cd469973f9c71545263cc9ade77e4436bbb8442162255c1ec6db4f",
+      "export_changed": 276493,
+      "gradient": "768dcadea9a40b194a9886ab2529dad53bbad72a8e5e05929a8e17382cc5722f",
+      "loss": 0.3614758551120758,
+      "master": "c06539c603bc40bb3d5fb6fb64f1f899b1ab6415c221e697dbea671452e47355",
+      "master_changed": 6559961,
+      "norm": 0.7235860228538513,
+      "state": "a82e1641ed4484fa2bad6926e65025c23f94c1459cab4a33808ad76cf6f9fc6c"
+    },
+    {
+      "compute": "ce70519add943ae90d3379a71561eacdeadc0f2a5abc05107ea5bca2f30fe348",
+      "export_changed": 276551,
+      "gradient": "d220c3d79e7a7d96609f4c5102d1348b2390d4e510ff66567a750244319b3c58",
+      "loss": 0.3613397479057312,
+      "master": "862744bc765046d9f87c05621c70032fd5f94bf61dfd74dd31973016311c2fc7",
+      "master_changed": 6559995,
+      "norm": 0.7228553891181946,
+      "state": "9b3e71d34566e152f2b015d9271bdcc71b9fcc8ae742da5317be6644b2f57def"
+    },
+    {
+      "compute": "9f024ee5c2d2ffda0f683ae6214a2c885c0f3bd4106fed9a8fb9ab79c7d36593",
+      "export_changed": 552536,
+      "gradient": "8791c2a2202b35b861892429492671f24c4022d3492bc3a5c1863f2fe061eeba",
+      "loss": 0.36128899455070496,
+      "master": "f11df3416b69929ef042b18e864b73d511b12c6e30eeb765f61ba748cacc3f9c",
+      "master_changed": 6559998,
+      "norm": 0.7226056456565857,
+      "state": "1aaa581da17a12805f6b31f045926ae86540d6d0fd2800f28275403214d416fd"
+    },
+    {
+      "compute": "c73e3b4393b8e2978cda04caa2df91b772ec91a17c63ab07babd4f231cb13708",
+      "export_changed": 552688,
+      "gradient": "621cd64095cfd9b0b73bd4f34f6f083f9b4a846597cd49193a7004ae5d2609dc",
+      "loss": 0.36083880066871643,
+      "master": "908e3c247da637873d34b72f3cfd88ded4439425870b00aa6394a2a1fe243764",
+      "master_changed": 6560000,
+      "norm": 0.7200135588645935,
+      "state": "c895e184e398bec7bd15232135f1c12f5f20c8c6075deeaabff97bc961ba9827"
+    },
+    {
+      "compute": "943eace35a2c486b150abd9afd1dc9c5ae9ad00e52838e472ad9b6fbcbab3862",
+      "export_changed": 552742,
+      "gradient": "0d84dce1f98e011cf419e20a090ca753ebc4acc7929fae9086dfc56da95ddf6a",
+      "loss": 0.3608057498931885,
+      "master": "c05370d1c90e2c80db19092042270bd5e8f2ede051b29a2a764890ad227240a7",
+      "master_changed": 6559999,
+      "norm": 0.7197675704956055,
+      "state": "b3d656e6b582349704247d4e88060d8ce61df38e47f8a7acc8a2d3bb1d6b1e62"
+    },
+    {
+      "compute": "7cedfef6a426f0e76fec870fea76cbdd43c92172f2bf6537d7f352ef998bf2eb",
+      "export_changed": 1098619,
+      "gradient": "225ac738cef588dda433c6632b6aa9663c0a0fd317780357496180700f2402c6",
+      "loss": 0.3606785535812378,
+      "master": "eb5db636d55efba725e485b739af747b22fc3960e81929f0cf9e6d67dfd899f2",
+      "master_changed": 6559999,
+      "norm": 0.7190820574760437,
+      "state": "ce26b19b7e79f0fcd4884cbd826bfa6d1581c9ad7640295064b616e745fbaea0"
+    },
+    {
+      "compute": "bba31670932a2c121a51c393356edf8e36c8bb0141d88157dc1e777f7393fad8",
+      "export_changed": 1104337,
+      "gradient": "ca1ffe391e9f7e6f6eb7b15b9212ee4db9062edd3c6c33fec271d3e2d72d9040",
+      "loss": 0.3589009940624237,
+      "master": "1181e1d907b9cd681f7a94794ce5007084faf6c5c20f9feca1798ea5b2b727ad",
+      "master_changed": 6560000,
+      "norm": 0.7088105082511902,
+      "state": "24658e964ee327121e9eb7abb13e365427e021ced07e05322367bcdd9b7b817b"
+    }
+  ],
+  "workload": "synthetic BF16 shared projections with FP32 AdamW"
+}
