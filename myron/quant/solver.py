@@ -5,7 +5,7 @@ from math import isfinite
 from typing import Dict, List, Optional, Tuple
 
 from .adapters import memra
-from .allocator import (allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha,
+from .allocator import (LayerBudgetError, allocate_routed_experts_2d, allocate_routed_layers_2d, default_v41_alpha,
                         k_to_char, synthetic_calibration_stats, validate_routing_counts)
 from .contracts import ByteAndSpeedLedger, CandidateRecipe, DoorSpec, ExpertLayerStats, ModelSpec
 from .ledger import (GIB, dense_resident_bytes, drafter_bytes, evaluate_recipe, exl3_bank_error, head_resident_bytes,
@@ -331,7 +331,7 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec) -> List[Candidate
 
 
 class RecursiveQuantSolver:
-    """Multi-round recursive solver that converges on the exact hardware memory cliff and speed-KL Pareto frontier."""
+    """Search candidate rates near the estimated memory ceiling, then refine the observed frontier."""
 
     def __init__(
         self,
@@ -381,7 +381,15 @@ class RecursiveQuantSolver:
     def _eval_one(self, rec: CandidateRecipe) -> Tuple[CandidateRecipe, ByteAndSpeedLedger]:
         if self.model.is_moe and rec.per_layer_k is None:
             alloc_fn = allocate_routed_layers_2d if self.door.expert_granularity == "per_layer_2d" else allocate_routed_experts_2d
-            k_gu, k_d = alloc_fn(rec, self.model, self.stats, self.alpha, self.eps_2d, self.eps_table)
+            try:
+                k_gu, k_d = alloc_fn(rec, self.model, self.stats, self.alpha, self.eps_2d, self.eps_table)
+            except LayerBudgetError as exc:
+                # Keep rejected seeds in the audit without inventing an
+                # executable assignment or aborting unrelated candidates.
+                led = evaluate_recipe(rec, self.door, self.model, self.stats, self.alpha, self.eps_table, self.eps_2d)
+                led.feasible = False
+                led.prune_reasons.append(str(exc))
+                return rec, led
             rec = replace(rec, per_layer_k=k_gu, per_layer_k_down=k_d)
         led = evaluate_recipe(rec, self.door, self.model, self.stats, self.alpha, self.eps_table, self.eps_2d)
         return rec, led

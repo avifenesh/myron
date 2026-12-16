@@ -169,8 +169,8 @@ def evaluate_recipe(
     if recipe.scheme == "exl3" and (reason := exl3_bank_error(door, model)):
         prune_reasons.append(reason)
 
-    from .allocator import (MAX_K_GROUPS, decode_limit_error, distortion_table, exl3_banks,
-                            projection_units, validate_routing_counts)
+    from .allocator import (MAX_K_GROUPS, decode_limit_error, default_v41_alpha, distortion_table, exl3_banks,
+                            layer_importance, projection_units, validate_routing_counts)
     from .contracts import pair_bpw
 
     if model.is_moe and stats is not None:
@@ -197,6 +197,9 @@ def evaluate_recipe(
         usage_num = usage_den = 0
         distinct_sum = 0
         layer_errors = []
+        layerwise = door.expert_granularity == "per_layer_2d" and recipe.scheme == "exl3"
+        if layerwise and alpha_per_layer is None:
+            alpha_per_layer = default_v41_alpha(model.num_layers)
         for l in sorted(gu_map):
             ks = gu_map[l]
             kds = kd_map[l]
@@ -215,19 +218,26 @@ def evaluate_recipe(
                 extra_launches += max(0, n_grp - 1)
             distinct_sum += n_grp
             raw_a = (alpha_per_layer or {}).get(l, 4.71 * (0.87 ** l))
-            gam = recipe.alpha_temper_gamma if recipe.alpha_temper_gamma is not None else (0.22 if (door.expert_granularity == "per_layer_2d" and recipe.routed_target_bpw >= 3.55) else 1.0)
-            alpha_l = max(raw_a, 1e-12) ** gam
             st = (stats or {}).get(l)
-            errors = []
+            if layerwise and n_grp == 1:
+                # Exactly the same per-layer loss as the discrete search.
+                importance = layer_importance(recipe, raw_a, st)
+                layer_errors.append(0.125 * (importance * eps_2d[pairs_l[0]]))
+            else:
+                gamma = recipe.alpha_temper_gamma
+                if gamma is None:
+                    gamma = 0.22 if door.expert_granularity == "per_layer_2d" and recipe.routed_target_bpw >= 3.55 else 1.0
+                alpha_l = max(raw_a, 1e-12) ** gamma
+                layer_errors.append(fsum(
+                    0.125 * alpha_l * (st.tshare[e] / st.tokens if st else 1.0 / len(pairs_l)) * eps_2d[pair]
+                    for e, pair in enumerate(pairs_l)
+                ))
             for e, (gu, kd) in enumerate(pairs_l):
                 cost = projection_units(gu, kd) if recipe.scheme == "exl3" else 6 * pair_bpw(gu, kd)
                 units += cost
                 cnt = st.counts[e] if st else 1
-                tsh = float(st.tshare[e]) / max(1.0, float(st.tokens)) if st else (1.0 / len(pairs_l))
                 usage_num += cnt * cost
                 usage_den += cnt
-                errors.append(0.125 * alpha_l * tsh * eps_2d[(gu, kd)])
-            layer_errors.append(fsum(errors))
         routed_kl = fsum(layer_errors)
         mean_k = units / (6 * max(1, total_n))
         decode_rate = usage_num / (6 * max(1, usage_den))
