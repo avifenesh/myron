@@ -1,6 +1,6 @@
 # Faster four-bit EXL3 expert encoding on SM120
 
-On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.96 seconds** with the optional K4 search, down from **11.23 seconds** with ExLlamaV3 1.7.4. That is 1.88× the throughput across five paired runs at 80.75–89.12 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
+On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.87 seconds** with the optional K4 search, down from **11.33 seconds** with ExLlamaV3 1.7.4. That is 1.93× the throughput across five paired runs at 80.84–89.53 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
 
 ## Reproduce the comparison
 
@@ -22,17 +22,18 @@ No checkpoint is required. Add `--check-baseline` to require my exact batch dige
 To check the recorded runs on CPU with only Python 3.10+:
 
 ```bash
+python scripts/report_k4_search.py --paired
 python scripts/report_k4_search.py --trace
 python scripts/report_k4_search.py
 ```
 
-The first report checks the [traceback comparisons](#moving-traceback-into-shared-memory). The second checks the earlier [grouped search](#sharing-predecessor-reads). To isolate traceback, build the [grouped K4 source](https://github.com/avifenesh/drinkme/blob/8167c836ef26829d215613625f8a9307346de666/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. The first library is the control. The second is the current build from above.
+The reports check [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/44548819442d14cb816ceef9a07df1f61a6f077f/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
 
 ```bash
-git show 8167c836ef26829d215613625f8a9307346de666:src/drinkme/trellis_k4.cu > previous.cu
+git show 44548819442d14cb816ceef9a07df1f61a6f077f:src/drinkme/trellis_k4.cu > previous.cu
 nvcc -O3 -std=c++17 -ccbin g++-13 -arch=sm_120 -Xcompiler=-fPIC \
   --shared --cudart shared previous.cu -o previous.so
-OMP_NUM_THREADS=4 python scripts/compare_k4_search.py ./previous.so ./trellis-k4.so --batch > trace.jsonl
+OMP_NUM_THREADS=4 python scripts/compare_k4_search.py ./previous.so ./trellis-k4.so --batch > steps.jsonl
 ```
 
 ## Use the encoder
@@ -48,6 +49,21 @@ packed = encode_swiglu_expert_batch_sauce(**inputs, k4_search=search)
 ```
 
 Reuse `search` on the same device and stream. Only four-bit MUL1 projections use it. Other rates use ExLlamaV3, as does the whole batch when you omit `k4_search`. The [CUDA kernel](../src/drinkme/trellis_k4.cu) keeps all 4,096 states, rounds costs in half precision and prefers the lowest predecessor on a tie. It skips decisions for the half-pass that never enters traceback. Each persistent block packs two four-bit decisions per byte and reuses its scratch across tiles. The [wrapper](../src/drinkme/trellis_k4.py) checks for nonfinite costs and broken rings before returning a projection.
+
+### Two steps per loop
+
+The encoder alternates between two buffers of state costs. Processing an even position and then an odd one lets each step use a fixed address and lets both share one input load. The second step still waits for the first. This keeps the same half-precision cost updates, tie order and traceback.
+
+| Control | Work | Control median | Paired steps median | Ratio | Five paired ratios, min–max | Sampled °C |
+|---|---|---:|---:|---:|---:|---:|
+| [Async traceback](../results/trellis-k4/paired/batch/raw.jsonl) | Search and packing, 41,472 tiles | 261.47 ms | 251.45 ms | 1.040× | 1.033–1.044× | 60.91–71.88 |
+| Async traceback | Four experts | 5.647 s | 5.498 s | 1.027× | 1.023–1.032× | 72.53–87.28 |
+| [ExLlamaV3 1.7.4](../results/trellis-k4/paired/wheel/raw.jsonl) | Search and packing, 41,472 tiles | 594.88 ms | 261.66 ms | 2.273× | 2.206–2.399× | 68.34–77.97 |
+| ExLlamaV3 1.7.4 | Four experts | 11.333 s | 5.872 s | 1.930× | 1.930–1.991× | 80.84–89.53 |
+
+The direct comparison won all five batch pairs. The [installed wheel comparison](../results/trellis-k4/paired/wheel/gpu.csv) ran separately. The batch spreads were 8.73% for ExLlamaV3 and 6.83% for paired steps, so use the [same-run control](../results/trellis-k4/paired/batch/gpu.csv) to estimate the incremental gain. The [compiler](../results/trellis-k4/paired/nvcc.log) reported 64 registers, 33,928 shared bytes and four spill bytes in each direction.
+
+I also tested a [different layout for the state costs](../results/trellis-k4/paired/layout/trellis_k4.cu). Pairing two predecessor reads required scattering the updated states across four stores. It [lost all five search pairs](../results/trellis-k4/paired/layout/raw.jsonl), 261.37 vs 259.04 ms at 58.09–69.97 °C. I kept the original layout. The [paired-step screen](../results/trellis-k4/paired/search/raw.jsonl) took 250.86 vs 259.08 ms over five pairs at 58.03–69.00 °C. All four runs matched the same 60,116 upstream tiles across 13 test cases. The two full-batch tests also matched the independent projection hashes. Each run sampled temperature every 100 ms.
 
 ### Moving traceback into shared memory
 

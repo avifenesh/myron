@@ -124,7 +124,7 @@ __device__ __forceinline__ unsigned trace(const uint8_t* decisions, unsigned edg
 __global__ __launch_bounds__(threads, 1) void search_k4(
     const float* input, float* decoded, uint16_t* codes, uint8_t* history, int* invalid, int count) {
     __shared__ __align__(4) half costs[2][states];
-    __shared__ half tile[steps];
+    __shared__ __align__(4) half tile[steps];
     __shared__ unsigned minima[32];
     __shared__ int anchor;
     __shared__ uint2 staging[2 * threads];
@@ -144,17 +144,24 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
         const size_t base = i * steps;
         if (threadIdx.x < steps) tile[threadIdx.x] = __float2half_rn(input[base + threadIdx.x]);
         __syncthreads();
-        advance<false, true>(levels, __half2half2(tile[128]), nullptr,
-                             reinterpret_cast<half2*>(costs[0]), nullptr, -1);
+        // Advance two positions at a time: the two shared-memory addresses
+        // are constant offsets, and both inputs arrive in a single load.
+        const auto* words = reinterpret_cast<const half2*>(tile);
+        auto* even = reinterpret_cast<half2*>(costs[0]);
+        auto* odd = reinterpret_cast<half2*>(costs[1]);
+        advance<false, true>(levels, __low2half2(words[64]), nullptr, even, nullptr, -1);
+        advance<false, false>(levels, __high2half2(words[64]), costs[0], odd, nullptr, -1);
         #pragma unroll 1
-        for (int j = 129; j < steps; ++j) {
-            advance<false, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
-                                  reinterpret_cast<half2*>(costs[j & 1]), nullptr, -1);
+        for (int j = 65; j < steps / 2; ++j) {
+            const half2 x = words[j];
+            advance<false, false>(levels, __low2half2(x), costs[1], even, nullptr, -1);
+            advance<false, false>(levels, __high2half2(x), costs[0], odd, nullptr, -1);
         }
         #pragma unroll 1
-        for (int j = 0; j < steps / 2; ++j) {
-            advance<true, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
-                                 reinterpret_cast<half2*>(costs[j & 1]), decisions + j * pairs, -1);
+        for (int j = 0; j < steps / 4; ++j) {
+            const half2 x = words[j];
+            advance<true, false>(levels, __low2half2(x), costs[1], even, decisions + 2 * j * pairs, -1);
+            advance<true, false>(levels, __high2half2(x), costs[0], odd, decisions + (2 * j + 1) * pairs, -1);
         }
         const unsigned last = best_edge(costs[1], minima);
         const unsigned start = trace<steps / 2, false>(decisions, last, staging, nullptr);
@@ -163,12 +170,13 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
             anchor = start;
         }
         __syncthreads();
-        advance<true, true>(levels, __half2half2(tile[0]), nullptr,
-                            reinterpret_cast<half2*>(costs[0]), decisions, anchor);
+        advance<true, true>(levels, __low2half2(words[0]), nullptr, even, decisions, anchor);
+        advance<true, false>(levels, __high2half2(words[0]), costs[0], odd, decisions + pairs, anchor);
         #pragma unroll 1
-        for (int j = 1; j < steps; ++j) {
-            advance<true, false>(levels, __half2half2(tile[j]), costs[(j & 1) ^ 1],
-                                 reinterpret_cast<half2*>(costs[j & 1]), decisions + j * pairs, anchor);
+        for (int j = 1; j < steps / 2; ++j) {
+            const half2 x = words[j];
+            advance<true, false>(levels, __low2half2(x), costs[1], even, decisions + 2 * j * pairs, anchor);
+            advance<true, false>(levels, __high2half2(x), costs[0], odd, decisions + (2 * j + 1) * pairs, anchor);
         }
         const int origin = trace<steps, true>(decisions, anchor, staging, path);
         if (!threadIdx.x) {

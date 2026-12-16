@@ -1,0 +1,6 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN46_GLOBAL__N__321ab76f_13_trellis_k4_cu_9d56e0559search_k4EPKfPfPtPhPii' for 'sm_120'
+ptxas info    : Function properties for _ZN46_GLOBAL__N__321ab76f_13_trellis_k4_cu_9d56e0559search_k4EPKfPfPtPhPii
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 8 bytes cumulative stack size, 33928 bytes smem
+ptxas info    : Compile time = 68.082 ms
