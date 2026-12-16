@@ -1,0 +1,95 @@
+{
+  "baseline": "fc090e4661b234300fad50f6b4eb2c0edd78bf61",
+  "baseline_sha256": "947be58d02d148cd45e8a33c38a7a3e1a3fcd164b8cf68b37246e785f4f6522a",
+  "door": "2x-spark-1m",
+  "model": "dsv41-flash-1214",
+  "routing": "synthetic",
+  "seed": 42,
+  "experts": 15360,
+  "rows": {
+    "r0_2.801b_d8h8_rtaq0_asym2D_sauce": {
+      "before": {
+        "bank_sha256": "7849aeaf99552736d34eb67d06ad70e37cf5ea7d1030f266265feb14840fad70",
+        "stored_bpw": 2.8009765625,
+        "decode_bpw": 2.9121597501966687,
+        "kl_proxy": 0.0033831881017,
+        "protected": 1189,
+        "decision_experts": 0,
+        "violations": 0
+      },
+      "after": {
+        "bank_sha256": "7849aeaf99552736d34eb67d06ad70e37cf5ea7d1030f266265feb14840fad70",
+        "stored_bpw": 2.8009765625,
+        "decode_bpw": 2.9121597501966687,
+        "kl_proxy": 0.0033831881017,
+        "protected": 1189,
+        "decision_experts": 0,
+        "violations": 0
+      },
+      "changed": 0
+    },
+    "r0_2.801b_d8h8_rtaq2_asym2D_sauce": {
+      "before": {
+        "bank_sha256": "71b18ae2dd14a291fa654ffe5e132a6af965389109f58b948c44ca8e89b080c6",
+        "stored_bpw": 2.8009765625,
+        "decode_bpw": 2.9117822859022353,
+        "kl_proxy": 0.0034111365587,
+        "protected": 1476,
+        "decision_experts": 307,
+        "violations": 167
+      },
+      "after": {
+        "bank_sha256": "a8d40ba7b3dbc8ccd89dacd3fea49e47ecc412cbe3982853978e7e62891ad399",
+        "stored_bpw": 2.8008246527777776,
+        "decode_bpw": 2.911266146765815,
+        "kl_proxy": 0.0034331538498,
+        "protected": 1476,
+        "decision_experts": 307,
+        "violations": 0
+      },
+      "changed": 278
+    },
+    "r0_2.801b_d8h8_rtaq2_int1D": {
+      "before": {
+        "bank_sha256": "4d9ce424a5fd138367ab317ae5f433f6ebd37128b2de9d5897e61181dec148a7",
+        "stored_bpw": 2.800911458333333,
+        "decode_bpw": 2.9068482081095377,
+        "kl_proxy": 0.0041074283186,
+        "protected": 1476,
+        "decision_experts": 307,
+        "violations": 0
+      },
+      "after": {
+        "bank_sha256": "eacd2b1f0d095538ad987df2a03aa3d5cb84ee81d07c65368c31d7c0758d00db",
+        "stored_bpw": 2.800911458333333,
+        "decode_bpw": 2.9057700475056967,
+        "kl_proxy": 0.0041064802368,
+        "protected": 1476,
+        "decision_experts": 307,
+        "violations": 0
+      },
+      "changed": 24
+    },
+    "r0_2.801b_d8h8_rtaq2_halfK": {
+      "before": {
+        "bank_sha256": "ab4b937bef0bcc0edd2ea39125ea8d69955a6d23c33e05eb16432aff4017c607",
+        "stored_bpw": 2.800911458333333,
+        "decode_bpw": 2.9085360050201414,
+        "kl_proxy": 0.0038507376929,
+        "protected": 1476,
+        "decision_experts": 307,
+        "violations": 0
+      },
+      "after": {
+        "bank_sha256": "0aa8699821965fbdba0b1479b2b4aa46d5acce3b4561f27b17432528e168f915",
+        "stored_bpw": 2.800911458333333,
+        "decode_bpw": 2.9076714833577473,
+        "kl_proxy": 0.0038493358282,
+        "protected": 1476,
+        "decision_experts": 307,
+        "violations": 0
+      },
+      "changed": 68
+    }
+  }
+}

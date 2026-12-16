@@ -169,7 +169,8 @@ def evaluate_recipe(
     if recipe.scheme == "exl3" and (reason := exl3_bank_error(door, model)):
         prune_reasons.append(reason)
 
-    from .allocator import (MAX_K_GROUPS, decode_limit_error, default_v41_alpha, distortion_table, exl3_banks,
+    from .allocator import (MAX_K_GROUPS, decode_limit_error, default_v41_alpha, distortion_table,
+                            expert_floor_error, expert_importance, exl3_banks,
                             layer_importance, projection_units, storage_limit_error, validate_routing_counts)
     from .contracts import pair_bpw
 
@@ -198,8 +199,11 @@ def evaluate_recipe(
         distinct_sum = 0
         layer_errors = []
         layerwise = door.expert_granularity == "per_layer_2d" and recipe.scheme == "exl3"
-        if layerwise and alpha_per_layer is None:
+        if recipe.scheme == "exl3" and alpha_per_layer is None:
             alpha_per_layer = default_v41_alpha(model.num_layers)
+        if recipe.scheme == "exl3" and door.expert_granularity == "per_expert":
+            if reason := expert_floor_error(recipe, model, stats, alpha_per_layer, gu_map, kd_map):
+                prune_reasons.append(reason)
         for l in sorted(gu_map):
             ks = gu_map[l]
             kds = kd_map[l]
@@ -223,6 +227,11 @@ def evaluate_recipe(
                 # Exactly the same per-layer loss as the discrete search.
                 importance = layer_importance(recipe, raw_a, st)
                 layer_errors.append(0.125 * (importance * eps_2d[pairs_l[0]]))
+            elif recipe.scheme == "exl3" and not layerwise:
+                weights = expert_importance(recipe, raw_a, st, len(pairs_l))
+                layer_errors.append(0.125 * fsum(
+                    w * eps_2d[pair] for w, pair in zip(weights, pairs_l, strict=True)
+                ))
             else:
                 gamma = recipe.alpha_temper_gamma
                 if gamma is None:

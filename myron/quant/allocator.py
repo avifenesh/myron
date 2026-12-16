@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import json
 from functools import lru_cache
 from heapq import heappop, heappush
@@ -164,17 +165,17 @@ def lower_convex_hull_2d(
     """
     pts = []
     for p in pairs:
-        b = round(pair_bpw(p[0], p[1]), 6)
+        b = pair_bpw(*p)
         e = eps_2d[p]
         pts.append((b, e, p))
-    pts.sort(key=lambda x: (x[0], x[1]))
+    pts.sort()
 
     mono = []
     best_e = float("inf")
     for b, e, p in pts:
-        if mono and abs(b - mono[-1][0]) < 1e-6:
+        if mono and b == mono[-1][0]:
             continue
-        if e < best_e - 1e-12:
+        if e < best_e:
             mono.append((b, e, p))
             best_e = e
 
@@ -183,9 +184,7 @@ def lower_convex_hull_2d(
         while len(hull) >= 2:
             b1, e1, _ = hull[-2]
             b2, e2, _ = hull[-1]
-            slope_prev = (e1 - e2) / max(b2 - b1, 1e-12)
-            slope_next = (e2 - e) / max(b - b2, 1e-12)
-            if slope_prev <= slope_next + 1e-12:
+            if (e1 - e2) * (b - b2) <= (e2 - e) * (b2 - b1):
                 hull.pop()
             else:
                 break
@@ -351,6 +350,62 @@ def distortion_table(
     return tbl
 
 
+def expert_importance(recipe, alpha, row, n):
+    """Use the same proxy across candidates, regardless of which floors bind."""
+    gamma = 1.0 if recipe.alpha_temper_gamma is None else _nonnegative(recipe.alpha_temper_gamma)
+    scale = max(_nonnegative(alpha), 1e-12) ** gamma
+    if row is None:
+        return [scale / n] * n
+    return [scale * (mass / row.tokens) for mass in row.tshare]
+
+
+def _expert_floors(recipe, model, stats, alpha):
+    """Minimum mean code bpw, in layer-major expert order, before pruning."""
+    fraction = _nonnegative(recipe.rtaq_top_fraction)
+    threshold = _nonnegative(recipe.super_expert_energy_share)
+    if fraction > 1 or threshold > 1:
+        raise ValueError("expert protection fractions must be between zero and one")
+    tap = _nonnegative(recipe.drafter_Tap_min_k) if recipe.include_drafter else 0
+    energy = _nonnegative(recipe.super_expert_min_k) if threshold else 0
+    decision = _nonnegative(recipe.rtaq_min_k) if fraction else 0
+    n = model.num_routed_experts
+    floors, ranking = [], []
+    for l in range(model.num_layers):
+        floor = tap if l in model.drafter_reads_layers else 0
+        floors.extend([floor] * n)
+        if stats is None:
+            continue
+        st = stats[l]
+        if any(len(values) != n or any(not isfinite(x) or x < 0 for x in values)
+               for values in (st.tshare, st.out_energy, st.decision_share)):
+            raise ValueError(f"invalid expert statistics for layer {l}")
+        if threshold:
+            total = fsum(st.out_energy)
+            for e, value in enumerate(st.out_energy):
+                if total and value / total >= threshold:
+                    floors[l * n + e] = max(floor, energy)
+        if fraction:
+            total = max(fsum(st.decision_share), 1e-12)
+            weight = _nonnegative(alpha[l]) ** 0.25
+            ranking.extend((value / total * weight, l * n + e) for e, value in enumerate(st.decision_share))
+    if ranking:
+        ranking.sort(reverse=True)
+        for _, i in ranking[:round(fraction * len(ranking))]:
+            floors[i] = max(floors[i], decision)
+    return floors
+
+
+def expert_floor_error(recipe, model, stats, alpha, gu, down):
+    """Check even a caller-supplied bank against its applicable protections."""
+    n = model.num_routed_experts
+    for i, minimum in enumerate(_expert_floors(recipe, model, stats, alpha)):
+        if minimum:
+            l, e = divmod(i, n)
+            if pair_bpw(gu[l][e], down[l][e]) < minimum:
+                return f"expert {l}:{e} below mandatory floor {minimum!r} bpw"
+    return None
+
+
 def allocate_routed_experts_2d(
     recipe: CandidateRecipe,
     model: ModelSpec,
@@ -359,185 +414,152 @@ def allocate_routed_experts_2d(
     eps_2d: Optional[Dict[Tuple[float, float], float]] = None,
     eps_table: Optional[Dict[float, float]] = None,
 ) -> Tuple[Dict[int, List[float]], Dict[int, List[float]]]:
-    """Convex Lagrangian greedy bit allocator over the 2D Asymmetric SwiGLU (K_gu, K_d) lower convex hull.
-    Returns (per_layer_k_gu, per_layer_k_down)."""
+    """Price upgrades on a separate convex hull for each mandatory expert floor."""
     validate_routing_counts(stats, model)
     raw_pairs = list(recipe.allowed_2d_pairs) if recipe.allowed_2d_pairs else [(k, k) for k in sorted(recipe.allowed_k_grid)]
     if not raw_pairs:
         raise ValueError("CandidateRecipe has neither allowed_2d_pairs nor allowed_k_grid")
 
+    for gu, down in raw_pairs:
+        k_to_char(gu)
+        k_to_char(down)
     tbl = distortion_table(recipe, raw_pairs, eps_2d, eps_table)
-    hull = lower_convex_hull_2d(raw_pairs, tbl)
-    bpws = [pair_bpw(p[0], p[1]) for p in hull]
-    epss = [tbl[p] for p in hull]
-
+    if any(not isfinite(tbl[p]) or tbl[p] < 0 for p in raw_pairs):
+        raise ValueError("invalid expert distortion")
     alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
-
-    def snap_floor_by_eps_or_bpw(min_k: float) -> int:
-        ref_eps = tbl.get((min_k, min_k), 0.026 * (4.0 ** (-(min_k - 2.0))))
-        for idx, (b, e) in enumerate(zip(bpws, epss, strict=True)):
-            if e <= ref_eps * 1.02 or b >= min_k - 1e-6:
-                return idx
-        return len(hull) - 1
-
-    all_dscores: List[Tuple[float, int, int]] = []
+    n = model.num_routed_experts
+    total = model.total_routed_experts
+    floors = _expert_floors(recipe, model, stats, alpha)
+    groups = {}
+    for i, floor in enumerate(floors):
+        groups.setdefault(floor, []).append(i)
+    weights, counts = [], []
     for l in range(model.num_layers):
-        st = stats[l]
-        tot_d = max(fsum(st.decision_share), 1e-12)
-        for e, dval in enumerate(st.decision_share):
-            all_dscores.append(((dval / tot_d) * (alpha[l] ** 0.25), l, e))
-    all_dscores.sort(reverse=True)
-    n_rtaq = int(round(recipe.rtaq_top_fraction * len(all_dscores)))
-    rtaq_pinned = {(l, e) for _, l, e in all_dscores[:n_rtaq]}
+        weights.extend(expert_importance(recipe, alpha[l], stats[l], n))
+        counts.extend(stats[l].counts)
+    if len(weights) != total or any(not isfinite(v) or v < 0 for v in weights):
+        raise ValueError("invalid expert objective")
+    # A point above the global hull (or dominated by a cheaper, forbidden
+    # rate) can be the cheapest legal choice for an entire group.
+    pairs, hulls, slopes, previous = {}, {}, {}, {}
+    for floor in groups:
+        eligible = [p for p in raw_pairs if pair_bpw(*p) >= floor]
+        if not eligible:
+            raise LayerBudgetError(f"no executable rate meets expert floor {floor!r} bpw")
+        hull = lower_convex_hull_2d(eligible, tbl)
+        costs = [projection_units(*p) for p in hull]
+        pairs.update(zip(costs, hull, strict=True))
+        hulls[floor] = costs
+        slopes[floor] = [(tbl[pairs[a]] - tbl[pairs[b]]) / (b / 6 - a / 6)
+                         for a, b in zip(costs[:-1], costs[1:], strict=True)]
+        previous[floor] = dict(zip(costs[1:], costs[:-1], strict=True))
 
-    meta: Dict[Tuple[int, int], Tuple[float, float, int]] = {}
-    total_counts = sum(sum(stats[l].counts) for l in range(model.num_layers))
-    for l in range(model.num_layers):
-        st = stats[l]
-        tok = max(1, st.tokens)
-        etot = max(fsum(st.out_energy), 1e-12)
-        fl_idx = 0
-        if recipe.include_drafter and l in model.drafter_reads_layers:
-            fl_idx = max(fl_idx, snap_floor_by_eps_or_bpw(recipe.drafter_Tap_min_k))
-
-        for e in range(model.num_routed_experts):
-            idx_floor = fl_idx
-            if recipe.super_expert_energy_share > 0 and (st.out_energy[e] / etot) >= recipe.super_expert_energy_share:
-                idx_floor = max(idx_floor, snap_floor_by_eps_or_bpw(recipe.super_expert_min_k))
-            if (l, e) in rtaq_pinned:
-                idx_floor = max(idx_floor, snap_floor_by_eps_or_bpw(recipe.rtaq_min_k))
-
-            base_imp = alpha[l] * (st.tshare[e] / float(tok))
-            rtaq_boost = 1.35 if (l, e) in rtaq_pinned else 1.0
-            imp = base_imp * rtaq_boost
-            usage = st.counts[e] / float(max(1, total_counts))
-            meta[(l, e)] = (imp, usage, idx_floor)
-
-    total_experts = model.total_routed_experts
-    costs = [projection_units(*pair) for pair in hull]
-    target_units = _units_at_most(_nonnegative(recipe.routed_target_bpw), 6 * total_experts,
-                                  costs[-1] * total_experts)
-    if sum(costs[floor] for _, _, floor in meta.values()) > target_units:
+    slots = sum(counts)
+    capacity = _units_at_most(_nonnegative(recipe.routed_target_bpw), 6 * total, max(pairs) * total)
+    limit = _nonnegative(recipe.decode_bpw_cap)
+    maximum = max(pairs) * slots
+    cap = _units_at_most(limit, 6 * slots, maximum) if limit else maximum
+    minimum = [hulls[f][0] for f in floors]
+    base = sum(minimum)
+    if base > capacity:
         raise LayerBudgetError("minimum expert allocation exceeds routed target")
+    if sum(a * b for a, b in zip(minimum, counts, strict=True)) > cap:
+        raise LayerBudgetError("minimum expert allocation exceeds decode cap")
 
-    H_len = len(hull)
-    flat_meta = [
-        (l, e, meta[(l, e)][0], meta[(l, e)][1], meta[(l, e)][2])
-        for l in range(model.num_layers)
-        for e in range(model.num_routed_experts)
-    ]
-    taus = [(epss[i] - epss[i + 1]) / (bpws[i + 1] - bpws[i]) for i in range(H_len - 1)]
-
-    def solve_for_penalty(lam_usage: float) -> Tuple[Dict[int, List[int]], float]:
-        if H_len == 1:
-            idx_map = {l: [0] * model.num_routed_experts for l in range(model.num_layers)}
-            u = fsum(u_e * bpws[0] for _, _, _, u_e, _ in flat_meta)
-            return idx_map, u
-
-        eff_imps = [imp / (1.0 + lam_usage * u_e * total_experts) for _, _, imp, u_e, _ in flat_meta]
-        max_eff = max(eff_imps) if eff_imps else 1.0
-        lo_mu, hi_mu = 0.0, max_eff * taus[0] * 1.05
-
+    def solve_for_penalty(price):
+        effective = [w / (1.0 + price * (c / slots) * total) for w, c in zip(weights, counts, strict=True)]
+        # Count accepted steps by binary search in each sorted group instead
+        # of re-walking every expert for every trial storage price.
+        steps = []
+        for floor, indices in groups.items():
+            costs = hulls[floor]
+            if len(costs) > 1:
+                ranked = sorted(effective[i] for i in indices if effective[i] > 0)
+                for j, slope in enumerate(slopes[floor]):
+                    steps.append((ranked, slope, costs[j + 1] - costs[j]))
+        lo_mu = 0.0
+        hi_mu = max(effective) * max((s for _, s, _ in steps), default=0) * 1.05
         for _ in range(22):
             mu = 0.5 * (lo_mu + hi_mu)
-            cuts = [mu / t for t in taus]
-            total = 0
-            for idx_f, (_, _, _, _, fl) in enumerate(flat_meta):
-                ei = eff_imps[idx_f]
-                pick = fl
-                while pick < H_len - 1 and ei >= cuts[pick]:
-                    pick += 1
-                total += costs[pick]
-            if total > target_units:
+            used = base + sum(delta * (len(ranked) - bisect_left(ranked, mu / slope))
+                              for ranked, slope, delta in steps)
+            if used > capacity:
                 lo_mu = mu
             else:
                 hi_mu = mu
 
-        cuts = [hi_mu / t for t in taus]
-        picks = [0] * len(flat_meta)
-        cur_sum = 0
-        cands = []
-        for idx_f, (_, _, _, _, fl) in enumerate(flat_meta):
-            ei = eff_imps[idx_f]
-            pick = fl
-            while pick < H_len - 1 and ei >= cuts[pick]:
-                pick += 1
-            picks[idx_f] = pick
-            cur_sum += costs[pick]
-            if pick < H_len - 1:
-                cands.append((ei * taus[pick], idx_f))
-
-        if cur_sum < target_units and cands:
-            cands.sort(reverse=True)
-            for _, idx_f in cands:
-                p_cur = picks[idx_f]
-                db = costs[p_cur + 1] - costs[p_cur]
-                if cur_sum + db <= target_units:
-                    picks[idx_f] = p_cur + 1
-                    cur_sum += db
-                if cur_sum >= target_units:
+        picks, candidates = minimum.copy(), []
+        for floor, indices in groups.items():
+            costs, gains = hulls[floor], slopes[floor]
+            cuts = [hi_mu / slope for slope in gains]
+            for i in indices:
+                if not effective[i]:
+                    continue
+                j = bisect_right(cuts, effective[i])
+                picks[i] = costs[j]
+                if j < len(gains):
+                    candidates.append((effective[i] * gains[j], i, costs[j + 1]))
+        spare = capacity - sum(picks)
+        if spare > 0:
+            for _, i, cost in sorted(candidates, reverse=True):
+                if cost - picks[i] <= spare:
+                    spare -= cost - picks[i]
+                    picks[i] = cost
+                if not spare:
                     break
+        return picks, sum(a * b for a, b in zip(picks, counts, strict=True))
 
-        idx_map: Dict[int, List[int]] = {l: [0] * model.num_routed_experts for l in range(model.num_layers)}
-        usage_bpw = 0.0
-        for idx_f, (l, e, _, u_e, _) in enumerate(flat_meta):
-            p_fin = picks[idx_f]
-            idx_map[l][e] = p_fin
-            usage_bpw += u_e * bpws[p_fin]
-        return idx_map, usage_bpw
-
-    idx_sol, u_bpw = solve_for_penalty(0.0)
-    if recipe.decode_bpw_cap > 0 and u_bpw > recipe.decode_bpw_cap + 1e-12:
+    picks, used = solve_for_penalty(0.0)
+    if used > cap:
         lo, hi = 0.0, 32.0
         for _ in range(12):
             mid = 0.5 * (lo + hi)
-            cand_idx, cand_u = solve_for_penalty(mid)
-            if cand_u > recipe.decode_bpw_cap:
+            trial, hot = solve_for_penalty(mid)
+            if hot > cap:
                 lo = mid
             else:
                 hi = mid
-                idx_sol = cand_idx
+                picks = trial
 
-    if recipe.k_bucket_penalty > 0 or len(hull) > MAX_K_GROUPS:
-        for l in range(model.num_layers):
-            row = idx_sol[l]
-            counts_by_i: Dict[int, List[int]] = {}
-            for e, i in enumerate(row):
-                counts_by_i.setdefault(i, []).append(e)
-            for i, es in list(counts_by_i.items()):
-                if len(es) <= 2 and i > 0 and (i - 1) in counts_by_i:
-                    if all(meta[(l, e)][2] <= i - 1 for e in es):
-                        for e in es:
-                            row[e] = i - 1
+    if recipe.k_bucket_penalty > 0 or len(pairs) > MAX_K_GROUPS:
+        for start in range(0, total, n):
+            buckets = {}
+            for i in range(start, start + n):
+                buckets.setdefault(picks[i], []).append(i)
+            for cost, indices in buckets.items():
+                if len(indices) <= 2:
+                    lower = previous[floors[indices[0]]].get(cost)
+                    if lower in buckets and all(previous[floors[i]].get(cost) == lower for i in indices):
+                        for i in indices:
+                            picks[i] = lower
 
     # Some discrete grids never cross the cap in the penalty search. Pay
     # the smallest marginal distortion per unit of hot traffic removed,
-    # preserving the per-expert floors. Infeasible floors are caught by
-    # the ledger and exporter using the final integer projection counts.
-    if recipe.decode_bpw_cap > 0:
-        used = sum(stats[l].counts[e] * costs[i] for l, row in idx_sol.items() for e, i in enumerate(row))
-        denominator = 6 * max(1, total_counts)
-        if used / denominator > recipe.decode_bpw_cap:
-            moves = []
+    # only moving to the previous point of this expert's legal hull.
+    used = sum(a * b for a, b in zip(picks, counts, strict=True))
+    if used > cap:
+        moves = []
 
-            def offer(l, e):
-                i = idx_sol[l][e]
-                importance, _, floor = meta[l, e]
-                count = stats[l].counts[e]
-                if i > floor and count:
-                    saved = count * (costs[i] - costs[i - 1])
-                    heappush(moves, (importance * (epss[i - 1] - epss[i]) / saved, l, e, saved))
+        def offer(i):
+            cost = picks[i]
+            lower = previous[floors[i]].get(cost)
+            if lower is not None and counts[i]:
+                saved = counts[i] * (cost - lower)
+                loss = weights[i] * (tbl[pairs[lower]] - tbl[pairs[cost]])
+                heappush(moves, (loss / saved, i, lower, saved))
 
-            for l, e in meta:
-                offer(l, e)
-            while moves and used / denominator > recipe.decode_bpw_cap:
-                _, l, e, saved = heappop(moves)
-                idx_sol[l][e] -= 1
-                used -= saved
-                offer(l, e)
+        for i in range(total):
+            offer(i)
+        while moves and used > cap:
+            _, i, lower, saved = heappop(moves)
+            picks[i] = lower
+            used -= saved
+            offer(i)
 
-    k_gu_out = {l: [hull[i][0] for i in idx_sol[l]] for l in range(model.num_layers)}
-    k_d_out = {l: [hull[i][1] for i in idx_sol[l]] for l in range(model.num_layers)}
+    if sum(picks) > capacity or used > cap:
+        raise LayerBudgetError("expert allocation exceeds routed target or decode cap")
+    k_gu_out = {i // n: [pairs[c][0] for c in picks[i:i+n]] for i in range(0, total, n)}
+    k_d_out = {i // n: [pairs[c][1] for c in picks[i:i+n]] for i in range(0, total, n)}
     return k_gu_out, k_d_out
 
 
@@ -668,6 +690,10 @@ def export_exl3_moe_plan(
         raise ValueError(reason)
     if reason := decode_limit_error(recipe, dec_bpw):
         raise ValueError(reason)
+    if (door and door.expert_granularity == "per_expert") or (door is None and stats is not None):
+        alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
+        if reason := expert_floor_error(recipe, model, stats, alpha, k_gu_map, k_d_map):
+            raise ValueError(reason)
     params_one = model.single_expert_params
     # vllm_exl3_moe: per-rank intermediate slices, replicated hidden vectors.
     ov_bits_one = 3 * (2 * model.hidden_size + model.moe_interm_size) * 16

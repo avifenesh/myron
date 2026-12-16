@@ -85,6 +85,32 @@ Before allocation, a memory estimate cannot establish feasibility. After allocat
 
 Use `--eps2d-json` for measured gate/up and down distortion, `--alpha-json` for sensitivity by layer and `--stats-dir` for pass-0 expert measurements. For example, `{"eps_2d":{"4/4":0.007881,"3.5/5":0.007395}}` compares two equal-cost allocations. The planner rescales relative MSE at a measured diagonal anchor when needed. `--eps 4:0.00055` overrides the K4 diagonal in proxy units after that step. Allocation and scoring use the same table. Supply all layer indices for sensitivity and one `layer_XX.json` per layer for routing. The estimates extrapolate missing measurements. Verify a proposed plan with the target encoder and engine before relying on its quality or timing.
 
+## Per-expert floors
+
+On a synthetic DeepSeek two-Spark plan, the old allocator gave **167 of 307** decision-sensitive experts 3.0 bpw despite a 3.33 bpw minimum. It accepted a cheaper rate if the estimated error looked low enough. It also pruned rate pairs before checking the minimum. That could remove the only legal option, as in the [measured Qwen4 grid](layer-frontier.md#why-the-middle-point-matters) with both a floor and a ceiling of 3.5.
+
+The [allocator](../src/drinkme/allocator.py) now takes the largest applicable minimum for each expert: the drafter's input layers, a high share of output energy, or the top fraction by decision-token share. The minimum applies to `(2 × gate_up + down) / 3`, so `(3, 4)` qualifies at 3.33. Each group gets its own convex hull **after** filtering. If no pair qualifies or the cheapest choices exceed either budget, the solver records an infeasible candidate. Combining small groups and reducing hot traffic must respect the same floors.
+
+The per-expert search is a relaxation. It prices upgrades using `alpha^gamma × tshare / tokens`, with `gamma` defaulting to 1. The ledger uses the same weights. Decision share controls the floor; the old extra 1.35 multiplier during selection is gone. To audit a plan in Python, pass `solver.stats`, `solver.alpha` and `door=solver.door` to `export_exl3_moe_plan`. Without routing statistics, energy and decision protections cannot be checked and traffic uses uniform counts.
+
+| DeepSeek, 2.801 stored / 2.981 decode limits | Violations before → after | Experts reassigned | Stored bpw | Decode bpw |
+|---|---:|---:|---:|---:|
+| Asymmetric, no decision floor | 0 → 0 | 0 | 2.800977 | 2.912160 |
+| Asymmetric, top 2% protected | 167 → 0 | 278 | 2.800825 | 2.911266 |
+| Integer, top 2% protected | 0 → 0 | 24 | 2.800911 | 2.905770 |
+| Half steps, top 2% protected | 0 → 0 | 68 | 2.800911 | 2.907671 |
+
+On this [15,360-expert fixture](../results/deepseek-expert-floors.json), enforcing the asymmetric floor raised the estimated KL proxy from .003411 to .003433. The default round-zero choice and the constrained two-Spark example above retained their original allocations. These are planner comparisons using synthetic routing, seed 42. They do not measure the published checkpoint.
+
+Run the [CPU replay](../scripts/check_expert_floors.py) after installing the package. It recomputes the current banks and checks the recorded comparison. To regenerate the old side, pass `--baseline old.py` after obtaining the pinned file with `git show fc090e4661b234300fad50f6b4eb2c0edd78bf61:src/drinkme/allocator.py > old.py`.
+
+```bash
+python scripts/check_expert_floors.py
+python -m pytest -q tests/test_expert_floors.py
+```
+
+The [tests](../tests/test_expert_floors.py) compare feasibility with enumeration on 360 small grids, including uneven traffic, zero mass, overlapping floors and dominated choices. They also check limits one floating-point step from an exact rate.
+
 ## Whole-layer allocation
 
 For a runtime that requires a single rate pair per layer, `drinkme` now keeps the best **executable** assignments at each budget. A fractional mixture of two rates might have lower error on paper, yet neither rate can replace the best whole layer. The [worked example and CPU replay](layer-frontier.md) use the measured Qwen4 sensitivity and the exact allocation from the 24 GB checkpoint.
