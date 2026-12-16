@@ -11,7 +11,10 @@ from datetime import datetime, timezone
 from itertools import pairwise
 from pathlib import Path
 
-from report_trellis_k4 import GROUPED_SOURCE, GROUPED_WHEEL, PAIRED_SOURCE, PAIRED_WHEEL, digest, require
+from report_trellis_k4 import (
+    ANCHOR_SOURCE, ANCHOR_WHEEL, GROUPED_SOURCE, GROUPED_WHEEL, PAIRED_SOURCE, PAIRED_WHEEL,
+    TRANSPOSE_SOURCE, TRANSPOSE_WHEEL, digest, require,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RESTART = ("part", "retry", "reload")
@@ -215,8 +218,9 @@ def upgraded_workers(folder, original, control):
         "grouped": ("6605a12c5a4aa8ceb571be7af71190d19915ed7a4b0eb11f0d991d2dc8cd26d9", GROUPED_WHEEL, GROUPED_SOURCE),
         "paired": ("08913b61d4ad27ce77d7e3e9a52084b6140461067a52000cbc49dc52d825dcfb", PAIRED_WHEEL, PAIRED_SOURCE),
         "transpose": ("b406506a869cbe0fb6b543f6c2c149fc172ff4667bed695752bcb05ffe39e0ca",
-                      "0b5e4afcf3c23a8bbe049d98de6d44b12c99f567e31549891043853d0b37d835",
-                      "8034937dc2b69e1d30f76a6e1abbc83a2b4994e0a28bde27f02491ee9b2a1383"),
+                      TRANSPOSE_WHEEL, TRANSPOSE_SOURCE),
+        "anchor": ("99d62d2f1be5ab9c2553f572f106df4d7b484b81f4479e76a3d1ec2b5027779c",
+                   ANCHOR_WHEEL, ANCHOR_SOURCE),
     }[folder.name]
     require(digest(manifest) == expected, "different worker archive")
     for line in manifest.read_text().splitlines():
@@ -243,7 +247,7 @@ def upgraded_workers(folder, original, control):
     return summary
 
 
-def report(root, *, paired=False, transpose=False):
+def report(root, *, paired=False, transpose=False, anchor=False):
     files = {f"{name}/{leaf}" for name in CASES for leaf in
              ("raw.jsonl", "start.txt", "end.txt", "gpu.csv", "device.csv", "exit.txt")}
     for text in (root / "files.sha256").read_text().splitlines():
@@ -305,10 +309,12 @@ def report(root, *, paired=False, transpose=False):
                 full = rows
     summaries["restart"] = restart(processes, small)
     kernels = ["grouped"]
-    if paired or transpose:
+    if paired or transpose or anchor:
         kernels.append("paired")
-    if transpose:
+    if transpose or anchor:
         kernels.append("transpose")
+    if anchor:
+        kernels.append("anchor")
     for kernel in kernels:
         summaries[kernel] = upgraded_workers(root / kernel, full, baseline[0])
         samples[kernel] = telemetry(root / kernel)
@@ -320,5 +326,7 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path, nargs="?", default=ROOT / "results/expert-shards")
     parser.add_argument("--paired", action="store_true", help="also check the paired-step wheel and decoded outputs")
     parser.add_argument("--transpose", action="store_true", help="also check the paired and transpose wheels")
+    parser.add_argument("--anchor", action="store_true", help="include direct initialization and all previous wheels")
     args = parser.parse_args()
-    print(json.dumps(report(args.archive, paired=args.paired, transpose=args.transpose), indent=2, allow_nan=False))
+    print(json.dumps(report(args.archive, paired=args.paired, transpose=args.transpose, anchor=args.anchor),
+                     indent=2, allow_nan=False))

@@ -155,6 +155,27 @@ __device__ __forceinline__ unsigned trace(const uint8_t* decisions, unsigned edg
     return edge;
 }
 
+__device__ __forceinline__ void anchored(const half* tile, half* costs, uint8_t* decisions, unsigned anchor) {
+    // Three nibbles replace the whole 12-bit state. Until then every
+    // reachable edge has exactly one predecessor: the next anchor nibble.
+    const unsigned edge = logical() << 2;
+    const unsigned prefix = (anchor << 12) | edge;
+    const half d0 = __hsub(value((prefix >> 8) & 65535u), tile[0]);
+    const half d1 = __hsub(value((prefix >> 4) & 65535u), tile[1]);
+    const half cost = __hfma(d1, d1, __hmul(d0, d0));
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const half d2 = __hsub(value((prefix & 65535u) | j), tile[2]);
+        costs[slot(edge | j)] = __hfma(d2, d2, cost);
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        reinterpret_cast<uint16_t*>(decisions + j * pairs)[threadIdx.x] =
+            ((anchor >> (8 - 4 * j)) & 15) * 0x1111u;
+    }
+    __syncthreads();
+}
+
 __global__ __launch_bounds__(threads, 1) void search_k4(
     const float* input, float* decoded, uint16_t* codes, uint8_t* history, int* invalid, int count) {
     __shared__ __align__(16) half costs[2][states];
@@ -204,10 +225,10 @@ __global__ __launch_bounds__(threads, 1) void search_k4(
             anchor = start;
         }
         __syncthreads();
-        advance<true, true>(levels, __low2half2(words[0]), nullptr, even, decisions, anchor);
-        advance<true, false>(levels, __high2half2(words[0]), costs[0], odd, decisions + pairs, anchor);
+        anchored(tile, costs[0], decisions, anchor);
+        advance<true, false>(levels, __high2half2(words[1]), costs[0], odd, decisions + 3 * pairs, anchor);
         #pragma unroll 1
-        for (int j = 1; j < steps / 2; ++j) {
+        for (int j = 2; j < steps / 2; ++j) {
             const half2 x = words[j];
             advance<true, false>(levels, __low2half2(x), costs[1], even, decisions + 2 * j * pairs, anchor);
             advance<true, false>(levels, __high2half2(x), costs[0], odd, decisions + (2 * j + 1) * pairs, anchor);

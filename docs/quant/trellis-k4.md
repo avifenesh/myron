@@ -1,6 +1,6 @@
 # Faster four-bit EXL3 expert encoding on SM120
 
-On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.44 seconds** with the optional K4 search, down from **10.98 seconds** with ExLlamaV3 1.7.4. That is 2.02× the throughput across five paired runs at 77.62–88.91 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
+On an RTX 5090 Laptop GPU, I encoded four synthetic SwiGLU experts in **5.43 seconds** with the optional K4 search, down from **11.17 seconds** with ExLlamaV3 1.7.4. That is 2.06× the throughput across five paired runs at 78.84–89.28 °C. The stored weights and scales matched on all 12 projections. This measures the encoder on resident inputs. The [30-minute target](https://github.com/avifenesh/drinkme/issues/1) also includes calibration, I/O, replay, export and verification.
 
 ## Reproduce the comparison
 
@@ -22,16 +22,17 @@ No checkpoint is required. Add `--check-baseline` to require my exact batch dige
 To check the recorded runs on CPU with only Python 3.10+:
 
 ```bash
+python scripts/report_k4_search.py --anchor
 python scripts/report_k4_search.py --transpose
 python scripts/report_k4_search.py --paired
 python scripts/report_k4_search.py --trace
 python scripts/report_k4_search.py
 ```
 
-The reports check [transposed costs](#transposed-costs), [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/f46414fc87c3a08cb4b9b3dc7b17abbd7a543a9b/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
+The reports check [direct initialization](#three-steps-with-no-choice), [transposed costs](#transposed-costs), [paired steps](#two-steps-per-loop), [shared traceback](#moving-traceback-into-shared-memory) and [grouped search](#sharing-predecessor-reads), respectively. To isolate the latest change, build the [previous kernel](https://github.com/avifenesh/drinkme/blob/bc8af6238e08adf93f580a23fdf94681348e61e0/src/drinkme/trellis_k4.cu) from a Git checkout containing that commit. Use it as the first library and the current build above as the second.
 
 ```bash
-git show f46414fc87c3a08cb4b9b3dc7b17abbd7a543a9b:src/drinkme/trellis_k4.cu > previous.cu
+git show bc8af6238e08adf93f580a23fdf94681348e61e0:src/drinkme/trellis_k4.cu > previous.cu
 nvcc -O3 -std=c++17 -ccbin g++-13 -arch=sm_120 -Xcompiler=-fPIC \
   --shared --cudart shared previous.cu -o previous.so
 OMP_NUM_THREADS=4 python scripts/compare_k4_search.py ./previous.so ./trellis-k4.so --batch > steps.jsonl
@@ -50,6 +51,21 @@ packed = encode_swiglu_expert_batch_sauce(**inputs, k4_search=search)
 ```
 
 Reuse `search` on the same device and stream. Only four-bit MUL1 projections use it. Other rates use ExLlamaV3, as does the whole batch when you omit `k4_search`. The [CUDA kernel](../src/drinkme/trellis_k4.cu) keeps all 4,096 states, rounds costs in half precision and prefers the lowest predecessor on a tie. It skips decisions for the half-pass that never enters traceback. Each persistent block packs two four-bit decisions per byte and reuses its scratch across tiles. The [wrapper](../src/drinkme/trellis_k4.py) checks for nonfinite costs and broken rings before returning a projection.
+
+### Three steps with no choice
+
+The second pass starts at one known 12-bit state. Each step shifts in four new bits. After three steps every state is reachable by exactly one path. For an anchor `abc` and a destination `def` in hexadecimal, the first three codebook entries are `abcd`, `bcde` and `cdef`. Their predecessor decisions are `a`, `b` and `c`. I compute these costs directly with the same half-precision multiply and two fused multiply-adds, then start the 16-way search at the fourth step. The first pass has no fixed anchor and still searches normally.
+
+| Control | Work | Control median | Direct start | Ratio | Five paired ratios, min–max | Sampled °C |
+|---|---|---:|---:|---:|---:|---:|
+| [Transposed costs](../results/trellis-k4/anchor/batch/raw.jsonl) | Search and packing, 41,472 tiles | 235.25 ms | 232.62 ms | 1.011× | 1.008–1.013× | 58.00–70.75 |
+| Transposed costs | Four experts | 5.234 s | 5.171 s | 1.012× | 1.011–1.019× | 69.16–86.91 |
+| [ExLlamaV3 1.7.4](../results/trellis-k4/anchor/wheel/raw.jsonl) | Search and packing, 41,472 tiles | 598.79 ms | 235.22 ms | 2.546× | 2.376–2.703× | 64.66–76.69 |
+| ExLlamaV3 1.7.4 | Four experts | 11.174 s | 5.430 s | 2.058× | 2.058–2.093× | 78.84–89.28 |
+
+The [same-run comparison](../results/trellis-k4/anchor/batch/gpu.csv) measures the incremental gain. The [installed wheel](../results/trellis-k4/anchor/wheel/gpu.csv) includes every earlier improvement and had 7.56% upstream and 6.13% candidate batch spread. The [compiler](../results/trellis-k4/anchor/nvcc.log) reported 64 registers, 33,928 shared bytes and no spills. All 60,116 test tiles matched upstream, including the circular decode check. Both full runs matched all 12 stored projections. I also [checked the packed files after reload](expert-shards.md#direct-initialization-through-reload).
+
+Before the full comparison, [direct initialization](../results/trellis-k4/anchor/search/raw.jsonl) won five search pairs, 230.99 vs 234.29 ms. I rejected two alternatives that changed only how traceback reads its decisions. [Reordering groups during the copy](../results/trellis-k4/anchor/plain/trellis_k4.cu) shortened the final traceback loop from 84 to 63 instructions but [lost all five pairs](../results/trellis-k4/anchor/plain/raw.jsonl), 249.67 vs 247.06 ms. [Spreading the writes across shared-memory banks](../results/trellis-k4/anchor/swizzle/trellis_k4.cu) gave [mixed results](../results/trellis-k4/anchor/swizzle/raw.jsonl), 233.55 vs 233.66 ms. Both passed the same tile gates.
 
 ### Transposed costs
 
