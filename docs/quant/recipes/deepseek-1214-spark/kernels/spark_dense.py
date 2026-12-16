@@ -27,16 +27,15 @@ OBSERVED = {"calls": 0, "rows": 0, "grouped_calls": 0, "fallback_calls": 0}
 _ws: dict = {}
 
 
-def _buffers(n: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-    key = str(device)
+def _buffer(n: int, device, dtype) -> torch.Tensor:
+    # Shared experts can run on an auxiliary stream. Most projections write
+    # bf16 directly, so reserve an fp16 intermediate only on the fallback.
+    key = (device, torch.cuda.current_stream(device).cuda_stream, dtype)
     b = _ws.get(key)
-    if b is None or b[0].numel() < n:
-        b = (
-            torch.empty((n,), dtype=torch.half, device=device),
-            torch.empty((n,), dtype=torch.bfloat16, device=device),
-        )
+    if b is None or b.numel() < n:
+        b = torch.empty((n,), dtype=dtype, device=device)
         _ws[key] = b
-    return b
+    return b[:n]
 
 
 def usable(x: torch.Tensor, rows: int, lins) -> bool:
@@ -81,14 +80,12 @@ def _weight(lin, device) -> torch.Tensor:
     from exllamav3.ext import exllamav3_ext as ext
 
     n = lin.in_features * lin.out_features
-    w16, wbf = _buffers(n, device)
+    wb = _buffer(n, device, torch.bfloat16).view(lin.in_features, lin.out_features)
     if RECON_BF16 and lin.mul1 and not lin.mcg and 2 <= int(lin.K) <= 6:
-        wb = wbf[:n].view(lin.in_features, lin.out_features)
         _recon_ext().reconstruct_had_bf16(wb, lin.trellis, lin.suh, lin.svh, int(lin.K))
         return wb
-    w = w16[:n].view(lin.in_features, lin.out_features)
+    w = _buffer(n, device, torch.half).view(lin.in_features, lin.out_features)
     ext.reconstruct_had_slice(w, lin.trellis, lin.suh, lin.svh, lin.K, lin.mcg, lin.mul1, 0)
-    wb = wbf[:n].view(lin.in_features, lin.out_features)
     wb.copy_(w)
     return wb
 

@@ -55,7 +55,7 @@ case "$1" in
     read -r ip gid < <(python3 "$here/fabric.py" "$nic" "$hca")
     if [[ $rank == 0 ]]; then [[ $ip == "$master" ]]; else [[ $ip != "$master" ]]; fi
     python3 "$here/verify.py" "$model" "$cache"
-    seqs=8; batch=4608; length=1048576; kv=2214592512; images=0
+    seqs=8; batch=3072; length=1048576; kv=2214592512; images=0
     graph='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4,6,8,12,16,24,32,40,48],"max_cudagraph_capture_size":48}'
     case "$profile" in
       text) ;;

@@ -1,0 +1,1 @@
+{"test": "image rejection", "status": 400, "reason": "{\"error\":{\"message\":\"At most 0 image(s) may be provided in one prompt. (parameter=image)\",\"type\":\"BadRequestError\",\"param\":\"image\",\"code\":400}}", "pass": true}

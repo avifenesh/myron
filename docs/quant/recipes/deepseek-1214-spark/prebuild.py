@@ -5,6 +5,7 @@ from time import monotonic
 import spark_dense
 import spark_pfx
 import spark_sign_views
+from check_scratch import main as check_scratch
 from vllm.models.deepseek_v41.common.engram import _load_engram_disk_ext
 from vllm_exl3_moe import kernels, l2pf, mrow, rdma, router, smoe, tf_experts
 
@@ -25,3 +26,5 @@ for build in (
     print(f"{build.__module__}.{build.__name__}", flush=True)
     module = build()
     print(f"{module.__name__}: {monotonic() - start:.2f}s", flush=True)
+
+check_scratch()

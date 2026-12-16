@@ -2,7 +2,48 @@
 
 I used the [1214 2.8 bpw weights](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/a3b1cfea181a49f459b0a7874b98cb1a94837472) with TP2, disk-backed Engram and confidence-based DSpark up to five drafts. The [launch recipe](README.md) includes the settings and model checks. All requests here used temperature 0 with thinking off, except the tokenization fixtures that explicitly request thinking.
 
-## Reproducing the short prompts
+## Current text profile
+
+I ran `pair.py launch` without `--tune` on December 16. With the weights and compiled extensions already on both hosts, the server [answered its first question](measurements/lean/launch.log) 219.6 seconds after startup began. vLLM reported **96.64 GiB loaded per rank** on the [head](measurements/lean/startup-0.log) and [worker](measurements/lean/startup-1.log), 1,114,407 shared KV tokens and a 1,048,576-token limit per request, including chat framing and output.
+
+I used a new synthetic journal and a new cache salt for each test. The API reported zero cached prompt tokens for both. Each answer matched the hidden code exactly. The follow-up asked for 256 tokens of counting and returned 1 through 128. The last column is the counting rate, not the rate of the seven-token retrieval answer.
+
+| Input tokens | Cold TTFT | Reused tokens | Follow-up TTFT | Counting decode |
+|---|---:|---:|---:|---:|
+| [65,536](measurements/lean/65536.jsonl) | 29.27 s | 65,536 | 0.53 s | 124.45 tok/s |
+| [1,048,064](measurements/lean/1048064.jsonl) | 525.44 s | 1,048,064 | 2.71 s | 134.78 tok/s |
+
+The longer prompt hid the code after 18,870 of 58,221 records. The follow-up finished at 1,048,348 total tokens, 228 below the per-request limit. Linux `MemAvailable` reached a minimum of [3.61 GiB on the head](measurements/lean/memory-0.csv) and [4.76 GiB on the worker](measurements/lean/memory-1.csv), sampled every 500 ms. This is one retrieval at each length on an otherwise idle pair. It doesn't establish long-running stability or accuracy across arbitrary million-token tasks.
+
+To run the same test on the head with a new code:
+
+```bash
+python3 ~/.cache/drinkme-1214/recipe/probe.py long --length 1048064 --followup
+```
+
+The text profile now processes up to 3,072 prompt tokens per chunk. The prompt kernel reuses a gate buffer for its down projection, allocates FP32 partials only on fallback and gives each CUDA stream its own dense workspace. The [startup check](check_scratch.py) compared reused and separate outputs bit for bit on both ranks, including the 1,024/1,025-row transition. It measured 240 MiB less scratch for the test allocation. This check isolates buffer reuse; changing the chunk size can still change floating-point results.
+
+### Short prompts on this profile
+
+I used set B, one warmed stream and a 384-token cap. All three prompts triggered the five-run rule below. Each [response hash](measurements/lean/decode.json) matched the corresponding short-prompt run on the earlier recipe. I kept the slower fourth code and essay runs in the ranges. These were separate boots, not a controlled speed comparison.
+
+| Prompt | Input | Output | Median TTFT | Median decode | Range, tok/s |
+|---|---:|---:|---:|---:|---:|
+| Python LRU cache | 43 | 384 | 156 ms | 93.81 tok/s | 81.25–94.51 |
+| Printing press essay | 23 | 376 | 126 ms | 53.01 tok/s | 50.81–53.30 |
+| Counting, one number per line | 23 | 384 | 128 ms | 135.04 tok/s | 134.49–135.67 |
+
+[Tokenizer and arithmetic](measurements/lean/smoke.jsonl), [two-turn tool use](measurements/lean/tools.jsonl) and [text-only image rejection](measurements/lean/text-only.jsonl) also passed.
+
+After the long request finished, I ran the [set A concurrency test](measurements/lean/concurrent.jsonl). Each group started its streams together. I reversed the order of the three group sizes on alternating repetitions. All 70 responses reached 256 tokens. These are short requests, not concurrent million-token requests.
+
+| Streams | Median aggregate over five groups, tok/s | Range, tok/s | Median individual TTFT | Median individual decode |
+|---|---:|---:|---:|---:|
+| 2 | 74.90 | 65.96–75.22 | 307 ms | 44.81 tok/s |
+| 4 | 103.16 | 102.28–107.90 | 440 ms | 35.70 tok/s |
+| 8 | 138.93 | 134.07–140.62 | 772 ms | 25.65 tok/s |
+
+## Earlier public recipe and policy comparison
 
 I started both ranks from [the public recipe at `6016159`](https://github.com/avifenesh/drinkme/tree/601615986894241571c91af17d335f2e9bac7901/recipes/deepseek-1214-spark) on December 16. I used the text profile, a 1,048,576-token limit and `--tune` to record DSpark decisions. **The short prompts below used only 23 or 43 input tokens.** I warmed each prompt with 32 output tokens, then ran it three times. I extended to five when the range exceeded 0.5% of the median. [Request timings and response hashes](measurements/policy/decode.json).
 
@@ -48,6 +89,8 @@ python3 kit_bench.py --base http://127.0.0.1:8000 --model dsv41 concurrent --set
 ```
 
 ## Cold retrieval and cached follow-up
+
+The following measurements used the earlier 4,608-token chunks. See [current text profile](#current-text-profile) for the 3,072-token runs.
 
 On December 16 I started from the pinned public image and empty extension caches. I loaded 96.73 GiB per rank in the text profile. vLLM reported 1,065,762 shared KV tokens, a per-request ceiling of 1,048,576 and a maximum concurrency of 1.02× at that length. I enabled `--tune` for policy telemetry with the original cost table.
 

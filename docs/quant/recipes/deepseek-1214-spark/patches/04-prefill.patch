@@ -67,7 +67,23 @@
 +                    prompt_group=1 if m <= 1024 else None)
 --- a/vllm_exl3_moe/tf_experts.py
 +++ b/vllm_exl3_moe/tf_experts.py
-@@ -308,7 +308,7 @@
+@@ -270,11 +270,10 @@
+         self.xg = None if prompt else torch.zeros((P, D), dtype=torch.float16, device=device)
+         self.xu = None if prompt else torch.zeros((P, D), dtype=torch.float16, device=device)
+         self.xd = torch.zeros((P, I), dtype=torch.float16, device=device)
+-        # gate and up write 2 * splits * P * I partials, down splits * P * D. Prompt chunks' grouped launches fold the
+-        # splits (gate / up: one sum each; mma3's bf16 down outputs after them), so a prompt scratch starts at that
+-        # size and routed() grows it for a call that needs the splits (TF_EXL3_PROMPT_TILES=0, shapes the tiles do not
+-        # divide): 528 -> 294 MB at 2048 rows of a TP2 DeepSeek-V4.1 rank
+-        zrow = prompt_z(D, I) if prompt else max(2 * self.cfg_gu[2] * I, self.cfg_d[2] * D)
++        # The large prompt kernel reuses the rotated gate buffer for down outputs. Only the
++        # fallback needs fp32 partials: routed() sizes them from the actual call, not the
++        # largest chunk ever seen. Decode still allocates its full scratch before capture.
++        zrow = 0 if prompt else max(2 * self.cfg_gu[2] * I, self.cfg_d[2] * D)
+         self.z = torch.zeros((zrow * P,), dtype=torch.float32, device=device)
+         self.prompt = prompt
+         self.y = None if prompt else torch.zeros((P, D), dtype=torch.float32, device=device)
+@@ -308,7 +307,7 @@
             out: torch.Tensor | None, R: int, limit: float = math.inf, act_mode: int = ACT_F32,
             group: bool = True, prompt: bool | None = None, add: torch.Tensor | None = None,
             kernel: str | None = None, decode: str | None = None,
@@ -76,7 +92,7 @@
      """Routed experts of R rows (picks >= E skipped): Y per slot, or ``out`` = the wts-weighted sum when ``wts`` (plus
      ``add`` [R, D] fp32 added last, in the same launch, when given).
  
-@@ -323,6 +323,9 @@
+@@ -323,6 +322,9 @@
      waits just before its down launch, every other path before its first launch.
      """
  
@@ -86,7 +102,7 @@
      ext = _ext()
      D, I, E = ex.dims, ex.width, ex.count
      slots = s.slots
-@@ -331,6 +334,13 @@
+@@ -331,6 +333,13 @@
          raise ValueError(f"{R} rows but the scratch holds {s.rows}")
      ids, members = s.window(R)
      chunk = group and R >= EXACT_ROWS
@@ -100,7 +116,7 @@
      mode = DECODE if decode is None else decode
      if (mode == "fused" and group and not chunk and getattr(ex, "aligned16", False)
              and getattr(s, "cnt_gu", None) is not None and s.y is not None
-@@ -340,7 +350,7 @@
+@@ -340,7 +349,7 @@
      if before_down is not None:
          torch.cuda.current_stream().wait_event(before_down)
      fast = chunk and (PROMPT if prompt is None else prompt) and all(
@@ -109,7 +125,7 @@
      if fast:
          # a prompt chunk: experts' member counts on the device, the busiest one read back once to size the member
          # groups, then each used expert lists its members (the grouping of any number of rows, in parallel)
-@@ -348,7 +358,7 @@
+@@ -348,7 +357,7 @@
          # the member lists' stride: the busiest expert's count read back, or (work lists: no program walks past an
          # expert's groups) R itself, no host read; a chunk's shared expert has all R rows, so the stride is the same
          busiest = R if GROUP_LIST else int(s.counts.max())
@@ -118,7 +134,7 @@
          members = s.members_buf[:ids.shape[0] * max(tile, -(-busiest // tile) * tile)].view(ids.shape[0], -1)
          ext.group_place(pick, s.counts, ids, s.count, members, R, slots, E)
      elif chunk:
-@@ -365,11 +375,13 @@
+@@ -365,11 +374,13 @@
              max(ex.k2_gu[1], ex.k2_d[1]) <= 10)
      mma3 = (mma2 and kern == "mma3" and x.dtype == torch.bfloat16 and x.stride(1) == 1 and x.stride(0) % 4 == 0
              and ex.k2_gu[1] <= 8)
@@ -133,7 +149,7 @@
      nt, w, sk, pf = s.cfg_gu
      # mma per projection: a down whose K chains do not split into MMA_KB steps (a TP2 DeepSeek-V4.1 rank: I = 1152)
      # still lets gate/up take the mma kernel
-@@ -380,8 +392,8 @@
+@@ -380,8 +391,8 @@
      if fast and GROUP_LIST and not (mma2 or mma3):
          # the work lists of the gate / up and the down launches (64-row blocks for the mma kernel, the rows kernel's
          # member groups): one launch on the device, each list as long as the shape allows (no host read)
@@ -144,7 +160,7 @@
          maxu = ids.shape[0]
          work_gu = torch.empty((_list_len(P, maxu, rows_gu), 2), dtype=torch.int32, device=x.device)
          work_d = (work_gu if rows_d == rows_gu else
-@@ -409,14 +421,14 @@
+@@ -409,14 +420,14 @@
                          P, sk, slots, ex.cb, w, ex.k2_gu[0], ex.k2_gu[1], 1 | _mma_steps() << 1, work_gu)
      elif fast:
          # one program runs the K splits in order and writes their sum from 0, as the epilogue would add them
@@ -161,7 +177,7 @@
                          float(limit), act_mode)
      nt, w, sk, pf = s.cfg_d
      dsk = sk                          # the down partials' splits as down_combine reads them
-@@ -440,7 +452,7 @@
+@@ -440,7 +451,7 @@
                          I, D, P, sk, slots, ex.cb, w, ex.k2_d[0], ex.k2_d[1], int(sk > 1) | _mma_steps() << 1, work_d)
          dsk = 1
      elif fast:

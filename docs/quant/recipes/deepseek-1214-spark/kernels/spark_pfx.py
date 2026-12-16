@@ -118,10 +118,10 @@ def routed(
         ex.k2_gu[1],
         VG,
     )
-    need = P * D // 2  # Y [P, D] bf16 in the prompt scratch's fp32 z
-    if s.z.numel() < need:
-        s.z = torch.zeros((need,), dtype=torch.float32, device=x.device)
-    Y = s.z[:need].view(torch.bfloat16).view(P, D)
+    # gateup finished reading xg on this stream. Down reads xd and writes a
+    # complete bf16 row for every live slot; combine skips the other slots.
+    # The next rot_in overwrites every live slot before gateup reads it.
+    Y = s.xg[:P].view(torch.bfloat16)
     P_.down(
         s.xd,
         ex.down_ptr,

@@ -65,4 +65,4 @@ I compared both quantizations with the native 1214 model on 254,846 positions fr
 | [Mia v3 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) | 199.00 GiB | 0.02145 | 0.03201 | 95.53% |
 | [drinkme 2.8 bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | 189.67 GiB | 0.01462 | 0.02460 | 96.43% |
 
-Core weight sizes exclude the two upstream Engram files. On two 128 GB Sparks I verified exact retrieval first at 50,270 tokens, then at 1,000,000 uncached input tokens. The latter took 606.4 seconds to the first token. See the [launch recipe](../recipes/deepseek-1214-spark/) and [per-request results](../recipes/deepseek-1214-spark/RESULTS.md) for the workload and memory limits.
+Core weight sizes exclude the two upstream Engram files. On two 128 GB Sparks I retrieved an exact code from 1,048,064 uncached input tokens. That single request took 525.4 seconds to the first token. See the [launch recipe](../recipes/deepseek-1214-spark/) and [per-request results](../recipes/deepseek-1214-spark/RESULTS.md) for the workload and memory limits.

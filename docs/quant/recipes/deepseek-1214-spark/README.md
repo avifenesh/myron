@@ -36,10 +36,10 @@ python3 pair.py down --head spark-a --worker spark-b
 
 | Start with | Per-request limit, including output | What I tested |
 |---|---:|---|
-| `--profile text` (default) | 1,048,576 tokens, no images | Retrieved a code from 1,000,000 uncached input tokens. First token in 606.4 s. |
+| `--profile text` (default) | 1,048,576 tokens, no images | Retrieved a code from 1,048,064 uncached input tokens. First token in 525.4 s. |
 | `--profile vision` | 131,072 tokens, one image | Read a code and identified the image in a 130,336-token request. First token in 53.5 s. |
 
-One million tokens uses nearly the whole shared cache. Leave both machines idle apart from the server. [Measurements and limits](RESULTS.md) include short decode speeds, memory headroom, cold prompts and cached follow-ups.
+One million tokens uses nearly the whole shared cache. Leave both machines idle apart from the server. The [measurements](RESULTS.md) include the short decode runs, available memory, cold prompts and cached follow-ups.
 
 To enable images, add `--profile vision` to `launch`. If text is already running, stop it first. Once you've prepared the nodes, `up` starts either profile without rebuilding. Repeat your `--model` option if you chose a custom path.
 
@@ -111,6 +111,7 @@ python3 pair.py down "${pair[@]}"
 - **Memory:** start with at least 112 GiB `MemAvailable` per node. GB10 shares RAM with the CPU. Check `MemFree` too: after a large download, reclaimable page cache can leave less free memory than CUDA expects. I used freshly cleared file caches on idle nodes. A clean reboot before `up` is another way to start with free RAM. The supervisor stops a rank below 1.5 GiB available. It also stops on peer loss after 90 seconds. `--until UNIX_SECONDS` sets an optional absolute stop time.
 - **Network:** check the IPv4 route, GID, connected adapters and `TP2 peer heartbeat established` on both ranks. Look for `EXL3 RDMA all-reduce: rank` in the logs. The image can warn about missing DeepSelect and unsupported FlashInfer all-reduce even when the EXL3 path is active.
 - **Recovery:** `down` stops only the labeled `drinkme-1214` containers and saves their logs under `~/.cache/drinkme-1214/serve-*.log`. Failed starts do this automatically for that launch ID. `jit/memory.csv` records Unix time and Linux `MemAvailable` in KiB. Keep the same `--dir` and `--cache` on all commands if you override them.
+- **Shutdown logs:** I saw `EngineDeadError` after `[shutdown] API server: shutdown triggered` during an intentional `down`. If the API stops during a request, look for the earliest error on either rank, including a memory guard or heartbeat timeout.
 
 ## Which engine?
 
