@@ -195,12 +195,14 @@ def frozen(mac, cpu):
                     require(arm["worse_groups"] == 0, "non-monotone stored reconstruction")
             for split, n in (("validation", 8), ("test", 16)):
                 require(0 < r[split]["energy"] < math.inf and 0 < r[split]["routes"] <= n * 256, "CPU coverage")
-        den = sum(r["test"]["energy"] for r in experts)
+        # Python 3.12 changed float sum(). Round the two totals consistently
+        # before dividing so the same raw receipts replay on 3.10 as well.
+        den = math.fsum(r["test"]["energy"] for r in experts)
         result[layer] = dict(
             paired_nmse={name: comparison(arms["stock64"]["test"]["sse"], arms[name]["test"]["sse"])
                          for name in arms if name not in ("stock64", "bf16")},
             cpu_routes=sum(r["test"]["routes"] for r in experts),
-            cpu_contribution_nmse={name: sum(r["arms"][name]["test"] for r in experts) / den
+            cpu_contribution_nmse={name: math.fsum(r["arms"][name]["test"] for r in experts) / den
                                    for name in experts[0]["arms"]})
     return result
 

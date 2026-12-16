@@ -2,6 +2,7 @@
 
 import json
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ pytest.importorskip("numpy")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
+    import report_w8
     import report_w8_refit as audit
 finally:
     sys.path.pop(0)
@@ -21,6 +23,17 @@ VALIDATION = "qwen3-w8-fp16-swiglu.json"
 
 def read(name):
     return json.loads((RESULTS / name).read_bytes())
+
+
+def test_frozen_nmse_uses_correctly_rounded_sums_on_all_python_versions():
+    cpu = read("qwen4-w8-cpu.json")
+    measured = report_w8.frozen(read("qwen4-w8-experts.json"), cpu)
+    for layer, data in cpu["layers"].items():
+        experts = data["experts"]
+        energy = sum(Fraction(x["test"]["energy"]) for x in experts)
+        for name in experts[0]["arms"]:
+            error = sum(Fraction(x["arms"][name]["test"]) for x in experts)
+            assert measured[layer]["cpu_contribution_nmse"][name] == float(error) / float(energy)
 
 
 def hashes():
