@@ -1,0 +1,49 @@
+{
+  "beam_width": 5,
+  "cases": 50,
+  "data": "synthetic",
+  "disagreements": 0,
+  "machine": "arm64",
+  "measurement": "All cases on CPU, prebuilt steps excluded, Python peak traced separately",
+  "median_ms": {
+    "audit": 5.7682,
+    "reconstruct": 8.9787
+  },
+  "os": "Darwin",
+  "outcomes": {
+    "horizon": 10,
+    "not_shortlisted": 10,
+    "post_eot": 10,
+    "pruned": 10,
+    "survived": 10
+  },
+  "peak_bytes": {
+    "audit": 4432,
+    "reconstruct": 23456
+  },
+  "python": "3.12.16",
+  "samples_ms": {
+    "audit": [
+      5.7022,
+      5.8154,
+      5.7855,
+      5.7282,
+      5.723,
+      5.8405,
+      5.7508,
+      5.893
+    ],
+    "reconstruct": [
+      9.1215,
+      9.1417,
+      8.5317,
+      8.8905,
+      8.9439,
+      8.6852,
+      9.0538,
+      9.0136
+    ]
+  },
+  "seed": 71356,
+  "steps": 190
+}
