@@ -1,11 +1,15 @@
 """Export and validate a text-only group-affine safetensors checkpoint."""
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load as load_bytes, load_file, save_file
 import torch
 
 from .qwen import (SOURCES, TABLE, HostNGrams, HostWords, Shards, install, layer_weights,
@@ -51,6 +55,28 @@ def load_layer(layer, name, profile, state, device):
 
 def _tail(name):
     return "hyper_connection_mixer" if name == "q4" else "norm"
+
+
+def _read_verified_layer(path, row):
+    # The exact bytes hashed here are also the ones deserialized. On remote
+    # filesystems a separate hash pass followed by mmap faults can be costly.
+    data = path.read_bytes()
+    if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise ValueError(f"Corrupt checkpoint file: {path.name}")
+    return load_bytes(data)
+
+
+def _prefetch_layers(root, files, count, workers):
+    """Bound the number of live layer reads even with Python < 3.14."""
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i in range(count):
+            key = f"layer-{i:02d}.safetensors"
+            pending.append(pool.submit(_read_verified_layer, root / key, files[key]))
+            if len(pending) == workers:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
 
 
 def export(src, profile, out, tok_root=None):
@@ -101,6 +127,9 @@ def export(src, profile, out, tok_root=None):
 def load(root, name, profile, device="cuda", *, verify=True):
     root = Path(root)
     src = SOURCES[name]
+    workers = int(os.environ.get("DRINKME_AFFINE_READ_WORKERS", "0")) if verify else 0
+    if not 0 <= workers <= 4:
+        raise ValueError("DRINKME_AFFINE_READ_WORKERS must be between 0 and 4")
     lock = json.loads((root / "drinkme.json").read_bytes())
     if (profile not in ("a100", "l4") or lock["format"] != FORMAT
             or lock["model"] != name or lock["revision"] != src.revision
@@ -108,7 +137,8 @@ def load(root, name, profile, device="cuda", *, verify=True):
         raise ValueError("Checkpoint inventory, source or profile mismatch")
     for key, row in lock["files"].items():
         path = root / key
-        if path.stat().st_size != row["bytes"] or (verify and sha256(path) != row["sha256"]):
+        check_now = verify and not (workers and key.startswith("layer-"))
+        if path.stat().st_size != row["bytes"] or (check_now and sha256(path) != row["sha256"]):
             raise ValueError(f"Corrupt checkpoint file: {key}")
     cfg = root / "source_config.json"
     if sha256(cfg) != src.config:
@@ -137,8 +167,10 @@ def load(root, name, profile, device="cuda", *, verify=True):
             if block:
                 raise ValueError("Unexpected n-gram tensors")
         base.set_submodule(TABLE, HostNGrams(parts))
-    for i, layer in enumerate(base.layers):
-        load_layer(layer, name, profile, load_file(root / f"layer-{i:02d}.safetensors"), device)
+    states = (_prefetch_layers(root, lock["files"], len(base.layers), workers) if workers
+              else (load_file(root / f"layer-{i:02d}.safetensors") for i in range(len(base.layers))))
+    for layer, state in zip(base.layers, states, strict=True):
+        load_layer(layer, name, profile, state, device)
     if (any(t.is_meta for t in (*base.parameters(), *base.buffers()))
             or sum(t.nbytes for t in base.state_dict().values()) != lock["device_weight_bytes"]):
         raise ValueError("Incomplete device state")

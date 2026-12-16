@@ -11,7 +11,7 @@ Install `python -m pip install -e '.[affine]'` in this checkout on Linux with CU
 | [Qwen3.8-27B](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA) | 35.79 GiB | 33.41 GiB | `python -m drinkme.affine.fetch q38 ./q38-w8` |
 | [Qwen4-35B-A3B](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA) | 74.35 GiB | 35.24 GiB | `python -m drinkme.affine.fetch q4 ./q4-w8` |
 
-The downloader checks the pinned manifest. The loader verifies file sizes and SHA-256 before placing the weights. Keep Qwen4 on local SSD for the 38.15 GiB host table. The device column excludes activations and optimizer state. See [Myron’s measurements](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/qwen_style) for peak training memory and comparisons with BF16.
+The downloader checks the pinned manifest. The loader verifies file sizes and SHA-256 before placing the weights. On a network or remote disk, set `DRINKME_AFFINE_READ_WORKERS` to 1–4 to read layers ahead in parallel; each layer is then hashed from the same bytes it is decoded from. Keep Qwen4 on local SSD for the 38.15 GiB host table. The device column excludes activations and optimizer state. See [Myron’s measurements](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/qwen_style) for peak training memory and comparisons with BF16.
 
 ## Export
 
