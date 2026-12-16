@@ -1,0 +1,91 @@
+{
+  "calibration": {
+    "changed_base_and_missing_weight_rejected_before_load": true,
+    "checkpoint_bytes_at_interruption": 22049,
+    "interruption": 3,
+    "model_and_log_exact": true,
+    "steps": 6
+  },
+  "cuda": null,
+  "device": "cpu",
+  "hardware": "arm64",
+  "measurement": {
+    "frozen_bytes": 33554432,
+    "median_ms": {
+      "atomic_partial_write_only": 0.864166,
+      "capture": 15.51025,
+      "full_export": 0.619167,
+      "partial_export": 0.051875,
+      "strict_model_preflight": 0.100834,
+      "strict_partial_export": 15.702208
+    },
+    "model_only_file_bytes": {
+      "full": 34081553,
+      "partial": 526745,
+      "strict_partial": 526681
+    },
+    "samples_ms": {
+      "atomic_partial_write_only": [
+        0.864166,
+        0.583542,
+        1.067459,
+        0.585417,
+        1.142458,
+        0.542834,
+        1.091709
+      ],
+      "capture": [
+        15.660375,
+        16.276125,
+        16.796459,
+        15.486375,
+        15.51025,
+        15.425625,
+        15.484667
+      ],
+      "full_export": [
+        0.658292,
+        0.678125,
+        0.606291,
+        0.66325,
+        0.619167,
+        0.615958,
+        0.613958
+      ],
+      "partial_export": [
+        0.051875,
+        0.041334,
+        0.064083,
+        0.041292,
+        0.054,
+        0.038959,
+        0.055541
+      ],
+      "strict_model_preflight": [
+        0.100834,
+        0.142958,
+        0.09825,
+        0.1485,
+        0.100083,
+        0.134125,
+        0.099209
+      ],
+      "strict_partial_export": [
+        15.695541,
+        15.702208,
+        18.490167,
+        15.771542,
+        15.642041,
+        15.646417,
+        15.831291
+      ]
+    },
+    "trainable_parameters": 131072,
+    "warmup_rounds": 2
+  },
+  "os": "Darwin",
+  "python": "3.12.16",
+  "threads": 1,
+  "torch": "2.15.0",
+  "workload": "Two rank-16 adapters on a 32 MiB FP32 base. Timings exclude I/O except the separate atomic write."
+}

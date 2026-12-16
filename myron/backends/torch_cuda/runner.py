@@ -27,6 +27,7 @@ from myron.backends.torch_cuda.optimizer_identity import (
     optimizer_identity,
     verify_optimizer_state,
 )
+from myron.backends.torch_cuda.partial_resume import PartialResume
 from myron.backends.torch_cuda.rank_rng import RankRng
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
@@ -55,6 +56,7 @@ def _resume_signature(
     world_size: int,
     optimizer_key: str | None = None,
     mode_key: str | None = None,
+    partial_key: str | None = None,
 ) -> str | None:
     """Opt-in recipe.resume_identity() binds the exact stream to a training trajectory."""
     if type(cfg.torch_rank_rng) is not bool:
@@ -69,6 +71,10 @@ def _resume_signature(
         raise ValueError("torch_preserve_module_modes must be a bool")
     if cfg.torch_preserve_module_modes and not mode_key:
         raise ValueError("Preserving module modes requires a mode identity")
+    if type(cfg.torch_strict_partial_resume) is not bool:
+        raise ValueError("torch_strict_partial_resume must be a bool")
+    if cfg.torch_strict_partial_resume and not partial_key:
+        raise ValueError("Strict partial resume needs a model identity")
     if type(cfg.torch_strict_optimizer_resume) is not bool:
         raise ValueError("torch_strict_optimizer_resume must be a bool")
     if cfg.torch_strict_optimizer_resume and not optimizer_key:
@@ -91,6 +97,7 @@ def _resume_signature(
         if (
             not cfg.torch_cosine_at_step_end
             and cfg.torch_device_ema_floor is None
+            and not cfg.torch_strict_partial_resume
             and not cfg.torch_strict_optimizer_resume
             and not cfg.torch_preserve_module_modes
             and not cfg.torch_require_finite_update
@@ -107,6 +114,10 @@ def _resume_signature(
     # Moving a run or changing when it checkpoints or pauses must remain possible.
     settings = asdict(cfg)
     # Keep existing signed checkpoints readable without re-signing or migrating them.
+    if cfg.torch_strict_partial_resume:
+        settings["partial_identity"] = partial_key
+    else:
+        settings.pop("torch_strict_partial_resume")
     if cfg.ema_start_step == 0:
         settings.pop("ema_start_step")
     if not cfg.torch_rank_rng:
@@ -196,6 +207,12 @@ class CudaEngineRunner:
         self.gate = gate or ValDeltaGate(higher_is_better=cfg.higher_is_better)
         self._resume_identity: str | None = None
         self._optimizer_key: str | None = None
+        self._partial: PartialResume | None = None
+
+    def _export(self, model: nn.Module) -> tuple[dict[str, torch.Tensor], bool]:
+        if self._partial is not None:
+            return self._partial.export(model)
+        return _export_cpu_state_dict(model, self.cfg.save_trainable_only)
 
     def _seed_all(self, seed: int) -> None:
         random.seed(seed)
@@ -214,7 +231,7 @@ class CudaEngineRunner:
         ema: CpuEmaTracker | DeviceEmaTracker | None,
         rank_rng: dict | None = None,
     ) -> None:
-        mut_sd, is_partial = _export_cpu_state_dict(model, self.cfg.save_trainable_only)
+        mut_sd, is_partial = self._export(model)
         opt_state = optimizer.state_dict()
         if self._optimizer_key is not None:
             verify_optimizer_state(self._optimizer_key, model, optimizer, opt_state)
@@ -245,23 +262,15 @@ class CudaEngineRunner:
             payload["resume_identity"] = self._resume_identity
         _atomic_torch_save(payload, ckpt_dir / "trainer_state.pt")
 
-    def _try_resume(
+    def _preflight_resume(
         self,
-        ckpt_dir: Path,
+        payload: dict,
         model: nn.Module,
         optimizer: torch.optim.Optimizer,
-        ema: CpuEmaTracker | DeviceEmaTracker | None,
-        rng: RankRng | None = None,
-    ) -> tuple[int, int]:
-        pt_file = ckpt_dir / "trainer_state.pt"
-        if rng is not None:
-            payload = rng.read(pt_file)
-            if payload is None:
-                return 0, 0
-        else:
-            if not pt_file.exists():
-                return 0, 0
-            payload = torch.load(pt_file, map_location="cpu", weights_only=False)
+        compare_ranks: bool,
+    ) -> str | None:
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid checkpoint payload")
         if payload.get("resume_identity") != self._resume_identity:
             raise ValueError("Cannot resume: input stream or training settings differ from the checkpoint")
         if self._resume_identity is not None:
@@ -275,6 +284,61 @@ class CudaEngineRunner:
                 raise ValueError("Cannot resume: invalid checkpoint step or batch cursor")
         if self._optimizer_key is not None:
             verify_optimizer_state(self._optimizer_key, model, optimizer, payload.get("optimizer"))
+        if self._partial is not None:
+            return self._partial.validate(
+                payload.get("model"), payload.get("is_partial"), fingerprint=compare_ranks
+            )
+        return None
+
+    def _read_resume(
+        self,
+        path: Path,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        rng: RankRng | None,
+        context: DistContext | None,
+    ) -> dict | None:
+        distributed = self._partial is not None and context is not None and context.is_distributed
+        payload = key = error = None
+        try:
+            if rng is not None:
+                payload = rng.read(path)
+            elif path.exists():
+                payload = torch.load(path, map_location="cpu", weights_only=False)
+                if payload is None:
+                    raise ValueError("Invalid checkpoint payload")
+            if payload is not None:
+                digest = self._preflight_resume(payload, model, optimizer, distributed)
+                if distributed:
+                    key = (payload["step"], payload["batches_consumed"], digest)
+        except Exception as exc:
+            if rng is not None:
+                rng.pending = None
+            if not distributed:
+                raise
+            error = exc
+        if distributed:
+            # A failed or stale reader must not leave its peers waiting at the next broadcast.
+            assert context is not None
+            expected = context.broadcast_object(key)
+            if context.all_reduce_scalar(float(error is not None or key != expected), context.device):
+                if rng is not None:
+                    rng.pending = None
+                raise ValueError("Ranks disagree or cannot validate checkpoint model") from error
+        return payload
+
+    def _try_resume(
+        self,
+        ckpt_dir: Path,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        ema: CpuEmaTracker | DeviceEmaTracker | None,
+        rng: RankRng | None = None,
+        context: DistContext | None = None,
+    ) -> tuple[int, int]:
+        payload = self._read_resume(ckpt_dir / "trainer_state.pt", model, optimizer, rng, context)
+        if payload is None:
+            return 0, 0
         resumed_step = payload.get("step")
         expected_ema_updates = (
             max(0, resumed_step - self.cfg.ema_start_step) if type(resumed_step) is int else None
@@ -354,11 +418,11 @@ class CudaEngineRunner:
             decision = self.gate.evaluate(scores)
 
             if decision.promote_best:
-                best_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
+                best_sd, _ = self._export(state.model)
                 _atomic_torch_save(best_sd, self.cfg.run_dir / "best" / "weights.pt")
 
         if decision.save_best_raw:
-            raw_sd, _ = _export_cpu_state_dict(state.model, self.cfg.save_trainable_only)
+            raw_sd, _ = self._export(state.model)
             _atomic_torch_save(raw_sd, self.cfg.run_dir / "best_raw" / "weights.pt")
 
         if was_training and not self.cfg.torch_preserve_module_modes:
@@ -428,6 +492,11 @@ class CudaEngineRunner:
                     if self.cfg.torch_strict_optimizer_resume is True
                     else None
                 )
+                self._partial = (
+                    PartialResume.capture(state.model, self.cfg.save_trainable_only)
+                    if self.cfg.torch_strict_partial_resume is True
+                    else None
+                )
                 self._resume_identity = _resume_signature(
                     recipe,
                     self.cfg,
@@ -435,6 +504,7 @@ class CudaEngineRunner:
                     dctx.world_size,
                     self._optimizer_key,
                     mode_key=modes.identity if modes is not None else None,
+                    partial_key=self._partial.identity if self._partial is not None else None,
                 )
                 if modes is not None:
                     modes.verify(state.model)
@@ -463,7 +533,9 @@ class CudaEngineRunner:
                     warmup=self.cfg.torch_device_ema_warmup,
                 )
             latest_ckpt = self.cfg.run_dir / "ckpt" / "latest"
-            step, batches_consumed = self._try_resume(latest_ckpt, state.model, optimizer, ema, rng)
+            step, batches_consumed = self._try_resume(
+                latest_ckpt, state.model, optimizer, ema, rng, dctx
+            )
             dctx.broadcast_trainable_params(trainable)
 
             def infinite_batches() -> Iterable[Any]:
@@ -498,13 +570,15 @@ class CudaEngineRunner:
 
             def _save_latest() -> None:
                 # Check for rank-local drift before the main rank publishes a checkpoint.
-                guarded = self._optimizer_key is not None or modes is not None or rng is not None
+                guarded = any(x is not None for x in (self._optimizer_key, modes, rng, self._partial))
                 strict_dist = guarded and dctx.is_distributed
                 error = None
                 if strict_dist or modes is not None:
                     try:
                         if modes is not None:
                             modes.verify(state.model)
+                        if self._partial is not None and not dctx.is_main:
+                            self._partial.check_live(state.model)
                         if (
                             strict_dist
                             and self._optimizer_key is not None
@@ -516,6 +590,8 @@ class CudaEngineRunner:
                             raise
                         error = exc
                     if strict_dist and dctx.all_reduce_scalar(float(error is not None), trainable[0].device):
+                        if self._partial is not None:
+                            raise ValueError("Checkpoint identity changed on a rank") from error
                         raise ValueError("Strict optimizer identity or module modes changed on a rank") from error
                 snapshot = rng.collect(step, batches_consumed) if rng is not None else None
                 if dctx.is_main:
@@ -530,6 +606,8 @@ class CudaEngineRunner:
                 if strict_dist and dctx.broadcast_object(error is not None):
                     if rng is not None:
                         raise ValueError("Rank RNG checkpoint save failed") from error
+                    if self._partial is not None:
+                        raise ValueError("Strict partial checkpoint save failed") from error
                     raise ValueError("Strict optimizer checkpoint save failed") from error
                 dctx.barrier()
 
@@ -540,18 +618,30 @@ class CudaEngineRunner:
                     train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
                 t_ev0 = time.perf_counter()
                 failure = None
+                if self._partial is not None and dctx.is_distributed and cur_step > 0:
+                    # Best and best_raw are published inside the main rank's validation.
+                    # All peers must still agree with the signed base before either write.
+                    if not dctx.is_main:
+                        try:
+                            self._partial.check_live(state.model)
+                        except Exception as exc:
+                            failure = exc
+                    if dctx.all_reduce_scalar(float(failure is not None), dctx.device):
+                        raise ValueError("Checkpoint identity changed on a rank") from failure
                 if dctx.is_main:
                     try:
                         with modes.preserved(state.model) if modes is not None else contextlib.nullcontext():
                             self._run_validation(cur_step, recipe, state, eval_streams, log_handle, ema=ema)
                     except Exception as exc:
-                        if modes is None or not dctx.is_distributed:
+                        if not dctx.is_distributed or (modes is None and self._partial is None):
                             raise
                         failure = exc
                 if dctx.is_distributed:
                     metrics = (self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step)
                     synced = dctx.broadcast_object(metrics if failure is None else None)
                     if synced is None:
+                        if self._partial is not None:
+                            raise RuntimeError("Strict partial validation failed on the main rank") from failure
                         raise RuntimeError("Module mode validation failed on the main rank") from failure
                     self.gate.best_primary, self.gate.best_raw_primary, self.gate.best_step = synced
                     dctx.barrier()

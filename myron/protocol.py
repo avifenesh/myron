@@ -53,6 +53,9 @@ class RunConfig:
     # Delay EMA shadow accumulation until completed optimizer step > ema_start_step (0 = step 1).
     # Setting ema_start_step=warmup_steps avoids averaging early LR-warmup iterates into EMA.
     ema_start_step: int = 0
+    # Bind omitted frozen weights and validate the exact model state before loading.
+    # For ordinary unsharded tensor states. Includes a base scan on startup and save.
+    torch_strict_partial_resume: bool = False
 
 
 @dataclass(frozen=True)
