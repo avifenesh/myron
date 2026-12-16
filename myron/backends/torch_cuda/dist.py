@@ -74,7 +74,12 @@ class DistContext:
         if not self.is_distributed or not trainable:
             return
         for p in trainable:
-            dist.broadcast(p.data, src=0)
+            if p.data.is_contiguous():
+                dist.broadcast(p.data, src=0)
+            else:
+                buf = p.data.contiguous()
+                dist.broadcast(buf, src=0)
+                p.data.copy_(buf)
 
     @torch.no_grad()
     def all_reduce_trainable_grads(self, trainable: Sequence[nn.Parameter]) -> None:
