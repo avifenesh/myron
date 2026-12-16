@@ -52,10 +52,46 @@ def _shingles(words: list[str], k: int) -> set[bytes]:
     return out
 
 
+def _samples(samples: np.ndarray) -> np.ndarray:
+    if np.ma.isMaskedArray(samples):
+        raise ValueError("Masked samples cannot establish PCM identity")
+    arr = np.asarray(samples)
+    if arr.ndim not in (1, 2) or arr.size == 0:
+        raise ValueError("Expected a nonempty mono or two-dimensional sample array")
+    return arr
+
+
+def pcm16_from_normalized(samples: np.ndarray, *, channels_first: bool | None = None) -> np.ndarray:
+    """Recover mono or [frames, channels] PCM16 decoded with a scale of 1/32768.
+
+    Declare the layout for 2D input. This verifies a lossless representation
+    change only. Keep source identities across resampling, trimming or mixing.
+    """
+    arr = _samples(samples)
+    if arr.dtype.kind != "f" or arr.dtype.itemsize not in (4, 8):
+        raise ValueError("Expected normalized float32 or float64 samples")
+    if (channels_first is not None or arr.ndim == 2) and type(channels_first) is not bool:
+        raise ValueError("Specify channels_first as True or False for 2D samples")
+    if not (-1 <= arr.min() and arr.max() < 1):
+        raise ValueError("Normalized PCM16 samples must be finite and in [-1, 1)")
+    scaled = np.ldexp(arr.T if channels_first else arr, 15)
+    pcm = scaled.astype(np.int16, order="C")
+    if not np.array_equal(pcm, scaled):
+        raise ValueError("Normalized values must be exact multiples of 1/32768")
+    return pcm
+
+
 def pcm16_md5(samples: np.ndarray) -> str:
-    # FLAC STREAMINFO digests use interleaved, signed little-endian samples.
-    arr = np.asarray(samples, dtype="<i2")
-    return hashlib.md5(arr.tobytes()).hexdigest()
+    """FLAC PCM16 digest for mono or [frames, channels] integer sample counts."""
+    arr = _samples(samples)
+    if arr.dtype.kind not in "iu":
+        raise ValueError("Expected integer PCM16 counts. Convert normalized audio explicitly")
+    if (arr.dtype.kind == "u" or arr.dtype.itemsize > 2) and (
+        int(arr.min()) < -32768 or int(arr.max()) > 32767
+    ):
+        raise ValueError("Integer sample outside the signed PCM16 range")
+    pcm = np.ascontiguousarray(arr, dtype="<i2")
+    return hashlib.md5(memoryview(pcm).cast("B")).hexdigest()
 
 
 def _pcm_digest(value: object) -> str:
@@ -251,7 +287,10 @@ class LeakageGuard:
                     except ValueError:
                         malformed = True
             if audio_lookup is not None and audio_key is not None and audio_key in audio_lookup:
-                hashes.add(pcm16_md5(audio_lookup[audio_key]))
+                try:
+                    hashes.add(pcm16_md5(audio_lookup[audio_key]))
+                except (ValueError, TypeError, OverflowError):
+                    malformed = True
             if malformed or len(hashes) > 1 or (self._banned_pcm_md5 and not hashes):
                 invalid_audio += 1
             if not hashes.isdisjoint(self._banned_pcm_md5):
