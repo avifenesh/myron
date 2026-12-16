@@ -1,0 +1,92 @@
+{
+  "device": "cpu",
+  "hardware": "arm64",
+  "results": {
+    "actual_peak_three_files_bytes": 480904,
+    "audit_median_ms": 0.2935000229626894,
+    "audit_samples_ms": [
+      0.29987492598593235,
+      0.2935000229626894,
+      0.3013329114764929,
+      0.28966693207621574,
+      0.2886669244617224,
+      0.2952499780803919,
+      0.2887090668082237
+    ],
+    "estimated_peak_three_files_bytes": 480904,
+    "faults": {
+      "best": {
+        "after_fault": [
+          "snapshot_changed",
+          "log_ahead"
+        ],
+        "after_replay": [
+          "duplicate_steps"
+        ],
+        "ahead": 1,
+        "changed_files": [
+          "log"
+        ],
+        "duplicate_evals": 0,
+        "duplicate_steps": 1,
+        "final_states_equal": true,
+        "logged_best_step": 1,
+        "old_cursor": 1
+      },
+      "best_raw": {
+        "after_fault": [
+          "snapshot_changed",
+          "log_ahead"
+        ],
+        "after_replay": [
+          "duplicate_steps"
+        ],
+        "ahead": 1,
+        "changed_files": [
+          "best",
+          "log"
+        ],
+        "duplicate_evals": 0,
+        "duplicate_steps": 1,
+        "final_states_equal": true,
+        "logged_best_step": 1,
+        "old_cursor": 1
+      },
+      "latest": {
+        "after_fault": [
+          "snapshot_changed",
+          "logged_best_ahead",
+          "logged_best_raw_ahead",
+          "log_ahead"
+        ],
+        "after_replay": [
+          "duplicate_steps",
+          "duplicate_evals",
+          "out_of_order"
+        ],
+        "ahead": 2,
+        "changed_files": [
+          "best",
+          "best_raw",
+          "log"
+        ],
+        "duplicate_evals": 1,
+        "duplicate_steps": 1,
+        "final_states_equal": true,
+        "logged_best_step": 2,
+        "old_cursor": 1
+      }
+    },
+    "fresh_generation_exact": true,
+    "maximum_file_bytes": {
+      "best": 43677,
+      "best_raw": 43677,
+      "latest": 196775
+    },
+    "read_only": true,
+    "snapshot_unmodified": true,
+    "warmup": 2
+  },
+  "temporary_removed": true,
+  "torch": "2.15.0"
+}
