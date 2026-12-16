@@ -131,6 +131,8 @@ def asr_transducer_loss(
     nonspeech_frames_per_token: float = 10.0,
     reduction: _Reduction = "token",
     checkpoint: bool = True,
+    accumulate_feature_grads_fp32: bool = False,
+    edge_backend: Literal["torch", "triton"] = "torch",
 ) -> Tensor:
     """Evaluate a full transducer lattice without a dense [B,T,U+1,V] tensor.
 
@@ -147,6 +149,17 @@ def asr_transducer_loss(
     context. When using temporary parameter substitution, put the wrapper
     around the joint callable or set checkpoint=False. Path storage scales with the number of valid alignment positions.
     CPU and CUDA are supported.
+
+    accumulate_feature_grads_fp32 sums repeated uses of FP16/BF16 frames
+    and prefixes in FP32 before casting back to the original feature dtype.
+    It allocates a shared FP32 copy per trainable low-precision input. The
+    pointwise joint receives the original dtypes and the parameter gradient
+    precision is unchanged.
+
+    edge_backend="triton" selects an optional fused CUDA reduction for
+    first-order gradients, up to 16,384 symbols and FP16, BF16 or FP32
+    logits. The joint and the full double-precision path sum are unchanged.
+    The default PyTorch path requires no Triton installation.
 
     "none" returns unweighted per-utterance negative log likelihoods. "mean"
     averages them. "token" weights empty transcripts by nonspeech_weight and
@@ -168,10 +181,27 @@ def asr_transducer_loss(
         raise ValueError(
             "Expected token, mean or none reduction and a boolean checkpoint flag"
         )
+    if type(accumulate_feature_grads_fp32) is not bool:
+        raise ValueError("Expected a boolean accumulate_feature_grads_fp32 flag")
+    if edge_backend not in ("torch", "triton"):
+        raise ValueError("Expected edge_backend to be torch or triton")
     weight = _positive("nonspeech_weight", nonspeech_weight)
     scale = _positive("nonspeech_frames_per_token", nonspeech_frames_per_token)
     frames, lengths = _sizes(encoder, predictor, targets, logit_lengths, target_lengths)
     device = encoder.device
+    fused = None
+    if edge_backend == "triton":
+        if (
+            device.type != "cuda"
+            or torch.version.hip is not None
+            or vocab_size > 16_384
+        ):
+            raise ValueError("Triton edges require CUDA and at most 16,384 symbols")
+        try:
+            from .asr_transducer_triton import transitions
+        except ImportError as exc:
+            raise ImportError("The Triton edge backend requires Triton") from exc
+        fused = transitions
     # Replace all padding, including the unused emission at each final prefix.
     active = (
         torch.arange(targets.shape[1], device=device)
@@ -187,15 +217,33 @@ def asr_transducer_loss(
     )
     pos, counts, last = _positions(frames, lengths, device)
 
+    def source(x: Tensor) -> Tensor:
+        # Cast once outside all checkpoint regions. The expanded gradient
+        # must reach the shared FP32 state before either indexed scatter or
+        # addition across tiles, even if a frame spans many projections.
+        if (
+            accumulate_feature_grads_fp32
+            and torch.is_grad_enabled()
+            and x.requires_grad
+            and x.dtype in (torch.bfloat16, torch.float16)
+        ):
+            return x.float()
+        return x
+
+    left, right = source(encoder), source(predictor)
+    left_dtype, right_dtype = encoder.dtype, predictor.dtype
+
     def project(z: Tensor, p: Tensor, index: Tensor) -> Tensor:
         b, t, u = index.unbind(0)
-        logits = joint(z[b, t], p[b, u])
+        logits = joint(z[b, t].to(left_dtype), p[b, u].to(right_dtype))
         if not isinstance(logits, Tensor) or not logits.is_floating_point():
             raise TypeError("The joint must return floating-point logits")
         if logits.shape != (b.numel(), vocab_size) or logits.device != device:
             raise ValueError(
                 "The joint must preserve the batch and device and produce vocab_size columns"
             )
+        if fused is not None:
+            return fused(logits, ids[b, u], blank_id)
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         logp = logits.log_softmax(-1, dtype=dtype)
         label = logp.gather(1, ids[b, u, None]).squeeze(1)
@@ -204,11 +252,9 @@ def asr_transducer_loss(
     parts = []
     for tile in pos[:3].split(max_logits // vocab_size, dim=1):
         if checkpoint and torch.is_grad_enabled():
-            parts.append(
-                recompute(project, encoder, predictor, tile, use_reentrant=False)
-            )
+            parts.append(recompute(project, left, right, tile, use_reentrant=False))
         else:
-            parts.append(project(encoder, predictor, tile))
+            parts.append(project(left, right, tile))
     losses = _paths(torch.cat(parts), pos[3:], counts, last)
     if reduction == "none":
         value = losses

@@ -1,6 +1,16 @@
 {
   "cuda": null,
   "device": "cpu",
+  "feature_reuse": {
+    "fp32": {
+      "derivative": 512.0,
+      "nll": 356.27764892578125
+    },
+    "native": {
+      "derivative": 256.0,
+      "nll": 356.27764892578125
+    }
+  },
   "hardware": "arm64",
   "mixed": [
     {
@@ -36,7 +46,7 @@
       },
       "initial": {
         "dense": {
-          "elapsed_ms": 16.16849983111024,
+          "elapsed_ms": 15.867457957938313,
           "extra_peak_bytes": null,
           "forward_calls": 1,
           "forward_rows": 4182,
@@ -44,7 +54,7 @@
           "nll": 16.93994903564453
         },
         "tiled": {
-          "elapsed_ms": 344.10512493923306,
+          "elapsed_ms": 359.54620805568993,
           "extra_peak_bytes": null,
           "forward_calls": 6,
           "forward_rows": 1484,
@@ -55,7 +65,7 @@
       "measurements": {
         "dense": [
           {
-            "elapsed_ms": 3.8802078925073147,
+            "elapsed_ms": 3.9055419620126486,
             "extra_peak_bytes": null,
             "forward_calls": 1,
             "forward_rows": 4182,
@@ -63,7 +73,7 @@
             "nll": 16.93994903564453
           },
           {
-            "elapsed_ms": 3.7878339644521475,
+            "elapsed_ms": 3.7227498833090067,
             "extra_peak_bytes": null,
             "forward_calls": 1,
             "forward_rows": 4182,
@@ -71,7 +81,7 @@
             "nll": 16.93994903564453
           },
           {
-            "elapsed_ms": 3.7046668585389853,
+            "elapsed_ms": 3.5582080017775297,
             "extra_peak_bytes": null,
             "forward_calls": 1,
             "forward_rows": 4182,
@@ -81,7 +91,7 @@
         ],
         "tiled": [
           {
-            "elapsed_ms": 3.8236668333411217,
+            "elapsed_ms": 3.9078749250620604,
             "extra_peak_bytes": null,
             "forward_calls": 6,
             "forward_rows": 1484,
@@ -89,7 +99,7 @@
             "nll": 16.9399471282959
           },
           {
-            "elapsed_ms": 3.810625057667494,
+            "elapsed_ms": 3.6827081348747015,
             "extra_peak_bytes": null,
             "forward_calls": 6,
             "forward_rows": 1484,
@@ -97,7 +107,7 @@
             "nll": 16.9399471282959
           },
           {
-            "elapsed_ms": 3.7805840838700533,
+            "elapsed_ms": 3.7611250299960375,
             "extra_peak_bytes": null,
             "forward_calls": 6,
             "forward_rows": 1484,
@@ -107,8 +117,8 @@
         ]
       },
       "median_ms": {
-        "dense": 3.7878339644521475,
-        "tiled": 3.810625057667494
+        "dense": 3.7227498833090067,
+        "tiled": 3.7611250299960375
       },
       "sizes": [
         [
@@ -172,7 +182,7 @@
       },
       "initial": {
         "dense": {
-          "elapsed_ms": 13.87775014154613,
+          "elapsed_ms": 10.516416979953647,
           "extra_peak_bytes": null,
           "forward_calls": 1,
           "forward_rows": 4182,
@@ -180,7 +190,7 @@
           "nll": 16.940296173095703
         },
         "tiled": {
-          "elapsed_ms": 6.646875059232116,
+          "elapsed_ms": 6.786250043660402,
           "extra_peak_bytes": null,
           "forward_calls": 6,
           "forward_rows": 1484,
@@ -191,7 +201,7 @@
       "measurements": {
         "dense": [
           {
-            "elapsed_ms": 10.682292049750686,
+            "elapsed_ms": 10.275583015754819,
             "extra_peak_bytes": null,
             "forward_calls": 1,
             "forward_rows": 4182,
@@ -199,7 +209,7 @@
             "nll": 16.940296173095703
           },
           {
-            "elapsed_ms": 10.845499811694026,
+            "elapsed_ms": 10.293375002220273,
             "extra_peak_bytes": null,
             "forward_calls": 1,
             "forward_rows": 4182,
@@ -207,7 +217,7 @@
             "nll": 16.940296173095703
           },
           {
-            "elapsed_ms": 10.678541846573353,
+            "elapsed_ms": 10.355999926105142,
             "extra_peak_bytes": null,
             "forward_calls": 1,
             "forward_rows": 4182,
@@ -217,7 +227,7 @@
         ],
         "tiled": [
           {
-            "elapsed_ms": 6.712457863613963,
+            "elapsed_ms": 6.468083010986447,
             "extra_peak_bytes": null,
             "forward_calls": 6,
             "forward_rows": 1484,
@@ -225,7 +235,7 @@
             "nll": 16.940298080444336
           },
           {
-            "elapsed_ms": 6.562459049746394,
+            "elapsed_ms": 6.398041034117341,
             "extra_peak_bytes": null,
             "forward_calls": 6,
             "forward_rows": 1484,
@@ -233,7 +243,7 @@
             "nll": 16.940298080444336
           },
           {
-            "elapsed_ms": 6.658624857664108,
+            "elapsed_ms": 6.523791002109647,
             "extra_peak_bytes": null,
             "forward_calls": 6,
             "forward_rows": 1484,
@@ -243,8 +253,8 @@
         ]
       },
       "median_ms": {
-        "dense": 10.682292049750686,
-        "tiled": 6.658624857664108
+        "dense": 10.293375002220273,
+        "tiled": 6.468083010986447
       },
       "sizes": [
         [
@@ -285,7 +295,7 @@
     "forward_calls": 8,
     "gradient_max_abs_error": 1.4747540966197903e-07,
     "max_rows": 8,
-    "ms": 1.6321251168847084,
+    "ms": 1.6083749942481518,
     "nll": 10.102215766906738,
     "t": 9,
     "total_logits": 6111,

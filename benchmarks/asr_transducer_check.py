@@ -235,10 +235,171 @@ def uniform(device, vocab):
     }
 
 
+def feature_reuse(device):
+    """A single path sums 513 labels and one blank at a shared frame."""
+    result = {}
+    for mode, precise in (("native", False), ("fp32", True)):
+        z = torch.zeros(
+            1, 1, 1, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        p = torch.zeros(1, 514, 1, device=device)
+
+        def joint(a, b):
+            if a.dtype != torch.bfloat16 or b.dtype != torch.float32:
+                raise AssertionError("Changed a feature dtype")
+            x = a + b
+            return torch.cat((x, -x), dim=1)
+
+        loss = asr_transducer_loss(
+            joint,
+            z,
+            p,
+            torch.ones(1, 513, device=device, dtype=torch.long),
+            torch.tensor([1]),
+            torch.tensor([513]),
+            vocab_size=2,
+            max_logits=2,
+            checkpoint=False,
+            reduction="mean",
+            accumulate_feature_grads_fp32=precise,
+        )
+        loss.backward()
+        result[mode] = {"nll": loss.item(), "derivative": z.grad.item()}
+    if (
+        result["native"]["nll"] != result["fp32"]["nll"]
+        or abs(result["fp32"]["nll"] - 514 * math.log(2)) > 1e-4
+        or result["fp32"]["derivative"] != 512
+    ):
+        raise AssertionError(f"Incorrect repeated-frame gradient: {result}")
+    return result
+
+
+def joint_projection(vocab):
+    """Compare the same BF16 projected frames and FP32 prediction features."""
+    import triton
+
+    torch.manual_seed(178)
+    sizes = ((128, 63), (119, 47), (97, 31), (88, 0)) * 3
+    width = 640
+    t, u = zip(*sizes, strict=True)
+    n = len(sizes)
+    frames, labels = (torch.tensor(a, dtype=torch.int32, device="cuda") for a in (t, u))
+    count = sum(a * (b + 1) for a, b in sizes)
+    x = nn.Parameter(torch.randn(n, max(t), width).to("cuda", torch.bfloat16))
+    p = nn.Parameter(torch.randn(n, max(u) + 1, width).cuda())
+    y = torch.randint(vocab - 1, (n, max(u))).cuda()
+    head = nn.Linear(width, vocab).cuda()
+    params = {"encoder": x, "predictor": p, **dict(head.named_parameters())}
+    cases = {
+        "native": (1024, "torch", False),
+        "precise": (1024, "torch", True),
+        "fused": (1024, "triton", True),
+        "fused_wide": (8192, "triton", True),
+    }
+
+    def trial(name, snapshot=False):
+        cap, backend, precise = cases[name]
+        calls = []
+
+        def joint(left, right):
+            calls.append(left.size(0))
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return head((left + right).relu())
+
+        def step():
+            loss = asr_transducer_loss(
+                joint,
+                x,
+                p,
+                y,
+                frames,
+                labels,
+                vocab_size=vocab,
+                blank_id=vocab - 1,
+                max_logits=cap * vocab,
+                accumulate_feature_grads_fp32=precise,
+                edge_backend=backend,
+            )
+            forward_calls = len(calls)
+            loss.backward()
+            return loss.item(), forward_calls
+
+        (loss, forward), ms, extra = measure("cuda", step)
+        if (
+            not math.isfinite(loss)
+            or forward != math.ceil(count / cap)
+            or len(calls) != 2 * forward
+            or max(calls) > cap
+            or sum(calls[:forward]) != count
+            or sorted(calls[forward:]) != sorted(calls[:forward])
+        ):
+            raise AssertionError("Invalid objective or tile schedule")
+        for i, (a, b) in enumerate(sizes):
+            if x.grad[i, a:].count_nonzero() or p.grad[i, b + 1 :].count_nonzero():
+                raise AssertionError("Nonzero padding derivative")
+        out = {
+            "nll": loss,
+            "elapsed_ms": ms,
+            "extra_peak_bytes": extra,
+            "forward_calls": forward,
+        }
+        if snapshot:
+            out["grads"] = {
+                k: v.grad.detach().to("cpu", torch.float64) for k, v in params.items()
+            }
+        for param in params.values():
+            param.grad = None
+        return out
+
+    baseline = trial("native", snapshot=True)
+    errors = {}
+    for name in ("precise", "fused", "fused_wide"):
+        errors[name] = parity(baseline, trial(name, snapshot=True), True)
+    if errors["precise"]["abs_loss_error"] != 0:
+        raise AssertionError("FP32 accumulation changed the loss")
+    ref_loss = baseline["nll"]
+    del baseline
+    for name in cases:
+        trial(name)
+    order = list(cases)
+    runs = {k: [] for k in order}
+    for permutation in ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1)):
+        for i in permutation:
+            name = order[i]
+            row = trial(name)
+            if abs(row["nll"] - ref_loss) > 0.01:
+                raise AssertionError(f"Unstable {name} likelihood")
+            runs[name].append(row)
+    return {
+        "triton": str(triton.__version__),
+        "sizes": sizes,
+        "width": width,
+        "active_rows": count,
+        "tile_rows": {k: v[0] for k, v in cases.items()},
+        "errors_vs_native": errors,
+        "measurements": runs,
+        "median": {
+            k: {
+                metric: statistics.median(r[metric] for r in records)
+                for metric in ("elapsed_ms", "extra_peak_bytes")
+            }
+            for k, records in runs.items()
+        },
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
-    device = parser.parse_args().device
+    parser.add_argument(
+        "--include-triton",
+        action="store_true",
+        help="Add fused CUDA edge and BF16 projection comparisons at two bounded widths.",
+    )
+    options = parser.parse_args()
+    device = options.device
+    if options.include_triton and device != "cuda":
+        parser.error("--include-triton requires --device cuda")
     torch.set_num_threads(1)
     gpu = device == "cuda"
     if gpu:
@@ -257,6 +418,9 @@ def main():
         mixed(device, report["vocab_size"], bf16) for bf16 in (False, True)
     ]
     report["uniform"] = uniform(device, report["vocab_size"])
+    report["feature_reuse"] = feature_reuse(device)
+    if options.include_triton:
+        report["joint_projection"] = joint_projection(report["vocab_size"])
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
 
 

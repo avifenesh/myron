@@ -319,3 +319,197 @@ def test_streaming_model_matches_existing_projection():
     torch.testing.assert_close(actual, control, rtol=1e-5, atol=2e-5)
     for x, y in zip(observed, expected, strict=True):
         torch.testing.assert_close(x, y, rtol=1e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("frame_side", [True, False])
+@pytest.mark.parametrize("tile", [1, 1024])
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_repeated_bf16_feature_gradient(frame_side, tile, checkpoint):
+    # Each lattice has exactly one path. At zero, the two opposite logits
+    # contribute +1 for each label and -1 for each blank, with no rounding.
+    t, u = (1, 513) if frame_side else (512, 0)
+    left = torch.bfloat16 if frame_side else torch.float32
+    right = torch.float32 if frame_side else torch.bfloat16
+    z = torch.zeros((1, t, 1), requires_grad=True, dtype=left)
+    p = torch.zeros((1, u + 1, 1), requires_grad=True, dtype=right)
+    calls = []
+
+    def joint(a, b):
+        assert a.dtype == left and b.dtype == right
+        calls.append(a.size(0))
+        x = a + b
+        return torch.cat((x, -x), dim=1)
+
+    value = asr_transducer_loss(
+        joint,
+        z,
+        p,
+        torch.ones((1, u), dtype=torch.long),
+        torch.tensor([t]),
+        torch.tensor([u]),
+        vocab_size=2,
+        max_logits=tile * 2,
+        reduction="mean",
+        checkpoint=checkpoint,
+        accumulate_feature_grads_fp32=True,
+    )
+    assert sum(calls) == t * (u + 1)
+    value.backward()
+    assert max(calls) <= tile
+    assert value.item() == pytest.approx((t + u) * 0.6931471805599453, abs=1e-4)
+    assert z.grad.dtype == left and p.grad.dtype == right
+    assert (z if frame_side else p).grad.item() == u - t
+
+
+@pytest.mark.parametrize(
+    "precision", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_feature_precision_preserves_mixed_lengths_and_joint_values(
+    precision, checkpoint
+):
+    sizes = [(5, 3), (2, 0), (1, 2)]
+    joint, z, p, y, frames, lengths = fixture(sizes)
+    z = z.detach().to(precision).requires_grad_()
+    p = p.detach().to(precision).requires_grad_()
+    seen = []
+
+    def step(a, b):
+        seen.append((a.detach().clone(), b.detach().clone()))
+        return joint(a.double(), b.double())
+
+    args = (step, z, p, y, frames, lengths)
+    args_ref = (joint, z.double(), p.double(), y, frames, lengths)
+    options = {
+        "vocab_size": 7,
+        "blank_id": 3,
+        "max_logits": 28,
+        "checkpoint": checkpoint,
+    }
+    default = asr_transducer_loss(*args, **options)
+    expected = seen.copy()
+    seen.clear()
+    measured = asr_transducer_loss(*args, accumulate_feature_grads_fp32=True, **options)
+    assert len(seen) == len(expected) and seen[-1][0].size(0) < 4
+    for pair, expected_pair in zip(seen, expected, strict=True):
+        torch.testing.assert_close(pair, expected_pair, atol=0, rtol=0)
+    torch.testing.assert_close(default, measured, atol=0, rtol=0)
+    reference_loss = asr_transducer_loss(*args_ref, **options)
+    wanted = torch.autograd.grad(reference_loss, (*args_ref[1:3], *joint.parameters()))
+    actual = torch.autograd.grad(measured, (z, p, *joint.parameters()))
+    for i, (value, ref) in enumerate(zip(actual, wanted, strict=True)):
+        if i < 2:
+            # Each contribution still arrives in the original dtype.
+            atol = 4 * torch.finfo(precision).eps * ref.abs().max().item()
+            torch.testing.assert_close(value.double(), ref, rtol=0, atol=atol)
+        else:
+            torch.testing.assert_close(value, ref, atol=0, rtol=0)
+    for i, (t, u) in enumerate(sizes):
+        assert not actual[0][i, t:].count_nonzero()
+        assert not actual[1][i, u + 1 :].count_nonzero()
+
+
+@pytest.mark.parametrize("bad", [1, "fp32", None])
+def test_rejects_invalid_gradient_accumulation_before_projection(bad):
+    args = fixture([(2, 1)])
+    with pytest.raises(ValueError, match="accumulate_feature_grads_fp32"):
+        objective(args, accumulate_feature_grads_fp32=bad)
+    assert not args[0].calls
+
+
+@pytest.mark.parametrize("backend", [None, True, "auto", "cuda"])
+def test_invalid_edge_backend(backend):
+    args = fixture([(2, 1)])
+    with pytest.raises(ValueError, match="edge_backend"):
+        objective(args, edge_backend=backend)
+    assert not args[0].calls
+
+
+def test_triton_refuses_cpu_before_import_or_projection():
+    args = fixture([(3, 1)])
+    with pytest.raises(ValueError, match="CUDA"):
+        objective(args, edge_backend="triton")
+    assert not args[0].calls
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_explicit_portable_edges_are_the_default(checkpoint):
+    args = fixture([(3, 1), (1, 0), (2, 4)])
+    values = (*args[1:3], *args[0].parameters())
+    default = objective(args, checkpoint=checkpoint)
+    wanted = torch.autograd.grad(default, values)
+    explicit = objective(args, checkpoint=checkpoint, edge_backend="torch")
+    grads = torch.autograd.grad(explicit, values)
+    torch.testing.assert_close(explicit, default, rtol=0, atol=0)
+    torch.testing.assert_close(wanted, grads, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Triton transducer checks require CUDA",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_triton_edges_noncontiguous_inputs_and_coincident_labels(dtype):
+    pytest.importorskip("triton")
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 unavailable on this device")
+    from myron.recipes.asr_transducer_triton import transitions
+
+    vocab, blank = 13_088, 123
+    torch.manual_seed(511)
+    x = torch.randn(vocab, 6, dtype=dtype).T
+    x[0, 1] = 1000
+    x[1, 1] = -1000
+    x[2].fill_(10000)
+    x[3].zero_()
+    ids = torch.tensor([1, 1, 7, blank, vocab - 1, 0])
+    columns = torch.stack((torch.full_like(ids, blank), ids), dim=1)
+    weight = torch.randn(2, 6).T
+    ref = x.double().requires_grad_()
+    edges = ref.log_softmax(-1).gather(1, columns)
+    (target,) = torch.autograd.grad(edges, ref, weight.double())
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        src = x.cuda().requires_grad_()
+        labels = ids.repeat_interleave(2).cuda()[::2]
+        assert not src.is_contiguous() and not labels.is_contiguous()
+        actual = transitions(src, labels, blank)
+        (grad,) = torch.autograd.grad(actual, src, weight.cuda())
+    stream.synchronize()
+    torch.testing.assert_close(actual.cpu().double(), edges, rtol=2e-6, atol=2e-5)
+    atol = {torch.float32: 2e-5, torch.float16: 0.002, torch.bfloat16: 0.01}[dtype]
+    torch.testing.assert_close(grad.cpu().double(), target, rtol=0, atol=atol)
+    assert actual.dtype == torch.float32 and grad.dtype == dtype
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Triton transducer checks require CUDA",
+)
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_fused_path_all_gradients_and_invalid_inputs(checkpoint):
+    pytest.importorskip("triton")
+    cpu = fixture([(4, 3), (3, 0), (2, 1)])
+    model = cpu[0].float().cuda()
+    args = (
+        model,
+        *(x.detach().float().cuda().requires_grad_() for x in cpu[1:3]),
+        *(x.cuda() for x in cpu[3:]),
+    )
+    params = (*args[1:3], *model.parameters())
+    ref = objective(args, checkpoint=checkpoint)
+    expected = torch.autograd.grad(ref, params)
+    measured = objective(
+        args,
+        accumulate_feature_grads_fp32=True,
+        edge_backend="triton",
+        checkpoint=checkpoint,
+    )
+    actual = torch.autograd.grad(measured, params)
+    torch.testing.assert_close(measured, ref, atol=2e-5, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+    assert actual[0][1, 3:].count_nonzero() == actual[1][1, 1:].count_nonzero() == 0
+    with pytest.raises(ValueError, match="16,384"):
+        objective(args, edge_backend="triton", vocab_size=16_385, max_logits=16_385)
+    with pytest.raises(TypeError, match="logits"):
+        objective((lambda a, b: model(a, b).double(), *args[1:]), edge_backend="triton")
