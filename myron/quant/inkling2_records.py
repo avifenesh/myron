@@ -1,6 +1,41 @@
-"""Validate expert coverage before retirement and again when sealing the receipt."""
+"""Validate run identity and expert coverage before retirement and publication."""
 
+from collections.abc import Callable
+import json
 from pathlib import Path
+
+from .artifacts import sha
+
+
+def _source(raw: Path) -> dict:
+    return dict(
+        source_config_sha256=sha(raw / "config.json"),
+        source_index_sha256=sha(raw / "model.safetensors.index.json"),
+    )
+
+
+def check_source(plan: dict, raw: Path) -> None:
+    if any(plan.get(key) != digest for key, digest in _source(raw).items()):
+        raise ValueError("Missing or changed source metadata: use a fresh work directory")
+
+
+def bind_plan(path: Path, recipe: dict, raw: Path, write: Callable[[Path, dict], None]) -> None:
+    """Every batch pins the serialized plan. Never rewrite it on resume."""
+    if path.exists():
+        original = json.loads(path.read_bytes())
+        check_source(original, raw)
+        if original != json.loads(json.dumps(dict(recipe, **_source(raw)), allow_nan=False)):
+            raise ValueError("Plan changed")
+    else:
+        write(path, dict(recipe, **_source(raw)))
+
+
+def publish_verified(marker: Path, build: Callable[[], dict], write: Callable[[Path, dict], None]) -> dict:
+    """During a retry no previous completion marker may describe the new files."""
+    marker.unlink(missing_ok=True)
+    verified = build()
+    write(marker, verified)
+    return verified
 
 
 def packed_layer(

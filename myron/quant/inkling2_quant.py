@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 
 from .artifacts import VerificationWindow
 from .doors import DOORS
-from .inkling2_records import packed_layer
+from .inkling2_records import bind_plan, check_source, packed_layer
 from .inkling2_stream import (
     DEVICE,
     DRIVE,
@@ -345,17 +345,16 @@ def run(size):
     kd, ev = batches()
     recipe = plan()
     p = ROOT / "plan.json"
-    if p.exists() and json.loads(p.read_text()) != json.loads(json.dumps(recipe)):
-        raise RuntimeError("Plan changed")
-    atomic(p, recipe)
+    bind_plan(p, recipe, RAW, atomic)
     if not (ROOT / "benchmark.json").exists():
         benchmark(size)
         gc.collect()
         torch.cuda.empty_cache()
     log("plan", recipe["executed"])
     with VerificationWindow() as window, ThreadPoolExecutor(max_workers=1) as pool:
-        for name in ("inputs.json", "plan.json", "benchmark.json", "raw/config.json", "raw/model.safetensors.index.json"):
+        for name in ("inputs.json", "benchmark.json", "raw/config.json", "raw/model.safetensors.index.json"):
             window.bind(ROOT / name)
+        check_source(json.loads(window.bind(p)), RAW)
         for layer in range(SPEC.num_layers):
             if (ROOT / f"quant-{layer}.json").exists():
                 retire(layer, kd, ev, window)

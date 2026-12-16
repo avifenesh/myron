@@ -12,7 +12,7 @@ from myron.data import load_offline_topk_batches
 
 from .artifacts import FileIdentities, VerificationWindow, verify_files
 from .inkling2 import Inkling2SmallConfig
-from .inkling2_records import packed_layer
+from .inkling2_records import check_source, packed_layer, publish_verified
 from .inkling2_stream import (
     DEVICE,
     DRIVE,
@@ -143,7 +143,7 @@ def evidence(metrics, window: VerificationWindow | None = None):
     fixed = sum(l["fixed_parameters"] for l in layers)
     routed_bytes = sum(l["nbytes"] for l in layers)
     seconds = sum(l["encode_s"] for l in layers)
-    index = RAW / "model.safetensors.index.json"
+    check_source(plan, RAW)
     return dict(
         model=SPEC.hf_repo,
         revision=SPEC.revision,
@@ -153,8 +153,8 @@ def evidence(metrics, window: VerificationWindow | None = None):
         mode="streaming_evaluation",
         full_checkpoint_retained=False,
         artifact_policy="Packed expert files retained privately; no standalone full checkpoint",
-        source_index_sha256=sha(index),
-        source_config_sha256=sha(RAW / "config.json"),
+        source_index_sha256=plan["source_index_sha256"],
+        source_config_sha256=plan["source_config_sha256"],
         precision=dict(
             routed="W1/W3/W2 EXL3 K=4 mul1, fp16 suh/svh",
             activation="inkling2",
@@ -328,13 +328,16 @@ def finish(kd, ev, window: VerificationWindow | None = None):
     model = load_tail()
     metrics = evaluate(model, ev)
     log("evaluation", metrics)
-    atomic(RECEIPT, evidence(metrics, window))
-    outputs = FileIdentities()
-    outputs.pin(RECEIPT)
-    manifest = pack(model, kd)
-    verified = verify(kd, manifest, outputs)
-    if window is not None:
-        window.check_unchanged()
-    outputs.check_unchanged()
-    atomic(OUT / "DONE.json", verified)
+    def build():
+        atomic(RECEIPT, evidence(metrics, window))
+        outputs = FileIdentities()
+        outputs.pin(RECEIPT)
+        manifest = pack(model, kd)
+        verified = verify(kd, manifest, outputs)
+        if window is not None:
+            window.check_unchanged()
+        outputs.check_unchanged()
+        return verified
+
+    verified = publish_verified(OUT / "DONE.json", build, atomic)
     log("verified", verified)
