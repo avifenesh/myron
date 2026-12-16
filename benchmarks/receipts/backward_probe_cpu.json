@@ -1,0 +1,86 @@
+{
+  "classes": 1024,
+  "cuda": null,
+  "device": "cpu",
+  "grad_accum": 3,
+  "hardware": "arm64",
+  "optimizer_steps": 0,
+  "order": [
+    "direct",
+    "probe",
+    "probe",
+    "direct",
+    "probe",
+    "direct",
+    "direct",
+    "probe"
+  ],
+  "results": {
+    "fp32": {
+      "exact_gradients": {
+        "head.bias": 1024,
+        "head.weight": 196608,
+        "hidden.bias": 192,
+        "hidden.weight": 36864
+      },
+      "loss": 6.939023971557617,
+      "measurements": {
+        "direct": [
+          {
+            "elapsed_ms": 8.069791132584214,
+            "extra_peak_bytes": null
+          },
+          {
+            "elapsed_ms": 7.977667031809688,
+            "extra_peak_bytes": null
+          },
+          {
+            "elapsed_ms": 7.735499879345298,
+            "extra_peak_bytes": null
+          },
+          {
+            "elapsed_ms": 7.764041889458895,
+            "extra_peak_bytes": null
+          }
+        ],
+        "probe": [
+          {
+            "elapsed_ms": 8.212624816223979,
+            "extra_peak_bytes": null
+          },
+          {
+            "elapsed_ms": 8.26762500219047,
+            "extra_peak_bytes": null
+          },
+          {
+            "elapsed_ms": 8.218040922656655,
+            "extra_peak_bytes": null
+          },
+          {
+            "elapsed_ms": 8.01083305850625,
+            "extra_peak_bytes": null
+          }
+        ]
+      },
+      "median": {
+        "direct": {
+          "elapsed_ms": 7.870854460634291,
+          "extra_peak_bytes": null
+        },
+        "probe": {
+          "elapsed_ms": 8.215332869440317,
+          "extra_peak_bytes": null
+        }
+      },
+      "unused": [
+        "unused"
+      ]
+    }
+  },
+  "shape": [
+    24,
+    96,
+    192
+  ],
+  "torch": "2.15.0"
+}

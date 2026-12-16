@@ -1,0 +1,146 @@
+{
+  "classes": 1024,
+  "cuda": "13.0",
+  "device": "cuda",
+  "grad_accum": 3,
+  "hardware": "NVIDIA GB10",
+  "optimizer_steps": 0,
+  "order": [
+    "direct",
+    "probe",
+    "probe",
+    "direct",
+    "probe",
+    "direct",
+    "direct",
+    "probe"
+  ],
+  "results": {
+    "bf16": {
+      "exact_gradients": {
+        "head.bias": 1024,
+        "head.weight": 196608,
+        "hidden.bias": 192,
+        "hidden.weight": 36864
+      },
+      "loss": 6.938422203063965,
+      "measurements": {
+        "direct": [
+          {
+            "elapsed_ms": 2.3292710538953543,
+            "extra_peak_bytes": 28364800
+          },
+          {
+            "elapsed_ms": 2.3210470099002123,
+            "extra_peak_bytes": 28364800
+          },
+          {
+            "elapsed_ms": 1.350589096546173,
+            "extra_peak_bytes": 28364800
+          },
+          {
+            "elapsed_ms": 1.9461630145087838,
+            "extra_peak_bytes": 28364800
+          }
+        ],
+        "probe": [
+          {
+            "elapsed_ms": 2.828123979270458,
+            "extra_peak_bytes": 28365312
+          },
+          {
+            "elapsed_ms": 2.9695980483666062,
+            "extra_peak_bytes": 28365312
+          },
+          {
+            "elapsed_ms": 2.8080280171707273,
+            "extra_peak_bytes": 28365312
+          },
+          {
+            "elapsed_ms": 1.8766910070553422,
+            "extra_peak_bytes": 28365312
+          }
+        ]
+      },
+      "median": {
+        "direct": {
+          "elapsed_ms": 2.133605012204498,
+          "extra_peak_bytes": 28364800.0
+        },
+        "probe": {
+          "elapsed_ms": 2.8180759982205927,
+          "extra_peak_bytes": 28365312.0
+        }
+      },
+      "unused": [
+        "unused"
+      ]
+    },
+    "fp32": {
+      "exact_gradients": {
+        "head.bias": 1024,
+        "head.weight": 196608,
+        "hidden.bias": 192,
+        "hidden.weight": 36864
+      },
+      "loss": 6.938405990600586,
+      "measurements": {
+        "direct": [
+          {
+            "elapsed_ms": 2.1727249259129167,
+            "extra_peak_bytes": 36624384
+          },
+          {
+            "elapsed_ms": 1.6712640644982457,
+            "extra_peak_bytes": 36624384
+          },
+          {
+            "elapsed_ms": 1.891250954940915,
+            "extra_peak_bytes": 36624384
+          },
+          {
+            "elapsed_ms": 2.2591419983655214,
+            "extra_peak_bytes": 36624384
+          }
+        ],
+        "probe": [
+          {
+            "elapsed_ms": 2.973933005705476,
+            "extra_peak_bytes": 36624896
+          },
+          {
+            "elapsed_ms": 2.550056902691722,
+            "extra_peak_bytes": 36624896
+          },
+          {
+            "elapsed_ms": 2.504328964278102,
+            "extra_peak_bytes": 36624896
+          },
+          {
+            "elapsed_ms": 2.5120729114860296,
+            "extra_peak_bytes": 36624896
+          }
+        ]
+      },
+      "median": {
+        "direct": {
+          "elapsed_ms": 2.031987940426916,
+          "extra_peak_bytes": 36624384.0
+        },
+        "probe": {
+          "elapsed_ms": 2.5310649070888758,
+          "extra_peak_bytes": 36624896.0
+        }
+      },
+      "unused": [
+        "unused"
+      ]
+    }
+  },
+  "shape": [
+    24,
+    96,
+    192
+  ],
+  "torch": "2.14.1+cu130"
+}
