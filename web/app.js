@@ -161,10 +161,10 @@
     ];
 
     const cudaNodes = [
-      { id: "b_cuda_dist", x: 32, y: 158, w: 196, h: 46, title: "Length-Matched DP & Shards", sub: "DDP/FSDP2/TP · 0ms straggler" },
-      { id: "b_cuda_kern", x: 238, y: 158, w: 204, h: 46, title: "Fused CUDA / Triton Kernels", sub: "1-GEMM Shortlist+KL · ULD · RNNT" },
-      { id: "b_cuda_wops", x: 32, y: 212, w: 196, h: 46, title: "fp32 Master & Weight Ops", sub: "3-tier AdamW · CPU EMA · WiSE-FT" },
-      { id: "b_cuda_sync", x: 238, y: 212, w: 204, h: 46, title: "Live Rollout & Delta Sync", sub: "Raw /v1/completions · vLLM/SGLang" },
+      { id: "b_cuda_dist", x: 22, y: 158, w: 198, h: 46, title: "Length-Matched DP & Shards", sub: "DDP/FSDP2/TP · 0ms straggler" },
+      { id: "b_cuda_kern", x: 228, y: 158, w: 216, h: 46, title: "Fused CUDA / Triton Kernels", sub: "1-GEMM Shortlist+KL · ULD · RNNT" },
+      { id: "b_cuda_wops", x: 22, y: 212, w: 198, h: 46, title: "fp32 Master & Weight Ops", sub: "AdamW · CPU EMA · WiSE-FT" },
+      { id: "b_cuda_sync", x: 228, y: 212, w: 216, h: 46, title: "Live Rollout & Delta Sync", sub: "Raw /v1/completions · vLLM/SGLang" },
     ];
 
     const mlxNodes = [
@@ -218,7 +218,7 @@
       <text x="24" y="146" fill="${cudaActive ? "#9ce9cd" : "#708c94"}" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1A · backends/torch_cuda (BLACKWELL / HOPPER / SPARK)</text>
 
       <rect x="460" y="126" width="272" height="146" rx="8" fill="#0d262f" stroke="${mlxActive ? "#d39868" : "#2c4a53"}" stroke-width="1.2"/>
-      <text x="474" y="146" fill="${mlxActive ? "#ffba83" : "#708c94"}" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1B · backends/mlx_metal (M-SERIES)</text>
+      <text x="474" y="146" fill="${mlxActive ? "#ffba83" : "#708c94"}" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 1B · backends/mlx_metal (MAC)</text>
     `;
 
     cudaNodes.forEach((n) => {
@@ -259,7 +259,6 @@
     // Layer 2 Recipes
     out += `
       <rect x="8" y="342" width="724" height="96" rx="8" fill="#0d262f" stroke="#2c4a53" stroke-width="1"/>
-      <text x="24" y="362" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 2 · COMPOSABLE RECIPES (CLICK ANY MODULE TO TRACE ITS EXECUTION PATH)</text>
     `;
 
     recipes.forEach((r) => {
@@ -275,6 +274,11 @@
         </g>
       `;
     });
+
+    // Layer 2 label after the connectors, with a halo so the lines pass behind it
+    out += `
+      <text x="24" y="362" fill="#9ce9cd" stroke="#0d262f" stroke-width="5" paint-order="stroke" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5">LAYER 2 · COMPOSABLE RECIPES (CLICK ANY MODULE TO TRACE ITS EXECUTION PATH)</text>
+    `;
 
     svg.innerHTML = out;
 

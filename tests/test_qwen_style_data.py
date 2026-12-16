@@ -5,7 +5,7 @@ import json
 import pytest
 
 torch = pytest.importorskip("torch")
-from myron.recipes.qwen_style.data import batch, check_splits, read_rows
+from myron.recipes.qwen_style.data import batch, check_splits, read_rows  # noqa: E402
 
 
 class Raw:
