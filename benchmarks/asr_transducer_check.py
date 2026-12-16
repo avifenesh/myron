@@ -449,6 +449,70 @@ def joint_projection(vocab, *, alignment=False):
     }
 
 
+def accumulation(device):
+    """Compare a quiet and a spoken microbatch with the same pooled update."""
+    from myron.recipes.asr_transducer import asr_transducer_accumulation_scales
+
+    groups = (((3, 0), (1, 0)), ((2, 3), (5, 2)))
+    factors = asr_transducer_accumulation_scales(groups)
+    generator = torch.Generator().manual_seed(9821)
+
+    def tensor(shape):
+        return (
+            torch.randn(*shape, generator=generator, dtype=torch.float64)
+            .to(device)
+            .requires_grad_()
+        )
+
+    z, p, weight = tensor((4, 5, 5)), tensor((4, 4, 5)), tensor((7, 5))
+    ids = torch.tensor([[0, 0, 0], [0, 0, 0], [1, 1, 3], [2, 1, 0]], device=device)
+    frames, labels = torch.tensor(groups[0] + groups[1]).T
+
+    def joint(x, y):
+        return torch.nn.functional.linear((x + y).tanh(), weight)
+
+    def call(start, end):
+        rows = slice(start, end)
+        return asr_transducer_loss(
+            joint,
+            z[rows],
+            p[rows],
+            ids[rows],
+            frames[rows],
+            labels[rows],
+            vocab_size=7,
+            max_logits=7 * 8,
+        )
+
+    def gradients(value):
+        flat = torch.cat(
+            [v.flatten() for v in torch.autograd.grad(value, (z, p, weight))]
+        )
+        return value.detach().item(), flat
+
+    ref, grad = gradients(call(0, 4))
+    result = {"groups": groups, "factors": factors, "pooled_nll": ref}
+    for key, mult in (("unweighted", (1.0, 1.0)), ("pooled_weighting", factors)):
+        data = (mult[0] * call(0, 2) + mult[1] * call(2, 4)) / 2
+        val, other = gradients(data)
+        relative = float((grad - other).norm() / grad.norm())
+        if not (math.isfinite(relative) and math.isfinite(val)):
+            raise AssertionError("Nonfinite gradient comparison")
+        result[key] = {
+            "loss": val,
+            "abs_loss_error": abs(val - ref),
+            "gradient_relative_l2": relative,
+        }
+    if result["unweighted"]["gradient_relative_l2"] <= 0.01:
+        raise AssertionError(
+            "The negative control did not distinguish the two objectives"
+        )
+    match = result["pooled_weighting"]
+    if max(match["abs_loss_error"], match["gradient_relative_l2"]) > 1.0e-10:
+        raise AssertionError("The accumulated loss or gradient changed")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
@@ -484,6 +548,8 @@ def main():
     if options.include_triton:
         report["joint_projection"] = joint_projection(report["vocab_size"])
         report["alignment"] = joint_projection(report["vocab_size"], alignment=True)
+    torch.use_deterministic_algorithms(True)
+    report["accumulation"] = accumulation(device)
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
 
 

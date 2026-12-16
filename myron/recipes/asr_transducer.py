@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from fractions import Fraction
 from typing import Literal
 
 import numpy as np
@@ -24,6 +25,61 @@ def _positive(name: str, value: float) -> float:
     ):
         raise ValueError(f"{name} must be finite and positive")
     return float(value)
+
+
+def asr_transducer_accumulation_scales(
+    groups: Sequence[Sequence[tuple[int, int]]],
+    *,
+    nonspeech_weight: float = 0.4,
+    nonspeech_frames_per_token: float = 10.0,
+) -> tuple[float, ...]:
+    """Scale each token-reduced loss before a runner averages the microbatches.
+
+    Pass the whole update in the deterministic order shared by all workers,
+    including every rank's microbatches. Each entry is a nonempty group of
+    (valid encoder frames, label count) pairs. Rank r consumes entries
+    r, r + world_size, ... with the same number of calls on each rank.
+    Multiply each asr_transducer_loss(reduction="token") by its factor.
+    Rebuild for each update. Use the same silence settings in the loss.
+    Do not apply this to a different reduction, or to already summed losses.
+    """
+    weight = _positive("nonspeech_weight", nonspeech_weight)
+    frames_per_token = _positive(
+        "nonspeech_frames_per_token", nonspeech_frames_per_token
+    )
+    if not isinstance(groups, Sequence) or not groups:
+        raise ValueError("Expected all nonempty microbatches in one update")
+    # Integer counts stay exact. An extreme all-quiet ratio cancels before float conversion.
+    unit = Fraction(weight) / Fraction(frames_per_token)
+    masses = []
+    for group in groups:
+        if not isinstance(group, Sequence) or not group:
+            raise ValueError("Expected at least one utterance per microbatch")
+        quiet_frames = 0
+        labels = 0
+        for pair in group:
+            if type(pair) not in (tuple, list) or len(pair) != 2:
+                raise ValueError("Expected a pair of frame and target lengths")
+            frames, targets = pair
+            if (
+                type(frames) is not int
+                or frames < 1
+                or type(targets) is not int
+                or targets < 0
+            ):
+                raise ValueError(
+                    "Expected positive frames and nonnegative integer targets"
+                )
+            if targets:
+                labels += targets
+            else:
+                quiet_frames += frames
+        masses.append(labels + quiet_frames * unit)
+    total = sum(masses)
+    factors = tuple(float(len(masses) * mass / total) for mass in masses)
+    if not all(math.isfinite(x) and x > 0 for x in factors):
+        raise ValueError("The share of a microbatch is not representable")
+    return factors
 
 
 def _ordered(frames: np.ndarray, tokens: np.ndarray):

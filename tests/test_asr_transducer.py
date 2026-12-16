@@ -672,3 +672,106 @@ def test_cuda_alignment_mixed_padding_and_checkpoint_replay(edges, checkpoint):
     torch.testing.assert_close(actual, grad, rtol=2e-6, atol=2e-6)
     assert calls == invocations and torch.equal(rng, after)
     assert sum(calls) == sum(t * (u + 1) for t, u in sizes) * (1 + int(checkpoint))
+
+
+@pytest.mark.parametrize(
+    "parts,weight,scale",
+    [
+        ([[(3, 2), (1, 0)]], 0.4, 10.0),
+        ([[(4, 2)], [(1, 1), (3, 1)]], 0.4, 10.0),
+        ([[(1, 1)], [(3, 3), (4, 2)], [(2, 2)]], 0.4, 10.0),
+        ([[(3, 0), (1, 0)], [(2, 3), (5, 2)]], 0.4, 10.0),
+        ([[(1, 0)], [(4, 0), (3, 0)], [(3, 0)]], 0.4, 10.0),
+        ([[(1, 1), (2, 0), (3, 2)], [(4, 1), (2, 1)], [(1, 0)]], 0.325, 6.75),
+    ],
+)
+def test_accumulation_scales_match_pooled_paths_and_gradients(parts, weight, scale):
+    from myron.recipes.asr_transducer import (
+        asr_transducer_accumulation_scales as scales,
+    )
+
+    factors = scales(parts, nonspeech_weight=weight, nonspeech_frames_per_token=scale)
+    assert len(factors) == len(parts)
+    assert sum(factors) == pytest.approx(len(parts))
+    sizes = [pair for group in parts for pair in group]
+    args = fixture(sizes)
+    joint, x, y, ids, frames, lengths = args
+    params = (x, y, *joint.parameters())
+    losses = reference(args, sizes, 3)
+    truth = sum(
+        loss * (1 if u else weight) for loss, (_, u) in zip(losses, sizes, strict=True)
+    )
+    truth = truth / sum(u if u else weight * t / scale for t, u in sizes)
+    offset = 0
+    actual = 0.0
+    for group, factor in zip(parts, factors, strict=True):
+        s = slice(offset, offset + len(group))
+        offset += len(group)
+        value = objective(
+            (joint, x[s], y[s], ids[s], frames[s], lengths[s]),
+            nonspeech_weight=weight,
+            nonspeech_frames_per_token=scale,
+        )
+        actual = actual + value * factor / len(parts)
+    torch.testing.assert_close(actual, truth, rtol=1.0e-10, atol=1.0e-10)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, params),
+        torch.autograd.grad(truth, params),
+        rtol=1.0e-10,
+        atol=1.0e-10,
+    )
+
+
+def test_accumulation_scales_order_and_quiet_only_extremes():
+    from myron.recipes.asr_transducer import (
+        asr_transducer_accumulation_scales as scales,
+    )
+
+    groups = [[(3, 0)], [(1, 1)], [(4, 0), (2, 2)]]
+    assert scales(groups[::-1]) == scales(groups)[::-1]
+    assert scales([[(1, 1)], [(4, 1)]]) == (1.0, 1.0)
+    assert scales(
+        [[(3, 0)], [(6, 0)]], nonspeech_weight=1e300, nonspeech_frames_per_token=1e-300
+    ) == (2 / 3, 4 / 3)
+    assert scales(
+        [[(3, 0)], [(6, 0)]], nonspeech_weight=1e-300, nonspeech_frames_per_token=1e300
+    ) == (2 / 3, 4 / 3)
+    with pytest.raises(ValueError, match="representable"):
+        scales(groups, nonspeech_weight=1e-300, nonspeech_frames_per_token=1e300)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        [],
+        [[]],
+        [[(1, 1)], []],
+        [[True]],
+        [[(0, 1)]],
+        [[(-1, 2)]],
+        [[(2, -1)]],
+        [[(True, 1)]],
+        [[(1, True)]],
+        [[(1, 1.0)]],
+        [[(2, 1, 3)]],
+    ],
+)
+def test_accumulation_scales_reject_malformed_groups(bad):
+    from myron.recipes.asr_transducer import (
+        asr_transducer_accumulation_scales as scales,
+    )
+
+    with pytest.raises(ValueError):
+        scales(bad)
+
+
+@pytest.mark.parametrize("field", ["nonspeech_weight", "nonspeech_frames_per_token"])
+@pytest.mark.parametrize("bad", [0, -1, True, float("inf"), float("nan"), "0.4"])
+def test_accumulation_scales_reject_invalid_silence_policy(field, bad):
+    from myron.recipes.asr_transducer import (
+        asr_transducer_accumulation_scales as scales,
+    )
+
+    with pytest.raises(ValueError, match=field):
+        scales([[(2, 1)]], **{field: bad})
