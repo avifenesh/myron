@@ -1,0 +1,215 @@
+{
+  "cases": [
+    {
+      "absolute_error": 0.0,
+      "cap": null,
+      "elapsed_ms": {
+        "numpy": [
+          0.026292,
+          0.024959,
+          0.019792,
+          0.019708
+        ],
+        "scalar": [
+          0.003208,
+          0.002,
+          0.001584,
+          0.00125
+        ]
+      },
+      "frames": 5,
+      "logprob": {
+        "numpy": -5.399794176548243,
+        "scalar": -5.399794176548243
+      },
+      "median_ms": {
+        "numpy": 0.0223755,
+        "scalar": 0.001792
+      },
+      "targets": 0,
+      "traced_peak_bytes": {
+        "numpy": 2505,
+        "scalar": 384
+      }
+    },
+    {
+      "absolute_error": 0.0,
+      "cap": 10,
+      "elapsed_ms": {
+        "numpy": [
+          0.019083,
+          0.01875,
+          0.018333,
+          0.018333
+        ],
+        "scalar": [
+          0.001792,
+          0.001666,
+          0.0014169999999999999,
+          0.0012079999999999999
+        ]
+      },
+      "frames": 5,
+      "logprob": {
+        "numpy": -5.399794176548243,
+        "scalar": -5.399794176548243
+      },
+      "median_ms": {
+        "numpy": 0.0185415,
+        "scalar": 0.0015415
+      },
+      "targets": 0,
+      "traced_peak_bytes": {
+        "numpy": 2505,
+        "scalar": 384
+      }
+    },
+    {
+      "absolute_error": 0.0,
+      "cap": null,
+      "elapsed_ms": {
+        "numpy": [
+          0.261625,
+          0.251916,
+          0.299,
+          0.26925
+        ],
+        "scalar": [
+          0.214917,
+          0.24325,
+          0.215834,
+          0.21279199999999998
+        ]
+      },
+      "frames": 73,
+      "logprob": {
+        "numpy": -74.57045011307945,
+        "scalar": -74.57045011307945
+      },
+      "median_ms": {
+        "numpy": 0.2654375,
+        "scalar": 0.2153755
+      },
+      "targets": 32,
+      "traced_peak_bytes": {
+        "numpy": 2761,
+        "scalar": 1072
+      }
+    },
+    {
+      "absolute_error": 7.105427357601002e-14,
+      "cap": 10,
+      "elapsed_ms": {
+        "numpy": [
+          0.7784169999999999,
+          0.809541,
+          0.774917,
+          0.7712089999999999
+        ],
+        "scalar": [
+          1.8358329999999998,
+          1.819958,
+          1.821542,
+          1.8238329999999998
+        ]
+      },
+      "frames": 73,
+      "logprob": {
+        "numpy": -74.57001254489296,
+        "scalar": -74.57001254489303
+      },
+      "median_ms": {
+        "numpy": 0.776667,
+        "scalar": 1.8226874999999998
+      },
+      "targets": 32,
+      "traced_peak_bytes": {
+        "numpy": 3016,
+        "scalar": 1008
+      }
+    },
+    {
+      "absolute_error": 0.0,
+      "cap": null,
+      "elapsed_ms": {
+        "numpy": [
+          2.669167,
+          2.668042,
+          2.68775,
+          2.662292
+        ],
+        "scalar": [
+          7.606875,
+          7.552791999999999,
+          7.634708,
+          7.608833
+        ]
+      },
+      "frames": 256,
+      "logprob": {
+        "numpy": -476.68818060771946,
+        "scalar": -476.68818060771946
+      },
+      "median_ms": {
+        "numpy": 2.6686045,
+        "scalar": 7.607854
+      },
+      "targets": 316,
+      "traced_peak_bytes": {
+        "numpy": 8352,
+        "scalar": 21288
+      }
+    },
+    {
+      "absolute_error": 1.1368683772161603e-13,
+      "cap": 10,
+      "elapsed_ms": {
+        "numpy": [
+          7.507375,
+          7.490583,
+          7.537624999999999,
+          7.5079579999999995
+        ],
+        "scalar": [
+          73.376708,
+          72.822,
+          72.74870899999999,
+          73.126542
+        ]
+      },
+      "frames": 256,
+      "logprob": {
+        "numpy": -476.5317318438377,
+        "scalar": -476.5317318438376
+      },
+      "median_ms": {
+        "numpy": 7.507666499999999,
+        "scalar": 72.974271
+      },
+      "targets": 316,
+      "traced_peak_bytes": {
+        "numpy": 14560,
+        "scalar": 20968
+      }
+    }
+  ],
+  "controls": {
+    "forced": -1.4271163556401456,
+    "ordinary": -1.737271283943985
+  },
+  "device": "cpu",
+  "hardware": "arm64",
+  "memory_scope": "One untimed tracemalloc call per method, inputs allocated beforehand",
+  "numpy": "2.5.5",
+  "order": [
+    "scalar",
+    "numpy",
+    "numpy",
+    "scalar",
+    "numpy",
+    "scalar",
+    "scalar",
+    "numpy"
+  ],
+  "python": "3.12.16"
+}
