@@ -13,7 +13,7 @@ from .qwen import SOURCES, sha256
 
 PACKS = {
     "q4": ("Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA",
-           "acd15c455b8dac97ebfb17fbba403752c5147633ee8d36c44aad1cfb0430f659"),
+           "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23"),
     "q38": ("Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA",
             "f094c508ecf8ba5ba1e6385385c0c86bd79b046a9fd5fe5f5b9e1ae4611580b2"),
 }
