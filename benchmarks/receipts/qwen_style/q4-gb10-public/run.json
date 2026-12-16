@@ -1,0 +1,49 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "pack": "Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA",
+  "pack_revision": "b418ccb8526aa3d6c6f03d39b5c1555c110275ea",
+  "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+  "gpu": "NVIDIA GB10 (DGX Spark, unified memory)",
+  "compute_capability": "12.1",
+  "driver": "580.196.07",
+  "cuda": "13.0",
+  "torch": "2.14.0+cu130",
+  "python": "3.12.13",
+  "packages": {
+    "peft": "0.22.0",
+    "triton": "3.8.0",
+    "fla-core": "0.6.1",
+    "transformers": "5.27.1",
+    "accelerate": "1.16.0",
+    "safetensors": "0.8.0",
+    "tokenizers": "0.23.3"
+  },
+  "myron_commit": "51f7568ddec39e1109c5732b2068ca2ced87337d",
+  "drinkme_commit": "f7cde7c462e57968a7b186cad006e221ff11baf4",
+  "download": "All 59 files fetched from the pinned public revision. Sizes and the manifest hash were checked before the run; the loader verified every file hash in both processes.",
+  "storage": {
+    "layers": "local NVMe",
+    "ngram_table": "tmpfs",
+    "read_workers": 4
+  },
+  "workload": {
+    "command": "myron train-style --model q4 --profile a100 --length 512 --micro 1 --accumulate 8 --rank 16 --epochs 1 --seed 42 --lr 0.0001 --head-lr 0.0005 --verify-updates, then python -m myron.recipes.qwen_style.verify",
+    "train_rows": 72,
+    "validation_rows": 36,
+    "tokens_per_row": 512,
+    "optimizer_steps": 9,
+    "train_sha256": "81835a806eae9364e587ff2b5f14a5928071eb3bd594c6dc9e81b871ee959f13",
+    "validation_sha256": "a553d02c96d7cec98b3191c0792d0af63b75695200568479bfe435abd8ae6e96"
+  },
+  "wall_time": {
+    "started_utc": "2026-12-16T21:43:53Z",
+    "training_process_ended_utc": "2026-12-16T21:49:34Z",
+    "replay_process_ended_utc": "2026-12-16T21:50:35Z",
+    "training_seconds": 171.9722352019744,
+    "final_validation_seconds": 25.366444766987115,
+    "note": "The first interval covers checkpoint loading, hashing, cold Triton compilation, nine steps, both frozen-state hashes and export. The second is the fresh-process replay."
+  },
+  "peak_allocated_bytes": 38959204864,
+  "a100_attempt": "The same commands ran from this public pack on an A100 40 GB. That job was stopped by its 1,192 s limit (exit 124) before it wrote a result, and its log was not retained. This directory is a GB10 result, not an A100 result.",
+  "date": "2026-12-16"
+}
