@@ -349,6 +349,10 @@ class CudaEngineRunner:
             "step": step,
             "primary": decision.primary,
             "primary_delta_vs_step0": decision.primary_delta_vs_step0,
+            "slices": {
+                k: {"score": v.score, "count": v.count, "aux": dict(v.aux)}
+                for k, v in slice_results.items()
+            },
             "slice_deltas": dict(decision.slice_deltas),
             "promote_best": decision.promote_best,
             "save_best_raw": decision.save_best_raw,

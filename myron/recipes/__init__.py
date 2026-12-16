@@ -39,6 +39,17 @@ from myron.recipes.drafter_tether import (
     ZeroKvTetherDrafter,
     compute_dpace_drafter_loss,
 )
+from myron.recipes.orthogonal_signature import (
+    MultiDepthSpanReadout,
+    OrthogonalSignatureClassifier,
+    OrthogonalSignatureHead,
+    OrthogonalSignatureRecipe,
+    SignatureBatch,
+    compute_orthogonal_signature_loss,
+    damped_sinkhorn_logprobs,
+    macro_balanced_accuracy,
+    trained_prompt_repulsion_logprobs,
+)
 from myron.recipes.rl_grpo import (
     GrpoGroupPromptBatch,
     OnlineGrpoRecipe,
@@ -47,6 +58,13 @@ from myron.recipes.rl_grpo import (
     compute_rl_policy_loss,
     make_hf_kv_rollout_generator,
     mask_post_eos_labels,
+)
+from myron.recipes.routed_likelihood import (
+    RoutedAuthorCausalLM,
+    RoutedLikelihoodBatch,
+    RoutedLikelihoodRecipe,
+    RoutedLoRALinear,
+    compute_routed_likelihood_loss,
 )
 from myron.recipes.sft_pref import PreferenceBatch, SftBatch, SftPreferenceRecipe, compute_smpo_loss
 
@@ -68,6 +86,11 @@ __all__ = [
     "OnlineOnPolicyDistillRecipe",
     "PreferenceBatch",
     "RepairedTrace",
+    "compute_routed_likelihood_loss",
+    "RoutedLoRALinear",
+    "RoutedLikelihoodRecipe",
+    "RoutedLikelihoodBatch",
+    "RoutedAuthorCausalLM",
     "SftBatch",
     "SftPreferenceRecipe",
     "StreamingFastConformerRNNT",
