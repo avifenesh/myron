@@ -1,0 +1,1 @@
+{"model": "char 2-5 TF-IDF + RidgeClassifier", "train": 540, "validation": 260, "accuracy": 0.5576923076923077, "macro_f1": 0.4990328977880814}

@@ -1,0 +1,6 @@
+            f"'{type(self).__name__}' object has no attribute '{name}'"
+        )
+E       AttributeError: 'Trunk' object has no attribute 'activation_checkpointing_enable'
+
+../env/lib/python3.13/site-packages/torch/nn/modules/module.py:1972: AttributeError
+1 failed, 17 passed in 8.97s

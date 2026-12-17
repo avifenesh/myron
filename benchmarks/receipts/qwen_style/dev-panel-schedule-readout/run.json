@@ -1,0 +1,70 @@
+{
+  "purpose": "Measure two opt-in Qwen style recipe options against the existing recipe and a character TF-IDF baseline on a larger public Gutenberg dev panel.",
+  "myron_code": "branch recipe-readout (merged to main with this receipt); options --warmup, --min-lr-ratio, --pool-layers; books.py --windows 30,15 --chars 3000",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (SM120), driver 595.112.07; torch 2.14.1+cu132, triton 3.8.0, transformers 5.27.1, peft 0.22.0",
+  "panel": {
+    "train_rows": 540,
+    "test_rows": 260,
+    "labels": 18,
+    "note": "30 train windows from one book and 15 test windows from a second book per author; 10 test windows that LeakageGuard tied to training were dropped",
+    "sha256": "panel-sha256.txt"
+  },
+  "common": "--model q38 --profile a100 (W8 pack) --length 512 --micro 1 --accumulate 8 --rank 16 --epochs 4 --seed 42; 272 optimizer steps; validation after each epoch",
+  "arms": {
+    "tfidf_char_2_5_ridge": {
+      "accuracy": 0.5577,
+      "macro_f1": 0.499
+    },
+    "constant": {
+      "flags": "",
+      "final": {
+        "accuracy": 0.6231,
+        "macro_f1": 0.5632,
+        "cross_entropy": 2.504
+      },
+      "per_epoch_accuracy": [
+        0.6,
+        0.6115,
+        0.6038,
+        0.6231
+      ],
+      "seconds": 1202.1,
+      "peak_bytes": 36893692928
+    },
+    "cosine": {
+      "flags": "--warmup 27 --min-lr-ratio 0.1",
+      "final": {
+        "accuracy": 0.6577,
+        "macro_f1": 0.5987,
+        "cross_entropy": 1.947
+      },
+      "per_epoch_accuracy": [
+        0.5885,
+        0.6385,
+        0.65,
+        0.6577
+      ],
+      "seconds": 1108.8,
+      "peak_bytes": 36893692928
+    },
+    "cosine_pool": {
+      "flags": "--warmup 27 --min-lr-ratio 0.1 --pool-layers 16,32,48,64",
+      "final": {
+        "accuracy": 0.6769,
+        "macro_f1": 0.6259,
+        "cross_entropy": 1.927
+      },
+      "per_epoch_accuracy": [
+        0.6192,
+        0.6462,
+        0.6731,
+        0.6769
+      ],
+      "seconds": 1111.5,
+      "peak_bytes": 36913845248
+    }
+  },
+  "limits": "One seed. With 260 test rows the standard error of accuracy is about 3 points, so cosine vs cosine_pool (+1.9 points) is not separable on its own; the combined gain over constant (+5.4 points, +0.063 macro-F1, lower cross-entropy) holds at every epoch from the second on. Public Gutenberg text, not the recipe's target data.",
+  "tests": "tests-first-attempt.txt is the GPU run before two test-only fixes (the fake trunk lacked a checkpointing hook; the reload used differently seeded frozen weights). After the fixes, tests/test_qwen_style_readout.py and tests/test_qwen_style_data.py passed on an NVIDIA T4: 18 passed.",
+  "date": "2026-12-17"
+}

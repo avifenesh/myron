@@ -525,3 +525,18 @@ I closed two waits. drinkme had named five branches as unmerged (`feat/solver-co
 ## 2026-12-17 18:45 Jerusalem · Slice 2 follow-up · First real-data result for the Qwen style recipe
 
 The NTL authorship session ran `myron train-style --model q38 --verify-updates` from `5a0751e` on its own 18-writer data, on one RTX PRO 6000 Blackwell (PyTorch 2.15.0+cu132, Triton 3.9.0), and sent back numbers only ([receipt](benchmarks/receipts/qwen_style/ntl-18writer-wrx/run.json)). The run had 3,600 training rows, 648 validation rows, 450 steps in one epoch at a constant learning rate, and a 34.52 GiB peak. Every audit passed: 162 finite nonzero gradients on step two, frozen weights unchanged, exact reload. Validation accuracy was 31.8% (206/648), with macro-F1 0.262. A character 2–5-gram TF-IDF and Ridge model on the same 3,600 rows reached 28.4% and macro-F1 0.266, so the recipe leads by 3.4 points on accuracy and trails slightly on macro-F1. The NTL session's best models, trained on its 641k-row external corpus, reached about 58.8% and 0.575 on the same rows. They saw far more data, so that is not a same-data comparison. On this hardware fla-core 0.6.1 fell back to its PyTorch reference for two kernels, so the 3.07 s per step is not a tuned number. The recipe runs end to end on the real task, but at this data size and one epoch it is not competitive.
+
+## 2026-12-17 20:15 Jerusalem · Slice 2 follow-up · Schedule and multi-depth readout for the Qwen style recipe
+
+On the 18-writer data the recipe barely beat character TF-IDF. It trained at a constant learning rate and read only the final hidden state, though the runner already supports warmup and cosine decay. I added three opt-in flags with the defaults unchanged. `--warmup` and `--min-lr-ratio` pass through to the runner. `--pool-layers` takes the masked mean of several hidden states, scales each to unit RMS and concatenates them, which widens the head but adds no other trainable tensor, so the update audit is unchanged. The adapter records the pooled layers and refuses a mismatched reload. The 72-window Gutenberg panel is too small to rank changes, so `books.py` gained an opt-in `--windows`/`--chars` dev panel. LeakageGuard rejected the first version: 17 shingle hits, because some authors reuse passages across their two books. The dev panel now drops each test window the guard ties to training, 10 of 270.
+
+On one RTX PRO 6000 Blackwell (PyTorch 2.14.1+cu132), Qwen3.8 W8 at 512 tokens, rank 16, four epochs and 540/260 windows ([receipt](benchmarks/receipts/qwen_style/dev-panel-schedule-readout/run.json)):
+
+| Recipe | Accuracy | Macro-F1 | Val. cross-entropy |
+| --- | --- | --- | --- |
+| Character 2–5-gram TF-IDF + Ridge | 55.8% | 0.499 | – |
+| Constant learning rate (default) | 62.3% | 0.563 | 2.50 |
+| Warmup 27 steps + cosine to 0.1 | 65.8% | 0.599 | 1.95 |
+| Same + layers 16, 32, 48, 64 | 67.7% | 0.626 | 1.93 |
+
+At a constant learning rate the model memorized the panel: training loss reached 0.0007 and validation cross-entropy rose to 2.50 by the fourth epoch. The decaying schedule kept cross-entropy near 1.95. Pooling four depths added 20 MB of peak memory. This is one seed, and 260 rows carry about 3 points of standard error, so the readout's own +1.9 points is not separable from noise. The combined +5.4 points held at every epoch from the second on. Two GPU tests failed on the first run because of the test, not the code: the fake trunk lacked a checkpointing hook, and the reload seeded its frozen weights differently. After both fixes, 18 of 18 passed on a T4. The next gate is the same flags on the 18-writer data.
