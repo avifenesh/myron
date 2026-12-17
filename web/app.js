@@ -2178,7 +2178,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "11 · Inkling-2 Looped MoE",
       title: "Slice 11 [MEASURED & SHIPPED] — Inkling-2-Mini (26.4B Looped MoE, 200K, softcap=30) + drinkme 594B Teacher, Governance & Speech Hardening",
       ships: "30.0-softcapped giant-vocab kernels, Thin-QR SVD anchored WiSE-FT, grouped_mm + Triton sconv, hybrid-cache RL rollouts, myron data seal/restore/clean, atomic runner guards & bounded RNN-T/beam primitives.",
-      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,570+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms). Follow-up: opt-in signature terms trailed the default on 3 seeds (matched_dev 40.64% vs 42.64%) and stay off; healed 4-bit drafter matched BF16 (top-1 12.62% vs 12.52%) at 1,583 vs 2,976 MiB inference peak.",
+      gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,570+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms). Follow-up: opt-in signature terms trailed the default on 3 seeds (matched_dev 40.64% vs 42.64%) and stay off; healed 4-bit drafter matched BF16 (top-1 12.62% vs 12.52%) at 1,583 vs 2,976 MiB inference peak. Triton vocabulary head: 1.74–2.75× on A100, 1.17–2.11× on RTX 5090, log-prob err ≤ 1e-6.",
     },
   ];
 

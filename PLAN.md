@@ -242,6 +242,7 @@
 - **Hardware gate (measured):** report the signature terms against the default loss on the same data and seeds, and the healed drafter's acceptance and memory against an unquantized drafter, before any claim about speed or accuracy.
   - Signature terms, 3 seeds on 36k StyleDistance passages: with every opt-in term on, balanced accuracy trailed the default (matched_dev with the cavity readout 32.46% vs 37.09% at 600 steps, 40.64% vs 42.64% at 1,800). They stay off by default. The cavity readout alone lifted the default's matched_dev on 6 of 6 seed runs but lowered route_dev (48 items). The 641k DeBERTa comparison is confounded by step count and sequence length.
   - Healed drafter, 3 seeds on GLM-5.3-Flash-DFlash2 with a Qwen3-4B-Base trunk: the 4-bit drafter matched the BF16 drafter after healing (4-horizon top-1 12.62% vs 12.52%, τ 1.150 vs 1.151) with 1.88× lower inference peak memory, and cost 591 MiB more training memory without checkpointing. Absolute acceptance is low with this mismatched trunk (τ ≈ 1.15).
+- **Triton vocabulary head (measured & shipped, `f09c4d5`):** `chunked_token_logprobs`, `chunked_linear_cross_entropy` and `chunked_frozen_head_logprobs` gain fused Triton post-GEMM kernels, used by default (`backend="auto"`) on SM80+ CUDA for every caller, and `RoutedAuthorMTP` gains an opt-in precompute head. Gate: log-prob error ≤ 1e-6 against the old kernel on an RTX 5090 and an A100, and Myron's full suite on CUDA on the A100 (1,953 passed, 0 failed).
 
 
 ### Slice 12 — One package: drinkme's quantization moves into Myron

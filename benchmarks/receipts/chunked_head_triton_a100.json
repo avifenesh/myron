@@ -1,0 +1,259 @@
+{
+  "benchmark": "chunked_head_triton_and_routed_mtp_precompute",
+  "command": "python benchmarks/bench_chunked_head_triton_cuda.py",
+  "environment": {
+    "hardware": "NVIDIA A100-SXM4-40GB",
+    "compute_capability": "8.0",
+    "total_vram_mib": 40441.38,
+    "torch_version": "2.14.1+cu126",
+    "cuda_version": "12.6",
+    "triton_version": "3.8.0"
+  },
+  "kernel_cases": {
+    "qwen3_152k_full_valid": {
+      "shape": {
+        "rows": 16384,
+        "valid_rows": 16384,
+        "hidden": 2560,
+        "vocab": 151936,
+        "tile": 512
+      },
+      "legacy_sync_fp32buf": {
+        "median_ms": 287.02,
+        "valid_tok_per_s": 57083.1,
+        "incremental_mib": 822.01
+      },
+      "torch_nosync_fp32buf": {
+        "median_ms": 282.57,
+        "valid_tok_per_s": 57982.1,
+        "speedup_vs_legacy": 1.016,
+        "incremental_mib": 822.2,
+        "lp_max_abs_err": 0,
+        "dh_max_abs_err": 0
+      },
+      "triton_recompute_default": {
+        "median_ms": 164.061,
+        "valid_tok_per_s": 99865.3,
+        "speedup_vs_legacy": 1.749,
+        "incremental_mib": 308.56,
+        "scratch_cut_ratio": 2.664,
+        "lp_max_abs_err": 0.000001,
+        "dh_max_abs_err": 0.0009766,
+        "dh_cos_sim": 1
+      },
+      "triton_frozen_precompute": {
+        "median_ms": 112.297,
+        "valid_tok_per_s": 145898.8,
+        "speedup_vs_legacy": 2.556,
+        "incremental_mib": 480.13,
+        "lp_max_abs_err": 0.000001,
+        "dh_cos_sim": 0.99999285
+      },
+      "chunked_linear_ce_frozen_head": {
+        "torch_median_ms": 207.143,
+        "torch_incremental_mib": 902.09,
+        "triton_median_ms": 113.372,
+        "triton_incremental_mib": 480,
+        "speedup_triton_vs_torch": 1.827,
+        "dh_cos_sim": 1.00000012
+      }
+    },
+    "qwen3_152k_62p5_contiguous_valid": {
+      "shape": {
+        "rows": 16384,
+        "valid_rows": 10240,
+        "hidden": 2560,
+        "vocab": 151936,
+        "tile": 512
+      },
+      "legacy_sync_fp32buf": {
+        "median_ms": 182.785,
+        "valid_tok_per_s": 56022.1,
+        "incremental_mib": 822.01
+      },
+      "torch_nosync_fp32buf": {
+        "median_ms": 177.312,
+        "valid_tok_per_s": 57751.3,
+        "speedup_vs_legacy": 1.031,
+        "incremental_mib": 872.18,
+        "lp_max_abs_err": 0,
+        "dh_max_abs_err": 0
+      },
+      "triton_recompute_default": {
+        "median_ms": 104.002,
+        "valid_tok_per_s": 98459.6,
+        "speedup_vs_legacy": 1.758,
+        "incremental_mib": 408.74,
+        "scratch_cut_ratio": 2.011,
+        "lp_max_abs_err": 0.000001,
+        "dh_max_abs_err": 0.0009766,
+        "dh_cos_sim": 1
+      },
+      "triton_frozen_precompute": {
+        "median_ms": 70.659,
+        "valid_tok_per_s": 144921.4,
+        "speedup_vs_legacy": 2.587,
+        "incremental_mib": 480.13,
+        "lp_max_abs_err": 0.000001,
+        "dh_cos_sim": 0.99999297
+      },
+      "chunked_linear_ce_frozen_head": {
+        "torch_median_ms": 130.498,
+        "torch_incremental_mib": 922.1,
+        "triton_median_ms": 72.009,
+        "triton_incremental_mib": 480,
+        "speedup_triton_vs_torch": 1.812,
+        "dh_cos_sim": 1
+      }
+    },
+    "qwen3_152k_62p5_interleaved_valid": {
+      "shape": {
+        "rows": 16384,
+        "valid_rows": 10240,
+        "hidden": 2560,
+        "vocab": 151936,
+        "tile": 512
+      },
+      "legacy_sync_fp32buf": {
+        "median_ms": 286.369,
+        "valid_tok_per_s": 35758.1,
+        "incremental_mib": 822.01
+      },
+      "torch_nosync_fp32buf": {
+        "median_ms": 177.492,
+        "valid_tok_per_s": 57692.7,
+        "speedup_vs_legacy": 1.613,
+        "incremental_mib": 872.18,
+        "lp_max_abs_err": 0,
+        "dh_max_abs_err": 0
+      },
+      "triton_recompute_default": {
+        "median_ms": 104.019,
+        "valid_tok_per_s": 98443.6,
+        "speedup_vs_legacy": 2.753,
+        "incremental_mib": 408.74,
+        "scratch_cut_ratio": 2.011,
+        "lp_max_abs_err": 0.000001,
+        "dh_max_abs_err": 0.0009766,
+        "dh_cos_sim": 1.00000012
+      },
+      "triton_frozen_precompute": {
+        "median_ms": 70.981,
+        "valid_tok_per_s": 144264,
+        "speedup_vs_legacy": 4.034,
+        "incremental_mib": 480.13,
+        "lp_max_abs_err": 0.000001,
+        "dh_cos_sim": 0.99999297
+      },
+      "chunked_linear_ce_frozen_head": {
+        "torch_median_ms": 130.625,
+        "torch_incremental_mib": 922.1,
+        "triton_median_ms": 72.074,
+        "triton_incremental_mib": 480,
+        "speedup_triton_vs_torch": 1.812,
+        "dh_cos_sim": 1
+      }
+    },
+    "qwen38_248k_full_valid": {
+      "shape": {
+        "rows": 16384,
+        "valid_rows": 16384,
+        "hidden": 2560,
+        "vocab": 248320,
+        "tile": 1024
+      },
+      "legacy_sync_fp32buf": {
+        "median_ms": 458.123,
+        "valid_tok_per_s": 35763.3,
+        "incremental_mib": 2505.15
+      },
+      "torch_nosync_fp32buf": {
+        "median_ms": 455.233,
+        "valid_tok_per_s": 35990.4,
+        "speedup_vs_legacy": 1.006,
+        "incremental_mib": 2505.34,
+        "lp_max_abs_err": 0,
+        "dh_max_abs_err": 0
+      },
+      "triton_recompute_default": {
+        "median_ms": 264.067,
+        "valid_tok_per_s": 62044.9,
+        "speedup_vs_legacy": 1.735,
+        "incremental_mib": 645.19,
+        "scratch_cut_ratio": 3.883,
+        "lp_max_abs_err": 0.000001,
+        "dh_max_abs_err": 0.0009766,
+        "dh_cos_sim": 1
+      },
+      "triton_frozen_precompute": {
+        "median_ms": 180.087,
+        "valid_tok_per_s": 90978.2,
+        "speedup_vs_legacy": 2.544,
+        "incremental_mib": 646.21,
+        "lp_max_abs_err": 0.000001,
+        "dh_cos_sim": 0.99999297
+      },
+      "chunked_linear_ce_frozen_head": {
+        "torch_median_ms": 332.057,
+        "torch_incremental_mib": 2585.23,
+        "triton_median_ms": 180.615,
+        "triton_incremental_mib": 646.18,
+        "speedup_triton_vs_torch": 1.838,
+        "dh_cos_sim": 1
+      }
+    }
+  },
+  "routed_author_mtp_e2e": {
+    "workload": {
+      "batch_rows": 8,
+      "seq_len": 304,
+      "valid_len": 190,
+      "candidates_per_row": 4,
+      "horizons": 4,
+      "valid_mtp_vocab_predictions_per_step": 24000,
+      "vocab_size": 151936,
+      "hidden_size": 2560,
+      "vocab_tile_tokens": 512
+    },
+    "arms": {
+      "legacy_sync_fp32buf_recompute": {
+        "median_step_ms": 682.408,
+        "valid_mtp_tok_per_s": 35169.6,
+        "peak_allocated_mib": 13926.36
+      },
+      "triton_recompute_default": {
+        "median_step_ms": 493.339,
+        "valid_mtp_tok_per_s": 48648.1,
+        "speedup_vs_legacy": 1.383,
+        "peak_allocated_mib": 14556.4,
+        "loss_abs_err_vs_legacy": 0,
+        "all_param_grad_cos_vs_legacy": 0.9999989
+      },
+      "triton_precompute_fp32_lora": {
+        "median_step_ms": 421.721,
+        "valid_mtp_tok_per_s": 56909.7,
+        "speedup_vs_legacy": 1.618,
+        "peak_allocated_mib": 14217.45,
+        "loss_abs_err_vs_legacy": 0,
+        "all_param_grad_cos_vs_legacy": 0.9966116
+      },
+      "triton_precompute_bf16_lora": {
+        "median_step_ms": 356.032,
+        "valid_mtp_tok_per_s": 67409.7,
+        "speedup_vs_legacy": 1.917,
+        "peak_allocated_mib": 12605.27,
+        "loss_abs_err_vs_legacy": 0,
+        "all_param_grad_cos_vs_legacy": 0.9891076
+      }
+    }
+  },
+  "gate": {
+    "purpose": "Myron owner gate for NTL commit f09c4d5 on a second architecture (SM80): full Myron test suite with CUDA on main and on the branch, then the branch's own kernel bench.",
+    "myron_main": "2ccf3b9",
+    "branch": "f09c4d5 cherry-picked onto 2ccf3b9",
+    "pytest_main_cuda": "1945 passed, 10 skipped, 168 warnings in 474.66s (0:07:54)",
+    "pytest_branch_cuda": "1953 passed, 10 skipped, 24 warnings in 298.31s (0:04:58)",
+    "note": "backend='auto' sends chunked_token_logprobs, chunked_linear_cross_entropy and chunked_frozen_head_logprobs to Triton on SM80+ for every caller (distill_offline/online, rl_grpo, asr_sequence, uld_loss, healed_drafter); their CUDA tests pass on this path.",
+    "date": "2026-12-17"
+  }
+}
