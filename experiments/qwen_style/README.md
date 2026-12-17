@@ -1,6 +1,6 @@
 # Train an 18-way text classifier with Myron
 
-[Open in Colab](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) and select an A100 GPU. Start with **Qwen3.8-27B** (`q38`) at 512 tokens. Choose `q4` for **Qwen4-35B-A3B**. Myron trains rank-16 PEFT adapters and a new FP32 classification head. It reads raw text, keeps case and punctuation, and averages the final nonpadding hidden states. No chat template or next-token loss is involved.
+[Open in Colab](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) and select an A100 GPU. Start with **Qwen3.8-27B** (`q38`) at 512 tokens. Choose `q4` for **Qwen4-35B-A3B**. Myron trains rank-16 PEFT adapters and a new FP32 classification head. It reads raw text, keeps case and punctuation, and averages the final nonpadding hidden states. No chat template or next-token loss is involved. The notebook [ran end to end on an A100](../../benchmarks/receipts/qwen_style/colab-notebook-a100/run.json) from a Myron-only install, with Colab's upload and download widgets stubbed.
 
 [`myron.quant`](../../docs/quant/qwen-affine.md), formerly drinkme, quantizes the frozen backbone. Its `drinkme-affine-text-v1` packs use safetensors. The `a100` profile uses **8-bit codes where quantized and BF16 compute**. The `l4` profile uses 4-bit and 8-bit codes where needed. Both use ordinary PEFT LoRA on BF16 projections. EXL3, bitsandbytes NF4 and Unsloth loaders are not interchangeable with this format.
 

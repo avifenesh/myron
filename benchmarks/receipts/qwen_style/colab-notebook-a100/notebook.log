@@ -1,0 +1,155 @@
+=== cell 1 start
+NVIDIA A100-SXM4-40GB, 40442, 595.112.07
+=== cell 1 done in 0.1s
+=== cell 2 start
+Cloning into '/data/home/nb/content/myron'...
+Using CPython 3.13.5 interpreter at: /usr/bin/python3.13
+Creating virtual environment at: style-env
+Activate with: source style-env/bin/activate
+Using Python 3.13.5 environment at: style-env
+Resolved 65 packages in 652ms
+   Building myron @ file:///data/home/nb/content/myron
+Downloading pygments (1.2MiB)
+Downloading sympy (6.0MiB)
+Downloading numpy (15.0MiB)
+Downloading torch (828.9MiB)
+Downloading triton (235.4MiB)
+Downloading transformers (13.4MiB)
+Downloading networkx (2.0MiB)
+Downloading tokenizers (3.2MiB)
+Downloading nvidia-nvjitlink-cu12 (37.9MiB)
+Downloading pydantic-core (2.2MiB)
+Downloading nvidia-cudnn-cu12 (674.0MiB)
+Downloading nvidia-cufft-cu12 (190.9MiB)
+Downloading nvidia-cusparse-cu12 (206.5MiB)
+Downloading nvidia-nccl-cu12 (276.3MiB)
+Downloading cuda-bindings (5.8MiB)
+Downloading nvidia-cuda-cupti-cu12 (8.5MiB)
+Downloading nvidia-cuda-nvrtc-cu12 (22.6MiB)
+Downloading fla-core (1.3MiB)
+Downloading nvidia-cusparselt-cu12 (273.9MiB)
+Downloading kernels (2.5MiB)
+Downloading nvidia-cufile-cu12 (1.1MiB)
+Downloading nvidia-curand-cu12 (53.7MiB)
+Downloading nvidia-nvshmem-cu12 (132.7MiB)
+Downloading nvidia-cusolver-cu12 (150.9MiB)
+Downloading nvidia-cublas-cu12 (374.9MiB)
+ Downloaded nvidia-cufile-cu12
+ Downloaded pygments
+ Downloaded fla-core
+      Built myron @ file:///data/home/nb/content/myron
+ Downloaded networkx
+ Downloaded pydantic-core
+ Downloaded kernels
+ Downloaded triton
+ Downloaded tokenizers
+ Downloaded cuda-bindings
+ Downloaded sympy
+ Downloaded nvidia-cuda-cupti-cu12
+ Downloaded torch
+ Downloaded transformers
+ Downloaded numpy
+ Downloaded nvidia-cuda-nvrtc-cu12
+ Downloaded nvidia-nvjitlink-cu12
+ Downloaded nvidia-curand-cu12
+ Downloaded nvidia-nvshmem-cu12
+ Downloaded nvidia-cusolver-cu12
+ Downloaded nvidia-cufft-cu12
+ Downloaded nvidia-cusparse-cu12
+ Downloaded nvidia-cusparselt-cu12
+ Downloaded nvidia-nccl-cu12
+ Downloaded nvidia-cublas-cu12
+ Downloaded nvidia-cudnn-cu12
+Prepared 51 packages in 2m 48s
+Installed 65 packages in 2.16s
+ + accelerate==1.16.0
+ + annotated-doc==0.0.7
+ + annotated-types==0.8.0
+ + anyio==4.16.0
+ + click==8.5.1
+ + cuda-bindings==12.9.11
+ + cuda-pathfinder==1.10.0
+ + cuda-toolkit==12.6.3
+ + einops==0.8.2
+ + filelock==4.6.1
+ + fla-core==0.6.1
+ + fsspec==2026.9.0
+ + h11==0.16.0
+ + hf-xet==1.8.2
+ + httpcore2==2.18.1
+ + httpx2==2.18.1
+ + huggingface-hub==2.8.0
+ + idna==3.22
+ + jinja2==3.1.6
+ + kernels==0.19.3
+ + markdown-it-py==4.4.0
+ + markupsafe==3.0.4
+ + mdurl==0.1.2
+ + mpmath==1.3.0
+ + myron==0.1.0 (from file:///data/home/nb/content/myron)
+ + networkx==3.7
+ + numpy==2.5.5
+ + nvidia-cublas-cu12==12.6.4.1
+ + nvidia-cuda-cupti-cu12==12.6.80
+ + nvidia-cuda-nvrtc-cu12==12.6.85
+ + nvidia-cuda-runtime-cu12==12.6.77
+ + nvidia-cudnn-cu12==9.10.2.21
+ + nvidia-cufft-cu12==11.3.0.4
+ + nvidia-cufile-cu12==1.11.1.6
+ + nvidia-curand-cu12==10.3.7.77
+ + nvidia-cusolver-cu12==11.7.1.2
+ + nvidia-cusparse-cu12==12.5.4.2
+ + nvidia-cusparselt-cu12==0.7.1
+ + nvidia-nccl-cu12==2.29.3
+ + nvidia-nvjitlink-cu12==12.9.86
+ + nvidia-nvshmem-cu12==3.4.5
+ + nvidia-nvtx-cu12==12.6.77
+ + packaging==26.4
+ + peft==0.22.0
+ + psutil==7.2.2
+ + pydantic==2.14.4
+ + pydantic-core==2.50.5
+ + pygments==2.21.0
+ + pyyaml==6.0.5
+ + regex==2026.12.10
+ + rich==15.0.0
+ + safetensors==0.8.0
+ + setuptools==84.2.1
+ + shellingham==1.5.4
+ + sympy==1.14.0
+ + tokenizers==0.23.3
+ + tomlkit==0.15.3
+ + torch==2.14.1+cu126
+ + tqdm==4.70.2
+ + transformers==5.27.1
+ + triton==3.8.0
+ + truststore==0.10.5
+ + typer==0.29.4
+ + typing-extensions==4.16.0
+ + typing-inspection==0.4.5
+2.14.1+cu126 NVIDIA A100-SXM4-40GB 5.27.1 0.22.0
+=== cell 2 done in 190.4s
+=== cell 3 start
+=== cell 3 done in 0.0s
+=== cell 4 start
+Checkpoint: packed /data/home/nb/content/style-q38-packed
+Fetching Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA@d94e6e42b55995f95813ba59de9f360b746169c6; up to 35.79 GiB
+Fetching 68 files:   0%|          | 0/68 [00:00<?, ?it/s]Fetching 68 files:   3%|▎         | 2/68 [00:09<05:24,  4.91s/it]Fetching 68 files:   4%|▍         | 3/68 [00:09<03:09,  2.91s/it]Fetching 68 files:   6%|▌         | 4/68 [00:10<02:04,  1.95s/it]Fetching 68 files:   9%|▉         | 6/68 [00:18<03:16,  3.18s/it]Fetching 68 files:  13%|█▎        | 9/68 [00:19<01:32,  1.56s/it]Fetching 68 files:  15%|█▍        | 10/68 [00:27<02:49,  2.93s/it]Fetching 68 files:  19%|█▉        | 13/68 [00:27<01:27,  1.60s/it]Fetching 68 files:  22%|██▏       | 15/68 [00:36<02:10,  2.46s/it]Fetching 68 files:  25%|██▌       | 17/68 [00:36<01:28,  1.74s/it]Fetching 68 files:  26%|██▋       | 18/68 [00:45<02:25,  2.91s/it]Fetching 68 files:  28%|██▊       | 19/68 [00:45<01:56,  2.37s/it]Fetching 68 files:  32%|███▏      | 22/68 [00:53<01:56,  2.53s/it]Fetching 68 files:  35%|███▌      | 24/68 [00:53<01:18,  1.79s/it]Fetching 68 files:  38%|███▊      | 26/68 [01:02<01:49,  2.60s/it]Fetching 68 files:  43%|████▎     | 29/68 [01:02<01:02,  1.60s/it]Fetching 68 files:  44%|████▍     | 30/68 [01:10<01:36,  2.54s/it]Fetching 68 files:  50%|█████     | 34/68 [01:18<01:18,  2.29s/it]Fetching 68 files:  51%|█████▏    | 35/68 [01:18<01:05,  1.98s/it]Fetching 68 files:  56%|█████▌    | 38/68 [01:26<01:07,  2.26s/it]Fetching 68 files:  57%|█████▋    | 39/68 [01:26<00:55,  1.93s/it]Fetching 68 files:  60%|██████    | 41/68 [01:26<00:36,  1.36s/it]Fetching 68 files:  62%|██████▏   | 42/68 [01:35<01:09,  2.66s/it]Fetching 68 files:  65%|██████▍   | 44/68 [01:35<00:43,  1.79s/it]Fetching 68 files:  68%|██████▊   | 46/68 [01:44<00:57,  2.59s/it]Fetching 68 files:  69%|██████▉   | 47/68 [01:44<00:44,  2.12s/it]Fetching 68 files:  74%|███████▎  | 50/68 [01:52<00:41,  2.33s/it]Fetching 68 files:  75%|███████▌  | 51/68 [01:52<00:32,  1.94s/it]Fetching 68 files:  78%|███████▊  | 53/68 [01:52<00:20,  1.34s/it]Fetching 68 files:  79%|███████▉  | 54/68 [02:00<00:37,  2.65s/it]Fetching 68 files:  84%|████████▍ | 57/68 [02:00<00:16,  1.48s/it]Fetching 68 files:  85%|████████▌ | 58/68 [02:09<00:26,  2.69s/it]Fetching 68 files:  90%|████████▉ | 61/68 [02:09<00:10,  1.55s/it]Fetching 68 files:  91%|█████████ | 62/68 [02:17<00:16,  2.71s/it]Fetching 68 files:  96%|█████████▌| 65/68 [02:17<00:04,  1.59s/it]Fetching 68 files:  99%|█████████▊| 67/68 [02:17<00:01,  1.15s/it]Fetching 68 files: 100%|██████████| 68/68 [02:27<00:00,  2.17s/it]
+Ready at /data/home/nb/content/style-q38-packed. The training loader verifies each tensor file before use.
+=== cell 4 done in 156.2s
+=== cell 5 start
+Loading Qwen/Qwen3.8-27B for NVIDIA A100-SXM4-40GB
+14,772,242 trainable parameters
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+{"completed_steps": 9, "stopped_by_deadline": false, "elapsed_seconds": 390.799094472, "best_primary": 0.2798942029476166, "best_raw_primary": 0.2798942029476166, "final_loss": 3.3266754150390625, "eval_elapsed_seconds": 21.579838118999987, "train_peak_vram_bytes": 37199090688, "best_step": 9, "manifest_sha256": "f094c508ecf8ba5ba1e6385385c0c86bd79b046a9fd5fe5f5b9e1ae4611580b2", "length": 512, "validation": {"accuracy": 0.3055555522441864, "macro_f1": 0.2798942029476166, "confusion": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0], [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]], "cross_entropy": 2.442970037460327, "logits_sha256": "0b7835eb349b2277c94736224ef3f4ba5e6590ee4c4b4600ce16fe6dc30253f3"}}
+Steps: 9 Peak GiB: 34.64435291290283 Validation macro-F1: 0.2798942029476166
+=== cell 5 done in 592.9s
+=== cell 6 start
+[stub] download /data/home/nb/content/classifier-q38.zip
+=== cell 6 done in 3.5s
+=== cell 8 start
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+{"label": "6", "tokens": 13, "probabilities": {"0": 0.009852567687630653, "1": 0.023437047377228737, "2": 0.09131903201341629, "3": 0.01194297056645155, "4": 0.025353923439979553, "5": 0.040453776717185974, "6": 0.1896296590566635, "7": 0.003983883652836084, "8": 0.02572861686348915, "9": 0.03882773220539093, "10": 0.05776501074433327, "11": 0.09025024622678757, "12": 0.013109322637319565, "13": 0.05608519911766052, "14": 0.030933763831853867, "15": 0.11425921320915222, "16": 0.12111004441976547, "17": 0.05595799535512924}}
+=== cell 8 done in 196.2s
+NOTEBOOK_DONE
+exit=0

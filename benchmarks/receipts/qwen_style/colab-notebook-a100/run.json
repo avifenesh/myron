@@ -1,0 +1,21 @@
+{
+  "purpose": "End-to-end run of experiments/qwen_style/colab.ipynb from Myron e326261 after it stopped cloning drinkme: every code cell in order, google.colab stubbed (drive.py), on one A100.",
+  "gpu": "NVIDIA A100-SXM4-40GB, driver 595.112.07",
+  "stack": "Python 3.13 venv built by the notebook: torch 2.14.1+cu126, transformers 5.27.1, peft 0.22.0 (docs/quant/constraints.txt)",
+  "settings": "model q38, checkpoint auto (selected the public W8 pack), length 512, epochs 1, accumulate 8",
+  "data": "experiments/qwen_style/books.py rebuilt the audited Gutenberg panel: train 81835a80..., test a553d02c... (books-sha256.txt), the same files as q38-a100-public",
+  "cells_seconds": {
+    "install": 190.4,
+    "fetch_auto": 156.2,
+    "train": 592.9,
+    "zip": 3.5,
+    "predict": 196.2
+  },
+  "completed_steps": 9,
+  "train_peak_vram_gib": 34.64,
+  "validation_macro_f1": 0.2798942029476166,
+  "validation_accuracy": 0.3055555522441864,
+  "compare": "q38-a100-public (--verify-updates, Myron aaf5275 + drinkme 01d5c04) had macro-F1 0.2798942 and accuracy 11/36; this run matches both.",
+  "not_tested": "Colab itself (its runtime image, upload and download widgets)",
+  "date": "2026-12-17"
+}
