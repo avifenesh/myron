@@ -89,7 +89,7 @@ Same top p: 95.123 ± 0.132 %
 def test_llama_perplexity_kl_summary_is_parsed():
     r = gguf.parse_kld(KLD_OUTPUT)
     assert r == dict(ppl_quant=7.034411, ppl_base=6.986613, kl_mean=0.010469, kl_p99=0.123215,
-                     kl_max=4.51943, top1_agreement_pct=95.123)
+                     kl_p999=0.677112, kl_max=4.51943, top1_agreement_pct=95.123)
     with pytest.raises(ValueError, match="lacks"):
         gguf.parse_kld("Mean PPL(Q) : 7.0")
 
@@ -121,3 +121,51 @@ def test_cli_rejects_unknown_formats_and_ungated_vllm_exports(tmp_path, capsys):
     assert "Unknown format" in capsys.readouterr().err
     assert cli.main([str(tmp_path), "--format", "fp8", "--out", str(tmp_path / "o")]) == 2
     assert "--vllm-python" in capsys.readouterr().err
+
+
+def test_vllm_comparison_reports_tails_and_near_tie_flips():
+    base = dict(actual=np.zeros(4, np.float32), top_ids=np.array([[1, 2], [3, 4], [5, 6], [7, 8]]),
+                top_lp=np.array([[-0.1, -0.15], [-0.1, -3.0], [-0.2, -2.0], [-0.5, -0.55]], np.float32),
+                sample=np.array(""))
+    quant = dict(actual=np.array([0, -0.5, 0, -2.0], np.float32), top_ids=np.array([[2, 1], [4, 3], [5, 6], [7, 8]]),
+                 top_lp=base["top_lp"], sample=np.array(""))
+    r = gate.compare(base, quant)
+    assert r["top1_agreement_pct"] == 50
+    assert r["near_tie_positions_pct"] == 50        # rows 0 and 3 have a margin below 0.1
+    assert r["flips_at_near_ties_pct"] == 50        # of the two flips, row 0 was a near tie
+    assert r["flips_with_margin_over_1_pct"] == 25  # row 1 flipped with a margin of 2.9
+    assert r["max_abs_delta_logprob"] == 2.0
+
+
+def test_verdicts_for_gguf_tails_and_vllm_against_the_noise_floor():
+    from myron.quant.export import verdict
+    q8 = formats.get("gguf-q8_0")
+    assert verdict.judge(q8, dict(kl_mean=0.0015, kl_p99=0.013, kl_max=0.28))["verdict"] == "PASS"
+    granite = verdict.judge(q8, dict(kl_mean=0.060, kl_p99=2.5, kl_max=11.1))
+    assert granite["verdict"] == "FAIL" and any("kl_max" in r for r in granite["reasons"])
+    fp8 = formats.get("fp8")
+    gate_ = dict(top1_agreement_pct=95.2, ppl_base=13.71, ppl_quant=13.85, p999_abs_delta_logprob=1.0)
+    assert verdict.judge(fp8, gate_, noise=dict(top1_agreement_pct=97.0))["verdict"] == "PASS"
+    assert verdict.judge(fp8, gate_, noise=dict(top1_agreement_pct=100.0))["verdict"] == "WARN"
+    assert verdict.judge(fp8, dict(skipped="no INT8 kernel"))["verdict"] == "UNGATED"
+
+
+def test_repair_ladder_stops_at_the_first_passing_step(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+
+    def quantize(bin_dir, base, out, qtype, imat=None, extra=()):
+        calls.append(tuple(extra))
+        out.write_bytes(b"x")
+
+    results = iter([dict(kl_mean=0.05, kl_p99=1.0, kl_max=10.0), dict(kl_mean=0.002, kl_p99=0.02, kl_max=0.5)])
+    fake = SimpleNamespace(quantize=quantize, gate=lambda *a, **k: next(results))
+    target = tmp_path / "m-Q8_0.gguf"
+    target.write_bytes(b"old")
+    rec = dict(export={})
+    args = SimpleNamespace(gate_length=512, gate_windows=8)
+    attempts = cli._repair_gguf(fake, tmp_path, tmp_path / "b", target, formats.get("gguf-q8_0"), None,
+                                tmp_path / "h", tmp_path, args, rec)
+    assert [a["step"] for a in attempts] == ["token_embd", "token_embd+ffn_down"]
+    assert rec["export"]["kept_bf16"] == "token_embd+ffn_down" and rec["verdict"]["verdict"] == "PASS"
+    assert target.read_bytes() == b"x" and len(calls) == 2

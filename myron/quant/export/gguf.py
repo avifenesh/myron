@@ -86,9 +86,9 @@ def imatrix(bin_dir, base_gguf, text_file, out_file, *, ctx=512, chunks=128, gpu
     return round(time.perf_counter() - start, 1)
 
 
-def quantize(bin_dir, base_gguf, out_file, qtype, imatrix_file=None):
+def quantize(bin_dir, base_gguf, out_file, qtype, imatrix_file=None, extra=()):
     start = time.perf_counter()
-    argv = [Path(bin_dir) / "llama-quantize"]
+    argv = [Path(bin_dir) / "llama-quantize", *extra]
     if imatrix_file:
         argv += ["--imatrix", imatrix_file]
     _run(argv + [base_gguf, out_file, qtype])
@@ -100,6 +100,8 @@ _KLD = {
     "ppl_base": r"Mean PPL\(base\)\s*:\s*([0-9.]+)",
     "kl_mean": r"Mean\s+KLD:\s*([0-9.eE+-]+)",
     "kl_p99": r"99\.0%\s+KLD:\s*([0-9.eE+-]+)",
+    "kl_p999": r"99\.9%\s+KLD:\s*([0-9.eE+-]+)",
+    "kl_median": r"Median\s+KLD:\s*([0-9.eE+-]+)",
     "kl_max": r"Maximum KLD:\s*([0-9.eE+-]+)",
     "top1_agreement_pct": r"Same top p:\s*([0-9.]+)",
 }

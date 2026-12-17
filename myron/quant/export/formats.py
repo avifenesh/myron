@@ -73,6 +73,17 @@ def disk_needed(fmts, source_bytes):
     return int(need * 1.1)
 
 
+# Ladder for a GGUF export whose gate fails: each step keeps more tensor classes in BF16.
+# Steps are cumulative. The order follows where 8-bit errors concentrate: tied or scaled embeddings,
+# then down projections that receive massive activations, then attention outputs.
+GGUF_REPAIR = (
+    dict(name="token_embd", args=("--token-embedding-type", "bf16")),
+    dict(name="token_embd+ffn_down", args=("--token-embedding-type", "bf16", "--tensor-type", "ffn_down=bf16")),
+    dict(name="token_embd+ffn_down+attn_output", args=("--token-embedding-type", "bf16", "--tensor-type",
+                                                       "ffn_down=bf16", "--tensor-type", "attn_output=bf16")),
+)
+
+
 def get(name):
     try:
         return FORMATS[name]

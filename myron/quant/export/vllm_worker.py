@@ -1,6 +1,6 @@
 """Run inside a vLLM environment: prompt log-probs for fixed token windows.
 
-Usage: python vllm_worker.py MODEL WINDOWS.json OUT.npz TOPK
+Usage: python vllm_worker.py MODEL WINDOWS.json OUT.npz TOPK [MAX_NUM_SEQS]
 Writes, per scored position, the log-prob of the actual next token and the top-K ids and
 log-probs, plus one greedy sample. Imports nothing from Myron, so it runs under vLLM's pins.
 """
@@ -12,12 +12,15 @@ import numpy as np
 
 def main():
     model, windows_path, out_path, k = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+    # A different batch size changes kernel tiling; the noise-floor run uses it to measure how far
+    # the same BF16 model drifts from itself.
+    extra = {"max_num_seqs": int(sys.argv[5])} if len(sys.argv) > 5 else {}
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
     windows = json.load(open(windows_path))
     length = len(windows[0])
     llm = LLM(model=model, max_model_len=length + 32, gpu_memory_utilization=0.85, max_logprobs=k,
-              enforce_eager=False, seed=0)
+              enforce_eager=False, seed=0, **extra)
     params = SamplingParams(max_tokens=1, prompt_logprobs=k, temperature=0.0)
     outs = llm.generate([TokensPrompt(prompt_token_ids=w) for w in windows], params)
     actual, top_ids, top_lp = [], [], []

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import calib, formats, receipt
+from . import calib, formats, receipt, verdict
 
 
 def build_parser():
@@ -29,6 +29,8 @@ def build_parser():
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--keep-work", action="store_true", help="Keep the BF16 GGUF and gate scores in OUT/.work")
     p.add_argument("--skip-disk-check", action="store_true")
+    p.add_argument("--no-repair", action="store_true",
+                   help="Do not retry a failing GGUF with sensitive tensors kept in BF16")
     return p
 
 
@@ -128,8 +130,15 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
         elif not args.no_gate:
             from . import gate
             base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
+            # Noise floor: the same BF16 model with one sequence per batch instead of many.
+            again = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm-seq1.npz", max_num_seqs=1)
+            noise = gate.compare(base, again)
             quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
             rec["gate"] = gate.compare(base, quant)
+            rec["gate"]["noise_floor"] = {k: noise[k] for k in (
+                "top1_agreement_pct", "topk_overlap_pct", "mean_abs_delta_logprob", "p999_abs_delta_logprob",
+                "max_abs_delta_logprob", "ppl_quant")}
+            rec["verdict"] = verdict.judge(fmt, rec["gate"], noise)
     else:
         from . import gguf
         if "llama" not in llama_holder:
@@ -157,11 +166,33 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
                 held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
             rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
                                     chunks=args.gate_windows)
+            rec["verdict"] = verdict.judge(fmt, rec["gate"])
+            if rec["verdict"]["verdict"] == "FAIL" and not args.no_repair:
+                rec["repair"] = _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, rec)
     rec["wall_seconds"] = round(time.perf_counter() - start, 1)
     path = receipt.write(out, rec)
-    result = {k: rec.get(k) for k in ("gate", "wall_seconds")}
+    result = {k: rec.get(k) for k in ("verdict", "gate", "wall_seconds")}
     print(f"{fmt.name}: {json.dumps(result, default=str)[:400]} -> {path}", flush=True)
     return result
+
+
+def _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, rec):
+    """Keep more tensors in BF16, step by step, until the export passes or the ladder ends.
+    Each attempt is recorded; the file at `target` is replaced only by a passing attempt."""
+    attempts = []
+    for step in formats.GGUF_REPAIR:
+        trial = target.with_name(target.stem + ".trial.gguf")
+        gguf.quantize(bin_dir, base, trial, fmt.scheme, imat, extra=step["args"])
+        result = gguf.gate(bin_dir, base, trial, held_txt, work, ctx=args.gate_length, chunks=args.gate_windows)
+        judged = verdict.judge(fmt, result)
+        attempts.append(dict(step=step["name"], args=list(step["args"]), gate=result, verdict=judged))
+        if judged["verdict"] != "FAIL":
+            trial.replace(target)
+            rec["gate"], rec["verdict"] = result, judged
+            rec["export"]["kept_bf16"] = step["name"]
+            break
+        trial.unlink(missing_ok=True)
+    return attempts
 
 
 def main(argv=None):
