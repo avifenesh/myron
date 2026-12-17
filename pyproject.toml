@@ -33,6 +33,13 @@ quant = [
   "tokenizers>=0.23",
   "huggingface_hub",
 ]
+# myron quant export: compressed-tensors through llm-compressor and GGUF through llama.cpp.
+# The quality gate runs vLLM from a separate environment (--vllm-python), whose pins differ.
+export = [
+  "llmcompressor>=0.16; python_version >= '3.11'",
+  "datasets>=3",
+  "gguf>=0.19",
+]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools.packages.find]

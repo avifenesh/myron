@@ -1,0 +1,144 @@
+"""myron quant export MODEL --format F[,F...] --out DIR"""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+
+from . import calib, formats, receipt
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="myron quant export", description=__doc__.strip())
+    p.add_argument("model", help="Hugging Face model id or local directory with a BF16/FP16 checkpoint")
+    p.add_argument("--revision", help="Hub revision to pin (default: the current main, recorded in the receipt)")
+    p.add_argument("--format", required=True,
+                   help=f"Comma-separated formats: {', '.join(formats.FORMATS)}")
+    p.add_argument("--out", type=Path, required=True, help="Output root; one subdirectory per format")
+    p.add_argument("--calibration", type=Path, help="JSONL (field 'text') or text file; default: pinned UltraChat")
+    p.add_argument("--heldout", type=Path, help="JSONL or text file for the gate; default: pinned WikiText-2 test")
+    p.add_argument("--calib-samples", type=int, default=256)
+    p.add_argument("--calib-length", type=int, default=2048)
+    p.add_argument("--gate-windows", type=int, default=64)
+    p.add_argument("--gate-length", type=int, default=512)
+    p.add_argument("--no-gate", action="store_true", help="Skip the quality gate (not recommended)")
+    p.add_argument("--vllm-python", type=Path, help="Python of a vLLM environment for compressed-tensors gates")
+    p.add_argument("--llama-cpp", type=Path, help="llama.cpp checkout (default: build the pinned tag in ~/.cache)")
+    p.add_argument("--ignore", action="append", default=[], help="Extra module patterns to leave unquantized")
+    p.add_argument("--trust-remote-code", action="store_true")
+    return p
+
+
+def _source(model, revision):
+    path = Path(model).expanduser()
+    if path.is_dir():
+        return path, None, str(path)
+    from huggingface_hub import HfApi, snapshot_download
+    sha = HfApi().model_info(model, revision=revision).sha
+    local = snapshot_download(model, revision=sha, allow_patterns=[
+        "*.json", "*.safetensors", "*.model", "*.txt", "*.py", "tokenizer*", "*.tiktoken"])
+    return Path(local), sha, model
+
+
+def run(args):
+    fmts = [formats.get(name.strip()) for name in args.format.split(",") if name.strip()]
+    if not fmts:
+        raise ValueError("Choose at least one format")
+    if min(args.calib_samples, args.calib_length, args.gate_windows, args.gate_length) < 1:
+        raise ValueError("Sizes must be positive")
+    if not args.no_gate and any(f.engine == "vllm" for f in fmts) and not args.vllm_python:
+        raise ValueError("compressed-tensors gates need --vllm-python (a vLLM environment), or pass --no-gate")
+    src, sha, name = _source(args.model, args.revision)
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(src, trust_remote_code=args.trust_remote_code)
+
+    record_data = {}
+    if args.calibration:
+        cal_texts = calib.read_texts(args.calibration)
+        record_data["calibration"] = dict(path=str(args.calibration))
+    else:
+        n, c, s = calib.DEFAULT_CALIBRATION
+        cal_texts, cal_sha = calib.hub_texts(n, c, s, limit=args.calib_samples * 4)
+        record_data["calibration"] = dict(dataset=n, split=s, revision=cal_sha)
+    if args.heldout:
+        held_texts = calib.read_texts(args.heldout)
+        record_data["heldout"] = dict(path=str(args.heldout))
+    else:
+        n, c, s = calib.DEFAULT_HELDOUT
+        held_texts, held_sha = calib.hub_texts(n, c, s, limit=100000)
+        record_data["heldout"] = dict(dataset=n, config=c, split=s, revision=held_sha)
+    calib.check_disjoint(cal_texts, held_texts)
+    need_cal = any(f.calibrated for f in fmts)
+    cal_ids = calib.windows(tok, cal_texts, args.calib_length, args.calib_samples) if need_cal else None
+    held_ids = calib.windows(tok, held_texts, args.gate_length, args.gate_windows)
+    ignore = tuple(formats.DEFAULT_IGNORE) + tuple(args.ignore)
+    args.out.mkdir(parents=True, exist_ok=True)
+    work = args.out / ".work"
+    work.mkdir(exist_ok=True)
+    results = {}
+    llama = None
+    for fmt in fmts:
+        out = args.out / fmt.name
+        start = time.perf_counter()
+        rec = dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
+                   scheme=fmt.scheme, algorithm=fmt.algorithm, engine=fmt.engine, note=fmt.note,
+                   data=record_data, gate_windows=args.gate_windows, gate_length=args.gate_length,
+                   gpu=receipt.gpu())
+        if fmt.kind == "compressed":
+            from . import compressed
+            rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=ignore,
+                                              trust_remote_code=args.trust_remote_code)
+            rec["ignore"] = list(ignore)
+            rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
+            if not args.no_gate:
+                from . import gate
+                base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
+                quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
+                rec["gate"] = gate.compare(base, quant)
+        else:
+            from . import gguf
+            if llama is None:
+                llama = gguf.ensure_llama_cpp(args.llama_cpp)
+            root, bin_dir, commit = llama
+            base = work / "base-bf16.gguf"
+            if not base.exists():
+                rec["convert_seconds"] = gguf.convert(root, src, base)
+            out.mkdir(parents=True, exist_ok=True)
+            target = out / f"{Path(name).name}-{fmt.scheme}.gguf"
+            imat = None
+            if fmt.calibrated:
+                imat = work / "imatrix.gguf"
+                if not imat.exists():
+                    cal_txt = work / "calibration.txt"
+                    cal_txt.write_text("\n\n".join(cal_texts), encoding="utf-8")
+                    rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, imat)
+            rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, target, fmt.scheme, imat),
+                                 imatrix=bool(imat))
+            rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
+                                   **receipt.versions("gguf", "transformers", "torch"))
+            if not args.no_gate:
+                held_txt = work / "heldout.txt"
+                if not held_txt.exists():
+                    held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
+                rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
+                                        chunks=args.gate_windows)
+        rec["wall_seconds"] = round(time.perf_counter() - start, 1)
+        path = receipt.write(out, rec)
+        results[fmt.name] = {k: rec.get(k) for k in ("gate", "wall_seconds")}
+        print(f"{fmt.name}: {json.dumps(results[fmt.name], default=str)[:400]} -> {path}", flush=True)
+    return results
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        run(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

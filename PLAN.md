@@ -254,3 +254,16 @@
 - **Compatibility gate:** the public W8 packs' on-disk contract stays as it is: `drinkme.json`, its format string, field names, and the Hugging Face repo names and revision pins. Both test suites pass on the merged tree.
 - **Hardware gate (passed):** on one A100, both packs load from the merged tree with the same `drinkme.json` SHA-256, `device_weight_bytes` and frozen identity as the existing receipts.
 - **Done with Avi's OK:** `avifenesh/drinkme` archived; model cards updated in new revisions (Qwen4 `777f794`, Qwen3.8 `d94e6e4`).
+
+### Slice 13 — Universal `myron quant`: any Hugging Face model to the formats serving engines load
+- **Status:** `in_progress` (started 2026-12-17).
+- **Why:** `myron.quant` writes only its own formats (`drinkme-affine`, EXL3, MLX affine), so nothing outside Myron can load its output. Users pick a quantizer by "my model in, a file my engine loads out", and by whether the result is still good.
+- **Scope, first cut:** `myron quant export MODEL --format F --out DIR` for any Hugging Face causal LM (hub id or local directory, pinned revision recorded):
+  - compressed-tensors for vLLM and SGLang through llm-compressor `oneshot`: `w4a16-gptq`, `w4a16-awq`, `fp8` (FP8_DYNAMIC, no calibration), `nvfp4`, `mxfp4`, `w8a8-int8`;
+  - GGUF for llama.cpp and Ollama through `convert_hf_to_gguf.py` and `llama-quantize` (`q8_0`, `q6_k`, `q5_k_m`, `q4_k_m`, with an importance matrix below 6 bits);
+  - calibration from a JSONL or text file checked by LeakageGuard against an optional held-out set, or a pinned public default;
+  - a quality gate on every export: full-vocabulary KL(BF16‖quantized) and top-1 agreement on held-out text (llama.cpp's `--kl-divergence` for GGUF; Myron's own for compressed-tensors), optional lm-eval-harness tasks;
+  - a receipt per export: source id and revision, format, versions, wall time, peak memory, output sizes and SHA-256, gate metrics.
+- **Files:** `myron/quant/export/` (`formats.py`, `calib.py`, `compressed.py`, `gguf.py`, `gate.py`, `receipt.py`, `cli.py`), `myron/quant/cli.py` (`export` subcommand), `tests/quant/test_export_*.py`, `benchmarks/receipts/quant/export/`.
+- **Gate:** on one GPU, Qwen3-8B and one non-Qwen 8B model in every format: the export loads in its target engine (vLLM for compressed-tensors, llama.cpp for GGUF), generates text, and the gate reports KL and top-1 against BF16 on the same held-out text. Compare against the published figures for the same schemes where they exist. Kill a format whose KL is worse than the engine's own reference quantization of the same type.
+- **Next:** Myron's fitted-grid W8 and trellis encoders writing into these formats, and head-to-head receipts against AutoRound, GPTQModel and Unsloth's GGUFs.

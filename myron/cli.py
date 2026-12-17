@@ -759,6 +759,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:2] == ["quant", "export"]:
+        from myron.quant.export.cli import main as export_main
+        return int(export_main(argv[2:]) or 0)
     if argv[:1] == ["quant"]:
         from myron.quant.cli import main as quant_main
         return int(quant_main(argv[1:]) or 0)

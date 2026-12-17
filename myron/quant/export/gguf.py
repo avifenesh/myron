@@ -1,0 +1,102 @@
+"""GGUF export through llama.cpp's converter, importance matrix and quantizer."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
+LLAMA_CPP_TAG = "v1.2.0"
+LLAMA_CPP_COMMIT = "7b923e60af99239b876f33c192b736623ab573cf"
+TOOLS = ("llama-quantize", "llama-imatrix", "llama-perplexity", "llama-simple")
+
+
+def _run(argv, **kw):
+    proc = subprocess.run([str(a) for a in argv], capture_output=True, text=True, **kw)
+    if proc.returncode != 0:
+        tail = (proc.stdout + proc.stderr)[-4000:]
+        raise RuntimeError(f"{Path(str(argv[0])).name} failed ({proc.returncode}):\n{tail}")
+    return proc.stdout + proc.stderr
+
+
+def ensure_llama_cpp(root=None):
+    """A llama.cpp checkout at the pinned commit with the tools built (CUDA when nvcc exists).
+    Returns (root, bin_dir, commit)."""
+    root = Path(root or os.environ.get("MYRON_LLAMA_CPP") or Path.home() / ".cache/myron/llama.cpp").expanduser()
+    if not (root / ".git").exists():
+        root.parent.mkdir(parents=True, exist_ok=True)
+        _run(["git", "clone", "--quiet", LLAMA_CPP_REPO, root])
+        _run(["git", "-C", root, "checkout", "--quiet", LLAMA_CPP_COMMIT])
+    commit = _run(["git", "-C", root, "rev-parse", "HEAD"]).strip()
+    bin_dir = root / "build" / "bin"
+    if not all((bin_dir / t).exists() for t in TOOLS):
+        cuda = "ON" if shutil.which("nvcc") else "OFF"
+        _run(["cmake", "-S", root, "-B", root / "build", f"-DGGML_CUDA={cuda}", "-DCMAKE_BUILD_TYPE=Release",
+              "-DLLAMA_CURL=OFF"])
+        _run(["cmake", "--build", root / "build", "--config", "Release", "-j", str(os.cpu_count() or 4),
+              "--target", *TOOLS])
+    return root, bin_dir, commit
+
+
+def convert(root, source, out_file, python=sys.executable):
+    """BF16 GGUF from a Hugging Face checkpoint directory."""
+    start = time.perf_counter()
+    _run([python, Path(root) / "convert_hf_to_gguf.py", source, "--outfile", out_file, "--outtype", "bf16"])
+    return round(time.perf_counter() - start, 1)
+
+
+def imatrix(bin_dir, base_gguf, text_file, out_file, *, ctx=512, chunks=128, gpu_layers=999):
+    start = time.perf_counter()
+    _run([Path(bin_dir) / "llama-imatrix", "-m", base_gguf, "-f", text_file, "-o", out_file,
+          "-c", ctx, "--chunks", chunks, "-ngl", gpu_layers])
+    return round(time.perf_counter() - start, 1)
+
+
+def quantize(bin_dir, base_gguf, out_file, qtype, imatrix_file=None):
+    start = time.perf_counter()
+    argv = [Path(bin_dir) / "llama-quantize"]
+    if imatrix_file:
+        argv += ["--imatrix", imatrix_file]
+    _run(argv + [base_gguf, out_file, qtype])
+    return round(time.perf_counter() - start, 1)
+
+
+_KLD = {
+    "ppl_quant": r"Mean PPL\(Q\)\s*:\s*([0-9.]+)",
+    "ppl_base": r"Mean PPL\(base\)\s*:\s*([0-9.]+)",
+    "kl_mean": r"Mean\s+KLD:\s*([0-9.eE+-]+)",
+    "kl_p99": r"99\.0%\s+KLD:\s*([0-9.eE+-]+)",
+    "kl_max": r"Maximum KLD:\s*([0-9.eE+-]+)",
+    "top1_agreement_pct": r"Same top p:\s*([0-9.]+)",
+}
+
+
+def parse_kld(text):
+    """The summary block that llama-perplexity --kl-divergence prints."""
+    found = {}
+    for key, pattern in _KLD.items():
+        m = re.search(pattern, text)
+        if m:
+            found[key] = float(m.group(1))
+    missing = {"kl_mean", "top1_agreement_pct"} - found.keys()
+    if missing:
+        raise ValueError(f"llama-perplexity output lacks {sorted(missing)}")
+    return found
+
+
+def gate(bin_dir, base_gguf, quant_gguf, text_file, work, *, ctx=512, chunks=64, gpu_layers=999):
+    """KL(BF16‖quantized), top-1 agreement and perplexity on held-out text, inside llama.cpp."""
+    base_logits = Path(work) / "base.kld"
+    if not base_logits.exists():
+        _run([Path(bin_dir) / "llama-perplexity", "-m", base_gguf, "-f", text_file, "-c", ctx, "--chunks", chunks,
+              "-ngl", gpu_layers, "--kl-divergence-base", base_logits])
+    out = _run([Path(bin_dir) / "llama-perplexity", "-m", quant_gguf, "-c", ctx, "--chunks", chunks,
+                "-ngl", gpu_layers, "--kl-divergence-base", base_logits, "--kl-divergence"])
+    result = parse_kld(out)
+    sample = _run([Path(bin_dir) / "llama-simple", "-m", quant_gguf, "-n", "24", "-ngl", str(gpu_layers),
+                   "The capital of France is"])
+    result["sample"] = sample.strip().splitlines()[-1][:200] if sample.strip() else ""
+    return result
