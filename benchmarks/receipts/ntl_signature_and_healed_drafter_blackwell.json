@@ -1,0 +1,1195 @@
+{
+  "slice": "Slice 11 follow-up \u2014 Opt-in signature terms and 4-bit quantized healed drafter recipe",
+  "rebased_onto_main_commit": "8fb5126ec1a71fdf506b36ad7b0a7776d9c74271",
+  "recipe_commit_under_test": "b278019",
+  "measured_hardware": [
+    {
+      "node": "RTX 5090 Laptop",
+      "cuda_version": "13.0",
+      "arch": "x86_64",
+      "gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU",
+      "compute_capability": "12.0",
+      "total_vram_mib": 24043.9,
+      "torch_version": "2.14.1+cu130"
+    },
+    {
+      "node": "DGX Spark GB10",
+      "cuda_version": "13.0",
+      "gpu_name": "NVIDIA GB10",
+      "compute_capability": "12.1",
+      "total_vram_mib": 124608.0,
+      "arch": "aarch64",
+      "torch_version": "2.14.0+cu130"
+    },
+    {
+      "node": "WRX 4x RTX PRO 6000 Blackwell",
+      "gpu_name": "4x NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "compute_capability": "12.0",
+      "total_vram_mib_per_gpu": 97311.0,
+      "arch": "x86_64",
+      "torch_version": "2.15.0+cu132",
+      "cuda_version": "13.2"
+    }
+  ],
+  "eval_suite_sizes": {
+    "official_2699": 2699,
+    "wide_dev": 22573,
+    "matched_dev": 648,
+    "rewrite_dev": 651,
+    "route_dev": 48,
+    "route_dev_note": "48 Fireworks responses (3 writers x 16 items: glm-5.3, glm-5.3-flash, kimi-k3); 1 item = 2.0833 pp"
+  },
+  "gate_1_signature_terms_vs_8b865ce_default": {
+    "controlled_real_ntl_36k_styledistance_600steps_3seeds_rtx5090": {
+      "provenance": {
+        "node": "RTX 5090 Laptop",
+        "myron_code_commit": "b278019 (rebased at d8491d9)",
+        "command": "python -u /var/tmp/myron_controlled_receipt/run_real_controlled_myron_ablation.py",
+        "raw_receipt_sha256": "2f7c57b1e01fd4a4d896f93b1115ad417d617679feae7a38a15f15038208594e",
+        "raw_stdout_log_sha256": "eb9520fd7beab78e265ebc18efc191214c8d981b5c39d5f4cf4b5c538abd2bd2"
+      },
+      "protocol": "Controlled 3-seed real-passage NTL benchmark on StyleDistance/styledistance (36,000 stratified clean fit passages, 600 steps, bs=36, identical data/LR/seeds, default_8b865ce vs opt-in signature terms).",
+      "seeds": [
+        11,
+        23,
+        37
+      ],
+      "mean_3seeds": {
+        "default_8b865ce": {
+          "ms_per_step": 454.58,
+          "train_peak_vram_mib": 8083.35,
+          "official_2699_raw_ba": 0.3395,
+          "official_2699_cavity_ba": 0.33984,
+          "official_2699_u_sig_5fold_ba": 0.37711,
+          "official_2699_u_prompt_leak_ba": 0.36366,
+          "official_2699_subcenter_max_share": 0.41374,
+          "matched_dev_raw_ba": 0.35905,
+          "matched_dev_cavity_ba": 0.37088,
+          "route_dev_raw_ba": 0.15278,
+          "route_dev_cavity_ba": 0.14583
+        },
+        "optin_signature_v2": {
+          "ms_per_step": 277.52,
+          "train_peak_vram_mib": 8214.35,
+          "official_2699_raw_ba": 0.31637,
+          "official_2699_cavity_ba": 0.31687,
+          "official_2699_u_sig_5fold_ba": 0.3576,
+          "official_2699_u_prompt_leak_ba": 0.35218,
+          "official_2699_subcenter_max_share": 0.34914,
+          "matched_dev_raw_ba": 0.32253,
+          "matched_dev_cavity_ba": 0.32459,
+          "route_dev_raw_ba": 0.11806,
+          "route_dev_cavity_ba": 0.11111
+        }
+      },
+      "per_seed": {
+        "default_8b865ce": [
+          {
+            "seed": 11,
+            "steps": 600,
+            "ms_per_step": 440.12,
+            "train_peak_vram_mib": 8083.35,
+            "official_2699": {
+              "raw_ba": 0.33383,
+              "cavity_ba": 0.33638,
+              "subcenter_max_share": 0.37866,
+              "subcenter_shares": [
+                0.3787,
+                0.1486,
+                0.3412,
+                0.1315
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.36786,
+              "u_sig_writer_5fold_ba": 0.36784
+            },
+            "matched_dev": {
+              "raw_ba": 0.36574,
+              "cavity_ba": 0.37191,
+              "subcenter_max_share": 0.37654,
+              "subcenter_shares": [
+                0.3164,
+                0.0895,
+                0.3765,
+                0.2176
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.20833,
+              "cavity_ba": 0.16667,
+              "subcenter_max_share": 0.58333,
+              "subcenter_shares": [
+                0.125,
+                0.25,
+                0.0417,
+                0.5833
+              ]
+            }
+          },
+          {
+            "seed": 23,
+            "steps": 600,
+            "ms_per_step": 552.65,
+            "train_peak_vram_mib": 8083.35,
+            "official_2699": {
+              "raw_ba": 0.33752,
+              "cavity_ba": 0.3375,
+              "subcenter_max_share": 0.42757,
+              "subcenter_shares": [
+                0.1986,
+                0.1615,
+                0.2123,
+                0.4276
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.35451,
+              "u_sig_writer_5fold_ba": 0.38045
+            },
+            "matched_dev": {
+              "raw_ba": 0.35031,
+              "cavity_ba": 0.375,
+              "subcenter_max_share": 0.46759,
+              "subcenter_shares": [
+                0.1404,
+                0.1142,
+                0.2778,
+                0.4676
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.125,
+              "cavity_ba": 0.14583,
+              "subcenter_max_share": 0.47917,
+              "subcenter_shares": [
+                0.0208,
+                0.1042,
+                0.3958,
+                0.4792
+              ]
+            }
+          },
+          {
+            "seed": 37,
+            "steps": 600,
+            "ms_per_step": 370.98,
+            "train_peak_vram_mib": 8083.35,
+            "official_2699": {
+              "raw_ba": 0.34715,
+              "cavity_ba": 0.34565,
+              "subcenter_max_share": 0.43498,
+              "subcenter_shares": [
+                0.1504,
+                0.11,
+                0.435,
+                0.3046
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.3686,
+              "u_sig_writer_5fold_ba": 0.38304
+            },
+            "matched_dev": {
+              "raw_ba": 0.36111,
+              "cavity_ba": 0.36574,
+              "subcenter_max_share": 0.36111,
+              "subcenter_shares": [
+                0.2022,
+                0.1096,
+                0.3611,
+                0.3272
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.125,
+              "cavity_ba": 0.125,
+              "subcenter_max_share": 0.45833,
+              "subcenter_shares": [
+                0.0833,
+                0.1042,
+                0.3542,
+                0.4583
+              ]
+            }
+          }
+        ],
+        "optin_signature_v2": [
+          {
+            "seed": 11,
+            "steps": 600,
+            "ms_per_step": 329.4,
+            "train_peak_vram_mib": 8214.35,
+            "official_2699": {
+              "raw_ba": 0.32007,
+              "cavity_ba": 0.32082,
+              "subcenter_max_share": 0.38496,
+              "subcenter_shares": [
+                0.385,
+                0.189,
+                0.2568,
+                0.1693
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.35526,
+              "u_sig_writer_5fold_ba": 0.36045
+            },
+            "matched_dev": {
+              "raw_ba": 0.32099,
+              "cavity_ba": 0.32562,
+              "subcenter_max_share": 0.34105,
+              "subcenter_shares": [
+                0.341,
+                0.1759,
+                0.2932,
+                0.1898
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.125,
+              "cavity_ba": 0.10417,
+              "subcenter_max_share": 0.35417,
+              "subcenter_shares": [
+                0.3333,
+                0.0625,
+                0.25,
+                0.3542
+              ]
+            }
+          },
+          {
+            "seed": 23,
+            "steps": 600,
+            "ms_per_step": 255.33,
+            "train_peak_vram_mib": 8214.35,
+            "official_2699": {
+              "raw_ba": 0.32526,
+              "cavity_ba": 0.32304,
+              "subcenter_max_share": 0.33864,
+              "subcenter_shares": [
+                0.1815,
+                0.1634,
+                0.3386,
+                0.3164
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.35823,
+              "u_sig_writer_5fold_ba": 0.35674
+            },
+            "matched_dev": {
+              "raw_ba": 0.33642,
+              "cavity_ba": 0.34414,
+              "subcenter_max_share": 0.38272,
+              "subcenter_shares": [
+                0.1343,
+                0.1435,
+                0.3395,
+                0.3827
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.125,
+              "cavity_ba": 0.125,
+              "subcenter_max_share": 0.47917,
+              "subcenter_shares": [
+                0.1458,
+                0.0625,
+                0.4792,
+                0.3125
+              ]
+            }
+          },
+          {
+            "seed": 37,
+            "steps": 600,
+            "ms_per_step": 247.84,
+            "train_peak_vram_mib": 8214.35,
+            "official_2699": {
+              "raw_ba": 0.30377,
+              "cavity_ba": 0.30674,
+              "subcenter_max_share": 0.32382,
+              "subcenter_shares": [
+                0.2597,
+                0.1719,
+                0.3238,
+                0.2445
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.34304,
+              "u_sig_writer_5fold_ba": 0.35561
+            },
+            "matched_dev": {
+              "raw_ba": 0.31019,
+              "cavity_ba": 0.30401,
+              "subcenter_max_share": 0.33796,
+              "subcenter_shares": [
+                0.2176,
+                0.1682,
+                0.338,
+                0.2762
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.10417,
+              "cavity_ba": 0.10417,
+              "subcenter_max_share": 0.52083,
+              "subcenter_shares": [
+                0.25,
+                0.2083,
+                0.5208,
+                0.0208
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "controlled_real_ntl_36k_styledistance_1800steps_3seeds_rtx5090": {
+      "provenance": {
+        "node": "RTX 5090 Laptop",
+        "myron_code_commit": "b278019 (rebased at d8491d9)",
+        "command": "python -u /var/tmp/myron_controlled_receipt1800/run_real_controlled_myron_ablation_1800.py",
+        "raw_receipt_sha256": "823c3d81a6a2048b56c20edf28a84a288f2ce3db3c617cb6a5afb28ec8ac713a",
+        "raw_stdout_log_sha256": "e3841d34f6ece2c347b7ac2d94bc8aed15faf8680afa01cccd0764d519d71512"
+      },
+      "protocol": "Controlled 3-seed real-passage NTL benchmark on StyleDistance/styledistance (36,000 stratified clean fit passages, 1800 steps, bs=36, identical data/LR/seeds, default_8b865ce vs opt-in signature terms).",
+      "seeds": [
+        11,
+        23,
+        37
+      ],
+      "mean_3seeds": {
+        "default_8b865ce": {
+          "ms_per_step": 244.94,
+          "train_peak_vram_mib": 8083.35,
+          "official_2699_raw_ba": 0.40459,
+          "official_2699_cavity_ba": 0.40581,
+          "official_2699_u_sig_5fold_ba": 0.39834,
+          "official_2699_u_prompt_leak_ba": 0.38168,
+          "official_2699_subcenter_max_share": 0.35618,
+          "matched_dev_raw_ba": 0.41924,
+          "matched_dev_cavity_ba": 0.42644,
+          "route_dev_raw_ba": 0.20833,
+          "route_dev_cavity_ba": 0.1875
+        },
+        "optin_signature_v2": {
+          "ms_per_step": 249.24,
+          "train_peak_vram_mib": 8214.35,
+          "official_2699_raw_ba": 0.39996,
+          "official_2699_cavity_ba": 0.39996,
+          "official_2699_u_sig_5fold_ba": 0.39613,
+          "official_2699_u_prompt_leak_ba": 0.38007,
+          "official_2699_subcenter_max_share": 0.31419,
+          "matched_dev_raw_ba": 0.40535,
+          "matched_dev_cavity_ba": 0.40638,
+          "route_dev_raw_ba": 0.16667,
+          "route_dev_cavity_ba": 0.16667
+        }
+      },
+      "per_seed": {
+        "default_8b865ce": [
+          {
+            "seed": 11,
+            "steps": 1800,
+            "ms_per_step": 258.26,
+            "train_peak_vram_mib": 8083.35,
+            "official_2699": {
+              "raw_ba": 0.40238,
+              "cavity_ba": 0.40051,
+              "subcenter_max_share": 0.39422,
+              "subcenter_shares": [
+                0.3942,
+                0.2149,
+                0.1993,
+                0.1916
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.37895,
+              "u_sig_writer_5fold_ba": 0.39821
+            },
+            "matched_dev": {
+              "raw_ba": 0.41358,
+              "cavity_ba": 0.41667,
+              "subcenter_max_share": 0.28704,
+              "subcenter_shares": [
+                0.287,
+                0.2222,
+                0.2207,
+                0.2701
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.20833,
+              "cavity_ba": 0.1875,
+              "subcenter_max_share": 0.47917,
+              "subcenter_shares": [
+                0.4375,
+                0.0417,
+                0.0417,
+                0.4792
+              ]
+            }
+          },
+          {
+            "seed": 23,
+            "steps": 1800,
+            "ms_per_step": 229.5,
+            "train_peak_vram_mib": 8083.35,
+            "official_2699": {
+              "raw_ba": 0.40197,
+              "cavity_ba": 0.40418,
+              "subcenter_max_share": 0.37495,
+              "subcenter_shares": [
+                0.375,
+                0.2705,
+                0.146,
+                0.2086
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.39156,
+              "u_sig_writer_5fold_ba": 0.39858
+            },
+            "matched_dev": {
+              "raw_ba": 0.42901,
+              "cavity_ba": 0.43827,
+              "subcenter_max_share": 0.31327,
+              "subcenter_shares": [
+                0.2731,
+                0.3133,
+                0.1358,
+                0.2778
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.16667,
+              "cavity_ba": 0.14583,
+              "subcenter_max_share": 0.54167,
+              "subcenter_shares": [
+                0.3542,
+                0.0417,
+                0.0625,
+                0.5417
+              ]
+            }
+          },
+          {
+            "seed": 37,
+            "steps": 1800,
+            "ms_per_step": 247.06,
+            "train_peak_vram_mib": 8083.35,
+            "official_2699": {
+              "raw_ba": 0.40941,
+              "cavity_ba": 0.41274,
+              "subcenter_max_share": 0.29937,
+              "subcenter_shares": [
+                0.249,
+                0.2934,
+                0.2994,
+                0.1582
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.37452,
+              "u_sig_writer_5fold_ba": 0.39823
+            },
+            "matched_dev": {
+              "raw_ba": 0.41512,
+              "cavity_ba": 0.42438,
+              "subcenter_max_share": 0.3287,
+              "subcenter_shares": [
+                0.216,
+                0.3287,
+                0.2886,
+                0.1667
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.25,
+              "cavity_ba": 0.22917,
+              "subcenter_max_share": 0.33333,
+              "subcenter_shares": [
+                0.3125,
+                0.2292,
+                0.125,
+                0.3333
+              ]
+            }
+          }
+        ],
+        "optin_signature_v2": [
+          {
+            "seed": 11,
+            "steps": 1800,
+            "ms_per_step": 262.46,
+            "train_peak_vram_mib": 8214.35,
+            "official_2699": {
+              "raw_ba": 0.39973,
+              "cavity_ba": 0.39824,
+              "subcenter_max_share": 0.30752,
+              "subcenter_shares": [
+                0.3075,
+                0.2849,
+                0.2575,
+                0.1501
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.37118,
+              "u_sig_writer_5fold_ba": 0.39416
+            },
+            "matched_dev": {
+              "raw_ba": 0.40895,
+              "cavity_ba": 0.40741,
+              "subcenter_max_share": 0.34877,
+              "subcenter_shares": [
+                0.3488,
+                0.2253,
+                0.2423,
+                0.1836
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.1875,
+              "cavity_ba": 0.1875,
+              "subcenter_max_share": 0.29167,
+              "subcenter_shares": [
+                0.25,
+                0.2917,
+                0.2083,
+                0.25
+              ]
+            }
+          },
+          {
+            "seed": 23,
+            "steps": 1800,
+            "ms_per_step": 236.39,
+            "train_peak_vram_mib": 8214.35,
+            "official_2699": {
+              "raw_ba": 0.39562,
+              "cavity_ba": 0.39673,
+              "subcenter_max_share": 0.34013,
+              "subcenter_shares": [
+                0.2242,
+                0.2608,
+                0.1749,
+                0.3401
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.386,
+              "u_sig_writer_5fold_ba": 0.39601
+            },
+            "matched_dev": {
+              "raw_ba": 0.39969,
+              "cavity_ba": 0.3966,
+              "subcenter_max_share": 0.35494,
+              "subcenter_shares": [
+                0.2577,
+                0.1713,
+                0.216,
+                0.3549
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.1875,
+              "cavity_ba": 0.1875,
+              "subcenter_max_share": 0.5,
+              "subcenter_shares": [
+                0.1042,
+                0.25,
+                0.1458,
+                0.5
+              ]
+            }
+          },
+          {
+            "seed": 37,
+            "steps": 1800,
+            "ms_per_step": 248.88,
+            "train_peak_vram_mib": 8214.35,
+            "official_2699": {
+              "raw_ba": 0.40453,
+              "cavity_ba": 0.4049,
+              "subcenter_max_share": 0.29492,
+              "subcenter_shares": [
+                0.2223,
+                0.276,
+                0.2949,
+                0.2067
+              ],
+              "u_prompt_writer_leak_5fold_ba": 0.38304,
+              "u_sig_writer_5fold_ba": 0.39822
+            },
+            "matched_dev": {
+              "raw_ba": 0.40741,
+              "cavity_ba": 0.41512,
+              "subcenter_max_share": 0.3642,
+              "subcenter_shares": [
+                0.2176,
+                0.3642,
+                0.2315,
+                0.1867
+              ]
+            },
+            "route_dev": {
+              "raw_ba": 0.125,
+              "cavity_ba": 0.125,
+              "subcenter_max_share": 0.3125,
+              "subcenter_shares": [
+                0.2917,
+                0.2708,
+                0.3125,
+                0.125
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "synthetic_3seed_subcenter_balance_rtx5090_and_gb10": {
+      "provenance": {
+        "myron_code_commit": "b278019 (rebased at d8491d9)",
+        "rtx5090_command": "python -u /var/tmp/bench_myron_blackwell_receipts.py",
+        "rtx5090_raw_receipt_sha256": "68c0b916438116169d8493fc521f76fbe71ed44c7440f02e88bf3f30920e2c2e",
+        "gb10_command": "/dev/shm/ntl_spark/venv/bin/python -u /dev/shm/bench_myron_blackwell_receipts.py",
+        "gb10_raw_receipt_sha256": "4a315ab3fe9c604c95e754fb5b5b3186df491c6f933ff1bb93618d164476fd58"
+      },
+      "rtx5090_mean_3seeds": {
+        "default_8b865ce": {
+          "ms_per_step": 57.501,
+          "peak_vram_mib": 411.47,
+          "swapped_raw_ba": 0.99923,
+          "swapped_cavity_ba": 1.0,
+          "route_raw_ba": 1.0,
+          "u_prompt_writer_leakage": 0.0,
+          "subcenter_max_share": 0.38966
+        },
+        "optin_meta_purity_cavity": {
+          "ms_per_step": 20.868,
+          "peak_vram_mib": 420.12,
+          "swapped_raw_ba": 1.0,
+          "swapped_cavity_ba": 1.0,
+          "route_raw_ba": 1.0,
+          "u_prompt_writer_leakage": 0.0,
+          "subcenter_max_share": 0.2855
+        }
+      },
+      "gb10_mean_3seeds": {
+        "default_8b865ce": {
+          "ms_per_step": 27.244,
+          "peak_vram_mib": 411.47,
+          "swapped_raw_ba": 1.0,
+          "swapped_cavity_ba": 1.0,
+          "route_raw_ba": 1.0,
+          "u_prompt_writer_leakage": 0.0,
+          "subcenter_max_share": 0.35185
+        },
+        "optin_meta_purity_cavity": {
+          "ms_per_step": 26.842,
+          "peak_vram_mib": 420.12,
+          "swapped_raw_ba": 1.0,
+          "swapped_cavity_ba": 1.0,
+          "route_raw_ba": 1.0,
+          "u_prompt_writer_leakage": 0.0,
+          "subcenter_max_share": 0.29553
+        }
+      }
+    },
+    "full_corpus_641k_4x_rtx_pro_6000_pillars": {
+      "deberta_v3_large_default_3000steps": {
+        "provenance": {
+          "node": "WRX 4x RTX PRO 6000 Blackwell",
+          "myron_code_commit": "8b865ce",
+          "command": "torchrun --nproc_per_node=4 /mnt/Data/work/ntl-myron/takeover_v3/scripts/train_e2e_cluster_decomp.py --stage deberta_v3_large_e2e",
+          "fit_rows": 640305,
+          "steps": 3000,
+          "max_len": 768,
+          "raw_receipt_sha256": "85b3098e47bb50bb33ec59b46f8a0a8333a79e8135c632e881c4bc5c6a8f4402",
+          "decision_eval_sha256": "91efd28e58dd3b0e49d826706f1b714f88da980db1012e15f1e0c468f708c754"
+        },
+        "val_internal_raw_ba": 0.61102,
+        "val_internal_cavity_ba": 0.61252,
+        "official_2699_raw_ba": 0.56835,
+        "official_2699_cavity_ba": 0.57947,
+        "official_2699_5fold_oof_ba": 0.61942,
+        "u_prompt_writer_leak_5fold_ba": 0.5204,
+        "wide_dev_raw_ba": 0.58583,
+        "wide_dev_cavity_ba": 0.59384,
+        "matched_dev_raw_ba": 0.57253,
+        "matched_dev_cavity_ba": 0.58179,
+        "rewrite_dev_raw_ba": 0.36777,
+        "rewrite_dev_cavity_ba": 0.36213,
+        "route_dev_n": 48,
+        "route_dev_raw_ba": 0.1875,
+        "route_dev_cavity_ba": 0.16667
+      },
+      "deberta_v3_large_optin_5500steps": {
+        "provenance": {
+          "node": "WRX 4x RTX PRO 6000 Blackwell",
+          "myron_code_commit": "b278019 (rebased at d8491d9)",
+          "command": "torchrun --nproc_per_node=4 --master_port=29517 /mnt/Data/work/ntl-myron/takeover_v3/scripts/train_myron_maxed_4gpu.py --stage deberta_v3_large_meta",
+          "fit_rows": 641695,
+          "steps": 5500,
+          "max_len": 512,
+          "raw_log_jsonl_sha256": "8c7294c19dc8bfa4c5450ee1677e3a9bf4c3935b36a3e5fb41da4cce50686829",
+          "raw_receipt_sha256": "7e01d41b5475857386e76ed9b92855b511addfe8eec061dc74ab548388e3aec5"
+        },
+        "train_peak_vram_gib": 67.458,
+        "val_internal_raw_ba": 0.59103,
+        "val_internal_cavity_ba": 0.59223,
+        "official_2699_raw_ba": 0.55017,
+        "official_2699_cavity_ba": 0.5624,
+        "official_2699_5fold_oof_ba": 0.59237,
+        "u_prompt_writer_leak_5fold_ba": 0.5109,
+        "subcenter_shares": [
+          0.2645,
+          0.2271,
+          0.2875,
+          0.2208
+        ],
+        "wide_dev_raw_ba": 0.58551,
+        "wide_dev_cavity_ba": 0.58927,
+        "matched_dev_raw_ba": 0.58796,
+        "matched_dev_cavity_ba": 0.59722,
+        "rewrite_dev_raw_ba": 0.33592,
+        "rewrite_dev_cavity_ba": 0.33219,
+        "route_dev_n": 48,
+        "route_dev_raw_ba": 0.33333,
+        "route_dev_cavity_ba": 0.33333
+      },
+      "qwen3_4b_base_lora_optin_5000steps": {
+        "provenance": {
+          "node": "WRX 4x RTX PRO 6000 Blackwell",
+          "myron_code_commit": "b278019 (rebased at d8491d9)",
+          "command": "torchrun --nproc_per_node=4 --master_port=29517 /mnt/Data/work/ntl-myron/takeover_v3/scripts/train_myron_maxed_4gpu.py --stage qwen3_4b_base_meta",
+          "fit_rows": 641695,
+          "steps": 5000,
+          "max_len": 512,
+          "raw_log_jsonl_sha256": "0f407d4d0820bc80ce88b3cc01a2684e4d7a2856dd5219eb9da55209e8fcc40d",
+          "raw_receipt_sha256": "de0c88b05523bcad1c513e1a8a16aeb17bce6bd3771e4ea3af27286119a33212"
+        },
+        "train_peak_vram_gib": 35.732,
+        "val_internal_raw_ba": 0.61193,
+        "val_internal_cavity_ba": 0.61313,
+        "official_2699_raw_ba": 0.56236,
+        "official_2699_cavity_ba": 0.5694,
+        "official_2699_5fold_oof_ba": 0.57864,
+        "u_prompt_writer_leak_5fold_ba": 0.4113,
+        "subcenter_shares": [
+          0.3053,
+          0.2097,
+          0.1956,
+          0.2894
+        ],
+        "wide_dev_raw_ba": 0.61551,
+        "wide_dev_cavity_ba": 0.62064,
+        "matched_dev_raw_ba": 0.58488,
+        "matched_dev_cavity_ba": 0.59105,
+        "rewrite_dev_raw_ba": 0.49367,
+        "rewrite_dev_cavity_ba": 0.48597,
+        "route_dev_n": 48,
+        "route_dev_raw_ba": 0.29167,
+        "route_dev_cavity_ba": 0.29167
+      },
+      "styledistance_optin_4000steps": {
+        "provenance": {
+          "node": "WRX 4x RTX PRO 6000 Blackwell",
+          "myron_code_commit": "de1035f (pre-review branch prior to b278019 default flip; identical active opt-in code path)",
+          "command": "torchrun --nproc_per_node=4 --master_port=29517 /mnt/Data/work/ntl-myron/takeover_v3/scripts/train_myron_maxed_4gpu.py --stage styledistance_meta",
+          "fit_rows": 640305,
+          "steps": 4000,
+          "max_len": 512,
+          "raw_log_jsonl_sha256": "429817443ceb6337ef995ad6b96b6f5cbe09c828472a1a932dcaae61fd629c2b",
+          "raw_receipt_sha256": "bc772def80c05f4fb51ba016bce46f778a89dc7dc3473a3e89f598bdff9ddd4b"
+        },
+        "val_internal_cavity_ba": 0.55798,
+        "official_2699_cavity_ba": 0.51606,
+        "official_2699_5fold_oof_ba": 0.54788,
+        "u_prompt_writer_leak_5fold_ba": 0.4491,
+        "wide_dev_cavity_ba": 0.53487,
+        "matched_dev_cavity_ba": 0.52006,
+        "route_dev_n": 48,
+        "route_dev_cavity_ba": 0.1875
+      },
+      "byt5_utf8_optin_4000steps": {
+        "provenance": {
+          "node": "WRX 4x RTX PRO 6000 Blackwell",
+          "myron_code_commit": "bc7a46f (de1035f + DistContext non-contiguous broadcast fix ba5344f)",
+          "command": "torchrun --nproc_per_node=4 --master_port=29517 /mnt/Data/work/ntl-myron/takeover_v3/scripts/train_myron_maxed_4gpu.py --stage byt5_utf8_meta",
+          "fit_rows": 640305,
+          "steps": 4000,
+          "max_len": 1408,
+          "raw_log_jsonl_sha256": "cb6bcb6b3b85beac7387043f6ec67a4bd0c9474b11b2b2fd173d17a6293096c9",
+          "raw_receipt_sha256": "2a539f9acb6c61a8cdfa47e0adb5ed9f8873ccb6de7a1c61c15ff94b4949fb3a"
+        },
+        "train_peak_vram_gib": 15.468,
+        "val_internal_cavity_ba": 0.46454,
+        "official_2699_raw_ba": 0.41709,
+        "official_2699_cavity_ba": 0.43414,
+        "official_2699_5fold_oof_ba": 0.52861,
+        "u_prompt_writer_leak_5fold_ba": 0.4498,
+        "wide_dev_raw_ba": 0.44974,
+        "wide_dev_cavity_ba": 0.46754,
+        "matched_dev_raw_ba": 0.39043,
+        "matched_dev_cavity_ba": 0.41204,
+        "rewrite_dev_raw_ba": 0.23351,
+        "rewrite_dev_cavity_ba": 0.2165,
+        "route_dev_n": 48,
+        "route_dev_raw_ba": 0.22917,
+        "route_dev_cavity_ba": 0.25
+      },
+      "wegmann_style_optin_4000steps_rtx5090": {
+        "provenance": {
+          "node": "RTX 5090 Laptop",
+          "myron_code_commit": "bc7a46f",
+          "command": "python -u /var/tmp/ntl_rtx5090/scripts/train_myron_maxed_4gpu.py --stage wegmann_style_meta",
+          "fit_rows": 640305,
+          "steps": 4000,
+          "max_len": 512,
+          "raw_log_jsonl_sha256": "720005dfdbe10618c33586fa960521c1145bbb5f8a3ad06f27f62fbd4f2e5a1b",
+          "raw_receipt_sha256": "7a2774ce48caa6619c14989506bfdaf92ee477a1cf680644b6c654675b59d0b5"
+        },
+        "train_peak_vram_gib": 10.02,
+        "val_internal_cavity_ba": 0.47042,
+        "official_2699_cavity_ba": 0.4338,
+        "official_2699_5fold_oof_ba": 0.49044,
+        "u_prompt_writer_leak_5fold_ba": 0.425,
+        "wide_dev_cavity_ba": 0.45743,
+        "matched_dev_cavity_ba": 0.43519,
+        "route_dev_n": 48,
+        "route_dev_cavity_ba": 0.14583
+      }
+    },
+    "measured_findings_and_limits": [
+      "Inference-time cavity_prompt_logprobs(alpha=0.34) adds zero training cost and lifted matched_dev (n=648) on default_8b865ce across 6 of 6 seed runs (+1.18 pp mean at 600 steps: 35.91% -> 37.09%; +0.72 pp mean at 1,800 steps: 41.92% -> 42.64%) as well as on the 641k wide_dev (+0.38 pp to +1.78 pp) and matched_dev (+0.62 pp to +2.32 pp) runs, but it is not uniformly positive: on route_dev (n=48) default_8b865ce cavity mean dropped (15.28% -> 14.58% at 600 steps; 20.83% -> 18.75% at 1,800 steps; and 18.75% -> 16.67% on 640k deberta_v3_large_e2e), on rewrite_dev (n=651) cavity dropped (-0.37 pp to -1.70 pp), and on optin_signature_v2 matched_dev dropped on seed 37 at 600 steps (31.02% -> 30.40%) and on seeds 11 (40.90% -> 40.74%) and 23 (39.97% -> 39.66%) at 1,800 steps.",
+      "Enabling all opt-in head/loss terms together (cadence_std, discourse_pool, meta_dim=12, prompt_purity_weight=0.16, route_adv_weight=0.08, subcenter_diversity_weight=0.18, signed_sibling_boost=True, hard_pair_boost) added +131.0 MiB peak VRAM on StyleDistance (8,083.35 -> 8,214.35 MiB), while step-time cost was within laptop timing noise (at 600 steps opt-in averaged 277.52 ms vs 454.58 ms for default, where per-seed default ranged 370.98-552.64 ms; at 1,800 steps 249.24 vs 244.94 ms/step). Structurally, the opt-in terms reduced 4-subcenter max share (0.4137 -> 0.3491 at 600 steps; 0.3562 -> 0.3142 at 1,800 steps) and lowered u_prompt writer leakage (36.37% -> 35.22% at 600 steps; 38.17% -> 38.01% at 1,800 steps).",
+      "Measured accuracy limits: in the controlled single-GPU bs=36 StyleDistance runs (36k subset, identical steps and seeds), bundling all adversarial GRL and diversity regularizers trailed default_8b865ce on balanced accuracy (33.98% vs 31.69% official_2699 at 600 steps; 40.58% vs 40.00% official_2699 and 42.64% vs 40.64% matched_dev at 1,800 steps). On the 4x RTX PRO 6000 DeBERTa-v3-large runs (bs=144), the comparison is confounded by step count (default 3,000 steps @ max_len=768 on 640,305 rows vs opt-in 5,500 steps @ max_len=512 on 641,695 rows): opt-in scored higher on matched_dev (n=648: raw 57.25% -> 58.80%, cavity 58.18% -> 59.72%, +1.54 pp) and on small route_dev (n=48: raw 18.75% -> 33.33% = 9/48 -> 16/48, +7 items; cavity 16.67% -> 33.33%), but scored lower on val_internal cavity (61.25% -> 59.22%), official_2699 5-fold OOF (61.94% -> 59.24%), official_2699 zero-host cavity (57.95% -> 56.24%), wide_dev cavity (59.38% -> 58.93%), and rewrite_dev raw (36.78% -> 33.59%). Keeping the new signature regularizers off (0.0) by default matches these results."
+    ]
+  },
+  "gate_2_healed_4bit_drafter_vs_unquantized_bf16": {
+    "controlled_3seed_real_glm53_flash_dflash2_rtx5090": {
+      "provenance": {
+        "node": "RTX 5090 Laptop",
+        "myron_code_commit": "b278019 (rebased at d8491d9)",
+        "command": "python -u /var/tmp/myron_drafter_gate/bench_unquantized_vs_healed_drafter.py",
+        "raw_receipt_sha256": "8a90c2204b2afd0bb4c8e783ac7bce2997a36ee0d12d31a4eddc20cca71b4c7f",
+        "raw_stdout_log_sha256": "a06547d68f092cb701f0d00637481a3efbb4fc6574c32f8948928aa1919bb65e"
+      },
+      "drafter_repo": "incoai/GLM-5.3-Flash-DFlash2",
+      "trunk_repo": "Qwen/Qwen3-4B-Base",
+      "native_vocab_size": 154880,
+      "footprint": {
+        "bf16_unquantized_buffers_mib": 2071.25,
+        "q4_int8_quantized_buffers_mib": 586.22,
+        "trainable_fp32_bridge_and_lora_mib": 81.72,
+        "static_buffer_compression_ratio": 3.533
+      },
+      "seeds": [
+        11,
+        23,
+        37
+      ],
+      "mean_3seeds": {
+        "unquantized_bf16": {
+          "ms_per_step": 320.21,
+          "train_peak_vram_mib": 8146.48,
+          "infer_peak_vram_mib": 2976.11,
+          "pre_heal_top1_mean": 0.00058,
+          "post_heal_top1_mean": 0.12522,
+          "post_heal_top1_k1": 0.13137,
+          "pre_heal_tau": 1.00087,
+          "post_heal_tau": 1.15054,
+          "pre_heal_auroc": 0.5198,
+          "post_heal_auroc": 0.55178
+        },
+        "quant4bit_healed": {
+          "ms_per_step": 327.16,
+          "train_peak_vram_mib": 8737.07,
+          "infer_peak_vram_mib": 1583.37,
+          "pre_heal_top1_mean": 0.00058,
+          "post_heal_top1_mean": 0.12623,
+          "post_heal_top1_k1": 0.13021,
+          "pre_heal_tau": 1.00058,
+          "post_heal_tau": 1.14989,
+          "pre_heal_auroc": 0.53481,
+          "post_heal_auroc": 0.55084
+        }
+      },
+      "per_seed": {
+        "unquantized_bf16": [
+          {
+            "seed": 11,
+            "steps": 360,
+            "ms_per_step": 326.41,
+            "train_peak_vram_mib": 8146.48,
+            "pre_heal": {
+              "infer_peak_vram_mib": 2944.11,
+              "auroc_vs_rivals": 0.50746,
+              "pos_mean_lp": -12.41457,
+              "neg_mean_lp": -12.40494,
+              "pos_top1_mean": 0.0013,
+              "pos_top1_per_horizon": [
+                0.0026,
+                0.0,
+                0.0026,
+                0.0
+              ],
+              "expected_tokens_per_cycle_tau": 1.0026
+            },
+            "post_heal": {
+              "infer_peak_vram_mib": 2976.11,
+              "auroc_vs_rivals": 0.56739,
+              "pos_mean_lp": -7.07986,
+              "neg_mean_lp": -7.15331,
+              "pos_top1_mean": 0.12305,
+              "pos_top1_per_horizon": [
+                0.12413,
+                0.12153,
+                0.13021,
+                0.11632
+              ],
+              "expected_tokens_per_cycle_tau": 1.14141
+            }
+          },
+          {
+            "seed": 23,
+            "steps": 360,
+            "ms_per_step": 330.51,
+            "train_peak_vram_mib": 8146.48,
+            "pre_heal": {
+              "infer_peak_vram_mib": 2976.11,
+              "auroc_vs_rivals": 0.49974,
+              "pos_mean_lp": -12.50726,
+              "neg_mean_lp": -12.49433,
+              "pos_top1_mean": 0.0,
+              "pos_top1_per_horizon": [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "expected_tokens_per_cycle_tau": 1.0
+            },
+            "post_heal": {
+              "infer_peak_vram_mib": 2976.11,
+              "auroc_vs_rivals": 0.53652,
+              "pos_mean_lp": -7.0097,
+              "neg_mean_lp": -7.04796,
+              "pos_top1_mean": 0.12196,
+              "pos_top1_per_horizon": [
+                0.13542,
+                0.12326,
+                0.1224,
+                0.10677
+              ],
+              "expected_tokens_per_cycle_tau": 1.15437
+            }
+          },
+          {
+            "seed": 37,
+            "steps": 360,
+            "ms_per_step": 303.71,
+            "train_peak_vram_mib": 8146.48,
+            "pre_heal": {
+              "infer_peak_vram_mib": 2976.11,
+              "auroc_vs_rivals": 0.55221,
+              "pos_mean_lp": -12.51298,
+              "neg_mean_lp": -12.54549,
+              "pos_top1_mean": 0.00043,
+              "pos_top1_per_horizon": [
+                0.0,
+                0.0,
+                0.0,
+                0.00174
+              ],
+              "expected_tokens_per_cycle_tau": 1.0
+            },
+            "post_heal": {
+              "infer_peak_vram_mib": 2976.11,
+              "auroc_vs_rivals": 0.55144,
+              "pos_mean_lp": -6.99971,
+              "neg_mean_lp": -7.0645,
+              "pos_top1_mean": 0.13064,
+              "pos_top1_per_horizon": [
+                0.13455,
+                0.13802,
+                0.13021,
+                0.11979
+              ],
+              "expected_tokens_per_cycle_tau": 1.15583
+            }
+          }
+        ],
+        "quant4bit_healed": [
+          {
+            "seed": 11,
+            "steps": 360,
+            "ms_per_step": 326.89,
+            "train_peak_vram_mib": 8737.07,
+            "pre_heal": {
+              "infer_peak_vram_mib": 1583.37,
+              "auroc_vs_rivals": 0.52315,
+              "pos_mean_lp": -12.40596,
+              "neg_mean_lp": -12.41264,
+              "pos_top1_mean": 0.00087,
+              "pos_top1_per_horizon": [
+                0.00174,
+                0.0,
+                0.0,
+                0.00174
+              ],
+              "expected_tokens_per_cycle_tau": 1.00174
+            },
+            "post_heal": {
+              "infer_peak_vram_mib": 1583.37,
+              "auroc_vs_rivals": 0.55221,
+              "pos_mean_lp": -7.04207,
+              "neg_mean_lp": -7.09552,
+              "pos_top1_mean": 0.12261,
+              "pos_top1_per_horizon": [
+                0.125,
+                0.125,
+                0.125,
+                0.11545
+              ],
+              "expected_tokens_per_cycle_tau": 1.1428
+            }
+          },
+          {
+            "seed": 23,
+            "steps": 360,
+            "ms_per_step": 325.52,
+            "train_peak_vram_mib": 8737.07,
+            "pre_heal": {
+              "infer_peak_vram_mib": 1583.37,
+              "auroc_vs_rivals": 0.51055,
+              "pos_mean_lp": -12.51392,
+              "neg_mean_lp": -12.51179,
+              "pos_top1_mean": 0.00043,
+              "pos_top1_per_horizon": [
+                0.0,
+                0.00174,
+                0.0,
+                0.0
+              ],
+              "expected_tokens_per_cycle_tau": 1.0
+            },
+            "post_heal": {
+              "infer_peak_vram_mib": 1583.37,
+              "auroc_vs_rivals": 0.54913,
+              "pos_mean_lp": -7.03233,
+              "neg_mean_lp": -7.08721,
+              "pos_top1_mean": 0.12457,
+              "pos_top1_per_horizon": [
+                0.12674,
+                0.13455,
+                0.12413,
+                0.11285
+              ],
+              "expected_tokens_per_cycle_tau": 1.14614
+            }
+          },
+          {
+            "seed": 37,
+            "steps": 360,
+            "ms_per_step": 329.08,
+            "train_peak_vram_mib": 8737.07,
+            "pre_heal": {
+              "infer_peak_vram_mib": 1583.37,
+              "auroc_vs_rivals": 0.57073,
+              "pos_mean_lp": -12.54174,
+              "neg_mean_lp": -12.59509,
+              "pos_top1_mean": 0.00043,
+              "pos_top1_per_horizon": [
+                0.0,
+                0.00087,
+                0.00087,
+                0.0
+              ],
+              "expected_tokens_per_cycle_tau": 1.0
+            },
+            "post_heal": {
+              "infer_peak_vram_mib": 1583.37,
+              "auroc_vs_rivals": 0.55118,
+              "pos_mean_lp": -6.95884,
+              "neg_mean_lp": -7.02383,
+              "pos_top1_mean": 0.13151,
+              "pos_top1_per_horizon": [
+                0.13889,
+                0.13715,
+                0.13108,
+                0.11892
+              ],
+              "expected_tokens_per_cycle_tau": 1.16073
+            }
+          }
+        ]
+      }
+    },
+    "full_2600step_4_frontier_drafters_blackwell": {
+      "glm53_flash_dflash2_gb10": {
+        "provenance": {
+          "node": "DGX Spark GB10",
+          "myron_code_commit": "b278019 (rebased at d8491d9)",
+          "command": "/dev/shm/ntl_spark/venv/bin/python -u /dev/shm/ntl_spark/scripts/train_myron_maxed_4gpu.py --stage healed_single_drafter --drafter-tag glm53_flash_dflash2 --gpu-idx 0",
+          "raw_log_jsonl_sha256": "20290f4b5237da80910b165c374731bba27b3490ba72fba9b9f05f8364fdf0cf",
+          "raw_receipt_sha256": "5de50b81fd4504727281abd4ead52162c5ad5177590b2df317321ec93c76688c"
+        },
+        "q4_static_gib": 0.577,
+        "train_peak_vram_gib": 11.3,
+        "completed_steps": 2600,
+        "best_step": 2600,
+        "auroc_vs_rivals_step0": 0.48843,
+        "auroc_vs_rivals_best": 0.56173,
+        "pos_top1_acc_step2600": 0.17448,
+        "causal_future_leak": 0.0
+      },
+      "glm53_dflash2_gb10": {
+        "provenance": {
+          "node": "DGX Spark GB10",
+          "myron_code_commit": "bc7a46f",
+          "command": "/dev/shm/ntl_spark/venv/bin/python -u /dev/shm/ntl_spark/scripts/train_myron_maxed_4gpu.py --stage healed_single_drafter --drafter-tag glm53_dflash2 --gpu-idx 0",
+          "raw_log_jsonl_sha256": "bb47c8cd0aa35feaf6ba499f875c6738898badca4b4974dced472cfb8768aae8",
+          "raw_receipt_sha256": "1452b638630e466093afd4509ef48ff448a47e136f7feaaa5ef992df201f98d8"
+        },
+        "q4_static_gib": 1.146,
+        "train_peak_vram_gib": 22.468,
+        "completed_steps": 2600,
+        "best_step": 0,
+        "auroc_vs_rivals_best": 0.49074,
+        "pos_top1_acc_step0": 0.00065,
+        "pos_top1_acc_step2600": 0.1263,
+        "causal_future_leak": 0.0
+      },
+      "qwen38_24t_dspark_rtx5090_grad_ckpt": {
+        "provenance": {
+          "node": "RTX 5090 Laptop",
+          "myron_code_commit": "b278019",
+          "command": "python -u /var/tmp/ntl_rtx5090/scripts/train_myron_maxed_4gpu.py --stage healed_single_drafter --drafter-tag qwen38_24t_dspark --gpu-idx 0",
+          "raw_log_jsonl_sha256": "24e2d3abbc475181c30dcc6a2198c311dad77548c658e5d3f3a214d69331daea",
+          "raw_receipt_sha256": "3b6586213849502b079ddf6c8910f6b5901d52729f88f4ecdf526e6c5f08945d"
+        },
+        "q4_static_gib": 1.489,
+        "native_vocab_size": 248320,
+        "hidden_size": 8192,
+        "train_peak_vram_gib": 14.386,
+        "completed_steps": 2600,
+        "best_step": 0,
+        "auroc_vs_rivals_best": 0.52006,
+        "pos_top1_acc_step0": 0.0297,
+        "pos_top1_acc_step2600": 0.1406,
+        "causal_future_leak": 0.0
+      },
+      "kimi_k3_dspark_rtx5090_grad_ckpt": {
+        "provenance": {
+          "node": "RTX 5090 Laptop",
+          "myron_code_commit": "b278019 (rebased at d8491d9)",
+          "command": "PYTHONPATH=/var/tmp/ntl_rtx5090/pydeps python -u /var/tmp/ntl_rtx5090/scripts/train_myron_maxed_4gpu.py --stage healed_single_drafter --drafter-tag kimi_k3_dspark --gpu-idx 0",
+          "raw_log_jsonl_sha256": "ecedbd5fe608da83927bfa4340b51c75650553228849fb099c0a5eba04e34727",
+          "raw_receipt_sha256": "f7735e02499524372fff418134e5185fc67ab91286856a3d6e23ba5421575ee0"
+        },
+        "q4_static_gib": 1.023,
+        "native_vocab_size": 163840,
+        "hidden_size": 7168,
+        "train_peak_vram_gib": 12.855,
+        "completed_steps": 2600,
+        "best_step": 2275,
+        "auroc_vs_rivals_step0": 0.41358,
+        "auroc_vs_rivals_best": 0.46425,
+        "pos_top1_acc_step0": 0.03125,
+        "pos_top1_acc_step2600": 0.1428,
+        "causal_future_leak": 0.0
+      }
+    },
+    "measured_findings_and_limits": [
+      "On real incoai/GLM-5.3-Flash-DFlash2 (154,880 native vocab) paired with frozen Qwen/Qwen3-4B-Base trunk features across 3 seeds (11, 23, 37; 360 steps/seed), group-64 INT4 linear layers + per-row INT8 codebooks compressed static drafter buffers 3.533x (2,071.25 MiB -> 586.22 MiB, +81.72 MiB trainable FP32 bridge + Rank-16 LoRA) and cut isolated drafter inference peak VRAM 1.880x (2,976.11 MiB -> 1,583.37 MiB).",
+      "Post-heal speculative acceptance and rival separation matched the unquantized BF16 drafter trained identically across all 3 seeds: 4-horizon mean positive top-1 accuracy reached 12.62% (4-bit healed) vs 12.52% (unquantized BF16), up from 0.058% pre-heal; k=1 top-1 reached 13.02% vs 13.14%; expected accepted tokens per draft cycle tau reached 1.1499 vs 1.1505 (up from 1.0006); and rival AUROC reached 0.5508 vs 0.5518.",
+      "Absolute single-drafter levels across a mismatched 4B trunk remain low (expected accepted tokens tau ~1.15, 4-horizon top-1 12.5%-17.4%, and rival AUROC ~0.55 on GLM-5.3-Flash and 0.520 on Qwen3.8), and on Kimi-K3 best un-demeaned cross-prompt rival AUROC (0.46425, up from 0.41358 at step 0) remains below 0.50 (0.49074 on GLM-5.3).",
+      "Measured training-memory tradeoff: without activation checkpointing, on-the-fly INT4 nibble unpacking adds +590.59 MiB training peak VRAM (8,146.48 MiB BF16 -> 8,737.07 MiB 4-bit) and +2.17% step time (320.21 -> 327.16 ms/step). With use_grad_checkpoint=True and vocab_tile_tokens=256, 8,192-d 248,320-vocab Qwen3.8-2.4T-DSpark (1.489 GiB Q4) trained in 14.386 GiB peak VRAM on a 24 GB RTX 5090 Laptop."
+    ]
+  }
+}
