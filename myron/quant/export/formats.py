@@ -58,6 +58,21 @@ def vllm_gate_blocked(fmt, capability):
     return rule[1]
 
 
+# Output size as a fraction of the BF16 checkpoint, for the disk check before an export starts.
+SIZE_FRACTION = {
+    "w4a16-gptq": 0.32, "w4a16-awq": 0.33, "w8a8-int8": 0.56, "fp8": 0.56, "nvfp4": 0.33, "mxfp4": 0.32,
+    "gguf-q8_0": 0.54, "gguf-q6_k": 0.42, "gguf-q5_k_m": 0.37, "gguf-q4_k_m": 0.31,
+}
+
+
+def disk_needed(fmts, source_bytes):
+    """Bytes an export run writes: each format's output, plus one BF16 GGUF when any GGUF format is asked for."""
+    need = sum(SIZE_FRACTION.get(f.name, 1.0) for f in fmts) * source_bytes
+    if any(f.kind == "gguf" for f in fmts):
+        need += source_bytes
+    return int(need * 1.1)
+
+
 def get(name):
     try:
         return FORMATS[name]

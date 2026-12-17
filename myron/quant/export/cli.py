@@ -27,6 +27,8 @@ def build_parser():
     p.add_argument("--llama-cpp", type=Path, help="llama.cpp checkout (default: build the pinned tag in ~/.cache)")
     p.add_argument("--ignore", action="append", default=[], help="Extra module patterns to leave unquantized")
     p.add_argument("--trust-remote-code", action="store_true")
+    p.add_argument("--keep-work", action="store_true", help="Keep the BF16 GGUF and gate scores in OUT/.work")
+    p.add_argument("--skip-disk-check", action="store_true")
     return p
 
 
@@ -50,6 +52,14 @@ def run(args):
     if not args.no_gate and any(f.engine == "vllm" for f in fmts) and not args.vllm_python:
         raise ValueError("compressed-tensors gates need --vllm-python (a vLLM environment), or pass --no-gate")
     src, sha, name = _source(args.model, args.revision)
+    if not args.skip_disk_check:
+        import shutil
+        source_bytes = sum(p.stat().st_size for p in Path(src).glob("*.safetensors"))
+        args.out.mkdir(parents=True, exist_ok=True)
+        need, free = formats.disk_needed(fmts, source_bytes), shutil.disk_usage(args.out).free
+        if need > free:
+            raise ValueError(f"These formats need about {need / 2**30:.0f} GiB in {args.out} and "
+                             f"{free / 2**30:.0f} GiB is free; export fewer formats or pass --skip-disk-check")
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(src, trust_remote_code=args.trust_remote_code)
 
@@ -90,6 +100,9 @@ def run(args):
             receipt.write(out, dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
                                     failed=f"{type(exc).__name__}: {exc}"[:4000]))
             print(f"{fmt.name}: FAILED {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+    if not args.keep_work:
+        for leftover in (work / "base-bf16.gguf", work / "base.kld"):
+            leftover.unlink(missing_ok=True)
     if failed:
         raise RuntimeError(f"Failed formats: {', '.join(failed)}")
     return results

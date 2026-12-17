@@ -37,7 +37,15 @@ def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, tru
     oneshot(model=model, recipe=recipe(fmt, ignore), **kwargs)
     model.save_pretrained(out, save_compressed=True)
     tok.save_pretrained(out)
+    peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None
+    # Free the GPU before the gate starts vLLM in another process: on a 22 GB L4 the model
+    # left resident here took the memory vLLM needed for the BF16 baseline.
+    import gc
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return dict(seconds=round(time.perf_counter() - start, 1),
-                peak_gpu_bytes=torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None,
+                peak_gpu_bytes=peak,
                 calibration_windows=len(calibration_ids) if fmt.calibrated else 0,
                 calibration_length=len(calibration_ids[0]) if fmt.calibrated else 0)

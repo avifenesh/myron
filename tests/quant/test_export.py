@@ -22,6 +22,12 @@ def test_int8_gate_is_skipped_on_blackwell_with_a_reason():
     assert formats.vllm_gate_blocked(formats.get("fp8"), [12, 0]) is None
 
 
+def test_disk_estimate_counts_one_bf16_gguf_for_any_gguf_formats():
+    fmts = [formats.get("w4a16-gptq"), formats.get("gguf-q4_k_m"), formats.get("gguf-q8_0")]
+    assert formats.disk_needed(fmts, 100) == int((0.32 + 0.31 + 0.54 + 1.0) * 100 * 1.1)
+    assert formats.disk_needed([formats.get("fp8")], 100) == int(0.56 * 100 * 1.1)
+
+
 def test_compressed_recipes_build_when_llm_compressor_is_installed():
     pytest.importorskip("llmcompressor")
     for f in formats.FORMATS.values():
