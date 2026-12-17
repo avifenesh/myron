@@ -519,7 +519,10 @@ def chunked_linear_cross_entropy(
     *,
     backend: str = "auto",
 ) -> Tensor:
-    """Compute (optionally payload-weighted and tanh-softcapped) cross-entropy over [..., D] @ [V, D]^T in preallocated tiles."""
+    """Compute (optionally payload-weighted and tanh-softcapped) cross-entropy over [..., D] @ [V, D]^T.
+
+    The vocabulary is processed in preallocated tiles.
+    """
     return _ChunkedLinearCE.apply(
         hidden,
         weight,
