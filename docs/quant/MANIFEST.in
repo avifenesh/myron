@@ -1,0 +1,11 @@
+include docs/*.md docs/*.json
+include scripts/*.py scripts/*.sh
+recursive-include results/qwen-style *.json
+include results/*.json
+recursive-include results/trellis-k4 *.jsonl *.csv *.txt *.log *.sha256
+include results/trellis-k4/trace/staged/trellis_k4.cu
+include results/trellis-k4/paired/layout/trellis_k4.cu
+include results/trellis-k4/transpose/unsigned/trellis_k4.cu
+include results/trellis-k4/anchor/plain/trellis_k4.cu
+include results/trellis-k4/anchor/swizzle/trellis_k4.cu
+recursive-include results/expert-shards *.jsonl *.csv *.txt *.sha256

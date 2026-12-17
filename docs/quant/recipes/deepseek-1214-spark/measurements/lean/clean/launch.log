@@ -1,0 +1,39 @@
+RoCE: enp1s0f0np0 on rocep1s0f0   NCCL: rocep1s0f0,roceP2p1s0f0
+1214: 112 verified entries including 91 weight shards
+1214: 112 verified entries including 91 weight shards
+Both ranks match the real gate/up blocks, legacy column cuts and down rows; bad layouts rejected.
+1214: exact token IDs for 12 reference conversations in both renderer modes; literal image rejected.
+Both ranks match the real gate/up blocks, legacy column cuts and down rows; bad layouts rejected.
+1214: exact token IDs for 12 reference conversations in both renderer modes; literal image rejected.
+exllamav3_ext: 0.00s
+vllm_engram_disk: 13.21s
+exl3_mrow_aa24251242: 28.05s
+exl3_smoe_adf42fbc54: 35.20s
+exl3_rdma_f6d5ed6d80: 25.55s
+exl3_l2pf_fb68a152ee: 23.32s
+exl3_router_93f521f1c6: 25.65s
+tf_experts_527d3c8fe7: 77.44s
+spark_sign_views_94f4603c5369: 10.13s
+pfx_e1799366af: 32.67s
+recon_bf16_f12e4d2228: 23.92s
+Rank 0: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+Rank 1: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+exllamav3_ext: 0.01s
+vllm_engram_disk: 15.02s
+exl3_mrow_aa24251242: 28.54s
+exl3_smoe_adf42fbc54: 34.55s
+exl3_rdma_f6d5ed6d80: 25.20s
+exl3_l2pf_fb68a152ee: 23.30s
+exl3_router_93f521f1c6: 24.59s
+tf_experts_527d3c8fe7: 75.54s
+spark_sign_views_94f4603c5369: 10.10s
+pfx_e1799366af: 32.61s
+recon_bf16_f12e4d2228: 24.77s
+Rank 0: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+Rank 1: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+1214: 112 verified entries including 91 weight shards
+1214: 112 verified entries including 91 weight shards
+1214: 112 verified entries including 91 weight shards
+1214: 112 verified entries including 91 weight shards
+First request: 13 × 17 = 221
+Ready after 305.8s on head (http://127.0.0.1:8000/v1, model dsv41)

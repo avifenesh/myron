@@ -1,0 +1,30 @@
+All runtime files present in <model>; skipping download.
+Engram layer 1: model-00047-of-00048.safetensors d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+Engram layer 14: model-00048-of-00048.safetensors 56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+1214: 112 verified entries including 91 weight shards
+All runtime files present in <model>; skipping download.
+Engram layer 1: model-00047-of-00048.safetensors d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+Engram layer 14: model-00048-of-00048.safetensors 56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+1214: 112 verified entries including 91 weight shards
+Both ranks match the real gate/up blocks, legacy column cuts and down rows; bad layouts rejected.
+1214: exact token IDs for 12 reference conversations in both renderer modes; literal image rejected.
+Both ranks match the real gate/up blocks, legacy column cuts and down rows; bad layouts rejected.
+1214: exact token IDs for 12 reference conversations in both renderer modes; literal image rejected.
+Rank 0: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+Rank 1: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+Rank 0: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+Rank 1: prompt outputs bit-identical; 251658240 fewer scratch bytes; dense streams isolated.
+[head] Engram layer 1: model-00047-of-00048.safetensors d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+Engram layer 14: model-00048-of-00048.safetensors 56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+1214: 112 verified entries including 91 weight shards
+[worker] Engram layer 1: model-00047-of-00048.safetensors d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+Engram layer 14: model-00048-of-00048.safetensors 56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+1214: 112 verified entries including 91 weight shards
+[head] Engram layer 1: model-00047-of-00048.safetensors d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+Engram layer 14: model-00048-of-00048.safetensors 56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+1214: 112 verified entries including 91 weight shards
+[worker] Engram layer 1: model-00047-of-00048.safetensors d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+Engram layer 14: model-00048-of-00048.safetensors 56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+1214: 112 verified entries including 91 weight shards
+First request: 13 × 17 = 221
+Ready after 219.6s on head (http://127.0.0.1:8000/v1, model dsv41)

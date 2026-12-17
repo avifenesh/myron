@@ -1,0 +1,15 @@
+{
+  "repository": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+  "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+  "sha256": {
+    "config.json": "bdbe3b2d72d1a5b32b0b11a5a71ab9330631c150ce9cdf7b1cbd3731efed9066",
+    "model-00001-of-00007.safetensors": "d749c002f404a445dbd02fcdd0de66b3511291c625665106d76769b2c1ed881a",
+    "model-00002-of-00007.safetensors": "9c2b2d23c48f885b2bb222a4fffdb5ccd239e52582b7fd2ec815a3d6c2d545ec",
+    "model-00003-of-00007.safetensors": "f2421bff8b51bc3534f3bc0a86c598c66e9b809143d585ee43f5e416841ad8e5",
+    "model-00004-of-00007.safetensors": "ecd5c9677b60256c2ca8b433c11c3f09fbc57a0a640b8ca438d70a52e5a62729",
+    "model-00005-of-00007.safetensors": "398b835c63e2382fc350f63aa31cfd74da78064909a8f0e9187ea293cffae585",
+    "model-00006-of-00007.safetensors": "cb1198bca2c9e9448fcef45f9d5b4efd3fc17fad81783276f65d007679830ed2",
+    "model-00007-of-00007.safetensors": "112b8e4fa5933072b0fcf25ca287dfa83dac9af55f1905628c37a6da30bf64e8",
+    "model.safetensors.index.json": "5ace46422784a7c05e4b43015ebf009035139efcc2fdd12793c74dfff4ece333"
+  }
+}

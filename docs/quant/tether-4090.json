@@ -1,0 +1,65 @@
+{
+  "model": "qwen4-35b-a3b",
+  "source": "Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
+  "precision": "bf16",
+  "target_manifest_sha256": "4e8f6e748ae644b773321b11501eb954c24095cdac506a6bba83fc08dbaf4571",
+  "workload_sha256": "9c44767ad04d6d5b7112fea51b4ac179d80488221b4335efebe4b74a7065ac0d",
+  "binary_sha256": "a6a7f8f697e7adfd3d99dfcaedb9d9420a6ca777d0b6d633db1b43c6fd4c02e0",
+  "plain_sha256": "5b3f7ab0f6039e05f45b558d318f233f824001d524c4328c7ed1da6dc9455f26",
+  "timed_requests": 16,
+  "target_live_bytes": 20291052168,
+  "draft_live_bytes": 787128960,
+  "tf32_observed": [
+    null
+  ],
+  "chunk": 128,
+  "seams": "kvq,idxq=q8,trunkw8=0,graph=0",
+  "exl3_trunk_bf16": true,
+  "device": "NVIDIA GeForce RTX 4090",
+  "receipts": "https://github.com/avifenesh/memra/tree/fd0491f56bd61e9656715b2c4dfd54b25f7ae951/research/modelplan-onboarding-qwen4-exl3-20261215/tether/ada-integrated/published/speed",
+  "selection": "Pool full-budget kind=speed rows; exclude warmups, primes and plain tail steps.",
+  "measurements": [
+    {
+      "verify_tokens": 3,
+      "rounds": 1506,
+      "accepted": 1542,
+      "drafted": 3006,
+      "receipt_sha256": "f95622b1be02e207ed0f96702ea1000bf985c7734210009e256792e121bc1258"
+    },
+    {
+      "verify_tokens": 4,
+      "rounds": 1386,
+      "accepted": 1660,
+      "drafted": 4142,
+      "receipt_sha256": "4a2446660b6cedff9ab7c7199347ce112c61e8c7363528c72e8dbea11c930d58"
+    },
+    {
+      "verify_tokens": 5,
+      "rounds": 1318,
+      "accepted": 1730,
+      "drafted": 5222,
+      "receipt_sha256": "927c259468ceb694c7a45b294654e883e6b38d82cf44968a14956588e2750f12"
+    },
+    {
+      "verify_tokens": 6,
+      "rounds": 1292,
+      "accepted": 1756,
+      "drafted": 6390,
+      "receipt_sha256": "bd8ad6de5e6c6b953c0383fbe6dc2df33a0ab731013d1b9fa9e655e306fa6454"
+    },
+    {
+      "verify_tokens": 8,
+      "rounds": 1258,
+      "accepted": 1792,
+      "drafted": 8656,
+      "receipt_sha256": "06a2b5c89f5efa762df7dbc2d15e38df4728de106b76ffe3ac971fa0cbbd1ef7"
+    },
+    {
+      "verify_tokens": 9,
+      "rounds": 1252,
+      "accepted": 1798,
+      "drafted": 9818,
+      "receipt_sha256": "23dbfaa2ad8e08c6beb77a0cad2550521787072062f25971432f1a94062da505"
+    }
+  ]
+}

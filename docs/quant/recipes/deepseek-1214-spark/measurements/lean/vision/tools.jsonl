@@ -1,0 +1,2 @@
+{"test": "tool call", "usage": {"prompt_tokens": 286, "total_tokens": 326, "completion_tokens": 40, "prompt_tokens_details": null, "completion_tokens_details": {"reasoning_tokens": 0}}, "finish": "tool_calls", "text": null, "functions": [{"name": "lookup", "arguments": "{\"parcel\": \"AZ31\"}"}], "pass": true}
+{"test": "tool result", "usage": {"prompt_tokens": 353, "total_tokens": 355, "completion_tokens": 2, "prompt_tokens_details": null, "completion_tokens_details": {"reasoning_tokens": 0}}, "finish": "stop", "text": "781", "functions": [], "pass": true}

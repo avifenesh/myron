@@ -1,0 +1,55 @@
+{
+  "format": "mlx_affine_capacity_v1",
+  "door": "m5pro-64g-256k",
+  "model": "qwen4-35b-a3b",
+  "scope": "All stored tensors resident. Estimate uses mlx-lm BF16 KV and index buffers, FP32 GDN, and reserves one additional attention cache for MTP when verify_tokens > 1. Inspected headers and 282 bytes of PLE constants. Weight values, scratch, MTP and long-context execution are unverified.",
+  "config_sha256": "bdbe3b2d72d1a5b32b0b11a5a71ab9330631c150ce9cdf7b1cbd3731efed9066",
+  "index_sha256": "5ace46422784a7c05e4b43015ebf009035139efcc2fdd12793c74dfff4ece333",
+  "shard_header_sha256": {
+    "model-00001-of-00007.safetensors": "19e3d6764dc85a0c620bf5f5143151c4e1850296de01491bf867854abe1a37ba",
+    "model-00002-of-00007.safetensors": "12ea185a838a5b680d526530d092d573e8aa294732e16220bb6c3c9cc1dd3d49",
+    "model-00003-of-00007.safetensors": "96693e04fa500c2d6383850dc5c9e3b393e61222b58ce875f5059a539881c009",
+    "model-00004-of-00007.safetensors": "1ff1818c712bf88b01c86f0f1658fe422d757a67d45669209225f58db648fd15",
+    "model-00005-of-00007.safetensors": "41cc98a821499ce4b772461879718f8feb40e6e812cededd63a3f48a6af716f5",
+    "model-00006-of-00007.safetensors": "c6ba5dc10b8cca647121757273a1353868fd0c5db3f1804aa1b50df49e2eba11",
+    "model-00007-of-00007.safetensors": "6c097467562fc82f32c1b0b78ce4a26240e011b0b067a46ba3809668f6688ab6"
+  },
+  "tensor_count": 3260,
+  "file_bytes": 35215477491,
+  "tensor_bytes": 35215020666,
+  "component_bytes": {
+    "embedding": 540344320,
+    "head": 413204480,
+    "mtp": 510062208,
+    "ngram": 12800286722,
+    "other": 1938587160,
+    "routed": 18119393280,
+    "vision": 893142496
+  },
+  "affine_weights": {
+    "w4_g32": 20480458752,
+    "w4_g64": 33017561088,
+    "w6_g64": 508559360,
+    "w8_g128": 128974848,
+    "w8_g64": 2217887744
+  },
+  "context_tokens": 262144,
+  "max_concurrent_seqs": 3,
+  "verify_tokens": 8,
+  "cache_layout": {
+    "page_rows": 256,
+    "allocated_rows_per_seq": 262144,
+    "attention_bytes_per_row": 28160,
+    "mtp_attention_layers_reserved": 1,
+    "recurrent_bytes_per_seq": 64389120,
+    "ple_bytes_per_seq": 147464,
+    "total_bytes": 22339534872
+  },
+  "ledger": {
+    "kv_gib_per_rank": 20.805313132703304,
+    "runtime_scratch_gib_per_rank": 1.2,
+    "total_resident_gib_per_rank": 54.80185684449971,
+    "ceiling_gib_per_rank": 56.0,
+    "fits_memory": true
+  }
+}

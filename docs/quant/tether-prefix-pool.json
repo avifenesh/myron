@@ -1,0 +1,87 @@
+{
+  "target": "Avifenesh/Qwen4-35B-A3B-EXL3-24GB@0f66aed15f29b6cba390ec5a219482f2245baba8",
+  "target_manifest_sha256": "4e8f6e748ae644b773321b11501eb954c24095cdac506a6bba83fc08dbaf4571",
+  "draft": "Avifenesh/Qwen4-35B-A3B-Tether@c394ae253056d411d9d504c40720f21747ad2074",
+  "unit": "bytes",
+  "device": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "verifier": "https://github.com/avifenesh/memra/commit/2fe739cccc26db297052137e4f969fc00059d214",
+  "layout": "proper prefixes only",
+  "sha256": {
+    "qwen4exp_gpu_gate": "d45906381b4c713051f49314dca920641bc2391579729b6b3ee60f15c0ce719d",
+    "qwen4exp_ids": "028a44c6473410ed28b95910df3ebd327bf93a9a41a99e3f46fef520ef0c6b6d",
+    "qwen4exp_real_gate": "e2089143d85e5a24f072703b0799536323c70900cc9da2e9bff3f31b97e0c0df",
+    "tether_parity": "f0248afb351fa30ed33d2c3e85d7edfca7e94078f8e248565be830ffff1f301d",
+    "measure.jsonl": "ce8c33ccaefe76e5aafc163683b79f0e33a6ddcf4908f797f81e00732c25981f",
+    "k8-mt0.jsonl": "cbf0814483944658cb373cef52d0468e9257397206140538c7e071d3add45be7",
+    "k8-mt1.jsonl": "9a61de8fb3169b49d13d1f3664462e0de6b1f718a7c2cf57006b6ded103b5fd7",
+    "replay/rewind-bit-replay-mt0.tsv": "266fc018681567ff9d5d9a433f8286de95efca54852003d3344211930b458705",
+    "replay/rewind-bit-replay-mt1.tsv": "c725ab74d22b56219c83c2c722ca22793fba0ea13c725eb2f52d35b48f569a65"
+  },
+  "rollback": [
+    {
+      "width": 2,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20475117712,
+      "rollback_bytes": 76578824
+    },
+    {
+      "width": 3,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20539048084,
+      "rollback_bytes": 140509196
+    },
+    {
+      "width": 4,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20602978456,
+      "rollback_bytes": 204439568
+    },
+    {
+      "width": 5,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20666908828,
+      "rollback_bytes": 268369940
+    },
+    {
+      "width": 6,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20730839200,
+      "rollback_bytes": 332300312
+    },
+    {
+      "width": 7,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20794769572,
+      "rollback_bytes": 396230684
+    },
+    {
+      "width": 8,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20858699944,
+      "rollback_bytes": 460161056
+    },
+    {
+      "width": 9,
+      "capacity": 1100,
+      "ring": 256,
+      "before": 20398538888,
+      "after": 20922630316,
+      "rollback_bytes": 524091428
+    }
+  ],
+  "receipts": "https://github.com/avifenesh/memra/tree/fdbf25b39beccda388aa5999ce8993a200298b05/research/modelplan-onboarding-qwen4-exl3-20261215/tether/prefix"
+}

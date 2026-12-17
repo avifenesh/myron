@@ -1,0 +1,40 @@
+{
+  "model": "qwen4-35b-a3b",
+  "source": "RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+  "precision": "q4",
+  "target_manifest_sha256": "ad610adc0a86c6988079cc009ac8564fbcac23b08a0a49d5d7ae9ef0d0c3e6e1",
+  "workload_sha256": "9c44767ad04d6d5b7112fea51b4ac179d80488221b4335efebe4b74a7065ac0d",
+  "binary_sha256": "2f0bb53493aff311762a94317ceab3a049ed8f0851e8f64509ec3f23c193bfb7",
+  "plain_sha256": "aa96fc7687a1166965a02a030349bf025a8a657a228612213124579b5b02e763",
+  "timed_requests": 16,
+  "tf32_observed": [],
+  "chunk": 128,
+  "seams": "kvq,idxq=q8,trunkw8=0,graph=0",
+  "exl3_trunk_bf16": true,
+  "device": "GeForce RTX 4090",
+  "receipts": "https://github.com/avifenesh/memra/tree/59775504d13ff35a8a230223c805ca1a3854c907/research/modelplan-onboarding-qwen4-exl3-20261215/receipts/ada/dflash2-candidate/speed",
+  "selection": "Pool full-budget kind=speed rows; exclude warmups, primes and plain tail steps.",
+  "measurements": [
+    {
+      "verify_tokens": 3,
+      "rounds": 1554,
+      "accepted": 1492,
+      "drafted": 3100,
+      "receipt_sha256": "a7e48564b92a8cd472edb7380de861106fec2531c99029acb96941e919708e17"
+    },
+    {
+      "verify_tokens": 4,
+      "rounds": 1416,
+      "accepted": 1630,
+      "drafted": 4218,
+      "receipt_sha256": "9819cc0f63eb33ff53deab4d48fb349db6fa3ee967e0dc6db8966bd465c2056b"
+    },
+    {
+      "verify_tokens": 5,
+      "rounds": 1342,
+      "accepted": 1706,
+      "drafted": 5318,
+      "receipt_sha256": "9d28a4e4e7e85a927e3dad3e4afe0b7ceb5d8a54b6ecce745213049605b4e2f9"
+    }
+  ]
+}

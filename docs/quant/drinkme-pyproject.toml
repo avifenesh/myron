@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drinkme"
+version = "0.1.0"
+description = "Constraint-driven recursive LLM quantization optimizer and falsification harness"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Avi Fenesh"}]
+dependencies = []
+
+[project.optional-dependencies]
+gpu = ["torch", "safetensors", "numpy"]
+affine = [
+    "torch>=2.14,<2.16", "triton>=3.8,<3.10", "transformers==5.27.1",
+    "accelerate==1.16.0", "fla-core==0.6.1", "safetensors==0.8.0",
+    "tokenizers==0.23.3", "numpy", "einops",
+]
+mlx = ["mlx>=0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64'"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+drinkme = "drinkme.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+drinkme = ["trellis_k4.cu", "EXLLAMAV3-LICENSE.txt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

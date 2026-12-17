@@ -1,0 +1,10 @@
+# Context lines in unified diffs include a mandatory leading space, even on blank lines.
+patches/*.patch text eol=lf -whitespace
+*.sh text eol=lf
+*.sha256 text eol=lf
+*.py text eol=lf
+*.env text eol=lf
+*.json text eol=lf
+kernels/** text eol=lf
+# Keep the exact source bytes used for the sign-view extension's cache key.
+kernels/spark_signs/sign_views.cu whitespace=-blank-at-eof

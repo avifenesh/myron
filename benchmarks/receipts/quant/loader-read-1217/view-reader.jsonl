@@ -1,0 +1,5 @@
+{"arm": "serial", "files": 17, "bytes": 41986452320, "seconds": 21.2, "GBps": 1.981, "tensors": 132}
+{"arm": "4", "files": 17, "bytes": 41986452320, "seconds": 9.32, "GBps": 4.504, "tensors": 132}
+{"arm": "serial", "files": 17, "bytes": 41986452320, "seconds": 19.51, "GBps": 2.152, "tensors": 132}
+{"arm": "4", "files": 17, "bytes": 41986452320, "seconds": 10.14, "GBps": 4.14, "tensors": 132}
+{"arm": "8", "files": 17, "bytes": 41986452320, "seconds": 7.59, "GBps": 5.53, "tensors": 132}
