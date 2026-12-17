@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -64,24 +65,24 @@ _CHUNK = 64 << 20
 
 
 def _read_verified(path, row):
-    # The exact bytes hashed here are also the ones deserialized. On remote filesystems a
-    # separate hash pass followed by a second read can be costly. The file is read once into
-    # one buffer and every tensor is a view of it, so a file costs its own size in memory.
+    # The exact bytes hashed here are also the ones deserialized, read once. The file is mapped
+    # copy-on-write and hashed through the mapping, and every tensor is a view of that mapping:
+    # pages that already sit in tmpfs or the page cache are shared with it, never copied, and
+    # pages read from disk stay reclaimable cache instead of private memory.
     size = row["bytes"]
-    buf = torch.empty(size, dtype=torch.uint8)
-    view = memoryview(buf.numpy())
+    with open(path, "rb") as f:
+        if size == 0 or os.fstat(f.fileno()).st_size != size:
+            raise ValueError(f"Corrupt checkpoint file: {path.name}")
+        mapped = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
+    if hasattr(mapped, "madvise"):
+        mapped.madvise(mmap.MADV_SEQUENTIAL)
+    view = memoryview(mapped)
     digest = hashlib.sha256()
-    with open(path, "rb", buffering=0) as f:
-        done = 0
-        while done < size:
-            n = f.readinto(view[done:min(size, done + _CHUNK)])
-            if not n:
-                break
-            digest.update(view[done:done + n])
-            done += n
-        extra = f.read(1)
-    if done != size or extra or digest.hexdigest() != row["sha256"]:
+    for done in range(0, size, _CHUNK):
+        digest.update(view[done:done + _CHUNK])
+    if digest.hexdigest() != row["sha256"]:
         raise ValueError(f"Corrupt checkpoint file: {path.name}")
+    buf = torch.frombuffer(mapped, dtype=torch.uint8)
     head = int.from_bytes(view[:8], "little")
     base = 8 + head
     out = {}

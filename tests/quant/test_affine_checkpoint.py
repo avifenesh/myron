@@ -52,6 +52,11 @@ def test_verified_read_matches_safetensors_and_rejects_corruption(tmp_path):
     for key, tensor in ref.items():
         assert got[key].dtype == tensor.dtype and got[key].shape == tensor.shape
         assert torch.equal(got[key].view(torch.uint8), tensor.view(torch.uint8))
+    # the tensors are copy-on-write views of the file: writing one never reaches the file
+    got["b"].add_(1)
+    got["f"].add_(1)
+    assert path.read_bytes() == data
+    del got
     path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     with pytest.raises(ValueError, match="Corrupt"):
         ck._read_verified(path, row)
