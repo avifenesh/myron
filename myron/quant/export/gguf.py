@@ -54,8 +54,26 @@ def ensure_llama_cpp(root=None):
     return root, bin_dir, commit
 
 
-def convert(root, source, out_file, python=sys.executable):
+def converter_python(root):
+    """A Python for convert_hf_to_gguf.py with llama.cpp's own pins (they differ from Myron's:
+    transformers 4.x and a CPU torch), kept in a virtual environment inside the checkout."""
+    root = Path(root)
+    py = root / ".venv-convert" / "bin" / "python"
+    if not py.exists():
+        req = root / "requirements" / "requirements-convert_hf_to_gguf.txt"
+        uv = shutil.which("uv")
+        if uv:
+            _run([uv, "venv", "-q", "--python", "3.12", root / ".venv-convert"])
+            _run([uv, "pip", "install", "-q", "--python", py, "-r", req], cwd=root / "requirements")
+        else:
+            _run([sys.executable, "-m", "venv", root / ".venv-convert"])
+            _run([py, "-m", "pip", "install", "-q", "-r", req], cwd=root / "requirements")
+    return py
+
+
+def convert(root, source, out_file, python=None):
     """BF16 GGUF from a Hugging Face checkpoint directory."""
+    python = python or converter_python(root)
     start = time.perf_counter()
     _run([python, Path(root) / "convert_hf_to_gguf.py", source, "--outfile", out_file, "--outtype", "bf16"])
     return round(time.perf_counter() - start, 1)
