@@ -1,0 +1,5 @@
+{"repo": "Qwen/Qwen4-35B-A3B", "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8", "profile": "l4", "device": "NVIDIA L4", "capability": [8, 9], "device_gib": 22.0362548828125, "cuda": "12.6", "versions": {"torch": "2.14.1+cu126", "transformers": "5.27.1", "peft": "0.22.0", "triton": "3.8.0", "fla-core": "0.6.1", "safetensors": "0.8.0", "tokenizers": "0.23.3"}, "train_sha256": "81835a806eae9364e587ff2b5f14a5928071eb3bd594c6dc9e81b871ee959f13", "last_layers": null, "seed": 20261216}
+{"base_bytes": 20729227800, "peak_load_gib": 20.151183605194092}
+{"trainable": 5034002, "adapted_layers": 40, "adapter_matrices": 100, "adapter_dtype": "torch.float32", "resident_gib": 19.324390411376953}
+{"failure": "out_of_memory", "free_bytes": 17956864}
+{"error": "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 16.00 MiB. GPU 0 has a total capacity of 22.04 GiB of which 17.12 MiB is free. Process 1 has 22.01 GiB memory in use. Of the allocated memory 21.75 GiB is allocated by PyTorch, and 35.74 MiB is reserved by PyTorch but unallocated."}
