@@ -8,12 +8,15 @@ import pathlib
 import time
 nb = json.load(open(sys.argv[1]))
 work = pathlib.Path(sys.argv[2])
-colab = types.ModuleType("google.colab"); files = types.SimpleNamespace(
+colab = types.ModuleType("google.colab")
+files = types.SimpleNamespace(
     upload=lambda target_dir=None: print("[stub] upload skipped"),
     download=lambda p: print("[stub] download", p))
 colab.files = files
-google = types.ModuleType("google"); google.colab = colab
-sys.modules["google"] = google; sys.modules["google.colab"] = colab
+google = types.ModuleType("google")
+google.colab = colab
+sys.modules["google"] = google
+sys.modules["google.colab"] = colab
 ns = {}
 for i, cell in enumerate(nb["cells"]):
     if cell["cell_type"] != "code":
