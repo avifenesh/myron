@@ -3,12 +3,14 @@
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import hashlib
 import json
 import mmap
 import os
 from pathlib import Path
 import shutil
+import sys
 
 from safetensors.torch import load as load_bytes, load_file, save_file
 import torch
@@ -64,25 +66,59 @@ _DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "
 _CHUNK = 64 << 20
 
 
+_IN_MEMORY_FS = (0x01021994, 0x858458F6)  # TMPFS_MAGIC, RAMFS_MAGIC
+
+
+def _in_memory_fs(path):
+    """True when `path` sits on tmpfs or ramfs (Linux statfs f_type), whose pages are already RAM."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        buf = ctypes.create_string_buffer(256)
+        if ctypes.CDLL(None, use_errno=True).statfs(os.fsencode(str(path)), buf) != 0:
+            return False
+    except (OSError, AttributeError):
+        return False
+    # f_type is the first member of struct statfs (__fsword_t)
+    return ctypes.c_ulong.from_buffer(buf).value & 0xFFFFFFFF in _IN_MEMORY_FS
+
+
 def _read_verified(path, row):
-    # The exact bytes hashed here are also the ones deserialized, read once. The file is mapped
-    # copy-on-write and hashed through the mapping, and every tensor is a view of that mapping:
-    # pages that already sit in tmpfs or the page cache are shared with it, never copied, and
-    # pages read from disk stay reclaimable cache instead of private memory.
+    # The exact bytes hashed here are also the ones deserialized, read once, and every tensor is
+    # a view of one buffer. By default that buffer is private memory filled by read(): one copy
+    # on disk, where the page cache stays reclaimable, and on uncached remote filesystems (9p),
+    # where page faults through a mapping are much slower than large reads. A file on tmpfs or
+    # ramfs is already in RAM, so it is mapped copy-on-write instead and its pages are shared,
+    # not copied. A private mapping still shows later writes to pages it has not touched, so on
+    # that path the hash binds the bytes only for a pack that nobody rewrites during the load.
     size = row["bytes"]
-    with open(path, "rb") as f:
-        if size == 0 or os.fstat(f.fileno()).st_size != size:
+    if _in_memory_fs(path):
+        with open(path, "rb") as f:
+            if size == 0 or os.fstat(f.fileno()).st_size != size:
+                raise ValueError(f"Corrupt checkpoint file: {path.name}")
+            mapped = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
+        view = memoryview(mapped)
+        digest = hashlib.sha256()
+        for done in range(0, size, _CHUNK):
+            digest.update(view[done:done + _CHUNK])
+        if digest.hexdigest() != row["sha256"]:
             raise ValueError(f"Corrupt checkpoint file: {path.name}")
-        mapped = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
-    if hasattr(mapped, "madvise"):
-        mapped.madvise(mmap.MADV_SEQUENTIAL)
-    view = memoryview(mapped)
-    digest = hashlib.sha256()
-    for done in range(0, size, _CHUNK):
-        digest.update(view[done:done + _CHUNK])
-    if digest.hexdigest() != row["sha256"]:
-        raise ValueError(f"Corrupt checkpoint file: {path.name}")
-    buf = torch.frombuffer(mapped, dtype=torch.uint8)
+        buf = torch.frombuffer(mapped, dtype=torch.uint8)
+    else:
+        buf = torch.empty(size, dtype=torch.uint8)
+        view = memoryview(buf.numpy())
+        digest = hashlib.sha256()
+        with open(path, "rb", buffering=0) as f:
+            done = 0
+            while done < size:
+                n = f.readinto(view[done:min(size, done + _CHUNK)])
+                if not n:
+                    break
+                digest.update(view[done:done + n])
+                done += n
+            extra = f.read(1)
+        if done != size or extra or digest.hexdigest() != row["sha256"]:
+            raise ValueError(f"Corrupt checkpoint file: {path.name}")
     head = int.from_bytes(view[:8], "little")
     base = 8 + head
     out = {}

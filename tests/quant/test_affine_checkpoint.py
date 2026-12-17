@@ -1,6 +1,8 @@
 """The optional streaming reader must validate the same bytes it decodes."""
 
 import hashlib
+import os
+import sys
 
 import pytest
 
@@ -29,13 +31,14 @@ def test_ordered_prefetch_rejects_late_same_size_substitution(tmp_path):
         list(_prefetch_layers(tmp_path, files, 5, 3))
 
 
-def test_verified_read_matches_safetensors_and_rejects_corruption(tmp_path):
+@pytest.mark.parametrize("mapped", [False, True], ids=["read", "mapped"])
+def test_verified_read_matches_safetensors_and_rejects_corruption(tmp_path, monkeypatch, mapped):
     import hashlib
-    import pytest
     import torch
     from safetensors.torch import load_file, save_file
-    from drinkme.affine import checkpoint as ck
+    from myron.quant.affine import checkpoint as ck
 
+    monkeypatch.setattr(ck, "_in_memory_fs", lambda path: mapped)
     tensors = {
         "odd": torch.arange(7, dtype=torch.int8),
         "b": torch.randn(3, 5).to(torch.bfloat16),
@@ -52,7 +55,7 @@ def test_verified_read_matches_safetensors_and_rejects_corruption(tmp_path):
     for key, tensor in ref.items():
         assert got[key].dtype == tensor.dtype and got[key].shape == tensor.shape
         assert torch.equal(got[key].view(torch.uint8), tensor.view(torch.uint8))
-    # the tensors are copy-on-write views of the file: writing one never reaches the file
+    # writing a returned tensor never reaches the file
     got["b"].add_(1)
     got["f"].add_(1)
     assert path.read_bytes() == data
@@ -63,3 +66,11 @@ def test_verified_read_matches_safetensors_and_rejects_corruption(tmp_path):
     path.write_bytes(data + b"x")
     with pytest.raises(ValueError, match="Corrupt"):
         ck._read_verified(path, row)
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm") or not sys.platform.startswith("linux"), reason="Linux tmpfs")
+def test_in_memory_fs_sees_dev_shm(tmp_path):
+    from myron.quant.affine import checkpoint as ck
+
+    assert ck._in_memory_fs("/dev/shm")
+    assert not ck._in_memory_fs("/proc")
