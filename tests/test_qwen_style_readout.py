@@ -75,6 +75,7 @@ def test_pooled_adapter_round_trip_and_mismatch(tmp_path):
     from myron.recipes.qwen_style.model import Classifier
     torch.manual_seed(11)
     model = Classifier(_trunk(), labels=3, rank=2, checkpoint=False, pool_layers=[2, 3])
+    # The reload below wraps a fresh trunk; seed it the same so its frozen weights match.
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:
@@ -83,6 +84,7 @@ def test_pooled_adapter_round_trip_and_mismatch(tmp_path):
     expected = model(**batch(rows, device="cpu"))["logits"].detach()
     adapter.save(model, tmp_path / "a", name="q38", profile="a100", label_names=["x", "y", "z"])
     assert json.loads((tmp_path / "a" / "style.json").read_text())["pool_layers"] == [2, 3]
+    torch.manual_seed(11)
     loaded, labels = adapter.load(_trunk(), tmp_path / "a", name="q38", profile="a100")
     assert labels == ["x", "y", "z"] and loaded.pool_layers == (2, 3)
     assert torch.equal(loaded(**batch(rows, device="cpu"))["logits"], expected)
