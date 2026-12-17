@@ -1,0 +1,17 @@
+{
+  "load_seconds": 276.12,
+  "v1_seconds": 125.29,
+  "v2_seconds_workers_1": 119.4,
+  "v2_workers_1": "cc8887132d11d58c59b1ea32ea777b40c67b6bb2c0c3d2745d4d9aea990f6296",
+  "v2_seconds_workers_4": 29.7,
+  "v2_workers_4": "cc8887132d11d58c59b1ea32ea777b40c67b6bb2c0c3d2745d4d9aea990f6296",
+  "v2_seconds_workers_8": 15.48,
+  "v2_workers_8": "cc8887132d11d58c59b1ea32ea777b40c67b6bb2c0c3d2745d4d9aea990f6296",
+  "v1": "f696f3d0b486db94208633128b1dfd2500b9e091b1159cdf848cc3fe62f57edf",
+  "bytes": 41978036760,
+  "v1_matches_receipt": true,
+  "v2_same_for_all_workers": true,
+  "default_workers": 8,
+  "cpus": 11,
+  "gpu": "NVIDIA A100-SXM4-40GB"
+}

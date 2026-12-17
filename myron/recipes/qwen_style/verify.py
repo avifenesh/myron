@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from math import isclose
@@ -21,30 +22,78 @@ def _timed(fn, *args):
     return fn(*args), time.perf_counter() - start
 
 
-def _other_frozen_state(model):
-    """PartialResume hashes omitted parameters. Also cover buffers and unregistered host tables."""
+HOST_DIGEST_CHUNK = 64 << 20
+
+
+def _other_items(model):
+    """Buffers and unregistered host tables, which PartialResume does not cover."""
     from drinkme.affine.qwen import HostNGrams, HostWords
-    digest = hashlib.sha256()
-    size = 0
-
-    def add(name, value):
-        nonlocal size
-        if value.requires_grad:
-            raise ValueError(f"Trainable buffer or host table: {name}")
-        raw = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-        digest.update(f"{name}:{value.dtype}:{tuple(value.shape)}\n".encode())
-        digest.update(memoryview(raw.numpy()))
-        size += raw.numel()
-
     for name, value in model.named_buffers():
-        add(name, value)
+        yield name, value
     for name, module in model.named_modules():
         if isinstance(module, HostWords):
-            add(name, module.weight)
+            yield name, module.weight
         elif isinstance(module, HostNGrams):
             for index, part in enumerate(module.parts):
-                add(f"{name}.{index}", part)
+                yield f"{name}.{index}", part
+
+
+def _raw(name, value):
+    if value.requires_grad:
+        raise ValueError(f"Trainable buffer or host table: {name}")
+    return value.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+
+
+def _header(name, value):
+    return f"{name}:{value.dtype}:{tuple(value.shape)}\n".encode()
+
+
+def _digest_v1(items):
+    """One SHA-256 stream over every header and byte, as in receipts before 2026-12-17."""
+    digest = hashlib.sha256()
+    size = 0
+    for name, value in items:
+        raw = _raw(name, value)
+        digest.update(_header(name, value))
+        digest.update(memoryview(raw.numpy()))
+        size += raw.numel()
     return digest.hexdigest(), size
+
+
+def _digest_v2(items, workers, chunk=HOST_DIGEST_CHUNK):
+    """SHA-256 of each fixed-size chunk, computed in parallel, then one SHA-256 over the headers and
+    chunk digests in order. A different value from v1 for the same bytes; the format is recorded."""
+    size = 0
+    pending = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, value in items:
+            raw = _raw(name, value)
+            view = memoryview(raw.numpy())
+            parts = [pool.submit(lambda v: hashlib.sha256(v).digest(), view[start:start + chunk])
+                     for start in range(0, len(view), chunk)]
+            pending.append((_header(name, value) + f"{len(view)}\n".encode(), parts))
+            size += len(view)
+        digest = hashlib.sha256(f"myron-host-digest-v2 chunk={chunk}\n".encode())
+        for header, parts in pending:
+            digest.update(header)
+            for part in parts:
+                digest.update(part.result())
+    return digest.hexdigest(), size
+
+
+def _host_key(form):
+    return "host_and_buffers_sha256" if form == "v1" else "host_and_buffers_sha256_v2"
+
+
+def _other_frozen_state(model):
+    """Digest of frozen buffers and host tables. MYRON_HOST_DIGEST=v1 reproduces older receipts."""
+    from myron.backends.torch_cuda.partial_resume import _hash_workers
+    form = os.environ.get("MYRON_HOST_DIGEST", "v2")
+    if form == "v1":
+        return (*_digest_v1(_other_items(model)), "v1")
+    if form != "v2":
+        raise ValueError("MYRON_HOST_DIGEST must be v1 or v2")
+    return (*_digest_v2(_other_items(model), _hash_workers()), "v2")
 
 
 class UpdateAudit:
@@ -142,8 +191,8 @@ class UpdateAudit:
         self.hash_seconds["frozen_after"] = time.perf_counter() - start
         return dict(steps=steps, adapter_lr=self.rates[0], head_lr=self.rates[1],
                     step_two_gradient_norms=self.gradients, updates=changed,
-                    frozen_identity=self.frozen.identity, host_and_buffers_sha256=self.other[0],
-                    host_and_buffers_bytes=self.other[1], frozen_unchanged=True,
+                    frozen_identity=self.frozen.identity, **{_host_key(self.other[2]): self.other[0]},
+                    host_digest_format=self.other[2], host_and_buffers_bytes=self.other[1], frozen_unchanged=True,
                     probe_examples=len(targets), probe_ce_before=self.baseline,
                     probe_ce_after=torch.nn.functional.cross_entropy(after, targets).item(),
                     probe_ce_adapter_off=torch.nn.functional.cross_entropy(off, targets).item(),
