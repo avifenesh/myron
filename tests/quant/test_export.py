@@ -166,6 +166,6 @@ def test_repair_ladder_stops_at_the_first_passing_step(tmp_path, monkeypatch):
     args = SimpleNamespace(gate_length=512, gate_windows=8)
     attempts = cli._repair_gguf(fake, tmp_path, tmp_path / "b", target, formats.get("gguf-q8_0"), None,
                                 tmp_path / "h", tmp_path, args, rec)
-    assert [a["step"] for a in attempts] == ["token_embd", "token_embd+ffn_down"]
-    assert rec["export"]["kept_bf16"] == "token_embd+ffn_down" and rec["verdict"]["verdict"] == "PASS"
+    assert [a["step"] for a in attempts] == ["token_embd", "token_embd+attn_output"]
+    assert rec["export"]["kept_bf16"] == "token_embd+attn_output" and rec["verdict"]["verdict"] == "PASS"
     assert target.read_bytes() == b"x" and len(calls) == 2

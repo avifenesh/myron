@@ -73,14 +73,14 @@ def disk_needed(fmts, source_bytes):
     return int(need * 1.1)
 
 
-# Ladder for a GGUF export whose gate fails: each step keeps more tensor classes in BF16.
-# Steps are cumulative. The order follows where 8-bit errors concentrate: tied or scaled embeddings,
-# then down projections that receive massive activations, then attention outputs.
+# Ladder for a GGUF export whose gate fails: each step keeps more tensors in BF16. BF16 tensors skip
+# llama.cpp's int8 path, which quantizes the matmul input to 8-bit blocks of 32 with an FP16 scale.
+# Measured on Granite-3.3-8B-Instruct Q8_0 (RTX PRO 6000, llama.cpp 7b923e6): mean KL 0.060 ->
+# 0.021 with token_embd (tied to the output head), -> 0.0047 with token_embd and attn_output, while
+# ffn_down or the attention q/k/v projections in BF16 did not help (0.069, 0.068).
 GGUF_REPAIR = (
     dict(name="token_embd", args=("--token-embedding-type", "bf16")),
-    dict(name="token_embd+ffn_down", args=("--token-embedding-type", "bf16", "--tensor-type", "ffn_down=bf16")),
-    dict(name="token_embd+ffn_down+attn_output", args=("--token-embedding-type", "bf16", "--tensor-type",
-                                                       "ffn_down=bf16", "--tensor-type", "attn_output=bf16")),
+    dict(name="token_embd+attn_output", args=("--token-embedding-type", "bf16", "--tensor-type", "attn_output=bf16")),
 )
 
 
