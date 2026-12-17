@@ -77,57 +77,75 @@ def run(args):
     work = args.out / ".work"
     work.mkdir(exist_ok=True)
     results = {}
-    llama = None
+    llama_holder = {}
+    failed = []
     for fmt in fmts:
-        out = args.out / fmt.name
-        start = time.perf_counter()
-        rec = dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
-                   scheme=fmt.scheme, algorithm=fmt.algorithm, engine=fmt.engine, note=fmt.note,
-                   data=record_data, gate_windows=args.gate_windows, gate_length=args.gate_length,
-                   gpu=receipt.gpu())
-        if fmt.kind == "compressed":
-            from . import compressed
-            rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=ignore,
-                                              trust_remote_code=args.trust_remote_code)
-            rec["ignore"] = list(ignore)
-            rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
-            if not args.no_gate:
-                from . import gate
-                base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
-                quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
-                rec["gate"] = gate.compare(base, quant)
-        else:
-            from . import gguf
-            if llama is None:
-                llama = gguf.ensure_llama_cpp(args.llama_cpp)
-            root, bin_dir, commit = llama
-            base = work / "base-bf16.gguf"
-            if not base.exists():
-                rec["convert_seconds"] = gguf.convert(root, src, base)
+        try:
+            results[fmt.name] = _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
+                                     held_ids, ignore, work, llama_holder)
+        except Exception as exc:  # record the failure and go on to the next format
+            failed.append(fmt.name)
+            out = args.out / fmt.name
             out.mkdir(parents=True, exist_ok=True)
-            target = out / f"{Path(name).name}-{fmt.scheme}.gguf"
-            imat = None
-            if fmt.calibrated:
-                imat = work / "imatrix.gguf"
-                if not imat.exists():
-                    cal_txt = work / "calibration.txt"
-                    cal_txt.write_text("\n\n".join(cal_texts), encoding="utf-8")
-                    rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, imat)
-            rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, target, fmt.scheme, imat),
-                                 imatrix=bool(imat))
-            rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
-                                   **receipt.versions("gguf", "transformers", "torch"))
-            if not args.no_gate:
-                held_txt = work / "heldout.txt"
-                if not held_txt.exists():
-                    held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
-                rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
-                                        chunks=args.gate_windows)
-        rec["wall_seconds"] = round(time.perf_counter() - start, 1)
-        path = receipt.write(out, rec)
-        results[fmt.name] = {k: rec.get(k) for k in ("gate", "wall_seconds")}
-        print(f"{fmt.name}: {json.dumps(results[fmt.name], default=str)[:400]} -> {path}", flush=True)
+            receipt.write(out, dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
+                                    failed=f"{type(exc).__name__}: {exc}"[:4000]))
+            print(f"{fmt.name}: FAILED {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+    if failed:
+        raise RuntimeError(f"Failed formats: {', '.join(failed)}")
     return results
+
+
+def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids, held_ids, ignore, work,
+         llama_holder):
+    out = args.out / fmt.name
+    start = time.perf_counter()
+    rec = dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
+               scheme=fmt.scheme, algorithm=fmt.algorithm, engine=fmt.engine, note=fmt.note,
+               data=record_data, gate_windows=args.gate_windows, gate_length=args.gate_length,
+               gpu=receipt.gpu())
+    if fmt.kind == "compressed":
+        from . import compressed
+        rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=ignore,
+                                          trust_remote_code=args.trust_remote_code)
+        rec["ignore"] = list(ignore)
+        rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
+        if not args.no_gate:
+            from . import gate
+            base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
+            quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
+            rec["gate"] = gate.compare(base, quant)
+    else:
+        from . import gguf
+        if "llama" not in llama_holder:
+            llama_holder["llama"] = gguf.ensure_llama_cpp(args.llama_cpp)
+        root, bin_dir, commit = llama_holder["llama"]
+        base = work / "base-bf16.gguf"
+        if not base.exists():
+            rec["convert_seconds"] = gguf.convert(root, src, base)
+        out.mkdir(parents=True, exist_ok=True)
+        target = out / f"{Path(name).name}-{fmt.scheme}.gguf"
+        imat = None
+        if fmt.calibrated:
+            imat = work / "imatrix.gguf"
+            if not imat.exists():
+                cal_txt = work / "calibration.txt"
+                cal_txt.write_text("\n\n".join(cal_texts), encoding="utf-8")
+                rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, imat)
+        rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, target, fmt.scheme, imat),
+                             imatrix=bool(imat))
+        rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
+                               **receipt.versions("gguf", "transformers", "torch"))
+        if not args.no_gate:
+            held_txt = work / "heldout.txt"
+            if not held_txt.exists():
+                held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
+            rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
+                                    chunks=args.gate_windows)
+    rec["wall_seconds"] = round(time.perf_counter() - start, 1)
+    path = receipt.write(out, rec)
+    result = {k: rec.get(k) for k in ("gate", "wall_seconds")}
+    print(f"{fmt.name}: {json.dumps(result, default=str)[:400]} -> {path}", flush=True)
+    return result
 
 
 def main(argv=None):
@@ -137,6 +155,9 @@ def main(argv=None):
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
