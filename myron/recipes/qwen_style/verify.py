@@ -27,7 +27,7 @@ HOST_DIGEST_CHUNK = 64 << 20
 
 def _other_items(model):
     """Buffers and unregistered host tables, which PartialResume does not cover."""
-    from drinkme.affine.qwen import HostNGrams, HostWords
+    from myron.quant.affine.qwen import HostNGrams, HostWords
     for name, value in model.named_buffers():
         yield name, value
     for name, module in model.named_modules():
@@ -200,8 +200,8 @@ class UpdateAudit:
 
 
 def main():
-    from drinkme.affine import checkpoint
-    from drinkme.affine.qwen import sha256, tokenizer
+    from myron.quant.affine import checkpoint
+    from myron.quant.affine.qwen import sha256, tokenizer
     from . import adapter
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)

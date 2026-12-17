@@ -52,9 +52,9 @@ def timing(screen, first):
 
 def validate(run, source, dense, *, archived=True):
     pins = dense["identity"]
-    scripts = [ROOT / "scripts" / name for name in
+    scripts = [ROOT / "tools/quant" / name for name in
                ("check_packed_suffix.py", "check_qwen4_decode.py", "inspect_w8_readout.py")]
-    program = {p.name: sha(p) for p in [*scripts, ROOT / "src/drinkme/mlx_decode.py"]}
+    program = {p.name: sha(p) for p in [*scripts, ROOT / "myron/quant/mlx_decode.py"]}
     if archived:
         program["mlx_decode.py"] = ORIGINAL_MODULE
     program["utils.py"] = PINS["utils"]

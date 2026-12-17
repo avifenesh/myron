@@ -151,7 +151,7 @@ def test_block_draft_cli_binds_target_layout_and_sidecar(tmp_path):
 
 
 def test_tether_matches_measured_cuda_pool_deltas():
-    data = json.loads((Path(__file__).resolve().parents[1] / "docs/tether-pool.json").read_text())
+    data = json.loads((Path(__file__).resolve().parents[2] / "docs/quant/tether-pool.json").read_text())
     draft = qwen4_tether().block_draft
     assert draft.device_weight_bytes == data["loaded_used"] - data["target_used"]
     assert [row["width"] for row in data["rollback"]] == list(range(2, draft.block_rows + 1))
@@ -161,7 +161,7 @@ def test_tether_matches_measured_cuda_pool_deltas():
 
 
 def test_prefix_rollback_matches_live_bytes_and_scales_with_sessions():
-    data = json.loads((Path(__file__).resolve().parents[1] / "docs/tether-prefix-pool.json").read_text())
+    data = json.loads((Path(__file__).resolve().parents[2] / "docs/quant/tether-prefix-pool.json").read_text())
     assert [r["width"] for r in data["rollback"]] == list(range(2, 10))
     for factory in (qwen4_tether, qwen4_dflash2):
         old, new = factory(), factory(prefix_rollback=True)
@@ -188,7 +188,7 @@ def test_prefix_rollback_matches_live_bytes_and_scales_with_sessions():
 
 
 def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path):
-    profile = Path(__file__).resolve().parents[1] / "docs/tether-acceptance.json"
+    profile = Path(__file__).resolve().parents[2] / "docs/quant/tether-acceptance.json"
     output = tmp_path / "plan.json"
     args = ["solve", "--model", "qwen4-35b-a3b", "--door", "rtx4090-24g",
             "--rounds", "1", "--verify-tokens", "9", "-o", str(output)]
@@ -220,7 +220,7 @@ def test_measured_block_yield_uses_pooled_rounds_and_pins_configuration(tmp_path
 
 
 def test_block_sweep_requires_plain_target_plus_only_drafter_weights():
-    from scripts.memra_acceptance import check_residency
+    from tools.quant.memra_acceptance import check_residency
 
     plain = dict(mtp_loaded=False, target_pool_bytes={"used": 20_291_052_168},
                  loaded_pool_bytes={"used": 20_291_052_168})
@@ -237,7 +237,7 @@ def test_block_sweep_requires_plain_target_plus_only_drafter_weights():
 
 
 def test_memra_acceptance_reconstructs_truncation_and_rejects_invented_counts():
-    from scripts.memra_acceptance import reconstruct
+    from tools.quant.memra_acceptance import reconstruct
 
     # First token, two accepted of three, one accepted of two, then a plain tail.
     spec = dict(rounds=2, accepted=3, drafted=5, round_wall_ms=[[4, 20], [6, 32], [7, 39]])

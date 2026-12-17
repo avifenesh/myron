@@ -15,7 +15,7 @@ from drinkme.doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from drinkme.solver import RecursiveQuantSolver, mark_pareto, seed_candidates_for_door
 
 
-ROOT = Path(__file__).resolve().parents[1] / "results"
+ROOT = Path(__file__).resolve().parents[2] / "benchmarks/receipts/quant"
 MODEL = MODELS["qwen4-35b-a3b"]
 DOOR = replace(DOORS["rtx4090-24g"], executor="memra")
 ALPHA = ROOT / "qwen4-layer-alpha.json"

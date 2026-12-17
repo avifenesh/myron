@@ -6,8 +6,8 @@ import sys
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/quant"))
 try:
     import report_sparse_suffix as audit
 finally:
@@ -15,7 +15,7 @@ finally:
 
 
 def inputs():
-    return [audit.read(ROOT / f"results/qwen4-oq4e-{k}.json") for k in ("sparse", "decode")]
+    return [audit.read(ROOT / f"benchmarks/receipts/quant/qwen4-oq4e-{k}.json") for k in ("sparse", "decode")]
 
 
 @pytest.mark.parametrize("fault", [
@@ -79,7 +79,7 @@ def test_reject_wrong_experiment(fault):
 def test_fresh_timing_keeps_all_numerical_controls(tmp_path):
     run, parent = inputs()
     recorded, _ = inputs()
-    run["identity"]["module"] = audit.sha(ROOT / "src/drinkme/mlx_decode.py")
+    run["identity"]["module"] = audit.sha(ROOT / "myron/quant/mlx_decode.py")
     run["peak_bytes"] += 4096
     times = run["windows"][3]["timings"]
     times[3][2] += 1

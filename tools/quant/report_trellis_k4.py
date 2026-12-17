@@ -56,7 +56,7 @@ def report(raw, telemetry=None, baseline=None, *, sample_ms=250):
     sms = cfg["sms"]
     require(cfg["history_bytes"] == sms * 256 * 2048, "history shape")
     require(cfg["upstream_launch"] == [True, sms], "unexpected control launch")
-    roots = Path(__file__).resolve().parents[1]
+    roots = Path(__file__).resolve().parents[2]
     for file in (
         "bench_exl3_encoder.py",
         "compare_trellis_k4.py",
@@ -66,7 +66,7 @@ def report(raw, telemetry=None, baseline=None, *, sample_ms=250):
         "trellis_k4.py",
         "trellis_k4.cu",
     ):
-        folder = "scripts" if file.startswith(("bench_", "compare_")) else "src/drinkme"
+        folder = "tools/quant" if file.startswith(("bench_", "compare_")) else "myron/quant"
         expected = digest(roots / folder / file)
         if file == "trellis_k4.cu":
             expected = ARCHIVED_KERNELS.get(raw_hash, expected)

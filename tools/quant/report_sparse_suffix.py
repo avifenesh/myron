@@ -104,8 +104,8 @@ def validate(run, parent, *, archived=True):
     require(run["identity"] == dict(parent=PARENT, model=pins["source_sha256"], device=pins["device"],
             mlx=pins["mlx"], text_bytes=pins["text_bytes"], inputs=inputs, prefixes=list(PREFIXES),
             suffix=64, prefill_chunk=512, vocab=248320, arms=list(ARMS),
-            script=sha(ROOT / "scripts/check_sparse_suffix.py"),
-            module=ORIGINAL_MODULE if archived else sha(ROOT / "src/drinkme/mlx_decode.py")),
+            script=sha(ROOT / "tools/quant/check_sparse_suffix.py"),
+            module=ORIGINAL_MODULE if archived else sha(ROOT / "myron/quant/mlx_decode.py")),
             "unexpected execution or input identity")
     rows = run["windows"]
     require(len(rows) == 8 and len({r["base"] for r in rows}) == len({r["serial"]["logits"] for r in rows}) == 8

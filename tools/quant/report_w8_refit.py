@@ -30,7 +30,7 @@ from w8_transfer_sources import ARMS as TRANSFER_ARMS
 from w8_transfer_sources import SCRIPTS, SOURCES, VARIANTS, payload
 import w8_choice_data as tasks
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 CONTROLS = ("dense", "stock64", "moment", "oqfit")
 ARMS = {*CONTROLS, "refit"}
 REGIONS = ("mlp", "self_attn", "tied")
@@ -92,7 +92,7 @@ def check_tail(full, tail, width):
 
 
 def refit_results(run, prior):
-    require(run["pins"] == PINS and run["encoder"] == sha(ROOT / "src/drinkme/mlx_affine.py"),
+    require(run["pins"] == PINS and run["encoder"] == sha(ROOT / "myron/quant/mlx_affine.py"),
             "wrong encoder or dependency")
     require(all(run[k] == prior[k] for k in ("dtype", "device", "mlx", "source", "train", "test"))
             and run["columns"] == COLUMNS and digest(run["moments_sha256"])
@@ -193,7 +193,7 @@ def train_swaps(run, base, parent):
 def swiglu(run, base, starts, hashes):
     require(run["parent_sha256"] == hashes["qwen3-w8-fp16-refit.json"]
             and run["sweep_sha256"] == hashes["qwen3-w8-fp16-starts.json"]
-            and run["source_sha256"] == sha(ROOT / "src/drinkme/mlx_swiglu.py")
+            and run["source_sha256"] == sha(ROOT / "myron/quant/mlx_swiglu.py")
             and all(v["first"] == f"{run['layer']}.up_proj.{k}" for k, v in starts["best_swaps"].items()),
             "unbound layer choice")
     validation = run["validation"]
@@ -236,8 +236,8 @@ def swiglu(run, base, starts, hashes):
 
 def transfer(run, pin, reference):
     """No validation choices: same full-layer protocol and threshold for every model and precision."""
-    files = [*(ROOT / "scripts" / name for name in SCRIPTS),
-             ROOT / "src/drinkme/mlx_affine.py", ROOT / "src/drinkme/mlx_swiglu.py"]
+    files = [*(ROOT / "tools/quant" / name for name in SCRIPTS),
+             ROOT / "myron/quant/mlx_affine.py", ROOT / "myron/quant/mlx_swiglu.py"]
     require(run["model"] == pin and run["columns"] == COLUMNS
             and run["code"] == {f.name: sha(f) for f in files}
             and all(run[k] == reference[k] for k in ("dtype", "mlx", "device")), "transfer identity")
@@ -303,7 +303,7 @@ def choice_delta(incumbent, trial):
 
 
 def choices(run, name, base, conditional, hashes):
-    files = [ROOT / "scripts" / f for f in ("bench_w8_choices.py", "w8_choice_data.py")]
+    files = [ROOT / "tools/quant" / f for f in ("bench_w8_choices.py", "w8_choice_data.py")]
     require(run["split"] == name and run["source_sha256"] == tasks.SPLITS[name][0]
             and run["template_sha256"] == tasks.TEMPLATE and run["columns"] == tasks.COLS
             and run["code"] == {p.name: sha(p) for p in files}
@@ -370,8 +370,8 @@ def routed(run, parent, current, prior):
             and {k: v for k, v in raw.items() if k not in ("arms", "source", "cached_windows")} ==
             {k: v for k, v in base.items() if k not in ("arms", "source", "cached_windows")}, "stack identity")
     sources = dict(base["source"])
-    for f in ("bench_qwen4_experts.py", "bench_qwen4_stream.py", "../src/drinkme/mlx_affine.py"):
-        file = ROOT / "scripts" / f
+    for f in ("bench_qwen4_experts.py", "bench_qwen4_stream.py", "../../myron/quant/mlx_affine.py"):
+        file = ROOT / "tools/quant" / f
         sources[file.name] = sha(file)
     require(raw["source"] == sources, "different Qwen4 execution or encoder code")
     require(len(set(current.values())) == 13 and current["calibration"] == prior["calibration"] and all(
@@ -434,7 +434,7 @@ def routed(run, parent, current, prior):
 
 def readout(run, parent, audit):
     """Verify the two diagonal cells, then compare both readouts on each residual stream."""
-    require(run["code_sha256"] == sha(ROOT / "scripts/inspect_w8_readout.py")
+    require(run["code_sha256"] == sha(ROOT / "tools/quant/inspect_w8_readout.py")
             and run["audit"] == audit and run["inputs"] == parent["identity"]["inputs"]
             and run["columns"] == COLUMNS, "readout provenance")
     arms = parent["identity"]["arms"]
@@ -490,7 +490,7 @@ def reference_cross(run, readouts, readout_hash):
     rows = run["windows"]
     require(run["readout_sha256"] == readout_hash and run["audit"] == readouts["audit"]
             and run["inputs"] == readouts["inputs"] and run["columns"] == readouts["columns"] == COLUMNS
-            and run["code_sha256"] == sha(ROOT / "scripts/cross_w8_reference.py") and run["readout"] == "single"
+            and run["code_sha256"] == sha(ROOT / "tools/quant/cross_w8_reference.py") and run["readout"] == "single"
             and run["arms"] == arms and run["phases"] == list(phases), "reference provenance")
     directions = {"prefill.decode", "decode.prefill"}
     require(len(rows) == len(readouts["windows"]) == 16 and all(

@@ -598,6 +598,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     from myron.recipes.qwen_style.train import add_arguments
     add_arguments(sub.add_parser("train-style", help="Train a PEFT text classifier on frozen Qwen weights"))
+    sub.add_parser("quant", add_help=False,
+                   help="Quantization tools (formerly the drinkme CLI); run 'myron quant --help'")
 
     # 1. audit-leak
     p_leak = sub.add_parser("audit-leak", help="Run LeakageGuard shingle/exact/group check against held-out evals")
@@ -756,6 +758,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["quant"]:
+        from myron.quant.cli import main as quant_main
+        return int(quant_main(argv[1:]) or 0)
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     return int(args.func(args))

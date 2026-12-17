@@ -14,7 +14,7 @@ from drinkme.doors import DOORS, MODELS
 from drinkme.ledger import evaluate_recipe
 from drinkme.solver import RecursiveQuantSolver, mark_pareto, seed_candidates_for_door
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 ADA = DOORS["rtx4090-24g"]
 PAIR = replace(DOORS["2x-spark-1m"], verify_tokens=1)
 QWEN = MODELS["qwen4-35b-a3b"]
@@ -216,8 +216,9 @@ def test_cli_matrix_floors_gamma_and_failed_retry(tmp_path, capsys):
 def test_cli_separates_reserved_memory_and_never_replaces_a_plan_on_failure(tmp_path, capsys):
     out = tmp_path / "plan.json"
     args = ["solve", "--door", ADA.id, "--model", QWEN.id, "--tether", "--prefix-rollback",
-            "--verify-tokens", "5", "--acceptance-json", str(ROOT / "docs/tether-4090.json"),
-            "--alpha-json", str(ROOT / "results/qwen4-layer-alpha.json"), "--rounds", "1", "-o", str(out)]
+            "--verify-tokens", "5", "--acceptance-json", str(ROOT / "docs/quant/tether-4090.json"),
+            "--alpha-json", str(ROOT / "benchmarks/receipts/quant/qwen4-layer-alpha.json"),
+            "--rounds", "1", "-o", str(out)]
     assert main(args + ["--max-resident-gib", "20", "--objective", "quality", "--max-decode-bpw", "3.12"]) == 0
     saved = out.read_bytes()
     result = json.loads(saved)

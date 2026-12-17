@@ -16,7 +16,7 @@ from report_trellis_k4 import (
     TRANSPOSE_SOURCE, TRANSPOSE_WHEEL, digest, require,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 RESTART = ("part", "retry", "reload")
 CASES = ("geometry", "trace", "small", "full", "profile", *RESTART)
 PROJS = ("w1", "w2", "w3")
@@ -230,7 +230,7 @@ def upgraded_workers(folder, original, control):
     require(not files and (folder / "exit.txt").read_text().strip() == "0", "partial worker run")
     rows = [json.loads(s) for s in (folder / "raw.jsonl").read_text().splitlines()]
     require(rows[-1] == original[-1] == {"kind": "complete"}, "incomplete worker run")
-    current = ROOT / "results/trellis-k4" / folder.name / "wheel/raw.jsonl"
+    current = ROOT / "benchmarks/receipts/quant/trellis-k4" / folder.name / "wheel/raw.jsonl"
     wheel = json.loads(current.read_text().splitlines()[0])
     require(digest(current) == wheel_hash and wheel["source"]["trellis_k4.cu"] == kernel
             and wheel["library"] != original[0]["sources"]["library"], "wrong worker kernel")
@@ -255,7 +255,7 @@ def report(root, *, paired=False, transpose=False, anchor=False):
         require(path in files and value == digest(root / path), f"changed archive entry: {path}")
         files.remove(path)
     require(not files, "missing archive entry")
-    prior = ROOT / "results/trellis-k4"
+    prior = ROOT / "benchmarks/receipts/quant/trellis-k4"
     historical = digest(root / "files.sha256") == "6a6bd76d7d466e7d49d1b65e0b3eaac17d0f2a235eec492bd284c5d5b715edff"
     for text in (prior / "files.sha256").read_text().splitlines():
         value, path = text.split("  ")
@@ -280,8 +280,8 @@ def report(root, *, paired=False, transpose=False, anchor=False):
         require(code["quantize.py"] == ref["source"]["quantize.py"], "different upstream quantizer")
         for k, v in code.items():
             if k not in ("quantize.py", "exl3.py"):
-                local = ROOT / ("scripts" if k.startswith(("profile_", "bench_", "probe_", "trace_"))
-                                else "src/drinkme") / k
+                local = ROOT / ("tools/quant" if k.startswith(("profile_", "bench_", "probe_", "trace_"))
+                                else "myron/quant") / k
                 expected = digest(local)
                 if historical and k == "trellis_k4.cu":
                     # This profile is for the pre-grouping search. Bind it to
@@ -323,7 +323,7 @@ def report(root, *, paired=False, transpose=False, anchor=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path, nargs="?", default=ROOT / "results/expert-shards")
+    parser.add_argument("archive", type=Path, nargs="?", default=ROOT / "benchmarks/receipts/quant/expert-shards")
     parser.add_argument("--paired", action="store_true", help="also check the paired-step wheel and decoded outputs")
     parser.add_argument("--transpose", action="store_true", help="also check the paired and transpose wheels")
     parser.add_argument("--anchor", action="store_true", help="include direct initialization and all previous wheels")

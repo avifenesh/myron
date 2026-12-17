@@ -6,8 +6,8 @@ import sys
 import pytest
 
 pytest.importorskip("numpy")
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/quant"))
 try:
     import report_packed_suffix as audit
 finally:
@@ -19,7 +19,7 @@ finally:
     "timed", "dense", "nll", "score", "argmax", "duplicate", "continuation", "truncated", "nan",
 ])
 def test_corrupt_controls(fault):
-    source, dense, run = (audit.read(ROOT / f"results/qwen4-{k}.json")
+    source, dense, run = (audit.read(ROOT / f"benchmarks/receipts/quant/qwen4-{k}.json")
                           for k in ("oq4e-source", "bf16-decode", "oq4e-decode"))
     pins, rows, screen = run["identity"], run["windows"], run["screen"]
     row, events = rows[8], screen["timings"]

@@ -238,7 +238,7 @@ def stream(run, receipt_sha=None):
                                                        "activations")), "missing execution provenance")
     here = Path(__file__).resolve().parent
     for f in (here / "bench_qwen4_stream.py", here / "bench_qwen4_experts.py", here / "capture_qwen4_mlx.py",
-              here.parent / "src/drinkme/mlx_affine.py"):
+              here.parent / "myron/quant/mlx_affine.py"):
         expected = STREAM_CODE[f.name] if receipt_sha == STREAM_SHA else sha(f)
         require(expected == files[f.name], f"changed experiment source: {f.name}")
     window_source(identity["calibration"], "train", 8, 256)

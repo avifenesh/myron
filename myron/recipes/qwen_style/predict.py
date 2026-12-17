@@ -6,8 +6,8 @@ from pathlib import Path
 
 import torch
 
-from drinkme.affine import checkpoint
-from drinkme.affine.qwen import Shards, load_base, tokenizer
+from myron.quant.affine import checkpoint
+from myron.quant.affine.qwen import Shards, load_base, tokenizer
 from . import adapter
 from .data import batch
 

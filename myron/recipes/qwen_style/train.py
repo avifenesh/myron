@@ -133,8 +133,8 @@ def add_arguments(p):
 
 
 def run(args):
-    from drinkme.affine import checkpoint
-    from drinkme.affine.qwen import SOURCES, Shards, download, load_base, tokenizer
+    from myron.quant.affine import checkpoint
+    from myron.quant.affine.qwen import SOURCES, Shards, download, load_base, tokenizer
     from . import adapter
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise ValueError("The Qwen style recipe uses one GPU")
@@ -191,7 +191,7 @@ def run(args):
             raise RuntimeError("Missing final validation")
         history["validation"] = recipe.last_validation
     if audit is not None:
-        from drinkme.affine.qwen import sha256
+        from myron.quant.affine.qwen import sha256
         history["verification"] = audit.finish(model, receipt.completed_steps)
         history["verification"].update(micro=args.micro, accumulate=args.accumulate, epochs=args.epochs,
                                        seed=args.seed, train_sha256=sha256(args.train),

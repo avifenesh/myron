@@ -300,6 +300,15 @@ nvtx = [
 ]
 
 [[package]]
+name = "einops"
+version = "0.8.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/77/850bef8d72ffb9219f0b1aac23fbc1bf7d038ee6ea666f331fa273031aa2/einops-0.8.2.tar.gz", hash = "sha256:609da665570e5e265e27283aab09e7f279ade90c4f01bcfca111f3d3e13f2827", size = 56261, upload-time = "2026-01-26T04:13:17.638Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2a/09/f8d8f8f31e4483c10a906437b4ce31bdf3d6d417b73fe33f1a8b59e34228/einops-0.8.2-py3-none-any.whl", hash = "sha256:54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193", size = 65638, upload-time = "2026-01-26T04:13:18.546Z" },
+]
+
+[[package]]
 name = "exceptiongroup"
 version = "1.3.2"
 source = { registry = "https://pypi.org/simple" }
@@ -334,6 +343,19 @@ resolution-markers = [
 sdist = { url = "https://files.pythonhosted.org/packages/95/a2/adc9a21c8f6de30a0851a76d169b1a46e0abf98decb4866fb23a8a742fd1/filelock-4.5.3.tar.gz", hash = "sha256:d61a1ef06e7eb38e07eff592fc365bbb57e1811fc3f916cd571518a1f2743f60", size = 770073, upload-time = "2026-12-13T04:21:31.447Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f5/f4/a6fdaf33401c9dd6de542823fa4855d0d8ec4379c4da841974cbe5264061/filelock-4.5.3-py3-none-any.whl", hash = "sha256:06886998a31a109eba424856c325ba935bc3a3d4c78e902b64a0179780f33ea9", size = 249744, upload-time = "2026-12-13T04:21:29.914Z" },
+]
+
+[[package]]
+name = "fla-core"
+version = "0.6.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "einops" },
+    { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/03/42/11591d138035cc0a28e3ad0aef2d7a3d516980ed08d2540a69d90083137b/fla_core-0.6.1.tar.gz", hash = "sha256:48cf4c8ff42242d18042828170cda272738f79e5f732955a509bdd4d59c712b5", size = 961669, upload-time = "2026-12-03T20:02:55.183Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/7a/895d31c3ae543ddd517ec44c09c15740ada20e589156778096a8650214a0/fla_core-0.6.1-py3-none-any.whl", hash = "sha256:e8834fdee5f7886e9bc71923916d0e6c3bb2a3ff8ce4538dcc16d1f4190f2dd7", size = 1344047, upload-time = "2026-12-03T20:02:53.759Z" },
 ]
 
 [[package]]
@@ -876,20 +898,38 @@ hf = [
 mlx = [
     { name = "mlx" },
 ]
+quant = [
+    { name = "accelerate", version = "1.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "fla-core", marker = "python_full_version >= '3.11'" },
+    { name = "huggingface-hub" },
+    { name = "safetensors" },
+    { name = "tokenizers" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "transformers", version = "5.27.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "triton", version = "3.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and sys_platform == 'linux'" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate", marker = "python_full_version >= '3.11' and extra == 'quant'", specifier = ">=1.16" },
+    { name = "fla-core", marker = "python_full_version >= '3.11' and extra == 'quant'", specifier = ">=0.6.1" },
+    { name = "huggingface-hub", marker = "extra == 'quant'" },
     { name = "mlx", marker = "extra == 'mlx'", specifier = ">=0.18" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "peft", marker = "extra == 'hf'", specifier = ">=0.13" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "safetensors", specifier = ">=0.4.3" },
+    { name = "safetensors", marker = "extra == 'quant'", specifier = ">=0.8" },
+    { name = "tokenizers", marker = "extra == 'quant'", specifier = ">=0.23" },
+    { name = "torch", marker = "python_full_version >= '3.11' and extra == 'quant'", specifier = ">=2.14,<2.16" },
     { name = "torch", marker = "extra == 'cuda'", specifier = ">=2.4" },
     { name = "torch", marker = "extra == 'hf'", specifier = ">=2.4" },
+    { name = "transformers", marker = "python_full_version >= '3.11' and extra == 'quant'", specifier = ">=5.27" },
     { name = "transformers", marker = "extra == 'cuda'", specifier = ">=4.45" },
     { name = "transformers", marker = "extra == 'hf'", specifier = ">=4.45" },
+    { name = "triton", marker = "python_full_version >= '3.11' and sys_platform == 'linux' and extra == 'quant'", specifier = ">=3.8,<3.10" },
 ]
-provides-extras = ["cuda", "hf", "mlx", "dev"]
+provides-extras = ["cuda", "hf", "mlx", "quant", "dev"]
 
 [[package]]
 name = "networkx"

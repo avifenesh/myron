@@ -11,7 +11,7 @@ from statistics import median
 from check_w8_states import history, require, unique
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PARENT = "13e08404265247eda171fab84fc93a61dab3e6142fe901c10526e572de52cbef"
 RECORDED = "888303f017ee259481d4a75050249f0eb3abcfe99576cbf6ca35aa121d6d8b7b"
 ORIGINAL_MODULE = "c33ab6f159599c6e3a23229be0a0859ff3dea2785c30f1019b41cb59ae9482db"
@@ -53,8 +53,8 @@ def summarize(rows):
 def verify(run, parent, *, archived=True):
     pins = parent["identity"]
     require(run["identity"] == dict(parent_sha256=PARENT, inputs=pins["inputs"],
-            script_sha256=sha(ROOT / "scripts/check_qwen4_decode.py"),
-            module_sha256=ORIGINAL_MODULE if archived else sha(ROOT / "src/drinkme/mlx_decode.py"), mlx=pins["mlx"],
+            script_sha256=sha(ROOT / "tools/quant/check_qwen4_decode.py"),
+            module_sha256=ORIGINAL_MODULE if archived else sha(ROOT / "myron/quant/mlx_decode.py"), mlx=pins["mlx"],
             device=pins["device"], revision=pins["revision"], prefix=192, suffix=64, vocab=248320),
             "different evaluation program or rows")
     require(run["text_tensors"] == 1102 and valid(run["state_sha256"]) and
@@ -93,7 +93,7 @@ def state(root, run):
         measured = json.loads((root / "results.json").read_bytes(), object_pairs_hook=unique)
         if measured != run:
             require(measured["identity"] == {**run["identity"],
-                    "module_sha256": sha(ROOT / "src/drinkme/mlx_decode.py")}
+                    "module_sha256": sha(ROOT / "myron/quant/mlx_decode.py")}
                     and measured["windows"] == run["windows"] and measured["text_tensors"] == run["text_tensors"]
                     and len(measured["layers"]) == len(run["layers"]) == 40, "different dense measurement")
             for i, (row, control) in enumerate(zip(measured["layers"], run["layers"], strict=True)):

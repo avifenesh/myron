@@ -6,8 +6,8 @@ import sys
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/quant"))
 try:
     import report_qwen4_decode as audit
 finally:
@@ -15,7 +15,7 @@ finally:
 
 
 def read(name):
-    return json.loads((ROOT / f"results/qwen4-bf16-{name}.json").read_bytes())
+    return json.loads((ROOT / f"benchmarks/receipts/quant/qwen4-bf16-{name}.json").read_bytes())
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +65,7 @@ def test_reject_mismatched_decode_controls(parent, fault):
 
 def test_fresh_timing_does_not_authorize_a_different_cache(tmp_path):
     control, measured = read("decode"), read("decode")
-    measured["identity"]["module_sha256"] = audit.sha(ROOT / "src/drinkme/mlx_decode.py")
+    measured["identity"]["module_sha256"] = audit.sha(ROOT / "myron/quant/mlx_decode.py")
     measured["layers"][5]["timing"]["times_ns"][2][2] += 1000
     measured["layers"][5]["timing"]["matched_sha256"][-1] = "a" * 64
     (tmp_path / "results.json").write_text(json.dumps(measured))

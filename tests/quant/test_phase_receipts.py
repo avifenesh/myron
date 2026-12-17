@@ -7,8 +7,8 @@ import sys
 import pytest
 
 pytest.importorskip("numpy")
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/quant"))
 try:
     import report_qwen4_phase as audit
 finally:
@@ -16,7 +16,8 @@ finally:
 
 
 def read(name):
-    return json.loads((ROOT / "results" / f"qwen4-{name}.json").read_bytes(), object_pairs_hook=audit.unique)
+    path = ROOT / "benchmarks/receipts/quant" / f"qwen4-{name}.json"
+    return json.loads(path.read_bytes(), object_pairs_hook=audit.unique)
 
 
 @pytest.fixture(scope="module")

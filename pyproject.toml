@@ -16,18 +16,31 @@ dependencies = [
 
 [project.scripts]
 myron = "myron.cli:main"
+drinkme = "myron.quant.cli:main"
 
 [project.optional-dependencies]
 cuda = ["torch>=2.4", "transformers>=4.45"]
 hf = ["torch>=2.4", "transformers>=4.45", "peft>=0.13"]
 mlx = ["mlx>=0.18"]
+# The W8 load path was measured on Python 3.12 and 3.13; transformers 5.27 needs 3.11+.
+quant = [
+  "torch>=2.14,<2.16; python_version >= '3.11'",
+  "triton>=3.8,<3.10; sys_platform == 'linux' and python_version >= '3.11'",
+  "transformers>=5.27; python_version >= '3.11'",
+  "accelerate>=1.16; python_version >= '3.11'",
+  "fla-core>=0.6.1; python_version >= '3.11'",
+  "safetensors>=0.8",
+  "tokenizers>=0.23",
+  "huggingface_hub",
+]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools.packages.find]
-include = ["myron*"]
+include = ["myron*", "drinkme*"]
 
 [tool.setuptools.package-data]
 "myron.recipes.qwen_style" = ["sm80/*.json"]
+"myron.quant" = ["trellis_k4.cu", "EXLLAMAV3-LICENSE.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

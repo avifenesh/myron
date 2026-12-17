@@ -16,7 +16,7 @@ from drinkme.solver import RecursiveQuantSolver, estimate_cliff_routed_bpw, seed
 
 ADA = replace(DOORS["rtx4090-24g"], executor="memra")
 QWEN = MODELS["qwen4-35b-a3b"]
-DOCS = Path(__file__).resolve().parents[1] / "docs"
+DOCS = Path(__file__).resolve().parents[2] / "docs/quant"
 
 
 def allocation(door, model, candidate=False):

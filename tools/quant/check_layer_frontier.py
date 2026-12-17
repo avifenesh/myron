@@ -24,7 +24,7 @@ from drinkme.allocator import (
 from drinkme.doors import DOORS, MODELS
 from drinkme.solver import RecursiveQuantSolver, mark_pareto, seed_candidates_for_door
 
-RESULTS = Path(__file__).resolve().parents[1] / "results"
+RESULTS = Path(__file__).resolve().parents[2] / "benchmarks/receipts/quant"
 BASE = "ef445a6efc7dc6f9cc220d18c33f8840c2c18c29"
 ALLOCATOR = "b551488489c9dffdfb298d1658a56bfb55c061ffb769e9c49f257061e47c452c"
 ALPHA = "e6ca91d527133f1a008c1df689e9410650a85b34bc72e51fb65f23e51bf07686"
@@ -144,7 +144,7 @@ def published(alpha, config):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--baseline", type=Path, help=f"src/drinkme/allocator.py at {BASE}")
+    p.add_argument("--baseline", type=Path, help=f"myron/quant/allocator.py at {BASE}")
     p.add_argument("--config", type=Path, help="also check the 24 GB quantization_config.json")
     p.add_argument("--record", type=Path, help="write new results to an unused path; requires --baseline and --config")
     args = p.parse_args()

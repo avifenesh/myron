@@ -5,7 +5,7 @@ from pathlib import Path
 
 from safetensors.torch import load_file, save_file
 
-from drinkme.affine.qwen import SOURCES, sha256
+from myron.quant.affine.qwen import SOURCES, sha256
 from .model import Classifier
 
 

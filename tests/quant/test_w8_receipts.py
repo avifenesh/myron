@@ -8,14 +8,14 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("numpy")
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/quant"))
 try:
     import report_w8
     import report_w8_refit as audit
 finally:
     sys.path.pop(0)
-RESULTS = ROOT / "results"
+RESULTS = ROOT / "benchmarks/receipts/quant"
 BASE = "qwen3-w8-fp16-refit.json"
 STARTS = "qwen3-w8-fp16-starts.json"
 VALIDATION = "qwen3-w8-fp16-swiglu.json"

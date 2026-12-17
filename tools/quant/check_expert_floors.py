@@ -16,7 +16,7 @@ from drinkme.solver import RecursiveQuantSolver, seed_candidates_for_door
 
 BASE = "fc090e4661b234300fad50f6b4eb2c0edd78bf61"
 BEFORE = "947be58d02d148cd45e8a33c38a7a3e1a3fcd164b8cf68b37246e785f4f6522a"
-RECORDED = Path(__file__).resolve().parents[1] / "results/deepseek-expert-floors.json"
+RECORDED = Path(__file__).resolve().parents[2] / "benchmarks/receipts/quant/deepseek-expert-floors.json"
 MODEL = MODELS["dsv41-flash-1214"]
 DOOR = DOORS["2x-spark-1m"]
 

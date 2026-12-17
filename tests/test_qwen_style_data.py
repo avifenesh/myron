@@ -37,9 +37,9 @@ def test_no_bad_labels(tmp_path, text, label):
 def test_adapter_rejects_unrelated_base_and_corruption(tmp_path):
     pytest.importorskip("triton")
     pytest.importorskip("safetensors")
-    pytest.importorskip("drinkme.affine")
+    pytest.importorskip("myron.quant.affine")
     from myron.recipes.qwen_style.adapter import metadata
-    from drinkme.affine.qwen import SOURCES, sha256
+    from myron.quant.affine.qwen import SOURCES, sha256
     hashes = {}
     for name in ("classifier.safetensors", "adapter_config.json", "adapter_model.safetensors"):
         (tmp_path / name).write_bytes(b"immutable")
@@ -99,7 +99,7 @@ def test_short_accumulation_group_matches_one_full_batch():
 
 def test_classifier_pack_binding_and_full_reload(tmp_path):
     pytest.importorskip("triton")
-    pytest.importorskip("drinkme.affine")
+    pytest.importorskip("myron.quant.affine")
     pytest.importorskip("peft")
     from types import SimpleNamespace
     from transformers import PretrainedConfig
@@ -149,11 +149,11 @@ def test_classifier_pack_binding_and_full_reload(tmp_path):
 
 def test_update_audit_detects_frozen_drift_and_checks_optimizer_groups(tmp_path):
     pytest.importorskip("triton")
-    pytest.importorskip("drinkme.affine")
+    pytest.importorskip("myron.quant.affine")
     pytest.importorskip("peft")
     from types import SimpleNamespace
     from transformers import PretrainedConfig
-    from drinkme.affine.qwen import HostWords
+    from myron.quant.affine.qwen import HostWords
     from myron.backends.torch_cuda.runner import CudaEngineRunner
     from myron.protocol import RunConfig
     from myron.recipes.qwen_style.model import Classifier

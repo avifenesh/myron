@@ -15,8 +15,8 @@ from report_trellis_k4 import (
     TRANSPOSE_SOURCE, TRANSPOSE_WHEEL, digest, report, require,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-ARCHIVE = ROOT / "results/trellis-k4"
+ROOT = Path(__file__).resolve().parents[2]
+ARCHIVE = ROOT / "benchmarks/receipts/quant/trellis-k4"
 
 
 def read(path):
@@ -49,7 +49,7 @@ def compare(records, samples, old, new, *, batch, screen=None):
             and cfg["library"] == dict(control=old[0]["library"], candidate=library)
             and cfg["library"]["control"] != cfg["library"]["candidate"], "changed build or environment")
     require(cfg["files"] == {**source, "compare_k4_search.py":
-            digest(ROOT / "scripts/compare_k4_search.py")}, "different source")
+            digest(ROOT / "tools/quant/compare_k4_search.py")}, "different source")
     gates = [r for r in old if r["kind"] in ("exact", "mixed", "guards")]
     require(gates == [r for r in new if r["kind"] in ("exact", "mixed", "guards")]
             == records[1:1 + len(gates)], "upstream reconstruction, mixed dispatch or edge case changed")

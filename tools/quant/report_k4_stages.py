@@ -89,10 +89,10 @@ def replay(folder):
     program = previous[0]
     source = dict(program["source"])
     del source["compare_trellis_k4.py"]
-    source["profile_expert_k4.py"] = digest(ROOT / "scripts/profile_expert_k4.py")
+    source["profile_expert_k4.py"] = digest(ROOT / "tools/quant/profile_expert_k4.py")
     for name, h in source.items():
         if name != "quantize.py":
-            sub = "scripts" if name.startswith(("profile_", "bench_")) else "src/drinkme"
+            sub = "tools/quant" if name.startswith(("profile_", "bench_")) else "myron/quant"
             require(digest(ROOT / sub / name) == h, "source mismatch: " + name)
     require(cfg["source"] == source and cfg["gpu"] == program["name"] and cfg["pinned"] is True
             and all(cfg[k] == program[k] for k in ("torch", "triton", "library", "upstream"))

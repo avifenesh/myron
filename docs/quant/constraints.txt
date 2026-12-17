@@ -1,0 +1,10 @@
+# Exact versions behind the quantization receipts (Colab-matched environment).
+# The [quant] extra takes ranges; pass this file with -c to reproduce a receipt.
+torch==2.14.1
+triton==3.8.0
+transformers==5.27.1
+accelerate==1.16.0
+fla-core==0.6.1
+safetensors==0.8.0
+tokenizers==0.23.3
+peft==0.22.0

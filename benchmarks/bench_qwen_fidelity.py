@@ -12,8 +12,8 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
-from drinkme.affine import checkpoint
-from drinkme.affine.qwen import SOURCES, Shards, layer_weights, prepare, sha256, tokenizer
+from myron.quant.affine import checkpoint
+from myron.quant.affine.qwen import SOURCES, Shards, layer_weights, prepare, sha256, tokenizer
 from myron.recipes.qwen_style.data import batch, check_splits, read_rows
 
 

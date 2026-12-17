@@ -12,8 +12,8 @@ import time
 from safetensors.torch import save as serialize
 import torch
 
-from drinkme.affine import checkpoint
-from drinkme.affine.qwen import SOURCES, Shards, load_base, sha256, tokenizer
+from myron.quant.affine import checkpoint
+from myron.quant.affine.qwen import SOURCES, Shards, load_base, sha256, tokenizer
 from myron.recipes.qwen_style import adapter
 from myron.recipes.qwen_style.data import batch, check_splits, read_rows
 from myron.recipes.qwen_style.model import Classifier, configure_attention

@@ -13,7 +13,7 @@ from report_w8 import COLUMNS, RESAMPLES, SEED, comparison, digest, require, sha
 from report_w8_refit import mean_intervals
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 ARMS = ("ww", "cc", "cw", "wc", "gdn", "qsa", "cc_wide_ids", "ww_cached_ids")
 SITES = [[1, 216], [7, 237]]
 PARENT = "c7a43dad4dbd99e371055190b06e2e8aa7d8b82668b3afea6dfb7a3f6e6ad40f"
@@ -137,8 +137,8 @@ def analyze(run, ref, original):
     ident = original["identity"]
     require(run["identity"] == dict(parent_sha256=PARENT, inputs=ref["inputs"], arms=list(ARMS),
             sites=SITES, readout="single", columns=COLUMNS, mlx=ident["mlx"], device=ident["device"],
-            revision=ident["revision"], code_sha256=sha(ROOT / "scripts/ablate_qwen4_phase.py"),
-            projection_sha256=sha(ROOT / "scripts/inspect_w8_readout.py"))
+            revision=ident["revision"], code_sha256=sha(ROOT / "tools/quant/ablate_qwen4_phase.py"),
+            projection_sha256=sha(ROOT / "tools/quant/inspect_w8_readout.py"))
             and run["text_tensors"] == original["text_tensors"] == 1102 and digest(run["state_sha256"])
             and run["peak_bytes"] > 0, "phase identity")
     check_layers(run["layers"], original["layers"], ref["audit"])
@@ -187,7 +187,7 @@ def analyze(run, ref, original):
 def first_layer(first, run):
     """The substage trace reconstructs four paths in a separate process."""
     layers = run["layers"][0]["paths"]
-    require(first["phase_sha256"] == PHASE and first["code_sha256"] == sha(ROOT / "scripts/trace_qwen4_first.py")
+    require(first["phase_sha256"] == PHASE and first["code_sha256"] == sha(ROOT / "tools/quant/trace_qwen4_first.py")
             and first["shards"] == [f"model-{n:05}-of-00033.safetensors" for n in (11, 12, 31, 32, 33)]
             and first["columns"] == ["prefix_rows", "tail_rows", "tail_values"]
             and first["controls"] == {k: {name: layers[k][name] for name in ("ordered_sha256", "residual_sha256")}
