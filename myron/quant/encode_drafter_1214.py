@@ -9,10 +9,8 @@ channel statistics across symmetric head/intermediate splits), plus scaled_hessi
 
 import argparse
 import glob
-import json
 import os
 import sys
-import time
 
 
 def ensure_full_hcap(hcap_in: str, hcap_out: str) -> str:

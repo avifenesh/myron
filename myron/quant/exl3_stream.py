@@ -16,10 +16,11 @@ Encapsulates architecture-safe invariants learned across DeepSeek-V4.1 and Qwen4
 
 import hashlib
 import json
-import math
 import os
-import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 
 def get_clean_exl3_text_rows(tokenizer, rows: int, columns: int = 2048) -> List["torch.Tensor"]:

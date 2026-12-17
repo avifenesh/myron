@@ -45,3 +45,8 @@ include = ["myron*", "drinkme*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff.lint.per-file-ignores]
+# These tests and tools import after a deliberate sys.path insert or importorskip.
+"tests/quant/*" = ["E402"]
+"tools/quant/*" = ["E402"]

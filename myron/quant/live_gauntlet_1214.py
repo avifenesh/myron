@@ -143,7 +143,6 @@ def build_pp4_exl3_engine(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str
     layer_devs = []
     print(f"[live_1214] Loading 40 layers from rank-blocked checkpoint {final_ckpt} across cuda:0..3...", flush=True)
     for l in range(args.n_layers):
-        tl0 = time.time()
         dev_l = torch.device(f"cuda:{l // 10}")
         layer_devs.append(dev_l)
         torch.cuda.set_device(dev_l)

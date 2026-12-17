@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from safetensors.torch import load as load_bytes, load_file, save_file
+from safetensors.torch import load_file, save_file
 import torch
 
 from .qwen import (SOURCES, TABLE, HostNGrams, HostWords, Shards, install, layer_weights,

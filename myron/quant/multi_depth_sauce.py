@@ -256,9 +256,9 @@ def run_multi_depth(
 
         def cap_and_run_moe(x, b):
             w, idx = b.ffn.gate(x, None)
-            cx.append(x.detach().to(torch.float16).cpu())
-            cw.append(w.detach().to(torch.float32).cpu())
-            ci.append(idx.detach().to(torch.int32).cpu())
+            cx.append(x.detach().to(torch.float16).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
+            cw.append(w.detach().to(torch.float32).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
+            ci.append(idx.detach().to(torch.int32).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
             return orig_ffn(x)
 
         streamer.run_layer(blk, moe=cap_and_run_moe)

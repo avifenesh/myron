@@ -20,7 +20,10 @@ import json
 import os
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 from .allocator import KCHAR, MAX_K_GROUPS, k_to_char
 
@@ -422,9 +425,9 @@ def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int
             tok_e = sorted_tok[cur : cur + cnt]
             w_e = sorted_w[cur : cur + cnt]
             cur += cnt
-            q1 = reconstruct(by_ep[(e, "w1")], 5120, 2304)
-            q3 = reconstruct(by_ep[(e, "w3")], 5120, 2304)
-            q2 = reconstruct(by_ep[(e, "w2")], 2304, 5120)
+            q1 = reconstruct(by_ep[(e, "w1")], 5120, 2304)  # noqa: F821 (closure; the enclosing function deletes it later)
+            q3 = reconstruct(by_ep[(e, "w3")], 5120, 2304)  # noqa: F821 (closure; the enclosing function deletes it later)
+            q2 = reconstruct(by_ep[(e, "w2")], 2304, 5120)  # noqa: F821 (closure; the enclosing function deletes it later)
             y.index_add_(0, tok_e, expert_forward_dense(x[tok_e], w_e, q1, q3, q2, limit))
             del q1, q3, q2
         return y.to(torch.bfloat16)
@@ -440,7 +443,7 @@ def run_part(args) -> int:
 
     os.environ.setdefault("DSV41_CUDA_MEM_FRACTION", "0.90")
     sys.path.insert(0, args.scripts)
-    from dsv41q.exl3 import expert_forward_dense, mxfp4_dequant, reconstruct  # noqa: E402
+    from dsv41q.exl3 import mxfp4_dequant, reconstruct  # noqa: E402
     from dsv41q.refmodel import drop_page_cache  # noqa: E402
     from dsv41q.stream import Streamer  # noqa: E402
     from p4_dense import write_index  # noqa: E402

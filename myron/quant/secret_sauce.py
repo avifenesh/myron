@@ -16,7 +16,7 @@ import os
 import random
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 
 def _fmt_k(k_val: float):
@@ -127,9 +127,9 @@ def run_ablation(
 
     def capture_moe(x, b):
         w, idx = b.ffn.gate(x, None)
-        cap_x.append(x.detach().to(torch.float16).cpu())
-        cap_w.append(w.detach().to(torch.float32).cpu())
-        cap_idx.append(idx.detach().to(torch.int32).cpu())
+        cap_x.append(x.detach().to(torch.float16).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
+        cap_w.append(w.detach().to(torch.float32).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
+        cap_idx.append(idx.detach().to(torch.int32).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
         return b.ffn.shared_experts(x)
 
     streamer.run_layer(blk, moe=capture_moe)

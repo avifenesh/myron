@@ -13,7 +13,10 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Sequence, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 
 def compute_bf16_chat_eval_ref_and_alpha(
@@ -351,7 +354,7 @@ def build_drinkme_qwen4_4090(
                 orig_mlp_fwd = mlp_q.forward
 
                 def _cap_mlp_in(x, params, out_dtype=None):
-                    mlp_inputs_cpu.append(x.detach().reshape(-1, x.size(-1)).to(torch.float16).cpu())
+                    mlp_inputs_cpu.append(x.detach().reshape(-1, x.size(-1)).to(torch.float16).cpu())  # noqa: F821 (closure; the enclosing function deletes it later)
                     return torch.zeros_like(x, dtype=out_dtype or x.dtype)
 
                 mlp_q.forward = _cap_mlp_in
