@@ -22,6 +22,18 @@ def _run(argv, **kw):
     return proc.stdout + proc.stderr
 
 
+def _cmake():
+    """The system cmake, or the one the `cmake` Python package ships (part of the export extra)."""
+    found = shutil.which("cmake")
+    if found:
+        return found
+    try:
+        import cmake
+        return str(Path(cmake.CMAKE_BIN_DIR) / "cmake")
+    except ImportError:
+        raise RuntimeError("Building llama.cpp needs cmake: install it or pip install cmake") from None
+
+
 def ensure_llama_cpp(root=None):
     """A llama.cpp checkout at the pinned commit with the tools built (CUDA when nvcc exists).
     Returns (root, bin_dir, commit)."""
@@ -34,9 +46,10 @@ def ensure_llama_cpp(root=None):
     bin_dir = root / "build" / "bin"
     if not all((bin_dir / t).exists() for t in TOOLS):
         cuda = "ON" if shutil.which("nvcc") else "OFF"
-        _run(["cmake", "-S", root, "-B", root / "build", f"-DGGML_CUDA={cuda}", "-DCMAKE_BUILD_TYPE=Release",
+        cmake = _cmake()
+        _run([cmake, "-S", root, "-B", root / "build", f"-DGGML_CUDA={cuda}", "-DCMAKE_BUILD_TYPE=Release",
               "-DLLAMA_CURL=OFF"])
-        _run(["cmake", "--build", root / "build", "--config", "Release", "-j", str(os.cpu_count() or 4),
+        _run([cmake, "--build", root / "build", "--config", "Release", "-j", str(os.cpu_count() or 4),
               "--target", *TOOLS])
     return root, bin_dir, commit
 

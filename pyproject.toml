@@ -39,6 +39,7 @@ export = [
   "llmcompressor>=0.16; python_version >= '3.11'",
   "datasets>=3",
   "gguf>=0.19",
+  "cmake>=3.28",
 ]
 dev = ["pytest>=8.0"]
 
