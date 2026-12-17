@@ -30,7 +30,8 @@ def compare(base, quant):
     top1 = float((base["top_ids"][:, 0] == quant["top_ids"][:, 0]).mean())
     overlap = np.mean([len(set(a) & set(b) - {-1}) / k for a, b in zip(base["top_ids"], quant["top_ids"])])
     delta = quant["actual"] - base["actual"]
-    return dict(positions=int(base["actual"].size),
+    return dict(note="vLLM prompt log-probs on the same token windows for both models; top-k is vLLM's top-k",
+                positions=int(base["actual"].size),
                 ppl_base=float(np.exp(-base["actual"].mean())), ppl_quant=float(np.exp(-quant["actual"].mean())),
                 top1_agreement_pct=100 * top1, topk=k, topk_overlap_pct=100 * float(overlap),
                 mean_abs_delta_logprob=float(np.abs(delta).mean()),

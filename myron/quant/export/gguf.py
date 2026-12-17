@@ -127,7 +127,12 @@ def gate(bin_dir, base_gguf, quant_gguf, text_file, work, *, ctx=512, chunks=64,
     out = _run([Path(bin_dir) / "llama-perplexity", "-m", quant_gguf, "-c", ctx, "--chunks", chunks,
                 "-ngl", gpu_layers, "--kl-divergence-base", base_logits, "--kl-divergence"])
     result = parse_kld(out)
-    sample = _run([Path(bin_dir) / "llama-simple", "-m", quant_gguf, "-n", "24", "-ngl", str(gpu_layers),
-                   "The capital of France is"])
-    result["sample"] = sample.strip().splitlines()[-1][:200] if sample.strip() else ""
+    # llama-simple prints the generated text on stdout and its logs on stderr.
+    proc = subprocess.run([str(Path(bin_dir) / "llama-simple"), "-m", str(quant_gguf), "-n", "24",
+                           "-ngl", str(gpu_layers), "The capital of France is"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"llama-simple failed ({proc.returncode}):\n{proc.stderr[-2000:]}")
+    result["sample"] = proc.stdout.strip()[-300:]
+    result["note"] = ("llama-perplexity segments the held-out text itself and scores the second half of each "
+                      "window, so these perplexities compare only with this file's BF16 base, not with vLLM's")
     return result
