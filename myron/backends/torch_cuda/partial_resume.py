@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,9 +20,12 @@ import torch
 from torch import Tensor, nn
 
 
+_BLOCK_BYTES = 16 << 20
+
+
 def _blocks(value: Tensor) -> Iterator[Tensor]:
     """Bound temporary copies, including for non-contiguous accelerator weights."""
-    limit = (4 << 20) // value.element_size()
+    limit = _BLOCK_BYTES // value.element_size()
     if value.numel() > limit:
         if value.is_contiguous():
             yield from value.detach().view(-1).split(limit)
@@ -46,6 +51,35 @@ def _digest(value: Tensor, name: str, *, checksum: bool) -> str | None:
             raw = cpu.contiguous().reshape(-1).unsqueeze(1).view(torch.uint8)
             digest.update(memoryview(raw.numpy()))
     return digest.hexdigest() if digest is not None else None
+
+
+def _hash_workers() -> int:
+    """Threads for per-tensor digests. hashlib and device copies release the GIL."""
+    raw = os.environ.get("MYRON_HASH_WORKERS")
+    workers = int(raw) if raw else min(8, os.cpu_count() or 1)
+    if workers < 1:
+        raise ValueError("MYRON_HASH_WORKERS must be at least 1")
+    return workers
+
+
+class _Digests:
+    """Run per-tensor digests concurrently. Each value is still one sequential SHA-256 over the
+    tensor's bytes in logical order, so identities match the serial path exactly."""
+
+    def __init__(self) -> None:
+        workers = _hash_workers()
+        self.pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+
+    def submit(self, value: Tensor, name: str) -> Future[str | None]:
+        if self.pool is None:
+            done: Future[str | None] = Future()
+            done.set_result(_digest(value, name, checksum=True))
+            return done
+        return self.pool.submit(_digest, value, name, checksum=True)
+
+    def close(self, *, cancel: bool) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=cancel)
 
 
 def _quant_state_digest(qs: Any, name: str) -> dict[str, Any]:
@@ -149,6 +183,38 @@ class PartialResume:
         canonical: dict[int, str] = {}
         ranges: dict[torch.device, list[tuple[int, int, bool, str]]] = {}
         seen: set[tuple[int, bool]] = set()
+        digests = _Digests()
+        pending: list[tuple[int, Future[str | None], Any, str]] = []
+        try:
+            records, omitted = cls._scan(
+                state, params, buffers, quant_owners, trainable_only, records, fields,
+                canonical, ranges, seen, digests, pending,
+            )
+            for index, future, qs, name in pending:
+                raw_sum = future.result()
+                if qs is not None:
+                    q_meta = json.dumps(
+                        (raw_sum, _quant_state_digest(qs, name)),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode()
+                    checksum = hashlib.sha256(q_meta).hexdigest()
+                else:
+                    checksum = raw_sum
+                records[index] = (*records[index][:-1], checksum)
+        except BaseException:
+            digests.close(cancel=True)
+            raise
+        digests.close(cancel=False)
+        for group in ranges.values():
+            _check_ranges(group)
+        raw = json.dumps((1, trainable_only, records), separators=(",", ":")).encode()
+        return cls(hashlib.sha256(raw).hexdigest(), trainable_only, omitted, fields)
+
+    @staticmethod
+    def _scan(state, params, buffers, quant_owners, trainable_only, records, fields,
+              canonical, ranges, seen, digests, pending):
+        omitted = False
         for name in sorted(state):
             value = state[name]
             if name in params:
@@ -161,16 +227,8 @@ class PartialResume:
             elif trainable_only and any(name.startswith(pref) for pref in quant_owners):
                 _check_tensor(value, name)
                 omitted = True
-                records.append(
-                    (
-                        name,
-                        "quant_meta",
-                        name,
-                        list(value.shape),
-                        str(value.dtype),
-                        _digest(value, name, checksum=True),
-                    )
-                )
+                pending.append((len(records), digests.submit(value, name), None, name))
+                records.append((name, "quant_meta", name, list(value.shape), str(value.dtype), None))
                 continue
             else:
                 raise ValueError(f"Unsupported checkpoint state: {name}")
@@ -198,21 +256,9 @@ class PartialResume:
             else:
                 omitted = True
                 if name == leader:
-                    raw_sum = _digest(value, name, checksum=True)
-                    if qs is not None:
-                        q_meta = json.dumps(
-                            (raw_sum, _quant_state_digest(qs, name)),
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ).encode()
-                        checksum = hashlib.sha256(q_meta).hexdigest()
-                    else:
-                        checksum = raw_sum
+                    pending.append((len(records), digests.submit(value, name), qs, name))
             records.append((name, kind, leader, list(value.shape), str(value.dtype), checksum))
-        for group in ranges.values():
-            _check_ranges(group)
-        raw = json.dumps((1, trainable_only, records), separators=(",", ":")).encode()
-        return cls(hashlib.sha256(raw).hexdigest(), trainable_only, omitted, fields)
+        return records, omitted
 
     def check_live(self, model: nn.Module) -> None:
         if self.capture(model, self.trainable_only).identity != self.identity:

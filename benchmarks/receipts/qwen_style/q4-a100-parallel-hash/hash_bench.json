@@ -1,0 +1,18 @@
+{
+  "load_seconds": 258.6,
+  "probe_eval_first": 121.81,
+  "probe_eval_second": 6.25,
+  "old_serial_4MiB": 121.93,
+  "new_workers_1": 121.89,
+  "new_workers_8": 19.88,
+  "host_and_buffers": 122.3,
+  "identity_old": "05f1eaa7f1e51f39bb5b2cb429d89af4287766f04b32139b440e1ed99eb138ba",
+  "identity_new1": "05f1eaa7f1e51f39bb5b2cb429d89af4287766f04b32139b440e1ed99eb138ba",
+  "identity_new8": "05f1eaa7f1e51f39bb5b2cb429d89af4287766f04b32139b440e1ed99eb138ba",
+  "host": "f696f3d0b486db94208633128b1dfd2500b9e091b1159cdf848cc3fe62f57edf",
+  "host_bytes": 41978036760,
+  "identity_matches_receipt": true,
+  "host_matches_receipt": true,
+  "cpus": 11,
+  "gpu": "NVIDIA A100-SXM4-40GB"
+}

@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from math import isclose
 from pathlib import Path
 
@@ -12,6 +14,11 @@ from myron.backends.torch_cuda.partial_resume import PartialResume
 from .data import read_rows
 from .model import configure_attention
 from .train import evaluate, scores_for
+
+
+def _timed(fn, *args):
+    start = time.perf_counter()
+    return fn(*args), time.perf_counter() - start
 
 
 def _other_frozen_state(model):
@@ -63,9 +70,18 @@ class UpdateAudit:
         for row in rows:
             by_label.setdefault(row[1], row)
         self.probe = list(by_label.values())
-        self.baseline = evaluate(model, self.probe, 1)["cross_entropy"]
-        self.frozen = PartialResume.capture(model, trainable_only=True)
-        self.other = _other_frozen_state(model)
+        # The host-table digest is one sequential SHA-256 stream. Run it beside the probe pass and the
+        # per-tensor digests; hashlib releases the GIL, and none of these steps writes frozen state.
+        start = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=1) as side:
+            other = side.submit(_timed, _other_frozen_state, model)
+            self.baseline = evaluate(model, self.probe, 1)["cross_entropy"]
+            probe_done = time.perf_counter()
+            self.frozen = PartialResume.capture(model, trainable_only=True)
+            frozen_done = time.perf_counter()
+            self.other, host_seconds = other.result()
+        self.hash_seconds = dict(probe_before=probe_done - start, frozen_before=frozen_done - probe_done,
+                                 host_before=host_seconds, wall_before=time.perf_counter() - start)
         print(f"Frozen base recorded. Training probe CE: {self.baseline:.6f}", flush=True)
 
     def before_step(self, optimizer, args, kwargs):
@@ -91,6 +107,25 @@ class UpdateAudit:
     def finish(self, model, steps):
         if self.steps != steps or self.gradients is None:
             raise ValueError("Missing optimizer steps")
+        start = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=1) as side:
+            other = side.submit(_timed, _other_frozen_state, model)
+            try:
+                result = self._finish(model, steps)
+            except BaseException:
+                other.result()
+                raise
+            checks_done = time.perf_counter()
+            after_other, host_seconds = other.result()
+        if after_other != self.other:
+            raise ValueError("Host table or frozen buffer changed")
+        self.hash_seconds.update(host_after=host_seconds, checks_after=checks_done - start,
+                                 wall_after=time.perf_counter() - start)
+        print("Hash seconds: " + json.dumps({k: round(v, 1) for k, v in self.hash_seconds.items()}), flush=True)
+        result["hash_seconds"] = self.hash_seconds
+        return result
+
+    def _finish(self, model, steps):
         changed = {}
         for group, names in self.groups.items():
             norms = torch.stack([(self.params[k].detach().cpu() - self.initial[k]).norm() for k in names])
@@ -102,9 +137,9 @@ class UpdateAudit:
             off, _ = scores_for(model, self.probe, 1)
         if torch.equal(after, off):
             raise ValueError("Disabling the trained adapter has no effect")
+        start = time.perf_counter()
         self.frozen.check_live(model)
-        if _other_frozen_state(model) != self.other:
-            raise ValueError("Host table or frozen buffer changed")
+        self.hash_seconds["frozen_after"] = time.perf_counter() - start
         return dict(steps=steps, adapter_lr=self.rates[0], head_lr=self.rates[1],
                     step_two_gradient_norms=self.gradients, updates=changed,
                     frozen_identity=self.frozen.identity, host_and_buffers_sha256=self.other[0],

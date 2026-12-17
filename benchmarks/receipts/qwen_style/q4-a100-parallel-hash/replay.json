@@ -1,0 +1,7 @@
+{
+  "model": "q4",
+  "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+  "validation_rows": 36,
+  "logits_sha256": "517f94b5fcd0bf0e108cde1c9d18dd26c495228e7d0e0046b882349aa90adbc5",
+  "exact_reload": true
+}

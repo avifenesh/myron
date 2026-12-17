@@ -1,0 +1,55 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "pack": "Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA",
+  "pack_revision": "b418ccb8526aa3d6c6f03d39b5c1555c110275ea",
+  "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "compute_capability": "8.0",
+  "driver": "595.112.07",
+  "cuda": "12.6",
+  "torch": "2.14.1+cu126",
+  "python": "3.13.5",
+  "packages": {
+    "peft": "0.22.0",
+    "triton": "3.8.0",
+    "fla-core": "0.6.1",
+    "transformers": "5.27.1",
+    "accelerate": "1.16.0",
+    "safetensors": "0.8.0",
+    "tokenizers": "0.23.3"
+  },
+  "host": {
+    "vcpus": 11,
+    "memory_gib": 70,
+    "swap": "none"
+  },
+  "myron_commit": "fd3ada0ee11470c13f2a55d7ef7b5334312f4a29 plus the partial_resume.py and verify.py changes committed with this receipt",
+  "drinkme_commit": "f7cde7c462e57968a7b186cad006e221ff11baf4",
+  "download": "All files fetched from the pinned public revision. The loader verified every file hash in both processes.",
+  "storage": {
+    "layers": "/data, a network filesystem (9p, cache=remote_revalidating); a single 16 MiB-block read measured 434 MB/s",
+    "ngram_table": "tmpfs (/dev/shm)",
+    "read_workers": 4
+  },
+  "workload": {
+    "command": "myron train-style --model q4 --profile a100 --length 512 --micro 1 --accumulate 8 --rank 16 --epochs 1 --seed 42 --lr 0.0001 --head-lr 0.0005 --verify-updates, then python -m myron.recipes.qwen_style.verify",
+    "train_rows": 72,
+    "validation_rows": 36,
+    "tokens_per_row": 512,
+    "optimizer_steps": 9,
+    "train_sha256": "81835a806eae9364e587ff2b5f14a5928071eb3bd594c6dc9e81b871ee959f13",
+    "validation_sha256": "a553d02c96d7cec98b3191c0792d0af63b75695200568479bfe435abd8ae6e96"
+  },
+  "wall_time": {
+    "started_utc": "2026-12-17T00:12:49Z",
+    "training_process_ended_utc": "2026-12-17T00:24:12Z",
+    "replay_process_ended_utc": "2026-12-17T00:28:54Z",
+    "training_seconds": 167.55489617400008,
+    "final_validation_seconds": 22.833843097,
+    "note": "The training process took 679 s against 1,052 s in q4-a100-public. history.json verification.hash_seconds splits the audit: before the first step the 18-example probe pass took 104.3 s and the per-tensor frozen digests 19.9 s while the 41.98 GB host-table digest ran beside them for 129.5 s; after training the checks took 31.4 s beside a 119.0 s table digest. The replay process took 282 s."
+  },
+  "peak_allocated_bytes": 38909250048,
+  "date": "2026-12-17",
+  "hash_benchmark": "hash_bench.json times each digest separately on the same loaded model, before this run: old serial code 121.93 s, new code with one worker 121.89 s, eight workers 19.88 s, host table 122.30 s. All three frozen identities and the host digest equal q4-a100-public.",
+  "same_as_q4_a100_public": "frozen_identity, host_and_buffers_sha256, gradient count, peak memory and validation accuracy (15/36) match. Per-step losses differ in the third decimal and the logit hash differs; the replay inside each run is exact."
+}

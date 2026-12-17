@@ -17,7 +17,7 @@ from torch import nn
 
 from myron.adapters.lora import inject_lora
 from myron.backends.torch_cuda import runner
-from myron.backends.torch_cuda.partial_resume import PartialResume, _blocks
+from myron.backends.torch_cuda.partial_resume import PartialResume, _BLOCK_BYTES, _blocks
 from myron.contracts import ValDeltaGate
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 
@@ -310,10 +310,10 @@ def test_frozen_values_dtypes_and_strides(dtype):
 
 
 def test_large_noncontiguous_logical_order_and_bound():
-    x = torch.arange(1049600, dtype=torch.float32).reshape(2050, 512).t()
+    x = torch.arange(4198400, dtype=torch.float32).reshape(8200, 512).t()
     blocks = list(_blocks(x))
     assert len(blocks) > 1
-    assert max(b.numel() * b.element_size() for b in blocks) <= 4 << 20
+    assert max(b.numel() * b.element_size() for b in blocks) <= _BLOCK_BYTES
     assert torch.equal(torch.cat([b.flatten() for b in blocks]), x.flatten())
 
 
