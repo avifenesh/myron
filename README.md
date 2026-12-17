@@ -16,6 +16,15 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 The quantization code that was drinkme now lives in [`myron/quant`](myron/quant), with its history. `myron quant --help` lists the planner commands, and `myron.quant.affine` exports, fetches and loads the W8 packs. Code and commands that import `drinkme` still work: `drinkme.X` is the same module as `myron.quant.X`, so existing receipts keep matching their source files. The two published packs keep their names and their `drinkme.json` manifests. Install with `pip install -e ".[quant]"`; [`docs/quant/constraints.txt`](docs/quant/constraints.txt) has the exact versions behind the receipts.
 
+`myron quant export` takes any Hugging Face causal LM and writes the formats serving engines load: compressed-tensors for vLLM and SGLang (`w4a16-gptq`, `w4a16-awq`, `w8a8-int8`, `fp8`, `nvfp4`, `mxfp4`, through llm-compressor) and GGUF for llama.cpp and Ollama (`gguf-q8_0`, `gguf-q6_k`, `gguf-q5_k_m`, `gguf-q4_k_m`, through llama.cpp at a pinned tag). Every export is checked against the BF16 model in the engine that will serve it, on held-out text that LeakageGuard keeps apart from the calibration text, and gets a receipt (`myron-export.json`) with the source revision, versions, sizes, file hashes and the gate's numbers.
+
+```bash
+pip install -e ".[quant,export]"          # Python 3.11+
+uv venv vllm-env && uv pip install --python vllm-env/bin/python vllm   # the gate's vLLM, kept separate
+myron quant export Qwen/Qwen3-8B --format w4a16-gptq,fp8,gguf-q4_k_m --out exports \
+  --vllm-python vllm-env/bin/python
+```
+
 For standard HuggingFace Hub checkpoints (`Qwen/Qwen3-Embedding-4B`, `allenai/OLMoE-1B-7B-0125`, `Qwen/Qwen3-30B-A3B-Base`, `Mixtral`, `Llama`, `Mistral`) on a single **`NVIDIA L4` (`22.04 GiB`)** or **`A100 40 GB`**, [`load_hf_signature_classifier`](myron/adapters/moe_qlora.py) pairs checkpointed zero-pad `packed_varlen` attention + `MultiDepthSpanReadout` + `OrthogonalSignatureHead` with 4-bit NF4 quantization of both 2-D projections and fused 3-D sparse-MoE expert banks (`Transformers 5.27.1 + PEFT 0.22.0` leaves 3-D MoE experts unquantized and upcasts them to `24.54 GiB` FP32 on `OLMoE-1B-7B`, crashing L4 at load). On `Qwen3-Embedding-4B` (`B = 8`, `512–2,048` tokens, `torch 2.15.0+cu132`), Myron ran **`2.80×–3.05×` faster on L4** and **`1.37×–2.76×` faster on A100** (`3.10×` / `2.80×` in `11.83 GiB` BF16 LoRA-16) while cutting `2,048`-token peak VRAM from `15.03 → 6.78 GiB`; on `OLMoE-1B-7B`, it trained all `64` experts (`138.0M` FP32-master params) in **`8.01 GiB` peak VRAM on L4** (and `30.5B` `Qwen3-30B-A3B` in `26.10 GiB` on A100, though per-expert Python NF4 dequantization is `0.715×` slower per step than unquantized FP32 `_grouped_mm` on A100 when `32.8 GiB` fits, and `Qwen3-30B-A3B` all-expert rank-16 LoRA exceeds L4 at `B = 4`; see [`single_gpu_moe_qlora_l4.json`](benchmarks/receipts/single_gpu_moe_qlora_l4.json) and [`single_gpu_moe_qlora_a100.json`](benchmarks/receipts/single_gpu_moe_qlora_a100.json)).
 
 ## Architecture
