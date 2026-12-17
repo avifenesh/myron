@@ -1,0 +1,62 @@
+{
+  "purpose": "First result of the Qwen style recipe on the real 18-writer data it was built for (the NTL authorship task). Run by the NTL session on its own data; scores only, no competition text in Myron.",
+  "source": "Reported by the NTL authorship session on 2026-12-17 (its run on WRX); transcribed by the Myron owner session from that report.",
+  "command": "myron train-style --model q38 --profile a100 --source <q38 W8 pack in /dev/shm> --train train.jsonl --validation valid.jsonl --labels labels.json --length 512 --micro 1 --accumulate 8 --rank 16 --verify-updates, then python -m myron.recipes.qwen_style.verify",
+  "myron_commit": "5a0751e",
+  "pack": "Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA at d94e6e42b55995f95813ba59de9f360b746169c6, manifest f094c508ecf8ba5ba1e6385385c0c86bd79b046a9fd5fe5f5b9e1ae4611580b2",
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (SM120), torch 2.15.0+cu132, CUDA 13.2, triton 3.9.0, peft 0.22.0, fla-core 0.6.1, transformers 5.27.1, tokenizers 0.23.3, safetensors 0.8.0",
+  "data": {
+    "classes": 18,
+    "train_rows": 3600,
+    "validation_rows": 648,
+    "split_check": "the recipe's check_splits passed (12-word overlap and tokenized-prefix check)"
+  },
+  "training": {
+    "optimizer_steps": 450,
+    "epochs": 1,
+    "lr_schedule": "constant",
+    "training_wall_seconds": 1380.73,
+    "mean_step_seconds": 3.068,
+    "final_validation_seconds": 160.72,
+    "peak_memory_bytes": 37066086912,
+    "note": "includes cold Triton compilation; on SM120 fla-core 0.6.1 fell back to its PyTorch reference for chunk_gated_delta_rule and causal_conv1d_fn"
+  },
+  "verification": {
+    "finite_nonzero_step2_gradients": "162/162",
+    "frozen_unchanged": true,
+    "exact_reload": true,
+    "probe_ce_before": 2.90002,
+    "probe_ce_after": 1.257645,
+    "probe_ce_adapter_off": 1.749688,
+    "adapter_max_logit_delta": 6.495385,
+    "logits_sha256": "3e63857866345cecd898d544178ef4646f380836a24a2be30f1b686893cd2655"
+  },
+  "validation": {
+    "accuracy": 0.317901,
+    "correct": 206,
+    "macro_f1": 0.261962,
+    "cross_entropy": 1.948479
+  },
+  "baselines_same_648_rows": {
+    "char_2_5_tfidf_ridge_same_3600_train_rows": {
+      "accuracy": 0.28395,
+      "macro_f1": 0.26591
+    },
+    "trained_on_641k_external_corpus_not_same_training_data": {
+      "deberta_v3_large_meta_myron": {
+        "accuracy": 0.58796,
+        "macro_f1": 0.575
+      },
+      "qwen3_4b_base_meta_myron": {
+        "accuracy": 0.58488,
+        "macro_f1": 0.57241
+      },
+      "styledistance_meta_myron": {
+        "accuracy": 0.49846,
+        "macro_f1": 0.4748
+      }
+    }
+  },
+  "reading": "With 3,600 rows and one constant-LR epoch the recipe beats a character TF-IDF baseline on accuracy (+3.4 pp) but not on macro-F1 (-0.004), and is far below models trained on the 641k-row external corpus. Those models saw much more data, so they are not a same-data comparison.",
+  "date": "2026-12-17"
+}
