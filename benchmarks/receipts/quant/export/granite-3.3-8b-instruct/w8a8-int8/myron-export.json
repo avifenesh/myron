@@ -1,0 +1,92 @@
+{
+  "tool": "myron quant export",
+  "source": "ibm-granite/granite-3.3-8b-instruct",
+  "source_revision": "51dd4bc2ade4059a6bd87649d68aa11e4fb2529b",
+  "format": "w8a8-int8",
+  "scheme": "W8A8",
+  "algorithm": "gptq",
+  "engine": "vllm",
+  "note": "INT8 weights and activations",
+  "data": {
+    "calibration": {
+      "dataset": "HuggingFaceH4/ultrachat_200k",
+      "split": "train_sft",
+      "revision": "8049631c405ae6576f93f445c6b8166f76f5505a"
+    },
+    "heldout": {
+      "dataset": "Salesforce/wikitext",
+      "config": "wikitext-2-raw-v1",
+      "split": "test",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+    }
+  },
+  "gate_windows": 64,
+  "gate_length": 512,
+  "gpu": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "capability": [
+      12,
+      0
+    ],
+    "torch": "2.14.1+cu132",
+    "cuda": "13.2"
+  },
+  "export": {
+    "seconds": 307.3,
+    "peak_gpu_bytes": 4124429312,
+    "calibration_windows": 256,
+    "calibration_length": 2048
+  },
+  "ignore": [
+    "lm_head",
+    "re:.*lm_head$",
+    "re:.*embed_tokens$",
+    "re:.*visual.*",
+    "re:.*vision_tower.*",
+    "re:.*multi_modal_projector.*",
+    "re:.*mlp\\.gate$",
+    "re:.*router.*",
+    "re:.*linear_attn\\.in_proj_a$",
+    "re:.*linear_attn\\.in_proj_b$"
+  ],
+  "versions": {
+    "llmcompressor": "0.16.0",
+    "compressed-tensors": "0.21.0",
+    "transformers": "5.27.1",
+    "torch": "2.14.1+cu132"
+  },
+  "gate": {
+    "skipped": "vLLM 0.35 has INT8 W8A8 kernels only below SM100; gate on SM80/SM89/SM90"
+  },
+  "wall_seconds": 307.3,
+  "files": {
+    "chat_template.jinja": {
+      "bytes": 4566,
+      "sha256": "0bea7711316005a1c37c9941a7ee2a26311d223c979abee416aab0a402fc5b56"
+    },
+    "config.json": {
+      "bytes": 1922,
+      "sha256": "ec8e38d38cf39d3b44aaced527ff4bb5c4bf820d06c3ff12c6bf93aad6fc2f79"
+    },
+    "generation_config.json": {
+      "bytes": 132,
+      "sha256": "9c95e80167f08fbeb1feba239e0749507c25d18ffab43ffa10887821eed21c38"
+    },
+    "model.safetensors": {
+      "bytes": 8375820872,
+      "sha256": "c2264763443460d6acd5bc504785e67e38b49ebeb84fa318a39786bc9bb4f608"
+    },
+    "recipe.yaml": {
+      "bytes": 508,
+      "sha256": "29b786f65e41795bcfd523f35695f2aed91275b5db188edb55c0bbe06020aec1"
+    },
+    "tokenizer.json": {
+      "bytes": 3476578,
+      "sha256": "91168e938f05796aa6dcca7e485e4b30ab52785320c7a6391ecef86e6c84681e"
+    },
+    "tokenizer_config.json": {
+      "bytes": 642,
+      "sha256": "0992b81d1f497808c3fd601964195aab6bb50010765307ce3b7cd22da12af356"
+    }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "tool": "myron quant export",
+  "source": "Qwen/Qwen3-8B",
+  "source_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "format": "gguf-q4_k_m",
+  "scheme": "Q4_K_M",
+  "algorithm": "gguf",
+  "engine": "llama.cpp",
+  "note": "4-bit k-quant GGUF with an importance matrix",
+  "data": {
+    "calibration": {
+      "dataset": "HuggingFaceH4/ultrachat_200k",
+      "split": "train_sft",
+      "revision": "8049631c405ae6576f93f445c6b8166f76f5505a"
+    },
+    "heldout": {
+      "dataset": "Salesforce/wikitext",
+      "config": "wikitext-2-raw-v1",
+      "split": "test",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+    }
+  },
+  "gate_windows": 64,
+  "gate_length": 512,
+  "gpu": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "capability": [
+      12,
+      0
+    ],
+    "torch": "2.14.1+cu132",
+    "cuda": "13.2"
+  },
+  "export": {
+    "seconds": 29.6,
+    "imatrix": true
+  },
+  "versions": {
+    "llama_cpp": "v1.2.0",
+    "llama_cpp_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+    "gguf": "0.19.0",
+    "transformers": "5.27.1",
+    "torch": "2.14.1+cu132"
+  },
+  "gate": {
+    "ppl_quant": 10.309466,
+    "ppl_base": 10.058155,
+    "kl_mean": 0.028826,
+    "kl_p99": 0.341889,
+    "kl_max": 5.175253,
+    "top1_agreement_pct": 93.303,
+    "sample": "The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The",
+    "note": "llama-perplexity segments the held-out text itself and scores the second half of each window, so these perplexities compare only with this file's BF16 base, not with vLLM's"
+  },
+  "wall_seconds": 35.8,
+  "files": {
+    "Qwen3-8B-Q4_K_M.gguf": {
+      "bytes": 5027791456,
+      "sha256": "2d0d6839015509da8a5e3d78ea1584037e3c1142417570b48ffb19e102fa2566"
+    }
+  }
+}

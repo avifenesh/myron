@@ -1,0 +1,26 @@
+{
+  "q8_0": {
+    "kl_mean": 0.060298,
+    "kl_p99": 2.548881,
+    "kl_max": 11.115903,
+    "top1_agreement_pct": 96.906,
+    "ppl_quant": 6.627534,
+    "ppl_base": 6.337948
+  },
+  "q8_0-embd-bf16": {
+    "kl_mean": 0.020576,
+    "kl_p99": 0.479795,
+    "kl_max": 11.14533,
+    "top1_agreement_pct": 97.506,
+    "ppl_quant": 6.397325,
+    "ppl_base": 6.337948
+  },
+  "q8_0-embd-out-bf16": {
+    "kl_mean": 0.020576,
+    "kl_p99": 0.479795,
+    "kl_max": 11.14533,
+    "top1_agreement_pct": 97.506,
+    "ppl_quant": 6.397325,
+    "ppl_base": 6.337948
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "tool": "myron quant export",
+  "source": "Qwen/Qwen3-8B",
+  "source_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "format": "w8a8-int8",
+  "failed": "RuntimeError: vLLM scoring failed for out/Qwen3-8B/w8a8-int8:\nin _runtime_wrapper\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py\", line 2594, in __call__\n    return self.compiled_fn(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_inductor/output_code.py\", line 828, in __call__\n    return self.current_callable(inputs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/.cache/vllm/torch_compile_cache/torch_aot_compile/771a9d6110609d681dd49428f6d06903d55dc56fff71d41f054d1ec9e4c0cf21/inductor_cache/y6/cy66cdv3gs5vgaqkzdtg6tkckvggtvixevjwdry6dnd277b3c475.py\", line 917, in call\n    torch.ops._C.cutlass_scaled_mm.default(buf8, buf0, arg4_1, buf3, arg5_1, None)\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_ops.py\", line 916, in __call__\n    return self._op(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_compile.py\", line 54, in inner\n    return disable_fn(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py\", line 1548, in _fn\n    return fn(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py\", line 477, in __torch_dispatch__\n    res = func(*args, **kwargs)\n          ^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/torch/_ops.py\", line 916, in __call__\n    return self._op(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: dispatch_scaled_mm, /workspace/csrc/quantization/w8a8/cutlass/c3x/scaled_mm_helper.hpp:34, Int8 not supported on SM120. Use FP8 quantization instead, or run on older arch (SM < 100).\nTraceback (most recent call last):\n  File \"/data/home/qexp/src/myron/quant/export/vllm_worker.py\", line 43, in <module>\n    main()\n  File \"/data/home/qexp/src/myron/quant/export/vllm_worker.py\", line 19, in main\n    llm = LLM(model=model, max_model_len=length + 32, gpu_memory_utilization=0.85, max_logprobs=k,\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/entrypoints/llm.py\", line 362, in __init__\n    self.llm_engine = LLMEngine.from_engine_args(\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/llm_engine.py\", line 195, in from_engine_args\n    return cls(\n           ^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/llm_engine.py\", line 120, in __init__\n    self.engine_core = EngineCoreClient.make_client(\n                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/core_client.py\", line 143, in make_client\n    return SyncMPClient(\n           ^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/tracing/otel.py\", line 175, in sync_wrapper\n    return func(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/core_client.py\", line 1006, in __init__\n    super().__init__(\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/core_client.py\", line 738, in __init__\n    with launch_core_engines(\n         ^^^^^^^^^^^^^^^^^^^^\n  File \"/data/home/.local/share/uv/python/cpython-3.12.15-linux-x86_64-gnu/lib/python3.12/contextlib.py\", line 144, in __exit__\n    next(self.gen)\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/utils.py\", line 1410, in launch_core_engines\n    wait_for_engine_startup(\n  File \"/data/home/qexp/vllm/lib/python3.12/site-packages/vllm/v1/engine/utils.py\", line 1494, in wait_for_engine_startup\n    raise RuntimeError(\nRuntimeError: Engine core initial",
+  "files": {
+    "chat_template.jinja": {
+      "bytes": 4168,
+      "sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+    },
+    "config.json": {
+      "bytes": 1861,
+      "sha256": "6435cda6f2a424a8a8396048949d0e74c8b7a3bcd814540b405ef6fda255eff2"
+    },
+    "generation_config.json": {
+      "bytes": 239,
+      "sha256": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2"
+    },
+    "model.safetensors": {
+      "bytes": 9438580672,
+      "sha256": "fa26368a708e8a7634a881e6d902e6e8c88bd803aa561ea7724d3a468f36636a"
+    },
+    "recipe.yaml": {
+      "bytes": 508,
+      "sha256": "29b786f65e41795bcfd523f35695f2aed91275b5db188edb55c0bbe06020aec1"
+    },
+    "tokenizer.json": {
+      "bytes": 11422650,
+      "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+    },
+    "tokenizer_config.json": {
+      "bytes": 693,
+      "sha256": "2e3bd3cb5055f7a903a54e7062b2fd14d21b70f4174c3ffcd9fc81ec50a25631"
+    }
+  }
+}

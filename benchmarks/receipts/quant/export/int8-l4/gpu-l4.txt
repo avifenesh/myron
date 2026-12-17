@@ -1,0 +1,5 @@
+NVIDIA L4, 595.112.07, 23034 MiB
+/usr/local/cuda/bin/nvcc
+myron env 2.14.1+cu132 13.2 5.27.1 0.16.0 0.21.0
+vllm env 0.35.0 2.14.0+cu132 0.20.1
+(PosixPath('/data/home/.cache/myron/llama.cpp'), PosixPath('/data/home/.cache/myron/llama.cpp/build/bin'), '7b923e60af99239b876f33c192b736623ab573cf')

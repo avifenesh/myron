@@ -1,0 +1,240 @@
+{
+  "slice": "13: myron quant export",
+  "myron_branch": "quant-export",
+  "models": {
+    "Qwen/Qwen3-8B": "b968826d9c46dd6066d109eabc6255188de91218",
+    "ibm-granite/granite-3.3-8b-instruct": "51dd4bc2ade4059a6bd87649d68aa11e4fb2529b"
+  },
+  "hardware": {
+    "pro6000": "NVIDIA RTX PRO 6000 Blackwell Server Edition (SM120), driver 595.112.07, torch 2.14.1+cu132",
+    "l4": "NVIDIA L4 (SM89), for INT8 W8A8, which vLLM 0.35 does not serve on SM120"
+  },
+  "versions": {
+    "llmcompressor": "0.16.0",
+    "compressed-tensors": "0.21.0 (writer), 0.20.1 (vLLM)",
+    "vllm": "0.35.0",
+    "transformers": "5.27.1",
+    "llama_cpp": "v1.2.0 / 7b923e60af99239b876f33c192b736623ab573cf"
+  },
+  "data": {
+    "calibration": "HuggingFaceH4/ultrachat_200k train_sft @ 8049631c405ae6576f93f445c6b8166f76f5505a, 256 x 2048 tokens",
+    "heldout": "Salesforce/wikitext wikitext-2-raw-v1 test @ b08601e04326c79dfdd32d625aee71d232d685c3, 64 x 512 tokens; LeakageGuard checked disjoint"
+  },
+  "gate": "compressed-tensors: vLLM prompt log-probs on the same windows for BF16 and the export (perplexity, top-1 agreement, top-20 overlap). GGUF: llama-perplexity --kl-divergence against the BF16 GGUF (mean/p99/max KL, same top token). Perplexities are comparable only within one engine.",
+  "notes": [
+    "These runs predate the noise-floor and verdict code; their receipts carry gate numbers but no verdict.",
+    "INT8 W8A8 on the RTX PRO 6000: export succeeded, vLLM 0.35 refused to serve it ('Int8 not supported on SM120'); gated on the L4 instead (int8-l4/).",
+    "Granite GGUF formats Q6_K/Q5_K_M/Q4_K_M first failed with a full disk (logs/granite-run1.log) and were rerun; the receipts are the rerun.",
+    "granite-q8-diagnosis/: the Granite Q8_0 KL tail comes from llama.cpp's int8 activation path, not weight rounding (see summary.txt)."
+  ],
+  "receipts": {
+    "Qwen3-8B/fp8/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 9450011850,
+      "wall_seconds": 84.2,
+      "ppl_base": 13.708057403564453,
+      "ppl_quant": 13.847125053405762,
+      "top1_agreement_pct": 95.23299902152642,
+      "topk_overlap_pct": 94.71563111545987
+    },
+    "Qwen3-8B/gguf-q4_k_m/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 5027791456,
+      "wall_seconds": 35.8,
+      "ppl_base": 10.058155,
+      "ppl_quant": 10.309466,
+      "top1_agreement_pct": 93.303,
+      "kl_mean": 0.028826,
+      "kl_p99": 0.341889,
+      "kl_max": 5.175253
+    },
+    "Qwen3-8B/gguf-q5_k_m/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 5851120224,
+      "wall_seconds": 91.5,
+      "ppl_base": 10.058155,
+      "ppl_quant": 10.250967,
+      "top1_agreement_pct": 96.017,
+      "kl_mean": 0.010046,
+      "kl_p99": 0.104218,
+      "kl_max": 3.57322
+    },
+    "Qwen3-8B/gguf-q6_k/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 6725906848,
+      "wall_seconds": 20.6,
+      "ppl_base": 10.058155,
+      "ppl_quant": 10.205028,
+      "top1_agreement_pct": 96.489,
+      "kl_mean": 0.006168,
+      "kl_p99": 0.060986,
+      "kl_max": 0.673226
+    },
+    "Qwen3-8B/gguf-q8_0/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 8709525920,
+      "wall_seconds": 73,
+      "ppl_base": 10.058155,
+      "ppl_quant": 10.18458,
+      "top1_agreement_pct": 98.248,
+      "kl_mean": 0.001495,
+      "kl_p99": 0.013444,
+      "kl_max": 0.278963
+    },
+    "Qwen3-8B/mxfp4/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 6191382541,
+      "wall_seconds": 302.2,
+      "ppl_base": 13.708057403564453,
+      "ppl_quant": 14.214458465576172,
+      "top1_agreement_pct": 88.84845890410958,
+      "topk_overlap_pct": 87.43456457925636
+    },
+    "Qwen3-8B/nvfp4/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 6408494722,
+      "wall_seconds": 146.8,
+      "ppl_base": 13.708057403564453,
+      "ppl_quant": 14.090612411499023,
+      "top1_agreement_pct": 86.57962328767124,
+      "topk_overlap_pct": 85.10564456947162
+    },
+    "Qwen3-8B/w4a16-awq/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 6110047539,
+      "wall_seconds": 823.4,
+      "ppl_base": 13.708057403564453,
+      "ppl_quant": 14.862771034240723,
+      "top1_agreement_pct": 88.80259295499022,
+      "topk_overlap_pct": 87.05876956947162
+    },
+    "Qwen3-8B/w4a16-gptq/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 6082884106,
+      "wall_seconds": 430.7,
+      "ppl_base": 13.708057403564453,
+      "ppl_quant": 14.269449234008789,
+      "top1_agreement_pct": 89.16340508806262,
+      "topk_overlap_pct": 87.55901418786692
+    },
+    "Qwen3-8B/w8a8-int8/myron-export.json": {
+      "gpu": null,
+      "size_bytes": 9450010791,
+      "wall_seconds": null,
+      "failed": "RuntimeError: vLLM scoring failed for out/Qwen3-8B/w8a8-int8:"
+    },
+    "granite-3.3-8b-instruct/fp8/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 8379306423,
+      "wall_seconds": 107.2,
+      "ppl_base": 9.731022834777832,
+      "ppl_quant": 9.950128555297852,
+      "top1_agreement_pct": 89.96758806262231,
+      "topk_overlap_pct": 88.2661142367906
+    },
+    "granite-3.3-8b-instruct/gguf-q4_k_m/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 4942879648,
+      "wall_seconds": 36.4,
+      "ppl_base": 6.337948,
+      "ppl_quant": 6.753162,
+      "top1_agreement_pct": 89.89,
+      "kl_mean": 0.118562,
+      "kl_p99": 3.027147,
+      "kl_max": 11.243542
+    },
+    "granite-3.3-8b-instruct/gguf-q5_k_m/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 5797469088,
+      "wall_seconds": 94.4,
+      "ppl_base": 6.337948,
+      "ppl_quant": 6.61265,
+      "top1_agreement_pct": 93.37,
+      "kl_mean": 0.080085,
+      "kl_p99": 2.523714,
+      "kl_max": 11.101707
+    },
+    "granite-3.3-8b-instruct/gguf-q6_k/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 6705470176,
+      "wall_seconds": 19.5,
+      "ppl_base": 6.337948,
+      "ppl_quant": 6.349966,
+      "top1_agreement_pct": 95.925,
+      "kl_mean": 0.016541,
+      "kl_p99": 0.308975,
+      "kl_max": 3.172229
+    },
+    "granite-3.3-8b-instruct/gguf-q8_0/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 8684271104,
+      "wall_seconds": 18.7,
+      "ppl_base": 6.337948,
+      "ppl_quant": 6.627534,
+      "top1_agreement_pct": 96.906,
+      "kl_mean": 0.060298,
+      "kl_p99": 2.548881,
+      "kl_max": 11.115903
+    },
+    "granite-3.3-8b-instruct/mxfp4/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 4640560874,
+      "wall_seconds": 328.4,
+      "ppl_base": 9.731022834777832,
+      "ppl_quant": 9.780133247375488,
+      "top1_agreement_pct": 81.80650684931507,
+      "topk_overlap_pct": 77.78757950097848
+    },
+    "granite-3.3-8b-instruct/nvfp4/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 4889660607,
+      "wall_seconds": 167,
+      "ppl_base": 9.731022834777832,
+      "ppl_quant": 10.317237854003906,
+      "top1_agreement_pct": 79.69055772994129,
+      "topk_overlap_pct": 76.117447407045
+    },
+    "granite-3.3-8b-instruct/w4a16-awq/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 4547239976,
+      "wall_seconds": 888.3,
+      "ppl_base": 9.731022834777832,
+      "ppl_quant": 10.173922538757324,
+      "top1_agreement_pct": 81.22553816046967,
+      "topk_overlap_pct": 77.99703400195696
+    },
+    "granite-3.3-8b-instruct/w4a16-gptq/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 4516075327,
+      "wall_seconds": 405.3,
+      "ppl_base": 9.731022834777832,
+      "ppl_quant": 10.330782890319824,
+      "top1_agreement_pct": 81.10934442270059,
+      "topk_overlap_pct": 76.77210738747554
+    },
+    "granite-3.3-8b-instruct/w8a8-int8/myron-export.json": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "size_bytes": 8379305220,
+      "wall_seconds": 307.3,
+      "skipped": "vLLM 0.35 has INT8 W8A8 kernels only below SM100; gate on SM80/SM89/SM90"
+    },
+    "int8-l4/Qwen3-8B/w8a8-int8/myron-export.json": {
+      "gpu": "NVIDIA L4",
+      "size_bytes": 9450010791,
+      "wall_seconds": 1935.5,
+      "ppl_base": 13.71619987487793,
+      "ppl_quant": 13.719865798950195,
+      "top1_agreement_pct": 87.14530332681018,
+      "topk_overlap_pct": 87.21547822896281
+    },
+    "int8-l4/granite-3.3-8b-instruct/w8a8-int8/myron-export.json": {
+      "gpu": "NVIDIA L4",
+      "size_bytes": 8379305220,
+      "wall_seconds": 2118.6,
+      "ppl_base": 9.73538875579834,
+      "ppl_quant": 11.380373001098633,
+      "top1_agreement_pct": 86.10261741682974,
+      "topk_overlap_pct": 83.70107632093932
+    }
+  }
+}

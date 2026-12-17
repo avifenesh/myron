@@ -1,0 +1,8 @@
+2026-12-17T18:58:55Z setup_start
+2026-12-17T19:03:17Z setup_done
+2026-12-17T19:03:17Z export_start Qwen3-8B w4a16-gptq,w4a16-awq,w8a8-int8,fp8,nvfp4,mxfp4,gguf-q8_0,gguf-q6_k,gguf-q5_k_m,gguf-q4_k_m
+2026-12-17T19:44:24Z export_done Qwen3-8B
+2026-12-17T19:45:13Z export_start granite-3.3-8b-instruct w4a16-gptq,w4a16-awq,w8a8-int8,fp8,nvfp4,mxfp4,gguf-q8_0,gguf-q6_k,gguf-q5_k_m,gguf-q4_k_m
+2026-12-17T20:24:53Z export_done granite-3.3-8b-instruct
+2026-12-17T20:34:42Z export_start granite-3.3-8b-instruct gguf-q8_0,gguf-q6_k,gguf-q5_k_m,gguf-q4_k_m
+2026-12-17T20:37:53Z export_done granite-3.3-8b-instruct

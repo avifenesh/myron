@@ -1,0 +1,11 @@
+2026-12-17T19:45:11Z setup_start
+2026-12-17T19:59:05Z setup_done
+2026-12-17T19:59:05Z export_start Qwen3-8B w8a8-int8
+2026-12-17T20:30:23Z export_done Qwen3-8B
+2026-12-17T20:30:23Z export_start granite-3.3-8b-instruct w8a8-int8
+2026-12-17T20:34:44Z export_start Qwen3-8B w8a8-int8
+2026-12-17T20:56:51Z export_start granite-3.3-8b-instruct w8a8-int8
+2026-12-17T20:56:58Z export_start Qwen3-8B w8a8-int8
+2026-12-17T21:30:06Z export_done Qwen3-8B
+2026-12-17T21:30:06Z export_start granite-3.3-8b-instruct w8a8-int8
+2026-12-17T22:06:11Z export_done granite-3.3-8b-instruct

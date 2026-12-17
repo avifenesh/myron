@@ -1,0 +1,100 @@
+{
+  "tool": "myron quant export",
+  "source": "Qwen/Qwen3-8B",
+  "source_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "format": "mxfp4",
+  "scheme": "MXFP4",
+  "algorithm": "gptq",
+  "engine": "vllm",
+  "note": "MXFP4 weights and activations, GPTQ",
+  "data": {
+    "calibration": {
+      "dataset": "HuggingFaceH4/ultrachat_200k",
+      "split": "train_sft",
+      "revision": "8049631c405ae6576f93f445c6b8166f76f5505a"
+    },
+    "heldout": {
+      "dataset": "Salesforce/wikitext",
+      "config": "wikitext-2-raw-v1",
+      "split": "test",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+    }
+  },
+  "gate_windows": 64,
+  "gate_length": 512,
+  "gpu": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "capability": [
+      12,
+      0
+    ],
+    "torch": "2.14.1+cu132",
+    "cuda": "13.2"
+  },
+  "export": {
+    "seconds": 238.1,
+    "peak_gpu_bytes": 4767330816,
+    "calibration_windows": 256,
+    "calibration_length": 2048
+  },
+  "ignore": [
+    "lm_head",
+    "re:.*lm_head$",
+    "re:.*embed_tokens$",
+    "re:.*visual.*",
+    "re:.*vision_tower.*",
+    "re:.*multi_modal_projector.*",
+    "re:.*mlp\\.gate$",
+    "re:.*router.*",
+    "re:.*linear_attn\\.in_proj_a$",
+    "re:.*linear_attn\\.in_proj_b$"
+  ],
+  "versions": {
+    "llmcompressor": "0.16.0",
+    "compressed-tensors": "0.21.0",
+    "transformers": "5.27.1",
+    "torch": "2.14.1+cu132"
+  },
+  "gate": {
+    "note": "vLLM prompt log-probs on the same token windows for both models; top-k is vLLM's top-k",
+    "positions": 32704,
+    "ppl_base": 13.708057403564453,
+    "ppl_quant": 14.214458465576172,
+    "top1_agreement_pct": 88.84845890410958,
+    "topk": 20,
+    "topk_overlap_pct": 87.43456457925636,
+    "mean_abs_delta_logprob": 0.29550206661224365,
+    "sample": " Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The"
+  },
+  "wall_seconds": 302.2,
+  "files": {
+    "chat_template.jinja": {
+      "bytes": 4168,
+      "sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+    },
+    "config.json": {
+      "bytes": 2026,
+      "sha256": "0fe9c8f7c6061151d6641fdd2a8ae50359c274b99ec516c928d5a2a38e33ebdd"
+    },
+    "generation_config.json": {
+      "bytes": 239,
+      "sha256": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2"
+    },
+    "model.safetensors": {
+      "bytes": 6179952256,
+      "sha256": "4c0c3473dad8d34952a332349bcf59d58b4cc9d11be19c671baf809aaf2190d9"
+    },
+    "recipe.yaml": {
+      "bytes": 509,
+      "sha256": "b26f4165ccc80220571bda1ec705d77a86e3ab7324e10dcf5605b7666b7bb88a"
+    },
+    "tokenizer.json": {
+      "bytes": 11422650,
+      "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+    },
+    "tokenizer_config.json": {
+      "bytes": 693,
+      "sha256": "2e3bd3cb5055f7a903a54e7062b2fd14d21b70f4174c3ffcd9fc81ec50a25631"
+    }
+  }
+}

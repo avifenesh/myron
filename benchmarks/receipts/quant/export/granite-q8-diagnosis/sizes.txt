@@ -1,0 +1,11 @@
+16344139200 base.gguf
+6705470176 q6k.gguf
+9313416704 q8_attnout.gguf
+9627989504 q8_attnqkv.gguf
+10445905664 q8_embd_attnall.gguf
+9502187264 q8_embd_attnout.gguf
+10839121664 q8_embd_ffndown.gguf
+8873041664 q8_embd.gguf
+10650351104 q8_ffndown.gguf
+12616431104 q8_ffnup.gguf
+8684271104 q8.gguf

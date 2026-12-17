@@ -256,7 +256,7 @@
 - **Done with Avi's OK:** `avifenesh/drinkme` archived; model cards updated in new revisions (Qwen4 `777f794`, Qwen3.8 `d94e6e4`).
 
 ### Slice 13 — Universal `myron quant`: any Hugging Face model to the formats serving engines load
-- **Status:** `in_progress` (started 2026-12-17).
+- **Status:** `measured & shipped` for the first cut (2026-12-18): Qwen3-8B and Granite-3.3-8B-Instruct in all ten formats ([receipts](benchmarks/receipts/quant/export/run.json)). Each export now gets a noise floor, tail statistics, a PASS/WARN/FAIL verdict and a BF16 repair ladder for failing GGUFs. Open: INT8 W8A8 is not served by vLLM 0.35 on SM100/SM120 (gated on SM89 instead); Granite Q8_0 keeps a flash-attention tail (max 7 nats) even with the repair; head-to-head against AutoRound, GPTQModel and Unsloth GGUFs is next.
 - **Why:** `myron.quant` writes only its own formats (`drinkme-affine`, EXL3, MLX affine), so nothing outside Myron can load its output. Users pick a quantizer by "my model in, a file my engine loads out", and by whether the result is still good.
 - **Scope, first cut:** `myron quant export MODEL --format F --out DIR` for any Hugging Face causal LM (hub id or local directory, pinned revision recorded):
   - compressed-tensors for vLLM and SGLang through llm-compressor `oneshot`: `w4a16-gptq`, `w4a16-awq`, `fp8` (FP8_DYNAMIC, no calibration), `nvfp4`, `mxfp4`, `w8a8-int8`;
