@@ -14,15 +14,19 @@ confidence layer for both open- and closed-weight generators.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
-from myron.backends.torch_cuda.kernels.chunked_head import chunked_token_logprobs
+from myron.backends.torch_cuda.kernels.chunked_head import (
+    chunked_frozen_head_logprobs,
+    chunked_token_logprobs,
+)
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.routed_likelihood import RoutedLoRALinear
@@ -35,7 +39,9 @@ class RoutedMTPBatch:
     input_ids: torch.Tensor  # int64[B, T]
     attention_mask: torch.Tensor  # int64/bool[B, T]
     candidate_authors: torch.Tensor  # int64[B, M], col 0 is the true author!
-    word_start_mask: torch.Tensor | None = None  # float32[B, T], optional weight mask for word boundaries
+    word_start_mask: torch.Tensor | None = (
+        None  # float32[B, T], optional weight mask for word boundaries
+    )
 
 
 class _RMSNorm(nn.Module):
@@ -50,7 +56,9 @@ class _RMSNorm(nn.Module):
         return (normed * self.weight.float()).to(x.dtype)
 
 
-def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+def _apply_rotary(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
     # x: [B, n_heads, T, head_dim], cos/sin: [1, 1, T, head_dim//2]
     d2 = x.shape[-1] // 2
     x1, x2 = x[..., :d2], x[..., d2:]
@@ -71,10 +79,16 @@ class CausalRoutedMTPBlock(nn.Module):
         rank: int = 24,
         alpha: float = 48.0,
         max_horizons: int = 4,
+        *,
+        training_bf16: bool = False,
     ) -> None:
         super().__init__()
+        if type(training_bf16) is not bool:
+            raise TypeError("training_bf16 must be a bool")
         if hidden_size % n_heads != 0:
-            raise ValueError(f"hidden_size ({hidden_size}) must be divisible by n_heads ({n_heads})")
+            raise ValueError(
+                f"hidden_size ({hidden_size}) must be divisible by n_heads ({n_heads})"
+            )
         self.hidden_size = int(hidden_size)
         self.n_authors = int(n_authors)
         self.n_heads = int(n_heads)
@@ -93,10 +107,18 @@ class CausalRoutedMTPBlock(nn.Module):
             eh_base.weight[:, :hidden_size].copy_(torch.eye(hidden_size))
         for p in eh_base.parameters():
             p.requires_grad_(True)
-        self.eh_proj = RoutedLoRALinear(eh_base, n_authors=n_authors, rank=rank, alpha=alpha)
+        self.eh_proj = RoutedLoRALinear(
+            eh_base,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
 
         # Horizon + Author step embedding [max_horizons, n_authors, H]
-        self.horizon_author_bias = nn.Parameter(torch.zeros(max_horizons, n_authors, hidden_size))
+        self.horizon_author_bias = nn.Parameter(
+            torch.zeros(max_horizons, n_authors, hidden_size)
+        )
 
         # Causal self-attention with shared base + K-author routed LoRA
         self.attn_norm = _RMSNorm(hidden_size)
@@ -104,14 +126,40 @@ class CausalRoutedMTPBlock(nn.Module):
         k_b = nn.Linear(hidden_size, hidden_size, bias=False)
         v_b = nn.Linear(hidden_size, hidden_size, bias=False)
         o_b = nn.Linear(hidden_size, hidden_size, bias=False)
-        nn.init.zeros_(o_b.weight)  # Zero-init residual output at step 0 for smooth warm start!
+        nn.init.zeros_(
+            o_b.weight
+        )  # Zero-init residual output at step 0 for smooth warm start!
         for lin in (q_b, k_b, v_b, o_b):
             for p in lin.parameters():
                 p.requires_grad_(True)
-        self.q_proj = RoutedLoRALinear(q_b, n_authors=n_authors, rank=rank, alpha=alpha)
-        self.k_proj = RoutedLoRALinear(k_b, n_authors=n_authors, rank=rank, alpha=alpha)
-        self.v_proj = RoutedLoRALinear(v_b, n_authors=n_authors, rank=rank, alpha=alpha)
-        self.o_proj = RoutedLoRALinear(o_b, n_authors=n_authors, rank=rank, alpha=alpha)
+        self.q_proj = RoutedLoRALinear(
+            q_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
+        self.k_proj = RoutedLoRALinear(
+            k_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
+        self.v_proj = RoutedLoRALinear(
+            v_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
+        self.o_proj = RoutedLoRALinear(
+            o_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
 
         # SwiGLU MLP with shared base + K-author routed LoRA
         self.mlp_norm = _RMSNorm(hidden_size)
@@ -122,14 +170,35 @@ class CausalRoutedMTPBlock(nn.Module):
         for lin in (gate_b, up_b, down_b):
             for p in lin.parameters():
                 p.requires_grad_(True)
-        self.gate_proj = RoutedLoRALinear(gate_b, n_authors=n_authors, rank=rank, alpha=alpha)
-        self.up_proj = RoutedLoRALinear(up_b, n_authors=n_authors, rank=rank, alpha=alpha)
-        self.down_proj = RoutedLoRALinear(down_b, n_authors=n_authors, rank=rank, alpha=alpha)
+        self.gate_proj = RoutedLoRALinear(
+            gate_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
+        self.up_proj = RoutedLoRALinear(
+            up_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
+        self.down_proj = RoutedLoRALinear(
+            down_b,
+            n_authors=n_authors,
+            rank=rank,
+            alpha=alpha,
+            training_bf16=training_bf16,
+        )
 
         # Per-author output RMSNorm scale adjustment
         self.author_out_scale = nn.Parameter(torch.ones(n_authors, hidden_size))
 
-        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
+        inv_freq = 1.0 / (
+            10000.0
+            ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim)
+        )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
         self._routed_modules: list[RoutedLoRALinear] = [
@@ -152,7 +221,9 @@ class CausalRoutedMTPBlock(nn.Module):
         for mod in self._routed_modules:
             mod._active_routes = routes
 
-    def _rope(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    def _rope(
+        self, seq_len: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         t = torch.arange(seq_len, device=device, dtype=torch.float32)
         freqs = torch.outer(t, self.inv_freq)  # [T, head_dim//2]
         cos = freqs.cos().to(dtype)[None, None, :, :]
@@ -174,37 +245,70 @@ class CausalRoutedMTPBlock(nn.Module):
                 # Horizon k=1: adapt trunk state directly (no future token input!)
                 u = z_prev
             else:
-                cat = torch.cat([self.norm_h(z_prev), self.norm_e(next_tok_emb)], dim=-1)
+                cat = torch.cat(
+                    [self.norm_h(z_prev), self.norm_e(next_tok_emb)], dim=-1
+                )
                 u = self.eh_proj(cat)
 
-            hab = self.horizon_author_bias[horizon_idx].index_select(0, author_routes).to(u.dtype)
+            hab = (
+                self.horizon_author_bias[horizon_idx]
+                .index_select(0, author_routes)
+                .to(u.dtype)
+            )
             u = u + hab.unsqueeze(1)
 
             # Strictly causal self-attention (position t only attends to s <= t, preventing any future leakage!)
             h_norm = self.attn_norm(u)
-            q = self.q_proj(h_norm).view(N, L, self.n_heads, self.head_dim).transpose(1, 2)
-            k = self.k_proj(h_norm).view(N, L, self.n_heads, self.head_dim).transpose(1, 2)
-            v = self.v_proj(h_norm).view(N, L, self.n_heads, self.head_dim).transpose(1, 2)
+            q = (
+                self.q_proj(h_norm)
+                .view(N, L, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            k = (
+                self.k_proj(h_norm)
+                .view(N, L, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v = (
+                self.v_proj(h_norm)
+                .view(N, L, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
             cos, sin = self._rope(L, u.device, q.dtype)
             q = _apply_rotary(q, cos, sin)
             k = _apply_rotary(k, cos, sin)
 
             # Build explicit causal + key-padding boolean mask [N, 1, L, L]
-            causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=u.device))[None, None, :, :]
+            causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=u.device))[
+                None, None, :, :
+            ]
             k_valid = valid_mask.bool()[:, None, None, :]
-            attn_mask = causal & k_valid  # row 0 always has col 0 valid as long as sequence starts non-padded
+            attn_mask = (
+                causal & k_valid
+            )  # row 0 always has col 0 valid as long as sequence starts non-padded
             # Guard empty padded rows so softmax never NaNs
-            attn_mask = attn_mask | torch.eye(L, dtype=torch.bool, device=u.device)[None, None, :, :]
+            attn_mask = (
+                attn_mask
+                | torch.eye(L, dtype=torch.bool, device=u.device)[None, None, :, :]
+            )
 
-            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=False
+            )
             attn_out = attn_out.transpose(1, 2).contiguous().view(N, L, H)
             u = u + self.o_proj(attn_out)
 
             m_norm = self.mlp_norm(u)
-            mlp_out = self.down_proj(F.silu(self.gate_proj(m_norm)) * self.up_proj(m_norm))
+            mlp_out = self.down_proj(
+                F.silu(self.gate_proj(m_norm)) * self.up_proj(m_norm)
+            )
             z_next = u + mlp_out
 
-            scale = self.author_out_scale.index_select(0, author_routes).to(z_next.dtype).unsqueeze(1)
+            scale = (
+                self.author_out_scale.index_select(0, author_routes)
+                .to(z_next.dtype)
+                .unsqueeze(1)
+            )
             return z_next * scale
         finally:
             if not torch.is_grad_enabled():
@@ -226,6 +330,8 @@ class RoutedAuthorMTP(nn.Module):
         vocab_tile_tokens: int = 512,
         *,
         fused_accept_stats: bool = False,
+        training_head: str = "recompute",
+        adapter_bf16: bool = False,
     ) -> None:
         super().__init__()
         if horizons < 2:
@@ -234,7 +340,13 @@ class RoutedAuthorMTP(nn.Module):
         self.horizons = int(horizons)
         if type(fused_accept_stats) is not bool:
             raise TypeError("fused_accept_stats must be a bool")
+        if training_head not in ("recompute", "precompute"):
+            raise ValueError("training_head must be 'recompute' or 'precompute'")
+        if type(adapter_bf16) is not bool:
+            raise TypeError("adapter_bf16 must be a bool")
         self.fused_accept_stats = fused_accept_stats
+        self.training_head = training_head
+        self.adapter_bf16 = adapter_bf16
         self.vocab_tile_tokens = int(vocab_tile_tokens)
         if self.vocab_tile_tokens <= 0:
             raise ValueError("vocab_tile_tokens must be positive")
@@ -244,7 +356,7 @@ class RoutedAuthorMTP(nn.Module):
             p.requires_grad_(False)
 
         self.trunk = getattr(causal_lm, "model", causal_lm)
-        self.lm_head: nn.Linear = getattr(causal_lm, "lm_head")
+        self.lm_head: nn.Linear = causal_lm.lm_head
         self.embed_tokens: nn.Embedding = (
             self.trunk.get_input_embeddings()
             if hasattr(self.trunk, "get_input_embeddings")
@@ -258,10 +370,14 @@ class RoutedAuthorMTP(nn.Module):
         # Initialized so [0, 0, I] passes exact final trunk state h_final at step 0!
         self.mid_norm1 = _RMSNorm(hidden_size).to(dtype=block_dtype)
         self.mid_norm2 = _RMSNorm(hidden_size).to(dtype=block_dtype)
-        self.depth_fusion = nn.Linear(3 * hidden_size, hidden_size, bias=False, dtype=block_dtype)
+        self.depth_fusion = nn.Linear(
+            3 * hidden_size, hidden_size, bias=False, dtype=block_dtype
+        )
         with torch.no_grad():
             self.depth_fusion.weight.zero_()
-            self.depth_fusion.weight[:, 2 * hidden_size :].copy_(torch.eye(hidden_size, dtype=block_dtype))
+            self.depth_fusion.weight[:, 2 * hidden_size :].copy_(
+                torch.eye(hidden_size, dtype=block_dtype)
+            )
 
         self.mtp_block = CausalRoutedMTPBlock(
             hidden_size=hidden_size,
@@ -271,14 +387,19 @@ class RoutedAuthorMTP(nn.Module):
             rank=rank,
             alpha=alpha,
             max_horizons=horizons,
+            training_bf16=adapter_bf16,
         ).to(dtype=block_dtype)
         # Keep low-rank routed LoRA weights, author scales/biases, and RoPE frequencies in FP32
         # to prevent bf16/fp16 subnormal underflow and LR update rounding!
         for mod in self.mtp_block._routed_modules:
             mod.lora_a.float()
             mod.lora_b.data = mod.lora_b.data.float()
-        self.mtp_block.horizon_author_bias.data = self.mtp_block.horizon_author_bias.data.float()
-        self.mtp_block.author_out_scale.data = self.mtp_block.author_out_scale.data.float()
+        self.mtp_block.horizon_author_bias.data = (
+            self.mtp_block.horizon_author_bias.data.float()
+        )
+        self.mtp_block.author_out_scale.data = (
+            self.mtp_block.author_out_scale.data.float()
+        )
         self.mtp_block.inv_freq = self.mtp_block.inv_freq.float()
 
     @torch.no_grad()
@@ -328,11 +449,36 @@ class RoutedAuthorMTP(nn.Module):
         w = self.lm_head.weight
         b = self.lm_head.bias
 
+        if not need_accept_stats and (
+            self.training
+            and torch.is_grad_enabled()
+            and self.training_head == "precompute"
+            and not w.requires_grad
+            and (b is None or not b.requires_grad)
+        ):
+            if valid_mask is None:
+                lp = chunked_frozen_head_logprobs(
+                    hidden, w, targets, bias=b, chunk_size=self.vocab_tile_tokens
+                )
+            else:
+                keep = valid_mask.reshape(-1).nonzero(as_tuple=True)[0]
+                selected = chunked_frozen_head_logprobs(
+                    flat_h.index_select(0, keep),
+                    w,
+                    flat_t.index_select(0, keep),
+                    bias=b,
+                    chunk_size=self.vocab_tile_tokens,
+                )
+                lp = selected.new_zeros(N * L).index_copy_(0, keep, selected).view(N, L)
+            return lp, None, None
+
         if b is None and not need_accept_stats:
             # A Python loop over logits still saves every [tile, V] for backward.
             # Recompute those tiles in backward and avoid projecting padding.
             if valid_mask is None:
-                lp = chunked_token_logprobs(hidden, w, targets, chunk_size=self.vocab_tile_tokens)
+                lp = chunked_token_logprobs(
+                    hidden, w, targets, chunk_size=self.vocab_tile_tokens
+                )
             else:
                 keep = valid_mask.reshape(-1).nonzero(as_tuple=True)[0]
                 selected = chunked_token_logprobs(
@@ -350,7 +496,11 @@ class RoutedAuthorMTP(nn.Module):
         step = self.vocab_tile_tokens
         for s in range(0, N * L, step):
             e = min(s + step, N * L)
-            if need_accept_stats and self.fused_accept_stats and not torch.is_grad_enabled():
+            if (
+                need_accept_stats
+                and self.fused_accept_stats
+                and not torch.is_grad_enabled()
+            ):
                 from myron.backends.torch_cuda.kernels.selected_logprobs import (
                     selected_logprobs,
                 )
@@ -371,7 +521,11 @@ class RoutedAuthorMTP(nn.Module):
         lp_out = torch.cat(lps, dim=0).view(N, L)
         if not need_accept_stats:
             return lp_out, None, None
-        return lp_out, torch.cat(top1s, dim=0).view(N, L), torch.cat(probs, dim=0).view(N, L)
+        return (
+            lp_out,
+            torch.cat(top1s, dim=0).view(N, L),
+            torch.cat(probs, dim=0).view(N, L),
+        )
 
     def score_candidates_from_trunk(
         self,
@@ -464,7 +618,7 @@ def compute_routed_mtp_loss(
 
     lps_list = out["logprobs"]
     masks_list = out["masks"]
-    B, M = batch.candidate_authors.shape
+    B, _M = batch.candidate_authors.shape
 
     total_nll = torch.zeros((), device=batch.input_ids.device, dtype=torch.float32)
     total_ver = torch.zeros((), device=batch.input_ids.device, dtype=torch.float32)
@@ -532,23 +686,49 @@ def cluster_mtp_confidence_logprobs(
     """
     base = np.asarray(base_logprobs, dtype=np.float64)
     mtp = np.asarray(mtp_logprobs, dtype=np.float64)
-    base = base - np.log(np.exp(base - base.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)) - base.max(axis=1, keepdims=True)
-    mtp = mtp - np.log(np.exp(mtp - mtp.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)) - mtp.max(axis=1, keepdims=True)
+    base = (
+        base
+        - np.log(
+            np.exp(base - base.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)
+        )
+        - base.max(axis=1, keepdims=True)
+    )
+    mtp = (
+        mtp
+        - np.log(
+            np.exp(mtp - mtp.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)
+        )
+        - mtp.max(axis=1, keepdims=True)
+    )
 
-    _, inv, counts = np.unique(np.asarray(prompt_groups), return_inverse=True, return_counts=True)
+    _, inv, counts = np.unique(
+        np.asarray(prompt_groups), return_inverse=True, return_counts=True
+    )
     out = base.copy()
 
     s1 = counts[inv] == 1
     if s1.any():
-        out[s1] = (1.0 - mtp_weight_singleton) * base[s1] + mtp_weight_singleton * mtp[s1]
+        out[s1] = (1.0 - mtp_weight_singleton) * base[s1] + mtp_weight_singleton * mtp[
+            s1
+        ]
 
     for g in np.flatnonzero(counts >= 2):
         idx = np.flatnonzero(inv == g)
         # Subtract cluster-mean MTP log-prob per author to strip prompt-level lexical difficulty!
         mtp_g = mtp[idx]
         mtp_rel = mtp_g - mtp_g.mean(axis=0, keepdims=True)
-        mtp_rel = mtp_rel - np.log(np.exp(mtp_rel - mtp_rel.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)) - mtp_rel.max(axis=1, keepdims=True)
-        out[idx] = (1.0 - mtp_weight_cluster) * base[idx] + mtp_weight_cluster * (0.5 * mtp_g + 0.5 * mtp_rel)
+        mtp_rel = (
+            mtp_rel
+            - np.log(
+                np.exp(mtp_rel - mtp_rel.max(axis=1, keepdims=True)).sum(
+                    axis=1, keepdims=True
+                )
+            )
+            - mtp_rel.max(axis=1, keepdims=True)
+        )
+        out[idx] = (1.0 - mtp_weight_cluster) * base[idx] + mtp_weight_cluster * (
+            0.5 * mtp_g + 0.5 * mtp_rel
+        )
 
     out = out - out.max(axis=1, keepdims=True)
     return out - np.log(np.exp(out).sum(axis=1, keepdims=True))
@@ -560,7 +740,10 @@ class RoutedMTPRecipe:
     def __init__(
         self,
         state_builder: Callable[[RunConfig], TorchTrainState],
-        data_builder: Callable[[RunConfig], tuple[Iterable[RoutedMTPBatch], Mapping[str, Iterable[RoutedMTPBatch]]]],
+        data_builder: Callable[
+            [RunConfig],
+            tuple[Iterable[RoutedMTPBatch], Mapping[str, Iterable[RoutedMTPBatch]]],
+        ],
         verify_scale: float = 2.0,
         verify_loss_weight: float = 0.85,
         stream_id: str = "routed_author_mtp_v1",
@@ -580,7 +763,9 @@ class RoutedMTPRecipe:
     def build_model_and_optimizer(self, cfg: RunConfig) -> TorchTrainState:
         return self._state_builder(cfg)
 
-    def build_data(self, cfg: RunConfig) -> tuple[Iterable[RoutedMTPBatch], Mapping[str, Iterable[RoutedMTPBatch]]]:
+    def build_data(
+        self, cfg: RunConfig
+    ) -> tuple[Iterable[RoutedMTPBatch], Mapping[str, Iterable[RoutedMTPBatch]]]:
         return self._data_builder(cfg)
 
     def parity_gate(self, state: TorchTrainState) -> ParityReport:
@@ -590,12 +775,20 @@ class RoutedMTPRecipe:
         was_train = raw.training
         raw.eval()
         with torch.no_grad():
-            ids = torch.ones((2, max(12, raw.horizons + 4)), dtype=torch.long, device=dev)
+            ids = torch.ones(
+                (2, max(12, raw.horizons + 4)), dtype=torch.long, device=dev
+            )
             att = torch.ones_like(ids)
-            cands = torch.zeros((2, min(2, raw.n_authors)), dtype=torch.long, device=dev)
+            cands = torch.zeros(
+                (2, min(2, raw.n_authors)), dtype=torch.long, device=dev
+            )
             hs1, emb1 = raw.encode_trunk(ids, att)
-            out1 = raw.score_candidates_from_trunk(raw.fuse_trunk(hs1), emb1, ids, att, cands)["logprobs"][-1]
-            out2 = raw.score_candidates_from_trunk(raw.fuse_trunk(hs1), emb1, ids, att, cands)["logprobs"][-1]
+            out1 = raw.score_candidates_from_trunk(
+                raw.fuse_trunk(hs1), emb1, ids, att, cands
+            )["logprobs"][-1]
+            out2 = raw.score_candidates_from_trunk(
+                raw.fuse_trunk(hs1), emb1, ids, att, cands
+            )["logprobs"][-1]
             err = float((out1 - out2).abs().max().item())
             finite = bool(torch.isfinite(out1).all())
         if was_train:
@@ -609,7 +802,9 @@ class RoutedMTPRecipe:
             detail=f"finite={finite} max_mtp_lp_err={err:.2e}",
         )
 
-    def move_batch_to_device(self, batch: RoutedMTPBatch, device: torch.device) -> RoutedMTPBatch:
+    def move_batch_to_device(
+        self, batch: RoutedMTPBatch, device: torch.device
+    ) -> RoutedMTPBatch:
         return RoutedMTPBatch(
             input_ids=batch.input_ids.to(device, non_blocking=True),
             attention_mask=batch.attention_mask.to(device, non_blocking=True),
@@ -621,7 +816,9 @@ class RoutedMTPRecipe:
             ),
         )
 
-    def forward_and_loss(self, state: TorchTrainState, batch: RoutedMTPBatch) -> tuple[torch.Tensor, dict[str, float]]:
+    def forward_and_loss(
+        self, state: TorchTrainState, batch: RoutedMTPBatch
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         dev = next(state.model.parameters()).device
         b_dev = self.move_batch_to_device(batch, dev)
         return compute_routed_mtp_loss(
@@ -631,7 +828,9 @@ class RoutedMTPRecipe:
             verify_loss_weight=self.verify_loss_weight,
         )
 
-    def train_step(self, state: TorchTrainState, batch: RoutedMTPBatch) -> tuple[torch.Tensor, dict[str, float]]:
+    def train_step(
+        self, state: TorchTrainState, batch: RoutedMTPBatch
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         return self.forward_and_loss(state, batch)
 
     @torch.no_grad()
@@ -658,7 +857,9 @@ class RoutedMTPRecipe:
             h_fused = raw.fuse_trunk(stacked_hs)
 
             # Evaluate all K author MTP heads on each validation passage!
-            all_cands = torch.arange(K, device=dev, dtype=torch.long).unsqueeze(0).expand(B, K)
+            all_cands = (
+                torch.arange(K, device=dev, dtype=torch.long).unsqueeze(0).expand(B, K)
+            )
             out = raw.score_candidates_from_trunk(
                 h_fused=h_fused,
                 tok_emb=tok_emb,
@@ -672,12 +873,20 @@ class RoutedMTPRecipe:
             probs = out["probs"]
 
             # Horizon 1 vs Multi-Token Lookahead (k >= 2)
-            s_k1 = ((lps[0] * msks[0]).sum(-1) / msks[0].sum(-1).clamp_min(1.0)).cpu().numpy()
+            s_k1 = (
+                ((lps[0] * msks[0]).sum(-1) / msks[0].sum(-1).clamp_min(1.0))
+                .cpu()
+                .numpy()
+            )
             mtp_acc = np.zeros((B, K), dtype=np.float64)
             w_tot = 0.0
             for h_i in range(1, len(lps)):
                 wh = 1.0 if h_i in (1, 2) else 0.8
-                sh = ((lps[h_i] * msks[h_i]).sum(-1) / msks[h_i].sum(-1).clamp_min(1.0)).cpu().numpy()
+                sh = (
+                    ((lps[h_i] * msks[h_i]).sum(-1) / msks[h_i].sum(-1).clamp_min(1.0))
+                    .cpu()
+                    .numpy()
+                )
                 mtp_acc += wh * sh
                 w_tot += wh
             if w_tot > 0:
@@ -691,7 +900,9 @@ class RoutedMTPRecipe:
                 cum_p = cum_p * probs[h_i][:, :, :L_min]
                 tau_sum = tau_sum + cum_p
             m_min = msks[-1][:, :, :L_min]
-            mean_tau = ((tau_sum * m_min).sum(-1) / m_min.sum(-1).clamp_min(1.0)).cpu().numpy()
+            mean_tau = (
+                ((tau_sum * m_min).sum(-1) / m_min.sum(-1).clamp_min(1.0)).cpu().numpy()
+            )
 
             all_true.append(bd.candidate_authors[:, 0].cpu().numpy())
             all_scores_k1.append(s_k1)
@@ -716,7 +927,7 @@ class RoutedMTPRecipe:
 
         return SliceMetric(
             score=ba_mtp,
-            count=int(len(y)),
+            count=len(y),
             aux={
                 "ba_mtp_multihorizon": round(ba_mtp, 5),
                 "ba_k1_only": round(ba_k1, 5),

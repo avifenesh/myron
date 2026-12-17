@@ -1,6 +1,7 @@
 """Fused tiled giant-vocabulary PyTorch/CUDA loss, shortlist, ULD, and INT32-safe RNN-T kernels."""
 
 from myron.backends.torch_cuda.kernels.chunked_head import (
+    chunked_frozen_head_logprobs,
     chunked_linear_cross_entropy,
     chunked_token_logprobs,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "ULDLossOutput",
     "align_token_byte_spans",
     "build_vocab_overlap_table",
+    "chunked_frozen_head_logprobs",
     "chunked_linear_cross_entropy",
     "chunked_token_logprobs",
     "closed_form_nonspeech_blank_loss",
