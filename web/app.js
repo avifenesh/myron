@@ -2106,7 +2106,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "2 · LoRA/Sidecar & WiSE-FT",
       title: "Slice 2 [MEASURED & SHIPPED] — 248K Fused Kernels, DoRA/DeltaSidecar, SMPO & WiSE-FT",
       ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA/QDoRA, moe_qlora.py (3D-MoE NF4 + checkpointed packed_varlen), zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT, train-style.",
-      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. L4 22.04 GiB & A100 40 GB: Qwen3-Embedding-4B 2.80–3.05× (L4) & 1.37–2.76× (A100) faster in 6.78 GiB; OLMoE-1B-7B 8.01 GiB on L4 (HF PEFT OOMs); A100 Qwen3-30B-A3B NF4 (26.10 GiB) plus drinkme W8 Qwen3.8-27B & Qwen4-35B-A3B up to 2,048 tokens.",
+      gate: "RTX PRO 6000: 16K KL in 6.70 GiB at 41.8k tok/s. L4 22.04 GiB & A100 40 GB: Qwen3-Embedding-4B 2.80–3.05× (L4) & 1.37–2.76× (A100) faster in 6.78 GiB; OLMoE-1B-7B 8.01 GiB on L4 (HF PEFT OOMs); A100 Qwen3-30B-A3B NF4 (26.10 GiB) plus drinkme W8 Qwen3.8-27B & Qwen4-35B-A3B up to 2,048 tokens; physical L4: Qwen3.8 W4 to 2,048 tokens in 20.75 GiB, Qwen4 W4 to 1,024.",
     },
     {
       id: 3,
