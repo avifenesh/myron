@@ -17,6 +17,9 @@ def _trunk(n=3, h=4, hash_="a" * 64):
                 [torch.nn.ModuleDict({"q_proj": torch.nn.Linear(h, h)}) for _ in range(n)])
             self.drinkme_manifest_sha256 = hash_
 
+        def activation_checkpointing_enable(self, **kwargs):
+            pass
+
         def forward(self, input_ids, output_hidden_states=False, **kwargs):
             x = torch.nn.functional.one_hot(input_ids % h, h).float()
             states = [x]
