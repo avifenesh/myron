@@ -242,3 +242,13 @@
 - **Hardware gate (measured):** report the signature terms against the default loss on the same data and seeds, and the healed drafter's acceptance and memory against an unquantized drafter, before any claim about speed or accuracy.
   - Signature terms, 3 seeds on 36k StyleDistance passages: with every opt-in term on, balanced accuracy trailed the default (matched_dev with the cavity readout 32.46% vs 37.09% at 600 steps, 40.64% vs 42.64% at 1,800). They stay off by default. The cavity readout alone lifted the default's matched_dev on 6 of 6 seed runs but lowered route_dev (48 items). The 641k DeBERTa comparison is confounded by step count and sequence length.
   - Healed drafter, 3 seeds on GLM-5.3-Flash-DFlash2 with a Qwen3-4B-Base trunk: the 4-bit drafter matched the BF16 drafter after healing (4-horizon top-1 12.62% vs 12.52%, τ 1.150 vs 1.151) with 1.88× lower inference peak memory, and cost 591 MiB more training memory without checkpointing. Absolute acceptance is low with this mismatched trunk (τ ≈ 1.15).
+
+
+### Slice 12 — One package: drinkme's quantization moves into Myron
+- **Status:** `in_progress`. Avi decided on 2026-12-17 to merge drinkme into Myron so training and quantization live in one package.
+- **Why:** Myron's `qwen_style` recipe and two benchmarks import `drinkme.affine`, and drinkme's Inkling-2 receipt code imports `myron.contracts` and `myron.data`. The two packages already depend on each other.
+- **Files (reserved):** `myron/quant/` (`affine`, `exl3` with `trellis_k4.cu` and the ExLlamaV3 license, `plan`, `inkling2`, `mlx`), `tests/quant/`, `docs/quant/`, `experiments/quant/` (dated one-off drivers), `tools/quant/`, `benchmarks/receipts/quant/`; a `myron quant` CLI subcommand, a `[quant]` extra with version ranges and a constraints file with the exact versions the receipts used, and a one-release `drinkme` import shim.
+- **Order:** drinkme fixes its serial non-layer hash in `checkpoint.load` and freezes its main. Its history is imported under `myron/quant` with every commit kept. One commit only moves files; the next switches imports, adds the CLI, the extra and the shim. Lint fixes come after.
+- **Compatibility gate:** the public W8 packs' on-disk contract stays as it is: `drinkme.json`, its format string, field names, and the Hugging Face repo names and revision pins. Both test suites pass on the merged tree.
+- **Hardware gate:** on one A100, both packs load from the merged tree with the same `drinkme.json` SHA-256, `device_weight_bytes` and frozen identity as the existing receipts.
+- **Not yet approved:** archiving `avifenesh/drinkme` and new model-card revisions on Hugging Face wait for Avi's OK after the gates.
