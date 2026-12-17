@@ -1,0 +1,21 @@
+{
+  "purpose": "Dual verified reader (drinkme branch fix/quant-mmap-reader-1217 at fec5f82) on the A100: Qwen4 W8 pack load with everything on /data (9p), then with the n-gram table staged on /dev/shm.",
+  "gpu": "NVIDIA A100-SXM4-40GB, 11 vCPU, 70 GiB RAM, no swap (a new box, not the one in ../run.json)",
+  "stack": "Python 3.13.5, torch 2.14.1+cu126, docs/quant/constraints.txt, DRINKME_AFFINE_READ_WORKERS=4",
+  "tests_quant_on_a100": "309 passed, 6 skipped",
+  "q4_load": {
+    "all_on_9p": {
+      "seconds": 201.9,
+      "path": "read into one private buffer (ngram_mapped=false)",
+      "mem_available_gib": "69.96 -> 23.19"
+    },
+    "table_on_tmpfs": {
+      "seconds": 134.5,
+      "path": "n-gram files mapped, layers read",
+      "mem_available_gib": "31.81 -> 22.89 with 38 GB already in /dev/shm"
+    }
+  },
+  "compare": "On the first gate box c15f883 (same read path) loaded Q4 from 9p in 166.5 s, the mapped-only c05da0d in 286.0 s, and c15f883 with the table in tmpfs hung the box. The 9p read path is the same code here; 201.9 vs 166.5 s is across two boxes on network storage, so it is not a measured regression.",
+  "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+  "date": "2026-12-17"
+}

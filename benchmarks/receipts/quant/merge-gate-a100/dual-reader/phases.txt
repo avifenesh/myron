@@ -1,0 +1,9 @@
+2026-12-17T11:47:05Z setup_start
+2026-12-17T11:47:47Z env_ready
+2026-12-17T11:54:05Z fetch_done
+2026-12-17T11:56:32Z tests_done
+2026-12-17T11:56:32Z arm_9p_start
+2026-12-17T12:00:04Z arm_9p_done
+2026-12-17T12:01:25Z table_staged
+2026-12-17T12:01:25Z arm_tmpfs_start
+2026-12-17T12:03:48Z arm_tmpfs_done

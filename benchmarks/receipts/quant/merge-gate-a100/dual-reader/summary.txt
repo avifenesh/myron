@@ -1,0 +1,2 @@
+data9p start_avail_gib=69.96 min_avail_gib=23.19
+tmpfs start_avail_gib=31.81 min_avail_gib=22.89

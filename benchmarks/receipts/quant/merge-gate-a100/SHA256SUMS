@@ -1,5 +1,13 @@
 b788d3a5812928b4d6f8bbff421ea4d0f9859040732443131419fbac754bd15b  ./attempt1-phases.txt
 d77d3cc4b4dbe48089fe5ce52420b234a4b29d5d6254ddb9eeae1264433c0dfa  ./attempt1-sampler.log
+0c3777769c17ec5faa871e8861006336244e99bfec130d5d23cf24150d63ec39  ./dual-reader/env.json
+de8baae6bdcbc715e5cc99852abf96b9c389516abf08f703bc7d464d102a3cdb  ./dual-reader/load.jsonl
+69eb1a48824d90875f105721bdac55c97afe91ab74279fd6d04ccddfd648718c  ./dual-reader/mem-data9p.log
+4baf8fe644958de171dcf876ba10f6522f0df549192aa002b3bc97c029d74a68  ./dual-reader/mem-tmpfs.log
+74bd18b5ffb2b5be7a06dde2e6d5ad19cdd58e2df4e827fc2a5f1199a14c7c6c  ./dual-reader/phases.txt
+34c70a65221d42520d3d254b17ea055e34fc2cf3d93758d0e9a76d31d42bc920  ./dual-reader/run.json
+4054f269866f63abd6e7ee3bcb05c8453c64ccd115f7667e530a8e78a17eedba  ./dual-reader/summary.txt
+840e1462f2af3ea561f3b5eb35dab1a4ef7929442d20644c8dcfe223991177f8  ./dual-reader/tests-quant.txt
 f976bcabe35dd4485a89296c064369c493f67e8063f8366d7ba80d273d51973b  ./env.json
 095785fd69d0b08c081ae995f3d143c8b77c84bc079b780a70191a1c1b79f820  ./load_time.json
 cb387ea4b45f2bc1afc3717977fd4bfa91a82b618085841dbc2e467b04901536  ./mem-data9p.log
