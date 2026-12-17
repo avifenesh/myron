@@ -2,7 +2,7 @@
 
 [Open in Colab](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) and select an A100 GPU. Start with **Qwen3.8-27B** (`q38`) at 512 tokens. Choose `q4` for **Qwen4-35B-A3B**. Myron trains rank-16 PEFT adapters and a new FP32 classification head. It reads raw text, keeps case and punctuation, and averages the final nonpadding hidden states. No chat template or next-token loss is involved.
 
-[drinkme](https://github.com/avifenesh/drinkme/blob/main/docs/qwen-affine.md) quantizes the frozen backbone. Its `drinkme-affine-text-v1` packs use safetensors. The `a100` profile uses **8-bit codes where quantized and BF16 compute**. The `l4` profile uses 4-bit and 8-bit codes where needed. Both use ordinary PEFT LoRA on BF16 projections. EXL3, bitsandbytes NF4 and Unsloth loaders are not interchangeable with this format.
+[`myron.quant`](../../docs/quant/qwen-affine.md), formerly drinkme, quantizes the frozen backbone. Its `drinkme-affine-text-v1` packs use safetensors. The `a100` profile uses **8-bit codes where quantized and BF16 compute**. The `l4` profile uses 4-bit and 8-bit codes where needed. Both use ordinary PEFT LoRA on BF16 projections. EXL3, bitsandbytes NF4 and Unsloth loaders are not interchangeable with this format.
 
 ## What fits one A100 40 GB?
 
@@ -25,9 +25,8 @@ On a fresh Linux NVIDIA machine, start with one GPU, microbatch 1 and 512 tokens
 
 ```bash
 git clone --depth 1 https://github.com/avifenesh/myron.git
-git clone --depth 1 https://github.com/avifenesh/drinkme.git
 cd myron
-python -m pip install -e . -e '../drinkme[affine]' 'peft==0.22.0'
+python -m pip install -e '.[quant]' 'peft==0.22.0'   # add -c docs/quant/constraints.txt for the receipt versions
 export USE_HUB_KERNELS=NO
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 ```
@@ -42,13 +41,13 @@ Use one JSON object per line in `train.jsonl` and `valid.jsonl`. Label IDs start
 For the [Qwen3.8 W8 pack](https://huggingface.co/Avifenesh/Qwen3.8-27B-drinkme-W8-QLoRA), allow 35.79 GiB for the files. The [Qwen4 W8 pack](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-drinkme-W8-QLoRA) takes 74.35 GiB. The download command checks the pinned manifest and the loader checks the files before use.
 
 ```bash
-python -m drinkme.affine.fetch q38 ./q38-w8
+python -m myron.quant.affine.fetch q38 ./q38-w8
 myron train-style --model q38 --profile a100 --source ./q38-w8 \
   --train train.jsonl --validation valid.jsonl \
   --length 512 --micro 1 --accumulate 8 --out style-run
 ```
 
-Choose `q4` and `./q4-w8` in both commands for the MoE. Without `--source`, training downloads the original pinned shards and quantizes one matrix at a time. Allow about 55 GiB of free disk for Qwen3.8 or 110 GiB for Qwen4, plus the Python environment and training data. With `--source /path/to/model` it reads either those original files or a prepared drinkme pack. Keep the Qwen4 files on local SSD: each batch gathers rows from the original 38.15 GiB BF16 n-gram table. Only the rows used move to CUDA. The notebook's `auto` mode selects a complete public W8 pack when the manifest matches and otherwise uses the pinned original.
+Choose `q4` and `./q4-w8` in both commands for the MoE. Without `--source`, training downloads the original pinned shards and quantizes one matrix at a time. Allow about 55 GiB of free disk for Qwen3.8 or 110 GiB for Qwen4, plus the Python environment and training data. With `--source /path/to/model` it reads either those original files or a prepared W8 pack. Keep the Qwen4 files on local SSD: each batch gathers rows from the original 38.15 GiB BF16 n-gram table. Only the rows used move to CUDA. The notebook's `auto` mode selects a complete public W8 pack when the manifest matches and otherwise uses the pinned original.
 
 `--length` truncates on the right. Use the same value for prediction. Try 1,024 before 2,048. `--accumulate 8` combines eight microbatches per optimizer step; the final short step is weighted by its actual example count. `--last-layers 8` limits adapter placement and backpropagation to the top eight blocks. It changes the experiment. Compare validation macro-F1 before adopting it.
 
@@ -91,7 +90,7 @@ Each group has an FP16 scale and offset. The encoder tests min/max and two fitte
 
 ```bash
 python -m pip install pytest pyarrow
-python -m pytest -q tests/test_qwen_style_data.py ../drinkme/tests/test_affine_cuda.py
+python -m pytest -q tests/test_qwen_style_data.py tests/quant/test_affine_cuda.py
 python -m pytest -qs tests/test_qwen_style_sm80.py
 python experiments/qwen_style/books.py books
 python benchmarks/bench_qwen_style.py q38 a100 /path/to/q38 books/train.jsonl timing
@@ -107,4 +106,4 @@ At 18,432 held-out positions on an RTX 5090 Laptop, [Qwen3.8 W8](../../benchmark
 
 On the same excerpts, [Qwen4 W8](../../benchmarks/receipts/qwen_style/q4-a100.json) scored 92.12% top-1 agreement, 91.54% top-5 overlap, 91.77% top-128 overlap and 0.02566 KL. Mean-pooled cosine was 0.999704. Its mean-centroid predictions matched BF16 on all 36 windows, 21 correct. The [W4 layout](../../benchmarks/receipts/qwen_style/q4-l4.json) scored 86.21% top-1 and 0.08291 KL. The [min/max W8 control](../../benchmarks/receipts/qwen_style/q4-a100-minmax.json) had higher top-1 agreement (92.40%) but slightly worse KL and top-k overlap. The main W8 advantage here is over W4.
 
-To persist a quantization from original files, run `python -m drinkme.affine.checkpoint q38 a100 /path/to/q38-bf16 /path/to/new-pack`. This writes a second copy of the retained tensors and checks every decoder layer after loading it back. Use that exact pack for later runs. The same source packed independently on different GPU generations produced different bytes.
+To persist a quantization from original files, run `python -m myron.quant.affine.checkpoint q38 a100 /path/to/q38-bf16 /path/to/new-pack`. This writes a second copy of the retained tensors and checks every decoder layer after loading it back. Use that exact pack for later runs. The same source packed independently on different GPU generations produced different bytes.
