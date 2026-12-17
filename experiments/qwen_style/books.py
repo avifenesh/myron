@@ -17,7 +17,10 @@ PAIRS = [
 ]
 
 
-def extract(source):
+def extract(source, windows=(4, 2), chars=None):
+    """Default: the fixed 72/36 panel. With other window counts or a width, an
+    opt-in larger dev panel: evenly spaced windows of one width, none overlapping."""
+    default = windows == (4, 2) and chars is None
     import pyarrow.parquet as pq
     if hashlib.sha256(source.read_bytes()).hexdigest() != SHA:
         raise ValueError("Wrong Gutenberg shard")
@@ -38,13 +41,16 @@ def extract(source):
     for label, (a, b) in enumerate(PAIRS):
         if books[str(a)][0] != books[str(b)][0]:
             raise ValueError("Mismatched attribution")
-        for book, split, count in [(a, "train", 4), (b, "test", 2)]:
+        for book, split, count in [(a, "train", windows[0]), (b, "test", windows[1])]:
             text = books[str(book)][1]
             for i in range(count):
                 start = len(text) * (i + 1) // (count + 2)
-                # The two Russell volumes share a passage after character
-                # 8,760 in this window. All 2,048 tokens fit before the cut.
-                width = 8700 if (book, i) == (40749, 2) else 13_000
+                if default:
+                    # The two Russell volumes share a passage after character
+                    # 8,760 in this window. All 2,048 tokens fit before the cut.
+                    width = 8700 if (book, i) == (40749, 2) else 13_000
+                else:
+                    width = min(chars or 13_000, len(text) // (count + 2))
                 rows[split].append(dict(label=label, book=book, offset=start, text=text[start:start + width]))
     return rows
 
@@ -53,11 +59,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
     parser.add_argument("--parquet", type=Path)
+    parser.add_argument("--windows", default="4,2", help="Train and test windows per author (default 4,2)")
+    parser.add_argument("--chars", type=int, help="Window width in characters for a dev panel")
     args = parser.parse_args()
+    windows = tuple(int(x) for x in args.windows.split(","))
+    if len(windows) != 2 or min(windows) < 1 or (args.chars is not None and args.chars < 200):
+        parser.error("Expected --windows TRAIN,TEST with positive counts and --chars of at least 200")
     if args.parquet is None:
         from huggingface_hub import hf_hub_download
         args.parquet = Path(hf_hub_download("manu/project_gutenberg", FILE, repo_type="dataset", revision=REV))
-    data = extract(args.parquet)
+    data = extract(args.parquet, windows, args.chars)
     args.out.mkdir(parents=True, exist_ok=False)
     for split, rows in data.items():
         path = args.out / f"{split}.jsonl"

@@ -126,6 +126,11 @@ def add_arguments(p):
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--head-lr", type=float, default=5e-4)
     p.add_argument("--last-layers", type=int, help="Limit adapters to the last N blocks")
+    p.add_argument("--warmup", type=int, default=0, help="Linear warmup optimizer steps (default: none)")
+    p.add_argument("--min-lr-ratio", type=float, default=1.,
+                   help="Cosine decay to this fraction of the learning rate (default 1: constant)")
+    p.add_argument("--pool-layers", type=lambda s: [int(x) for x in s.split(",")],
+                   help="Comma-separated hidden-state indices to pool and concatenate (default: final state only)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--verify-updates", action="store_true",
                    help="Audit a packed run: hash frozen weights and check LoRA and head updates (extra reads)")
@@ -146,6 +151,8 @@ def run(args):
         raise ValueError("Expected positive training sizes and length <= 2048")
     if not all(isfinite(x) and x > 0 for x in (args.lr, args.head_lr)):
         raise ValueError("Learning rates must be positive and finite")
+    if args.warmup < 0 or not (isfinite(args.min_lr_ratio) and 0 <= args.min_lr_ratio <= 1):
+        raise ValueError("Expected a nonnegative warmup and a minimum learning-rate ratio in [0, 1]")
     check_splits(args.train, args.validation)
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         raise ValueError("Use a BF16-capable NVIDIA GPU")
@@ -169,10 +176,14 @@ def run(args):
         base = checkpoint.load(root, args.model, args.profile)
     else:
         base = load_base(Shards(args.model, root), args.profile)
-    model = Classifier(base, rank=args.rank, labels=len(labels), last_layers=args.last_layers).train()
+    model = Classifier(base, rank=args.rank, labels=len(labels), last_layers=args.last_layers,
+                       pool_layers=args.pool_layers).train()
     print(f"{sum(t.numel() for t in model.parameters() if t.requires_grad):,} trainable parameters", flush=True)
+    if args.warmup >= per_epoch * args.epochs:
+        raise ValueError("Warmup must be shorter than the run")
     cfg = RunConfig(run_dir=args.out, total_steps=per_epoch * args.epochs, lr=args.lr, primary_metric="macro_f1",
-                    warmup_steps=0, min_lr_ratio=1., grad_accum=1, eval_every=per_epoch if val else 0,
+                    warmup_steps=args.warmup, min_lr_ratio=args.min_lr_ratio, grad_accum=1,
+                    eval_every=per_epoch if val else 0,
                     ckpt_every=0, save_trainable_only=True, torch_require_finite_update=True, seed=args.seed)
     audit = None
     if args.verify_updates:
@@ -186,6 +197,9 @@ def run(args):
     history = asdict(receipt)
     history["manifest_sha256"] = model.manifest_sha256
     history["length"] = args.length
+    history["schedule"] = dict(warmup=args.warmup, min_lr_ratio=args.min_lr_ratio, epochs=args.epochs)
+    if args.pool_layers is not None:
+        history["pool_layers"] = list(args.pool_layers)
     if val:
         if recipe.last_validation is None:
             raise RuntimeError("Missing final validation")

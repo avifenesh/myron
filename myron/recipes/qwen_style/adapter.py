@@ -22,6 +22,7 @@ def save(model, path, *, name, profile, label_names):
                 label_names=list(label_names), rank=cfg.r, last_layers=len(cfg.layers_to_transform),
                 manifest_sha256=model.manifest_sha256,
                 format="drinkme-style-v1", pooling="masked_mean",
+                **({} if model.pool_layers is None else {"pool_layers": list(model.pool_layers)}),
                 files={f: sha256(path / f) for f in (
                     "classifier.safetensors", "adapter_config.json", "adapter_model.safetensors",
                 )})
@@ -51,9 +52,11 @@ def restore(model, path, *, name, profile):
     if meta.get("manifest_sha256") != model.manifest_sha256:
         raise ValueError("Different frozen checkpoint; use the original base pack")
     cfg = model.backbone.peft_config["default"]
+    pool = meta.get("pool_layers")
     if (len(meta["label_names"]) != model.head.out_features or meta["rank"] != cfg.r
-            or meta["last_layers"] != len(cfg.layers_to_transform)):
-        raise ValueError("Different classifier width, LoRA rank or depth")
+            or meta["last_layers"] != len(cfg.layers_to_transform)
+            or (None if pool is None else tuple(pool)) != model.pool_layers):
+        raise ValueError("Different classifier width, LoRA rank, depth or pooled layers")
     state = load_file(path / "adapter_model.safetensors")
     expected = get_peft_model_state_dict(model.backbone, save_embedding_layers=False)
     if (state.keys() != expected.keys() or any(state[k].shape != v.shape or state[k].dtype != v.dtype
@@ -69,5 +72,6 @@ def restore(model, path, *, name, profile):
 def load(base, path, *, name, profile):
     """Wrap a fresh frozen backbone and return the fine-tuned model and ordered labels."""
     meta = metadata(path, name, profile)
-    model = Classifier(base, rank=meta["rank"], labels=len(meta["label_names"]), last_layers=meta["last_layers"])
+    model = Classifier(base, rank=meta["rank"], labels=len(meta["label_names"]), last_layers=meta["last_layers"],
+                       pool_layers=meta.get("pool_layers"))
     return model.eval(), restore(model, path, name=name, profile=profile)
