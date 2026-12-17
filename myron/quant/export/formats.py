@@ -43,6 +43,21 @@ DEFAULT_IGNORE = (
 )
 
 
+# Compute capabilities on which vLLM 0.35 serves a scheme, where it does not serve it everywhere.
+# Measured: on an RTX PRO 6000 (SM120) vLLM 0.35.0 refuses INT8 W8A8 ("Int8 not supported on SM120").
+VLLM_ARCH = {
+    "w8a8-int8": (lambda cap: cap[0] < 10, "vLLM 0.35 has INT8 W8A8 kernels only below SM100; gate on SM80/SM89/SM90"),
+}
+
+
+def vllm_gate_blocked(fmt, capability):
+    """None when vLLM can serve `fmt` on a GPU of `capability` (major, minor), else the reason."""
+    rule = VLLM_ARCH.get(fmt.name)
+    if rule is None or capability is None or rule[0](tuple(capability)):
+        return None
+    return rule[1]
+
+
 def get(name):
     try:
         return FORMATS[name]

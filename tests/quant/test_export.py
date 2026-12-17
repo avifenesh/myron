@@ -15,6 +15,13 @@ def test_every_format_names_its_engine_and_unknown_formats_fail():
         formats.get("int3")
 
 
+def test_int8_gate_is_skipped_on_blackwell_with_a_reason():
+    f = formats.get("w8a8-int8")
+    assert "SM100" in formats.vllm_gate_blocked(f, [12, 0])
+    assert formats.vllm_gate_blocked(f, [8, 9]) is None
+    assert formats.vllm_gate_blocked(formats.get("fp8"), [12, 0]) is None
+
+
 def test_compressed_recipes_build_when_llm_compressor_is_installed():
     pytest.importorskip("llmcompressor")
     for f in formats.FORMATS.values():

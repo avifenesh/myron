@@ -109,7 +109,10 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
                                           trust_remote_code=args.trust_remote_code)
         rec["ignore"] = list(ignore)
         rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
-        if not args.no_gate:
+        blocked = formats.vllm_gate_blocked(fmt, rec["gpu"].get("capability"))
+        if blocked:
+            rec["gate"] = dict(skipped=blocked)
+        elif not args.no_gate:
             from . import gate
             base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
             quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
