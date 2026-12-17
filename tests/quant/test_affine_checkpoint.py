@@ -27,3 +27,34 @@ def test_ordered_prefetch_rejects_late_same_size_substitution(tmp_path):
     assert p.stat().st_size == files[p.name]["bytes"]
     with pytest.raises(ValueError, match="Corrupt checkpoint file: layer-04"):
         list(_prefetch_layers(tmp_path, files, 5, 3))
+
+
+def test_verified_read_matches_safetensors_and_rejects_corruption(tmp_path):
+    import hashlib
+    import pytest
+    import torch
+    from safetensors.torch import load_file, save_file
+    from drinkme.affine import checkpoint as ck
+
+    tensors = {
+        "odd": torch.arange(7, dtype=torch.int8),
+        "b": torch.randn(3, 5).to(torch.bfloat16),
+        "f": torch.randn(4, 3),
+        "e": torch.randn(9).to(torch.float8_e4m3fn),
+        "i": torch.arange(5, dtype=torch.int32),
+    }
+    path = tmp_path / "x.safetensors"
+    save_file(tensors, path)
+    data = path.read_bytes()
+    row = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    got, ref = ck._read_verified(path, row), load_file(path)
+    assert got.keys() == ref.keys()
+    for key, tensor in ref.items():
+        assert got[key].dtype == tensor.dtype and got[key].shape == tensor.shape
+        assert torch.equal(got[key].view(torch.uint8), tensor.view(torch.uint8))
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(ValueError, match="Corrupt"):
+        ck._read_verified(path, row)
+    path.write_bytes(data + b"x")
+    with pytest.raises(ValueError, match="Corrupt"):
+        ck._read_verified(path, row)

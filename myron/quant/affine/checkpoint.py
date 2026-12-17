@@ -57,13 +57,44 @@ def _tail(name):
     return "hyper_connection_mixer" if name == "q4" else "norm"
 
 
-def _read_verified_layer(path, row):
-    # The exact bytes hashed here are also the ones deserialized. On remote
-    # filesystems a separate hash pass followed by mmap faults can be costly.
-    data = path.read_bytes()
-    if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+_DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64,
+           "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2, "I64": torch.int64,
+           "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8, "BOOL": torch.bool}
+_CHUNK = 64 << 20
+
+
+def _read_verified(path, row):
+    # The exact bytes hashed here are also the ones deserialized. On remote filesystems a
+    # separate hash pass followed by a second read can be costly. The file is read once into
+    # one buffer and every tensor is a view of it, so a file costs its own size in memory.
+    size = row["bytes"]
+    buf = torch.empty(size, dtype=torch.uint8)
+    view = memoryview(buf.numpy())
+    digest = hashlib.sha256()
+    with open(path, "rb", buffering=0) as f:
+        done = 0
+        while done < size:
+            n = f.readinto(view[done:min(size, done + _CHUNK)])
+            if not n:
+                break
+            digest.update(view[done:done + n])
+            done += n
+        extra = f.read(1)
+    if done != size or extra or digest.hexdigest() != row["sha256"]:
         raise ValueError(f"Corrupt checkpoint file: {path.name}")
-    return load_bytes(data)
+    head = int.from_bytes(view[:8], "little")
+    base = 8 + head
+    out = {}
+    for key, info in json.loads(bytes(view[8:base])).items():
+        if key == "__metadata__":
+            continue
+        start, end = info["data_offsets"]
+        dtype = _DTYPES[info["dtype"]]
+        raw = buf[base + start:base + end]
+        if (base + start) % dtype.itemsize:
+            raw = raw.clone()
+        out[key] = raw.view(dtype).reshape(info["shape"])
+    return out
 
 
 def _prefetch_layers(root, files, count, workers):
@@ -72,7 +103,7 @@ def _prefetch_layers(root, files, count, workers):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for i in range(count):
             key = f"layer-{i:02d}.safetensors"
-            pending.append(pool.submit(_read_verified_layer, root / key, files[key]))
+            pending.append(pool.submit(_read_verified, root / key, files[key]))
             if len(pending) == workers:
                 yield pending.popleft().result()
         while pending:
@@ -135,18 +166,31 @@ def load(root, name, profile, device="cuda", *, verify=True):
             or lock["model"] != name or lock["revision"] != src.revision
             or lock["profile"] != profile or set(lock["files"]) != set(filenames(name))):
         raise ValueError("Checkpoint inventory, source or profile mismatch")
+    # With read workers, every safetensors file is hashed from the bytes that are then
+    # deserialized: the text head and the n-gram shards in parallel up front, the layers in the
+    # bounded prefetch below. Only the small JSON files are hashed on their own.
+    early = [key for key in lock["files"] if key.endswith(".safetensors") and not key.startswith("layer-")]
     for key, row in lock["files"].items():
         path = root / key
-        check_now = verify and not (workers and key.startswith("layer-"))
+        check_now = verify and not (workers and key.endswith(".safetensors"))
         if path.stat().st_size != row["bytes"] or (check_now and sha256(path) != row["sha256"]):
             raise ValueError(f"Corrupt checkpoint file: {key}")
     cfg = root / "source_config.json"
     if sha256(cfg) != src.config:
         raise ValueError("Source configuration mismatch")
     tokenizer(name, root)
+    if workers:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            verified = dict(zip(early, pool.map(lambda key: _read_verified(root / key, lock["files"][key]), early)))
+    else:
+        verified = {}
+
+    def read(key):
+        return verified.pop(key) if key in verified else load_file(root / key)
+
     base = skeleton(name, json.loads(cfg.read_bytes())["text_config"])
     base.rotary_emb.to(device)
-    text = load_file(root / "text.safetensors")
+    text = read("text.safetensors")
     word = text.pop("embed_tokens.weight")
     if word.shape != base.embed_tokens.weight.shape or word.dtype != torch.bfloat16:
         raise ValueError("Wrong embedding shape or dtype")
@@ -162,7 +206,7 @@ def load(root, name, profile, device="cuda", *, verify=True):
     if name == "q4":
         parts = []
         for i in range(16):
-            block = load_file(root / f"ngram-{i:02d}.safetensors")
+            block = read(f"ngram-{i:02d}.safetensors")
             parts.extend(block.pop(str(j)) for j in range(i * 8, (i + 1) * 8))
             if block:
                 raise ValueError("Unexpected n-gram tensors")
