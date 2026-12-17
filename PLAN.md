@@ -245,7 +245,7 @@
 
 
 ### Slice 12 — One package: drinkme's quantization moves into Myron
-- **Status:** `in_progress`. Avi decided on 2026-12-17 to merge drinkme into Myron so training and quantization live in one package.
+- **Status:** `in_progress`. Avi decided on 2026-12-17 to merge drinkme into Myron so training and quantization live in one package. drinkme `main` was frozen at `c15f883` and imported with its 88 commits; every moved file kept its bytes. The merged tree passes 1,903 tests (38 skipped). The A100 gate and archiving drinkme are still open.
 - **Why:** Myron's `qwen_style` recipe and two benchmarks import `drinkme.affine`, and drinkme's Inkling-2 receipt code imports `myron.contracts` and `myron.data`. The two packages already depend on each other.
 - **Files (reserved):** `myron/quant/` (drinkme's `src/drinkme/` moved whole, every module byte for byte), `drinkme/` (an import alias: `drinkme.X` is the same module object as `myron.quant.X`), `tests/quant/`, `docs/quant/`, `experiments/quant/`, `tools/quant/`, `benchmarks/receipts/quant/`; a `myron quant` CLI subcommand, and a `[quant]` extra with version ranges plus a constraints file with the exact versions the receipts used.
 - **Why the modules keep their bytes:** drinkme's receipt checkers hash its modules and scripts and compare them with the receipts. Splitting the package and rewriting imports would make every existing receipt fail its own check. A rehearsal on drinkme `f7cde7c` with this layout gave 296 passed and 8 skipped in `tests/quant` (the same as drinkme alone) and 1,607 passed in Myron's suite.

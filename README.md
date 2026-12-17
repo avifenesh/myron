@@ -10,7 +10,11 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 ## Train an 18-way Qwen classifier
 
-[Open the A100 notebook](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) or [run `myron train-style`](experiments/qwen_style/README.md). Myron trains rank-16 PEFT adapters and a classification head on Qwen3.8-27B or Qwen4-35B-A3B. The frozen base comes from drinkme. Your JSONL needs raw `text` and an integer `label`.
+[Open the A100 notebook](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) or [run `myron train-style`](experiments/qwen_style/README.md). Myron trains rank-16 PEFT adapters and a classification head on Qwen3.8-27B or Qwen4-35B-A3B. The frozen base is a W8 pack built and loaded by `myron.quant`. Your JSONL needs raw `text` and an integer `label`.
+
+## Quantize
+
+The quantization code that was drinkme now lives in [`myron/quant`](myron/quant), with its history. `myron quant --help` lists the planner commands, and `myron.quant.affine` exports, fetches and loads the W8 packs. Code and commands that import `drinkme` still work: `drinkme.X` is the same module as `myron.quant.X`, so existing receipts keep matching their source files. The two published packs keep their names and their `drinkme.json` manifests. Install with `pip install -e ".[quant]"`; [`docs/quant/constraints.txt`](docs/quant/constraints.txt) has the exact versions behind the receipts.
 
 For standard HuggingFace Hub checkpoints (`Qwen/Qwen3-Embedding-4B`, `allenai/OLMoE-1B-7B-0125`, `Qwen/Qwen3-30B-A3B-Base`, `Mixtral`, `Llama`, `Mistral`) on a single **`NVIDIA L4` (`22.04 GiB`)** or **`A100 40 GB`**, [`load_hf_signature_classifier`](myron/adapters/moe_qlora.py) pairs checkpointed zero-pad `packed_varlen` attention + `MultiDepthSpanReadout` + `OrthogonalSignatureHead` with 4-bit NF4 quantization of both 2-D projections and fused 3-D sparse-MoE expert banks (`Transformers 5.27.1 + PEFT 0.22.0` leaves 3-D MoE experts unquantized and upcasts them to `24.54 GiB` FP32 on `OLMoE-1B-7B`, crashing L4 at load). On `Qwen3-Embedding-4B` (`B = 8`, `512–2,048` tokens, `torch 2.15.0+cu132`), Myron ran **`2.80×–3.05×` faster on L4** and **`1.37×–2.76×` faster on A100** (`3.10×` / `2.80×` in `11.83 GiB` BF16 LoRA-16) while cutting `2,048`-token peak VRAM from `15.03 → 6.78 GiB`; on `OLMoE-1B-7B`, it trained all `64` experts (`138.0M` FP32-master params) in **`8.01 GiB` peak VRAM on L4** (and `30.5B` `Qwen3-30B-A3B` in `26.10 GiB` on A100, though per-expert Python NF4 dequantization is `0.715×` slower per step than unquantized FP32 `_grouped_mm` on A100 when `32.8 GiB` fits, and `Qwen3-30B-A3B` all-expert rank-16 LoRA exceeds L4 at `B = 4`; see [`single_gpu_moe_qlora_l4.json`](benchmarks/receipts/single_gpu_moe_qlora_l4.json) and [`single_gpu_moe_qlora_a100.json`](benchmarks/receipts/single_gpu_moe_qlora_a100.json)).
 
@@ -103,6 +107,9 @@ pip install -e ".[hf]"
 
 # Apple Silicon (M-series Metal / MLX backend)
 pip install -e ".[mlx]"
+
+# Quantization: W8 export, fetch and load (Python 3.11+); add -c docs/quant/constraints.txt to match the receipts
+pip install -e ".[quant]"
 
 # Deterministic unit, contract, and analytical gradient-parity suite
 pytest tests/ -q
