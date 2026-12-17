@@ -8,7 +8,8 @@ a4e2deb5efd3849fe8ba8d1f954bd08a42450953b86bf6e1a3dd26f2136d954d  ./granite-3.3-
 5a4a010c45f300fdd448427fd260b344b4c79a5491fa06dd85b36793b146c403  ./granite-3.3-8b-instruct/w4a16-awq/myron-export.json
 d447aa6157517d62995d44c8727abfb8e8a17a080f8b9ac83523c83313fccbb2  ./granite-3.3-8b-instruct/w4a16-gptq/myron-export.json
 324a03cc921f48c18fb18d95bf8152fd1613123cdb6bdd40719b8bb07ec6d941  ./granite-3.3-8b-instruct/w8a8-int8/myron-export.json
-fcfcdb7b2964d1647faf17ef6dce93f39922937a6f48fd18fd3a51174d50692e  ./granite-probe/granite_probe.py
+8a69997ee0d8a028d9961fa287f0641da9053caf31e63d4c7834f71e2ed51351  ./granite-probe/__pycache__/granite_probe.cpython-312.pyc
+4e3fbe936a3f528f255ba780eb0d6e95309a8dd2098e43a7705a9c6d47c4b347  ./granite-probe/granite_probe.py
 24b3fda34cf1c489f8d4d91ffea27843694b2051b0fec730097a3c6216765447  ./granite-probe/probe.json
 b212c2b4d0a20ca7f9cf7ee66b7af71396a87174121d33b9adddfbeba504bb3f  ./granite-probe/probe.log
 60aa204d7aba3833eeada798a9f8968b63311cca4df4792f12f9fc3ecc0f8f33  ./granite-q8-diagnosis/diag.sh
