@@ -1,0 +1,15 @@
+{
+  "load_time": {
+    "q38": {
+      "seconds": 106.0,
+      "manifest_sha256": "f094c508ecf8ba5ba1e6385385c0c86bd79b046a9fd5fe5f5b9e1ae4611580b2",
+      "peak_allocated_bytes": 35871886336
+    },
+    "q4": {
+      "seconds": 166.5,
+      "manifest_sha256": "0b4454e018181a596b41adca0f727a1c0d2c228ee4f931b9af2fa41c88d7ca23",
+      "peak_allocated_bytes": 37842030080
+    }
+  },
+  "read_workers": 4
+}

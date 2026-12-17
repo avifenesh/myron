@@ -1,0 +1,11 @@
+{"event": "eval", "step": 0, "primary": 0.0519607812166214, "primary_delta_vs_step0": 0.0, "slices": {"macro_f1": {"score": 0.0519607812166214, "count": 36, "aux": {"accuracy": 0.1111111119389534, "cross_entropy": 3.001441240310669}}}, "slice_deltas": {"macro_f1": 0.0}, "promote_best": true, "save_best_raw": true, "evaluated_with_ema": false, "log": "[VAL-DELTA step 0] primary_delta=+0.0000 per_slice={\"macro_f1\": +0.0000} non_regression=PASS"}
+{"event": "step", "step": 1, "loss": 3.089106559753418, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 2, "loss": 3.595668315887451, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 3, "loss": 3.304872989654541, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 4, "loss": 3.381924629211426, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 5, "loss": 3.102107048034668, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 6, "loss": 3.5014774799346924, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 7, "loss": 2.8960680961608887, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 8, "loss": 2.9930312633514404, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "step", "step": 9, "loss": 3.070805311203003, "lr": 0.0001, "world_size": 1, "examples": 8.0, "tokens": 4096.0}
+{"event": "eval", "step": 9, "primary": 0.3072390854358673, "primary_delta_vs_step0": 0.255278, "slices": {"macro_f1": {"score": 0.3072390854358673, "count": 36, "aux": {"accuracy": 0.4166666567325592, "cross_entropy": 2.374842643737793}}}, "slice_deltas": {"macro_f1": 0.255278}, "promote_best": true, "save_best_raw": true, "evaluated_with_ema": false, "log": "[VAL-DELTA step 9] primary_delta=+0.2553 per_slice={\"macro_f1\": +0.2553} non_regression=PASS"}

@@ -1,0 +1,14 @@
+10:28:25 avail_gib=26.9 gpu=425,0 pid= rchar=0 read_bytes=0
+10:28:35 avail_gib=25.1 gpu=425,0 pid= rchar=0 read_bytes=0
+10:28:45 avail_gib=25.0 gpu=425,0 pid= rchar=0 read_bytes=0
+10:28:55 avail_gib=23.9 gpu=2569,0 pid= rchar=0 read_bytes=0
+10:29:06 avail_gib=23.5 gpu=6855,0 pid= rchar=0 read_bytes=0
+10:29:16 avail_gib=23.3 gpu=11121,0 pid= rchar=0 read_bytes=0
+10:29:26 avail_gib=23.9 gpu=16791,6 pid= rchar=0 read_bytes=0
+10:29:36 avail_gib=24.0 gpu=21497,6 pid= rchar=0 read_bytes=0
+10:29:46 avail_gib=24.2 gpu=26083,0 pid= rchar=0 read_bytes=0
+10:29:57 avail_gib=23.8 gpu=30369,0 pid= rchar=0 read_bytes=0
+10:30:07 avail_gib=26.3 gpu=425,0 pid= rchar=0 read_bytes=0
+10:30:17 avail_gib=20.1 gpu=425,0 pid= rchar=0 read_bytes=0
+10:30:28 avail_gib=13.3 gpu=425,0 pid= rchar=0 read_bytes=0
+10:30:38 avail_gib=6.7 gpu=425,0 pid= rchar=0 read_bytes=0

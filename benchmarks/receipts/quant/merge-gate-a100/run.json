@@ -1,0 +1,46 @@
+{
+  "purpose": "Slice 12 gate: load and train from both public W8 packs with the merged Myron tree (drinkme imported under myron/quant) and compare with the earlier A100 receipts.",
+  "myron_commit": "9ea2626 (merged tree); mmap arms at c05da0dc8c07e8961a944afc5cc21a9bf214ddd6 (branch fix/quant-mmap-reader-1217, not merged)",
+  "quant_code": "myron/quant/affine/checkpoint.py from drinkme c15f883 (read workers 4)",
+  "gpu": "NVIDIA A100-SXM4-40GB, 11 vCPU, 70 GiB RAM, no swap; layers on /data (9p, uncached)",
+  "stack": "Python 3.13.5, torch 2.14.1+cu126, triton 3.8.0, transformers 5.27.1, peft 0.22.0, fla-core 0.6.1 (docs/quant/constraints.txt)",
+  "tests_quant_on_a100": "307 passed, 6 skipped",
+  "command": "myron train-style --model {q38,q4} --profile a100 --length 512 --micro 1 --accumulate 8 --rank 16 --epochs 1 --seed 42 --lr 0.0001 --head-lr 0.0005 --verify-updates, then python -m myron.recipes.qwen_style.verify; q38 with MYRON_HOST_DIGEST=v1, q4 with v2, matching the earlier receipts",
+  "comparison": {
+    "q38": {
+      "earlier": "../../qwen_style/q38-a100-public",
+      "frozen_identity": "4e7b7a989347c42fa9cdd58faa177f7b624f17481be70098d1c58829dfd829ca",
+      "host_and_buffers_sha256_v1": "2f33d8bd3122425b181e9754be060502cc58a2ad5b222eb9b30cf8946a4f8537",
+      "peak_allocated_bytes": 36843623424,
+      "validation_accuracy": "11/36",
+      "macro_f1": 0.2799,
+      "all_equal_to_earlier": true,
+      "exact_reload": true
+    },
+    "q4": {
+      "earlier": "../../qwen_style/q4-a100-host-digest-v2",
+      "frozen_identity": "05f1eaa7f1e51f39bb5b2cb429d89af4287766f04b32139b440e1ed99eb138ba",
+      "host_and_buffers_sha256_v2": "cc8887132d11d58c59b1ea32ea777b40c67b6bb2c0c3d2745d4d9aea990f6296",
+      "peak_allocated_bytes": 38909250048,
+      "validation_accuracy": "15/36",
+      "macro_f1": 0.3072,
+      "all_equal_to_earlier": true,
+      "exact_reload": true,
+      "check_wall": "train 8 min 0 s + replay 3 min 22 s = 11 min 22 s (earlier 14 min 49 s)"
+    },
+    "note": "Validation logit hashes differ from the earlier runs, as they did between earlier runs (cold Triton autotuning); each replay reproduced its own run's logits."
+  },
+  "load_seconds_q4_all_on_9p": {
+    "c15f883_read_into_buffer": 166.5,
+    "c05da0d_mmap": 286
+  },
+  "load_seconds_q4_table_on_tmpfs": {
+    "c15f883_read_into_buffer": "box hung: MemAvailable 26.3 -> 6.7 GiB in 30 s, restart needed (attempt1-sampler.log)",
+    "c05da0d_mmap": 226.8,
+    "c05da0d_min_mem_available_gib": 22.83,
+    "baseline_mem_available_gib_with_table_in_shm": 31.8
+  },
+  "load_seconds_q38_all_on_9p_c15f883": 106,
+  "files": "env.json, load_time.json, phases.txt, sampler.log (c15f883 gate run); attempt1-*.txt/log (the hung tmpfs attempt); mmap-load.jsonl, mem-*.log, mmap-test.txt (c05da0d arms); q38/ and q4/ history, log, replay, style",
+  "date": "2026-12-17"
+}

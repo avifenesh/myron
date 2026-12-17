@@ -1,0 +1,11 @@
+2026-12-17T10:15:42Z setup_start
+2026-12-17T10:16:41Z env_ready
+2026-12-17T10:19:24Z fetch38_done
+2026-12-17T10:24:43Z fetch4_done
+2026-12-17T10:26:02Z table_staged
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+307 passed, 6 skipped, 14 warnings in 115.80s (0:01:55)
+2026-12-17T10:28:00Z tests_done
+2026-12-17T10:28:18Z load_time_start
+2026-12-17T10:48:08Z refetch_done
