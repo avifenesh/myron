@@ -70,6 +70,23 @@ def main():
         args.parquet = Path(hf_hub_download("manu/project_gutenberg", FILE, repo_type="dataset", revision=REV))
     data = extract(args.parquet, windows, args.chars)
     args.out.mkdir(parents=True, exist_ok=False)
+    if (windows, args.chars) != ((4, 2), None):
+        # Some authors repeat passages across their two books. In a dev panel,
+        # drop each test window that LeakageGuard ties to the training side.
+        import tempfile
+        from myron.contracts.jsonl_audit import run_leak_audit
+        train = args.out / "train.jsonl"
+        train.write_bytes("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in data["train"]).encode())
+        kept = []
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "one.jsonl"
+            for row in data["test"]:
+                probe.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+                if run_leak_audit([train], [probe], audit_field="text").passed:
+                    kept.append(row)
+        print("dropped test windows that overlap training:", len(data["test"]) - len(kept))
+        data["test"] = kept
+        train.unlink()
     for split, rows in data.items():
         path = args.out / f"{split}.jsonl"
         path.write_bytes("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode())
