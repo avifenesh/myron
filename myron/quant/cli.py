@@ -321,6 +321,18 @@ def cmd_probe_2d(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_import_glimmer(args: argparse.Namespace) -> int:
+    from .glimmer import import_checkpoint, verify
+
+    receipt = import_checkpoint(args.src, args.out, group=args.group, dtype=args.dtype, refit=not args.no_refit,
+                                workers=args.workers, revision=args.revision)
+    if not args.no_verify:
+        receipt["verify"] = verify(args.src, args.out, workers=args.workers)
+        (Path(args.out) / "myron-import.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps({k: v for k, v in receipt.items() if k not in ("source", "files")}, indent=2))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="drinkme", description="Constraint-driven recursive LLM quantization optimizer")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -385,6 +397,21 @@ def main(argv=None) -> int:
     p_p2d.add_argument("--top-experts", type=int, default=10)
     p_p2d.add_argument("-o", "--out", default="")
     p_p2d.set_defaults(func=cmd_probe_2d)
+
+    p_glim = sub.add_parser("import-glimmer",
+                            help="Write MLX affine weights from a Muse Glimmer 1.5 INT4 release, codes unchanged")
+    p_glim.add_argument("src", help="Directory holding the fractional_q4 release (model or DFlash-2 assistant)")
+    p_glim.add_argument("out", help="Empty output directory")
+    p_glim.add_argument("--group", type=int, default=128, choices=(32, 64, 128),
+                        help="MLX group size for the language weights; each trained scale is repeated")
+    p_glim.add_argument("--dtype", default="bf16", choices=("bf16", "fp16", "fp32"),
+                        help="Storage of scales and biases; MLX computes in this type")
+    p_glim.add_argument("--no-refit", action="store_true",
+                        help="Round each scale and bias on its own, without choosing the closest stored pair")
+    p_glim.add_argument("--no-verify", action="store_true", help="Skip the re-read of the written checkpoint")
+    p_glim.add_argument("--revision", help="Source revision to record in the receipt")
+    p_glim.add_argument("--workers", type=int, default=8)
+    p_glim.set_defaults(func=cmd_import_glimmer)
 
     args = ap.parse_args(argv)
     if args.cmd == "solve":
