@@ -280,3 +280,15 @@
 - **Files:** `myron/coserve/` (`layout.py`, `base.py`, `train.py`, `parity.py`, `bench.py`, `cli.py`), `tests/coserve/`, `benchmarks/receipts/coserve/`.
 - **Gate:** on one RTX 5090 with Qwen3-8B W4A16 (Myron's own GPTQ export): the import is bit-exact; trainer-vs-server parity is far below the adapter's effect; report serving p50/p95 TTFT and TPOT and per-session tok/s for each trainer mode, and training tokens/s under load as a share of train-only. Worth keeping if a governor mode holds per-session decode within 10% of serve-only and still trains at a useful rate.
 - **Next:** a governor that reads request phase (not queue length) so one-session load stops losing 20%; NVFP4 serving (needs an FP4 decode path in the trainer); one process with token-level fusion instead of two processes time-slicing the GPU; MPS SM caps.
+
+### Slice 15 — `myron tether`: the production Qwen4 Tether trainer in Myron
+- **Status:** `in_progress` (2026-12-18). Code moved in and a retrain is running on 2× A100 40 GB through `myron tether train`; no receipt yet.
+- **Why:** the Tether v4 drafter that serves Qwen4-35B-A3B (published as `Qwen4-35B-A3B-Tether-v4`) was trained by a script in the separate `tether-qwen4` repo. Slice 5's `drafter_tether.py` is a small generic block drafter (2 layers, d=512, cached teacher top-K) that cannot reproduce it: no live teacher, no reads of the target's GDN state and attention pages, no DAgger rollouts. Myron is the default trainer, so the real one lives here.
+- **Scope, first cut:**
+  - `myron/tether/model.py`: Tether v1–v4 (v4: 393M dense trunk, rank-256 trilinear selector codebooks, zero draft KV, reads 5 QSA KV caches and 5 GDN states of the target, PLE 3-gram lookup).
+  - `myron/tether/train.py`: online trainer with an in-process vLLM FP8 teacher; DPACE survival-weighted top-16 shortlist loss, top-128 soft KL, hidden L1 to the teacher's pre-head state, DAgger on-policy rollouts, per-domain non-regression guard on `best/`. New for 40 GB cards: `--cpu-offload-gb` (teacher weights in host RAM) and `TETHER_TOK_WORKERS` (caps tokenizer processes on small-RAM hosts).
+  - `myron/tether/vllm_patch.py`: patches vLLM's `qwen4_moe` to expose the hyper-connection state.
+  - `myron tether {train,patch-vllm}`.
+- **Files:** `myron/tether/`, `myron/cli.py`, `tests/tether/`.
+- **Gate:** the retrain (warm start from v4 mega-final, 184,927 conversations incl. 10,222 new multilingual + prose) must beat the published v4 on the per-domain validation (expected tokens per cycle) with no domain regressing, and on memra's 24-prompt Qwen4 4090 benchmark (Tether at depth 5 cutoff 0.3, 268.7 tok/s at 2.49 tokens per round) raise tokens per round.
+- **Next:** fold Slice 5's generic recipe onto this model or retire it; a GPU test that runs one training step on a tiny config; receipts into `benchmarks/receipts/tether/`.
