@@ -600,6 +600,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_arguments(sub.add_parser("train-style", help="Train a PEFT text classifier on frozen Qwen weights"))
     sub.add_parser("quant", add_help=False,
                    help="Quantization tools (formerly the drinkme CLI); run 'myron quant --help'")
+    sub.add_parser("tether", add_help=False,
+                   help="Train Qwen4 Tether drafters against a live vLLM teacher; 'myron tether --help'")
     sub.add_parser("coserve", add_help=False,
                    help="Serve a quantized model with vLLM and train QLoRA on the same base; 'myron coserve --help'")
 
@@ -764,6 +766,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:2] == ["quant", "export"]:
         from myron.quant.export.cli import main as export_main
         return int(export_main(argv[2:]) or 0)
+    if argv[:1] == ["tether"]:
+        from myron.tether.cli import main as tether_main
+        return int(tether_main(argv[1:]) or 0)
     if argv[:1] == ["coserve"]:
         from myron.coserve.cli import main as coserve_main
         return int(coserve_main(argv[1:]) or 0)
