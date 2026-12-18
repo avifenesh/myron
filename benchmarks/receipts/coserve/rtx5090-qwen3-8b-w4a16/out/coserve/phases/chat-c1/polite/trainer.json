@@ -1,0 +1,23 @@
+{
+  "governor": "polite",
+  "base": {
+    "bits": 4,
+    "group": 128,
+    "quantized_linears": 252
+  },
+  "lora_modules": 252,
+  "rank": 16,
+  "seq": 1024,
+  "batch": 1,
+  "accum": 4,
+  "load_s": 3.4,
+  "elapsed_s": 83.25,
+  "steps": 31,
+  "tokens": 126976,
+  "paused_s": 0.42,
+  "tokens_per_s": 1525.2598657544263,
+  "tokens_per_s_active": 1533.019263147091,
+  "peak_allocated_gib": 7.260989189147949,
+  "base_heldout_loss": null,
+  "pushes": []
+}

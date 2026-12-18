@@ -1,0 +1,7 @@
+{"t": 1.994, "step": 1, "loss": 1.42104, "tokens": 4096, "paused_s": 0.019}
+{"t": 3.372, "step": 2, "loss": 1.70747, "tokens": 8192, "paused_s": 0.034}
+{"t": 4.753, "step": 3, "loss": 1.72077, "tokens": 12288, "paused_s": 0.05}
+{"t": 6.132, "step": 4, "loss": 1.53157, "tokens": 16384, "paused_s": 0.063}
+{"t": 7.576, "step": 5, "loss": 1.60838, "tokens": 20480, "paused_s": 0.077}
+{"t": 28.395, "step": 6, "loss": 1.51706, "tokens": 24576, "paused_s": 17.937}
+{"t": 35.732, "step": 7, "loss": 1.54142, "tokens": 28672, "paused_s": 23.909}

@@ -1,0 +1,23 @@
+{
+  "governor": "greedy",
+  "base": {
+    "bits": 4,
+    "group": 128,
+    "quantized_linears": 252
+  },
+  "lora_modules": 252,
+  "rank": 16,
+  "seq": 1024,
+  "batch": 1,
+  "accum": 4,
+  "load_s": 3.4,
+  "elapsed_s": 62.28,
+  "steps": 24,
+  "tokens": 98304,
+  "paused_s": 0.0,
+  "tokens_per_s": 1578.2958001231684,
+  "tokens_per_s_active": 1578.2958001231684,
+  "peak_allocated_gib": 7.260989189147949,
+  "base_heldout_loss": null,
+  "pushes": []
+}

@@ -1,0 +1,3 @@
+/data/home/cs/env/lib/python3.13/site-packages/transformers/modeling_utils.py:3207: FutureWarning: `gradient_checkpointing_enable` is deprecated and will be removed in v6. Use `activation_checkpointing_enable` instead.
+  warnings.warn(
+{"governor": "idle", "base": {"bits": 4, "group": 128, "quantized_linears": 252}, "lora_modules": 252, "rank": 16, "seq": 1024, "batch": 1, "accum": 4, "load_s": 3.4, "elapsed_s": 52.04, "steps": 11, "tokens": 45056, "paused_s": 27.42, "tokens_per_s": 865.7802092960079, "tokens_per_s_active": 1829.898049255174, "peak_allocated_gib": 7.260989189147949, "base_heldout_loss": null}

@@ -1,0 +1,9 @@
+{
+  "dataset": "HuggingFaceH4/ultrachat_200k",
+  "revision": "8049631c405ae6576f93f445c6b8166f76f5505a",
+  "train": "train_sft first 4000 rows minus overlaps",
+  "train_rows": 3728,
+  "dropped_for_shingle_overlap": 272,
+  "heldout": "test_sft first 200 rows",
+  "leak_audit": "AuditReceipt(passed=True, total_rows=3728, train_val_group_overlap=0, shingle_hits=0, exact_text_hits=0, pcm_md5_hits=0, nonspeech_nonempty_hits=0, never_train_marker_found=False, disallowed_licenses={}, unauditable_rows=0, invalid_audio_hashes=0)"
+}

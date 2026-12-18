@@ -4,6 +4,22 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-18 03:40 Jerusalem · Slice 14 · co-serve on one RTX 5090
+
+vLLM 0.35 served Qwen3-8B (Myron's own W4A16 GPTQ export) with a live LoRA while `myron coserve train` ran QLoRA beside it on the same card. The trainer imports the served compressed-tensors file into Myron's group-affine codes; on all 252 matrices the decoded weights equal the textbook dequantization bit for bit, so the adapter trains on the exact base the server runs. Parity on 4,096 held-out positions: trainer vs server differs by 0.024 mean |Δ log-prob| with the adapter on (0.026 off), while the adapter itself moves log-probs by 0.45.
+
+Closed-loop `vllm bench serve` load, per-session decode tok/s:
+
+| Load | Serve only | Greedy trainer | Idle-only trainer |
+| --- | ---: | ---: | ---: |
+| 1K/256, 1 session | 176 | 82 (trains 1,525 tok/s) | 140 (trains 866) |
+| 1K/256, 4 sessions | 165 | 75 (1,575) | 165 (733) |
+| 8K/256, 2 sessions | 120 | 55 (1,578) | 120 (802) |
+
+Training alone: 2,957 tok/s at 7.3 GiB peak. The `polite` governor never found a queued request under closed-loop load and matched `greedy`. LoRA costs vLLM 21% on its own (224 tok/s per session without `--enable-lora`). In the swap phase eight gated pushes were accepted, each answered by vLLM in about 30 ms (75 ms the first time), and held-out loss fell from 1.536 to 1.304.
+
+UltraChat's `train_sft` and `test_sft` share templated text: 272 of the first 4,000 training rows had a 12-word shingle in the first 200 test rows. They were dropped before LeakageGuard passed.
+
 ## 2026-12-14 · Entry 001 — Clean-Sheet Genesis & SOTA Audit for Giant-Vocab Post-Training
 
 ### 1. Problem Statement: Why Existing Trainers Repeatedly Forced Custom Scripts

@@ -1,0 +1,104 @@
+{
+  "governor": "polite",
+  "base": {
+    "bits": 4,
+    "group": 128,
+    "quantized_linears": 252
+  },
+  "lora_modules": 252,
+  "rank": 16,
+  "seq": 1024,
+  "batch": 1,
+  "accum": 4,
+  "load_s": 5.5,
+  "elapsed_s": 253.22,
+  "steps": 80,
+  "tokens": 327680,
+  "paused_s": 1.01,
+  "tokens_per_s": 1294.029577236676,
+  "tokens_per_s_active": 1299.2003786308276,
+  "peak_allocated_gib": 7.557769775390625,
+  "base_heldout_loss": 1.535647302865982,
+  "pushes": [
+    {
+      "step": 10,
+      "t": 21.944,
+      "heldout_loss": 1.395021915435791,
+      "best_before": 1.535647302865982,
+      "gate_ms": 3395.2,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v10",
+      "push_ms": 74.9
+    },
+    {
+      "step": 20,
+      "t": 54.741,
+      "heldout_loss": 1.3481698334217072,
+      "best_before": 1.395021915435791,
+      "gate_ms": 3381.8,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v20",
+      "push_ms": 30.2
+    },
+    {
+      "step": 30,
+      "t": 87.422,
+      "heldout_loss": 1.3305455148220062,
+      "best_before": 1.3481698334217072,
+      "gate_ms": 3383.5,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v30",
+      "push_ms": 31.1
+    },
+    {
+      "step": 40,
+      "t": 120.167,
+      "heldout_loss": 1.315902978181839,
+      "best_before": 1.3305455148220062,
+      "gate_ms": 3383.3,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v40",
+      "push_ms": 28.2
+    },
+    {
+      "step": 50,
+      "t": 152.855,
+      "heldout_loss": 1.311313956975937,
+      "best_before": 1.315902978181839,
+      "gate_ms": 3388.4,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v50",
+      "push_ms": 31.0
+    },
+    {
+      "step": 60,
+      "t": 185.63,
+      "heldout_loss": 1.3097912073135376,
+      "best_before": 1.311313956975937,
+      "gate_ms": 3376.6,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v60",
+      "push_ms": 30.1
+    },
+    {
+      "step": 70,
+      "t": 218.39,
+      "heldout_loss": 1.3069824576377869,
+      "best_before": 1.3097912073135376,
+      "gate_ms": 3382.8,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v70",
+      "push_ms": 27.9
+    },
+    {
+      "step": 80,
+      "t": 251.181,
+      "heldout_loss": 1.3040445744991302,
+      "best_before": 1.3069824576377869,
+      "gate_ms": 1947.3,
+      "accepted": true,
+      "path": "out/coserve/swap/adapters/v80",
+      "push_ms": 27.3
+    }
+  ]
+}
