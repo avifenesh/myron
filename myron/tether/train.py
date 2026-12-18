@@ -25,7 +25,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
@@ -564,6 +564,46 @@ def sample_anchors_for_sequence(
     return chosen, valid_slots
 
 
+def _to_dev(x: Any, device: torch.device) -> Any:
+    """Move every tensor in a (nested) batch to the student's device; a no-op on one GPU."""
+    if isinstance(x, torch.Tensor):
+        return x if x.device == device else x.to(device, non_blocking=True)
+    if isinstance(x, dict):
+        return {k: _to_dev(v, device) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_to_dev(v, device) for v in x]
+    if isinstance(x, tuple):
+        return tuple(_to_dev(v, device) for v in x)
+    return x
+
+
+_SDEV_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def _sdev(t: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """The student's copy of a frozen teacher tensor (embedding, head), made once per device."""
+    if t.device == device:
+        return t
+    key = (id(t), str(device))
+    if key not in _SDEV_CACHE:
+        _SDEV_CACHE[key] = t.detach().to(device)
+    return _SDEV_CACHE[key]
+
+
+def _sple(capturer: Any, device: torch.device) -> Callable[..., Any]:
+    """PLE lookup that runs on the teacher's table and returns rows on the student's device."""
+    tdev = capturer.embed_weight.device
+    if tdev == device:
+        return capturer.lookup_ple
+
+    def lookup(*args: Any, **kwargs: Any) -> Any:
+        with torch.cuda.device(tdev):
+            rows = capturer.lookup_ple(*_to_dev(args, tdev), **_to_dev(kwargs, tdev))
+        return _to_dev(rows, device)
+
+    return lookup
+
+
 def extract_batch_training_tensors(
     llm: Any,
     capturer: TeacherFeatureCapture,
@@ -587,7 +627,8 @@ def extract_batch_training_tensors(
     capturer.enabled = True
     try:
         prompts = [TokensPrompt(prompt_token_ids=s[0]) for s in batch_seqs]
-        _ = llm.generate(prompts, SamplingParams(max_tokens=1, temperature=0.0), use_tqdm=False)
+        with torch.cuda.device(capturer.embed_weight.device):
+            _ = llm.generate(prompts, SamplingParams(max_tokens=1, temperature=0.0), use_tqdm=False)
     finally:
         capturer.enabled = False
 
@@ -663,7 +704,7 @@ def extract_batch_training_tensors(
     if capturer.gdn_layer_ids:
         gdn_states_anchor = [
             reconstruct_anchor_gdn_states(
-                capturer.captured_gdn_raw[g_idx],
+                _to_dev(capturer.captured_gdn_raw[g_idx], device),
                 seq_offsets,
                 lengths,
                 anchors_t,
@@ -681,12 +722,12 @@ def extract_batch_training_tensors(
     prev2_ids = torch.where(anchors_t > 0, prev2_raw, torch.full_like(prev2_raw, eos_id))
     bonus_pos = (anchors_t + 1).clamp(max=max_l - 1)
     bonus_ids = tokens_pad[batch_idx, bonus_pos]
-    bonus_emb = F.embedding(bonus_ids, capturer.embed_weight)
+    bonus_emb = F.embedding(bonus_ids, _sdev(capturer.embed_weight, device))
 
     slot_offsets_km1 = torch.arange(block_size - 1, device=device).view(1, 1, -1)
     prefix_pos = (anchors_t.unsqueeze(-1) + 2 + slot_offsets_km1).clamp(max=max_l - 1)
     prefix_ids = tokens_pad[batch_idx.unsqueeze(-1), prefix_pos]
-    prefix_emb = F.embedding(prefix_ids, capturer.embed_weight)
+    prefix_emb = F.embedding(prefix_ids, _sdev(capturer.embed_weight, device))
 
     bonus_ple_emb: torch.Tensor | None = None
     prefix_ple_embs: torch.Tensor | None = None
@@ -701,7 +742,7 @@ def extract_batch_training_tensors(
                 ),
                 dim=-1,
             )  # [B, M, K + 2]
-            prefix_ple_embs = capturer.lookup_ple(
+            prefix_ple_embs = _sple(capturer, device)(
                 hist_ids[:, :, :block_size],
                 hist_ids[:, :, 1 : block_size + 1],
                 hist_ids[:, :, 2 : block_size + 2],
@@ -709,7 +750,7 @@ def extract_batch_training_tensors(
             if prefix_ple_embs is not None:
                 bonus_ple_emb = prefix_ple_embs[:, :, 0, :]
         else:
-            bonus_ple_emb = capturer.lookup_ple(prev2_ids, prev1_ids, bonus_ids)
+            bonus_ple_emb = _sple(capturer, device)(prev2_ids, prev1_ids, bonus_ids)
 
     slot_offsets_k = torch.arange(block_size, device=device).view(1, 1, -1)
     teacher_h_pos = (anchors_t.unsqueeze(-1) + 1 + slot_offsets_k).clamp(max=max_l - 1)
@@ -721,7 +762,7 @@ def extract_batch_training_tensors(
         top_lp_chunks: list[torch.Tensor] = []
         for s in range(0, th_flat.shape[0], 2048):
             e = min(th_flat.shape[0], s + 2048)
-            t_logits = F.linear(th_flat[s:e], capturer.lm_head_weight)
+            t_logits = F.linear(th_flat[s:e], _sdev(capturer.lm_head_weight, device))
             t_vals, t_idx = torch.topk(t_logits, k=teacher_top_k, dim=-1)
             t_lp = torch.log_softmax(t_vals.float(), dim=-1)
             top_ids_chunks.append(t_idx)
@@ -817,6 +858,7 @@ def evaluate_validation(
             rng=rng,
             device=device,
         )
+        b = _to_dev(b, device)
         bmask = model.build_window_bool_mask(
             b["anchors"], b["max_l"], block_size=block_size, ctx_valid_mask=b["ctx_valid"]
         )
@@ -833,9 +875,9 @@ def evaluate_validation(
                 bonus_ids=b["bonus_ids"],
                 prev2_ids=b["prev2_ids"],
                 prev1_ids=b["prev1_ids"],
-                embed_weight=capturer.embed_weight,
-                lm_head_weight=capturer.lm_head_weight,
-                ple_lookup_fn=capturer.lookup_ple,
+                embed_weight=_sdev(capturer.embed_weight, device),
+                lm_head_weight=_sdev(capturer.lm_head_weight, device),
+                ple_lookup_fn=_sple(capturer, device),
                 gdn_states=b["gdn_states"],
                 block_size=block_size,
                 bool_attn_mask=bmask,
@@ -847,7 +889,7 @@ def evaluate_validation(
                 b["teacher_mixed_h"][row_i : row_i + 1],
                 b["target_top_ids"][row_i : row_i + 1],
                 b["target_top_lp"][row_i : row_i + 1],
-                capturer.lm_head_weight,
+                _sdev(capturer.lm_head_weight, device),
                 b["valid_mask"][row_i : row_i + 1],
                 u_slots=u_slots[row_i : row_i + 1],
                 bonus_ids=b["bonus_ids"][row_i : row_i + 1],
@@ -1237,7 +1279,11 @@ def main() -> None:
     capturer.ple_in_feedback = bool(cfg.ple_in_feedback)
     if cfg.use_ple_ngram:
         assert capturer.ple_emb is not None, "Target model missing GPU-resident layers[1].ple.ple_embedding!"
-    device = torch.device("cuda:0")
+    # TETHER_STUDENT_DEVICE=cuda:1 trains the student on a second GPU so the teacher keeps the first.
+    device = torch.device(os.environ.get("TETHER_STUDENT_DEVICE", "cuda:0"))
+    # Custom (Triton) kernels launch on the current device: make it the student's; teacher calls
+    # (llm.generate, the PLE table) switch back to the teacher's GPU themselves.
+    torch.cuda.set_device(device)
     # Keep trainable master weights in FP32 (`export_inference_state_dict` exports BF16) while running
     # forward passes under `torch.amp.autocast("cuda", dtype=torch.bfloat16)` so AdamW never hits BF16 ULP walls!
     model = Qwen4TetherModel(cfg).to(device=device, dtype=torch.float32)
@@ -1257,8 +1303,8 @@ def main() -> None:
         sd = load_file(str(Path(args.resume_from) / "model.safetensors"))
         loaded, skipped = model.warm_start_from_v2_state_dict(
             sd,
-            embed_weight=capturer.embed_weight,
-            lm_head_weight=capturer.lm_head_weight,
+            embed_weight=_sdev(capturer.embed_weight, device),
+            lm_head_weight=_sdev(capturer.lm_head_weight, device),
         )
         if not skipped and loaded == len(model.state_dict()):
             warm_started_v3 = (model.candidate_selector is not None) or cfg.use_gdn_state_readout
@@ -1274,8 +1320,8 @@ def main() -> None:
         v2_sd = load_file(str(Path(args.warm_start_v2) / "model.safetensors"))
         loaded, skipped = model.warm_start_from_v2_state_dict(
             v2_sd,
-            embed_weight=capturer.embed_weight,
-            lm_head_weight=capturer.lm_head_weight,
+            embed_weight=_sdev(capturer.embed_weight, device),
+            lm_head_weight=_sdev(capturer.lm_head_weight, device),
         )
         warm_started_v3 = True
         print(
@@ -1284,7 +1330,7 @@ def main() -> None:
             flush=True,
         )
     elif model.candidate_selector is not None:
-        model.candidate_selector.bind_target_basis(capturer.embed_weight, capturer.lm_head_weight)
+        model.candidate_selector.bind_target_basis(_sdev(capturer.embed_weight, device), _sdev(capturer.lm_head_weight, device))
         print("[train] Bound factorized PCA-256 target embed/lm_head basis to CandidateSelector", flush=True)
 
     dp_nccl = None
@@ -1523,6 +1569,7 @@ def main() -> None:
                 rng=step_rng,
                 device=device,
             )
+            b = _to_dev(b, device)
             accum_tokens += b["total_tokens"]
 
             bmask = model.build_window_bool_mask(
@@ -1549,9 +1596,9 @@ def main() -> None:
                     bonus_ids=b["bonus_ids"],
                     prev2_ids=b["prev2_ids"],
                     prev1_ids=b["prev1_ids"],
-                    embed_weight=capturer.embed_weight,
-                    lm_head_weight=capturer.lm_head_weight,
-                    ple_lookup_fn=capturer.lookup_ple,
+                    embed_weight=_sdev(capturer.embed_weight, device),
+                    lm_head_weight=_sdev(capturer.lm_head_weight, device),
+                    ple_lookup_fn=_sple(capturer, device),
                     gdn_states=b["gdn_states"],
                     block_size=cfg.default_block_size,
                     bool_attn_mask=bmask,
@@ -1562,7 +1609,7 @@ def main() -> None:
                 b["teacher_mixed_h"],
                 b["target_top_ids"],
                 b["target_top_lp"],
-                capturer.lm_head_weight,
+                _sdev(capturer.lm_head_weight, device),
                 b["valid_mask"],
                 u_slots=u_slots,
                 bonus_ids=b["bonus_ids"],
