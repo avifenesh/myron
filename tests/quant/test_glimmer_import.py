@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import time
 import types
 from pathlib import Path
 
@@ -735,3 +736,82 @@ def test_graft_reads_back_the_written_bytes(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="byte for byte"):
         _graft(tmp_path)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["meta", "ours"]
+
+
+def _cache_probe():
+    spec = importlib.util.spec_from_file_location("cache_probe", Path(__file__).parents[2] / "tools/quant/cache_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    return probe
+
+
+def _sse(payload):
+    return ("data: " + (payload if isinstance(payload, str) else json.dumps(payload)) + "\n").encode()
+
+
+def _chunk(delta, finish=None):
+    return {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+_USAGE = {"prompt_tokens": 91345, "completion_tokens": 128, "total_tokens": 91473,
+          "prompt_tokens_details": {"cached_tokens": 91000}, "completion_tokens_details": {"reasoning_tokens": 40},
+          "model_load_duration": 3.57, "time_to_first_token": 1.7, "time_to_first_visible_token": 1.72,
+          "total_time": 14.5, "prompt_eval_duration": 1.6, "generation_duration": 12.8,
+          "prompt_tokens_per_second": 215.63, "generation_tokens_per_second": 10.0}
+
+
+def test_cache_probe_times_the_first_delta_on_the_client():
+    probe = _cache_probe()
+    now = [0.0]
+    # The server's stream: a keep-alive chunk at once and during the prefill, then reasoning, content, usage.
+    script = [(0.1, _sse(_chunk({"role": "assistant", "content": ""}))), (0.1, b"\n"),
+              (2.0, b": keep-alive\n"),
+              (4.0, _sse(_chunk({"role": "assistant", "content": ""}))),
+              (5.3, _sse(_chunk({"role": "assistant"}))),
+              (5.4, _sse(_chunk({"reasoning_content": "The text"}))),
+              (9.0, _sse(_chunk({"content": "A summary"}))),
+              (12.0, _sse(_chunk({"content": " of it."}))),
+              (18.0, _sse(_chunk({}, finish="stop"))),
+              (18.1, _sse({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                           "choices": [], "usage": _USAGE})),
+              (18.2, _sse("[DONE]"))]
+
+    def lines():
+        for at, line in script:
+            now[0] = at
+            yield line
+
+    answer, first, usage = probe.read_stream(lines(), lambda: now[0])
+    assert answer == "A summary of it." and first == 5.4 and usage == _USAGE
+    row = probe.row(usage, start=0.0, first=first, end=18.21)
+    assert row == {"prompt_tokens": 91345, "cached_tokens": 91000, "client_ttft_s": 5.4, "ttft_s": 1.7,
+                   "model_load_s": 3.57, "prefill_tok_s": 215.6, "decode_tok_s": 10.0, "completion_tokens": 128,
+                   "server_total_s": 14.5, "wall_s": 18.21}
+
+
+def test_cache_probe_reads_a_stream_with_no_reasoning_and_no_reported_load():
+    probe = _cache_probe()
+    now = [0.0]
+    usage = {k: v for k, v in _USAGE.items() if k not in ("model_load_duration", "prompt_tokens_per_second")}
+    script = [(0.1, _sse(_chunk({"role": "assistant", "content": ""}))), (0.6, _sse(_chunk({"content": "Yes"}))),
+              (0.9, _sse({"choices": [], "usage": usage})), (0.9, _sse("[DONE]")), (5.0, _sse(_chunk({"content": "late"})))]
+
+    def lines():
+        for at, line in script:
+            now[0] = at
+            yield line
+
+    answer, first, got = probe.read_stream(lines(), lambda: now[0])
+    assert answer == "Yes" and first == 0.6
+    row = probe.row(got, start=0.0, first=first, end=0.95)
+    assert row["client_ttft_s"] == 0.6 and row["model_load_s"] is None and row["prefill_tok_s"] is None
+    assert row["ttft_s"] == 1.7 and row["wall_s"] == 0.95
+
+
+def test_cache_probe_refuses_a_server_error_and_a_stream_without_usage():
+    probe = _cache_probe()
+    with pytest.raises(RuntimeError, match="out of memory"):
+        probe.read_stream([_sse({"error": {"message": "out of memory", "type": "server_error"}}), _sse("[DONE]")], time.time)
+    with pytest.raises(RuntimeError, match="usage"):
+        probe.read_stream([_sse(_chunk({"content": "Yes"})), _sse("[DONE]")], time.time)

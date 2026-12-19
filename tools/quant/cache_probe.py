@@ -5,6 +5,14 @@ same prompt after a server restart.
 usage: cache_probe.py PORT MODEL PANEL.jsonl --size 100000 --session NAME --phase first|restart --out FILE
 The session name replaces bench_chat's random nonce, so the restart phase sends the same bytes as the first.
 Sampling uses the model card's settings (temperature 1.0, top_p 0.95, top_k 64).
+
+Every request is streamed. Per request the report holds two times to the first token:
+  client_ttft_s  this client's clock, from sending the request to the first content or reasoning delta that is
+                 not empty. It includes what the server does before it starts its own clock, such as loading the
+                 model on the first request after a start.
+  ttft_s         the server's own figure (usage.time_to_first_token), under the key the earlier receipts used.
+model_load_s is the load time the server reports (it reports loads above one second, else null), server_total_s
+its own total, wall_s this client's clock for the whole request.
 """
 import argparse
 import json
@@ -16,23 +24,64 @@ TASK_B = "List the ten most important named people, places or works in the text 
 FOLLOW = "Now give the same summary as five short bullet points."
 
 
-def ask(port, model, messages, max_tokens, timeout):
-    payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 1.0, "top_p": 0.95,
-               "top_k": 64, "chat_template_kwargs": {"reasoning_effort": "high"}}
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    start = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.load(resp)
-    usage = body["usage"]
-    return body["choices"][0]["message"].get("content") or "", {
+def read_stream(lines, clock):
+    """Read a streamed chat completion. Returns the answer, the clock at the first delta, and the usage.
+
+    The server opens every stream with a keep-alive chunk (role assistant, empty content) and repeats it during
+    a long prefill, so only a content or reasoning delta that is not empty counts as the first token. The usage
+    comes in the last chunk, which has no choices. Reasoning is timed but is not part of the answer.
+    """
+    answer, first, usage = [], None, None
+    for raw in lines:
+        line = raw.decode("utf-8").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        if chunk.get("error"):
+            raise RuntimeError(f"the server reported an error: {chunk['error']}")
+        for choice in chunk.get("choices") or ():
+            delta = choice.get("delta") or {}
+            if first is None and (delta.get("content") or delta.get("reasoning_content")):
+                first = clock()
+            answer.append(delta.get("content") or "")
+        usage = chunk.get("usage") or usage
+    if usage is None:
+        raise RuntimeError("the stream ended without a usage chunk")
+    return "".join(answer), first, usage
+
+
+def row(usage, start, first, end):
+    """One request of the report: the client's clock next to what the server counted."""
+
+    def rounded(key, digits):
+        return None if usage.get(key) is None else round(usage[key], digits)
+
+    return {
         "prompt_tokens": usage["prompt_tokens"],
         "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
-        "ttft_s": round(usage["time_to_first_token"], 2),
-        "prefill_tok_s": round(usage["prompt_tokens_per_second"], 1),
-        "decode_tok_s": round(usage["generation_tokens_per_second"], 2),
+        "client_ttft_s": None if first is None else round(first - start, 2),
+        "ttft_s": rounded("time_to_first_token", 2),
+        "model_load_s": rounded("model_load_duration", 2),
+        "prefill_tok_s": rounded("prompt_tokens_per_second", 1),
+        "decode_tok_s": rounded("generation_tokens_per_second", 2),
         "completion_tokens": usage["completion_tokens"],
-        "wall_s": round(time.time() - start, 2)}
+        "server_total_s": rounded("total_time", 2),
+        "wall_s": round(end - start, 2)}
+
+
+def ask(port, model, messages, max_tokens, timeout):
+    payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 1.0, "top_p": 0.95,
+               "top_k": 64, "chat_template_kwargs": {"reasoning_effort": "high"}, "stream": True,
+               "stream_options": {"include_usage": True}}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    start = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        answer, first, usage = read_stream(resp, time.perf_counter)
+    return answer, row(usage, start, first, time.perf_counter())
 
 
 def main():
