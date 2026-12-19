@@ -1,0 +1,9 @@
+prompt 1 draft.affine8.main: identical
+prompt 1 draft.affine8.route: identical
+prompt 1 draft.affine8.serve: identical
+prompt 2 draft.affine8.main: departs at token 97 ' which'; top3 [(' which', -0.7012), (' and', -0.8262), (' transferring', -3.7637)]; gap 0.125; other wrote ' and the sus'
+prompt 2 draft.affine8.route: departs at token 229 ' are'; top3 [(' are', -0.796), (' resist', -0.796), (' handle', -2.7335)]; gap 0.0; other wrote ' resist the '
+prompt 2 draft.affine8.serve: departs at token 229 ' are'; top3 [(' are', -0.796), (' resist', -0.796), (' handle', -2.7335)]; gap 0.0; other wrote ' resist the '
+prompt 3 draft.affine8.main: departs at token 22 ' Node'; top3 [(' Node', -0.6698), (' List', -0.7323), (' type', -5.6073)]; gap 0.0625; other wrote ' ListNode st'
+prompt 3 draft.affine8.route: identical
+prompt 3 draft.affine8.serve: identical

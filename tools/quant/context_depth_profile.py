@@ -223,6 +223,11 @@ class Profile:
             for i, c in enumerate(cache):
                 if isinstance(c, self.vlm_cache.KVCache):
                     cache[i] = packed.from_cache(c, bits=8.0)
+            if self.args.final_layer:
+                # The scheduler marks the last layer's cache in engines that leave its prefill output lazy.
+                if not hasattr(type(cache[-1]), "final_layer"):
+                    raise SystemExit("this engine has no final_layer flag on its packed cache")
+                cache[-1].final_layer = True
         return cache
 
     def ids(self, tokens):
@@ -584,6 +589,8 @@ def main():
     ap.add_argument("--experiments", action="store_true", help="also try the candidate changes at each depth")
     ap.add_argument("--long-experiment-depths", default="250000", help="depths that also run the long-row experiments")
     ap.add_argument("--headroom-gib", type=float, default=6.0)
+    ap.add_argument("--final-layer", action="store_true",
+                    help="mark the last layer's packed cache as the scheduler does (engines with that flag)")
     ap.add_argument("--out")
     args = ap.parse_args()
     profile = Profile(args)

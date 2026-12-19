@@ -1,0 +1,38 @@
+== 13:10:00 none.native.main done
+== 13:11:11 none.affine8.main done
+== 13:11:51 draft.native.main done
+== 13:12:39 draft.affine8.main done
+== 13:13:14 draft.native.route done
+== 13:13:46 draft.affine8.route done
+== 13:14:21 draft.native.serve done
+== 13:14:54 draft.affine8.serve done
+engine back on serve/glimmer15
+runs: ['draft.affine8.main', 'draft.affine8.route', 'draft.affine8.serve', 'draft.native.main', 'draft.native.route', 'draft.native.serve', 'none.affine8.main', 'none.native.main']
+prompt 1: none native == none affine8: True
+  draft.affine8.main: identical
+  draft.affine8.route: identical
+  draft.affine8.serve: identical
+  draft.native.main: identical
+  draft.native.route: identical
+  draft.native.serve: identical
+  none.affine8.main: identical
+  none.native.main: identical
+prompt 2: none native == none affine8: False
+  draft.affine8.main: DIFFERENT at char 457 of 1752
+  draft.affine8.route: DIFFERENT at char 1135 of 1752
+  draft.affine8.serve: DIFFERENT at char 1135 of 1752
+  draft.native.main: DIFFERENT at char 457 of 1748
+  draft.native.route: DIFFERENT at char 1162 of 1748
+  draft.native.serve: DIFFERENT at char 457 of 1748
+  none.affine8.main: identical
+  none.native.main: identical
+prompt 3: none native == none affine8: False
+  draft.affine8.main: DIFFERENT at char 117 of 1547
+  draft.affine8.route: identical
+  draft.affine8.serve: identical
+  draft.native.main: DIFFERENT at char 117 of 1386
+  draft.native.route: DIFFERENT at char 192 of 1386
+  draft.native.serve: DIFFERENT at char 117 of 1386
+  none.affine8.main: identical
+  none.native.main: identical
+BISECT-DONE

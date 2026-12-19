@@ -1,0 +1,41 @@
+{
+ "sessions": 3,
+ "names": [
+  "python",
+  "essay",
+  "sql"
+ ],
+ "rounds": [
+  {
+   "each_tok_s": [
+    12.95,
+    12.98,
+    13.24
+   ],
+   "tokens": 1152,
+   "round_tok_s": 37.15
+  },
+  {
+   "each_tok_s": [
+    12.98,
+    12.95,
+    13.27
+   ],
+   "tokens": 1152,
+   "round_tok_s": 37.31
+  },
+  {
+   "each_tok_s": [
+    13.4,
+    13.11,
+    13.14
+   ],
+   "tokens": 1152,
+   "round_tok_s": 37.67
+  }
+ ],
+ "each_tok_s_median": 13.11,
+ "each_tok_s_best": 13.4,
+ "round_tok_s_median": 37.31,
+ "round_tok_s_best": 37.67
+}

@@ -1,0 +1,1 @@
+{"model":"glimmer15","messages":[{"role":"user","content":"Write a Python function that merges two sorted lists into one sorted list, then explain its time complexity in two sentences."}],"max_tokens":400,"temperature":0,"chat_template_kwargs":{"reasoning_effort":"low"}}

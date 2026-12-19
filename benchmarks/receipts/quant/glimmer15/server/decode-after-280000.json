@@ -1,0 +1,42 @@
+{
+ "size": 280000,
+ "runs": [
+  {
+   "prompt_tokens": 252544,
+   "cached_tokens": 252542,
+   "ttft_s": 0.95,
+   "decode_tok_s": 18.25,
+   "completion_tokens": 256
+  },
+  {
+   "prompt_tokens": 252544,
+   "cached_tokens": 252542,
+   "ttft_s": 0.95,
+   "decode_tok_s": 17.05,
+   "completion_tokens": 256
+  },
+  {
+   "prompt_tokens": 252544,
+   "cached_tokens": 252542,
+   "ttft_s": 0.99,
+   "decode_tok_s": 16.05,
+   "completion_tokens": 256
+  },
+  {
+   "prompt_tokens": 252544,
+   "cached_tokens": 252542,
+   "ttft_s": 0.99,
+   "decode_tok_s": 18.47,
+   "completion_tokens": 256
+  },
+  {
+   "prompt_tokens": 252544,
+   "cached_tokens": 252542,
+   "ttft_s": 0.91,
+   "decode_tok_s": 16.12,
+   "completion_tokens": 256
+  }
+ ],
+ "decode_tok_s_median": 17.05,
+ "decode_tok_s_best": 18.47
+}

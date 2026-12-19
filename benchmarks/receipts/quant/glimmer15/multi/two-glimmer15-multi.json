@@ -1,0 +1,29 @@
+{
+ "sessions": 2,
+ "names": [
+  "python",
+  "essay"
+ ],
+ "rounds": [
+  {
+   "each_tok_s": [
+    34.55,
+    38.93
+   ],
+   "tokens": 768,
+   "round_tok_s": 63.62
+  },
+  {
+   "each_tok_s": [
+    29.32,
+    29.64
+   ],
+   "tokens": 768,
+   "round_tok_s": 54.39
+  }
+ ],
+ "each_tok_s_median": 32.095,
+ "each_tok_s_best": 38.93,
+ "round_tok_s_median": 59.004999999999995,
+ "round_tok_s_best": 63.62
+}

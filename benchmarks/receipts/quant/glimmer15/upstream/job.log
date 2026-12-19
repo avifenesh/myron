@@ -1,0 +1,16 @@
+== 13:53:22 one session, main ac72c2f8
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 384.22, "decode_tok_s": 23.99}}
+
+requests 25 tokens 9600 cycles 2720 tok/cycle 3.53 verified-draft acceptance 74.8%
+== 14:00:25 one session, main-short 7bc42222
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 301.67, "decode_tok_s": 30.55}}
+
+requests 25 tokens 9600 cycles 3068 tok/cycle 3.13 verified-draft acceptance 80.7%
+== 14:06:02 three sessions, main ac72c2f8
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 13.6, "each_tok_s_best": 13.82, "round_tok_s_median": 38.55, "round_tok_s_best": 38.98}
+no speculation
+== 14:08:07 three sessions, main-multi 224cefdf
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 23.08, "each_tok_s_best": 29.18, "round_tok_s_median": 55.39, "round_tok_s_best": 58.1}
+requests 10 tokens 1851 cycles 502 tok/cycle 3.69 verified-draft acceptance 78.0%
+engine back on serve/glimmer15-multi
+UPSTREAM-DONE

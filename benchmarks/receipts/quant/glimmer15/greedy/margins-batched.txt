@@ -1,0 +1,12 @@
+prompt 0: 400 tokens with logprobs; this plain run equals the earlier solo plain run: True
+  solo-spec: departs at token 288 '_put'; top3 [('_put', -0.7336), ('_get', -0.7961), ('_basic', -2.7336)]; gap 0.0625; other wrote 'test_get_put_basic\n2. tes'
+  concurrent: departs at token 164 ' L'; top3 [(' L', -0.6181), (':', -0.8056), (' signature', -4.6806)]; gap 0.1875; other wrote 'Class: LRUCache(Generic[K'
+  concurrent-plain: departs at token 254 ' tests'; top3 [(' tests', -0.7894), (' code', -1.0394), (' file', -2.1019)]; gap 0.25; other wrote 'vide code in single file?'
+prompt 1: 400 tokens with logprobs; this plain run equals the earlier solo plain run: True
+  solo-spec: departs at token 116 ' professional'; top3 [(' professional', -0.7722), (' reforms', -0.7722), (' reform', -3.7722)]; gap 0.0; other wrote 'tary reforms, social ineq'
+  concurrent: departs at token 116 ' professional'; top3 [(' professional', -0.7722), (' reforms', -0.7722), (' reform', -3.7722)]; gap 0.0; other wrote 'tary reforms, social ineq'
+  concurrent-plain: departs at token 134 'We'; top3 [('We', -1.2172), ('Need', -1.2172), ('Target', -1.7172)]; gap 0.0; other wrote 'on.\n\nNeed to count words '
+prompt 2: 400 tokens with logprobs; this plain run equals the earlier solo plain run: True
+  solo-spec: departs at token 233 '.\n\n'; top3 [('.\n\n', -0.9479), (' package', -0.9479), ('?', -2.5729)]; gap 0.0; other wrote 'netip package (Go 1.18+).'
+  concurrent: departs at token 233 '.\n\n'; top3 [('.\n\n', -0.9479), (' package', -0.9479), ('?', -2.5729)]; gap 0.0; other wrote 'netip package (Go 1.18+).'
+  concurrent-plain: departs at token 257 ' or'; top3 [(' or', -0.938), (' ???', -0.938), (' Or', -2.938)]; gap 0.0; other wrote 'ror) ??? Or return string'

@@ -1,0 +1,54 @@
+engine 9709879b serve/glimmer15
+== 12:39:18 A1 greedy, no drafter
+== 12:40:32 A2 greedy with the drafter, then tasks
+1 none 1037 250 15.84
+1 draft 1037 250 22.92
+1 identical
+2 none 1752 400 16.06
+2 draft 1743 400 41.03
+2 DIFFERENT at char 1135 'ension, while the towers and anchorages are designed to resist the large downwar' ||| 'ension, while the towers and anchorages resist the downward and outward forces."'
+3 none 1547 400 16.0
+3 draft 1547 400 49.69
+3 identical
+GREEDY-DIFFERENT
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 335.64, "decode_tok_s": 27.46}}
+
+requests 28 tokens 10651 cycles 2953 tok/cycle 3.61 verified-draft acceptance 74.4%
+loaded:  phys_footprint: 20 GB; phys_footprint_peak: 21 GB;
+== 12:47:15 B1 cold 280000 with the SSD cache
+cold {"prompt_tokens": 252544, "cached_tokens": 0, "client_ttft_s": 932.87, "ttft_s": 927.42, "model_load_s": 3.8, "prefill_tok_s": 272.3, "decode_tok_s": 13.65, "completion_tokens": 256, "server_total_s": 946.17, "wall_s": 950.26}
+next_turn {"prompt_tokens": 252568, "cached_tokens": 252542, "client_ttft_s": 7.95, "ttft_s": 7.52, "model_load_s": null, "prefill_tok_s": 3.5, "decode_tok_s": 24.4, "completion_tokens": 256, "server_total_s": 18.01, "wall_s": 18.24}
+sibling_task {"prompt_tokens": 252547, "cached_tokens": 251904, "client_ttft_s": 4.97, "ttft_s": 4.55, "model_load_s": null, "prefill_tok_s": 141.3, "decode_tok_s": 21.21, "completion_tokens": 256, "server_total_s": 16.62, "wall_s": 16.83}
+repeat {"prompt_tokens": 252544, "cached_tokens": 252542, "client_ttft_s": 1.35, "ttft_s": 0.97, "model_load_s": null, "prefill_tok_s": 2.1, "decode_tok_s": 20.73, "completion_tokens": 256, "server_total_s": 13.32, "wall_s": 13.52}
+first done:  phys_footprint: 26 GB; phys_footprint_peak: 27 GB;; ssd  11G
+== 13:03:57 B2 restart, then decode at depth (after)
+after_restart {"prompt_tokens": 252544, "cached_tokens": 252542, "client_ttft_s": 5.97, "ttft_s": 1.39, "model_load_s": 3.82, "prefill_tok_s": 1.4, "decode_tok_s": 13.9, "completion_tokens": 256, "server_total_s": 19.81, "wall_s": 23.9}
+after_restart_repeat {"prompt_tokens": 252544, "cached_tokens": 252542, "client_ttft_s": 1.33, "ttft_s": 0.96, "model_load_s": null, "prefill_tok_s": 2.1, "decode_tok_s": 19.49, "completion_tokens": 256, "server_total_s": 14.09, "wall_s": 14.28}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.99, "decode_tok_s": 17.36, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.95, "decode_tok_s": 18.25, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.95, "decode_tok_s": 17.05, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.99, "decode_tok_s": 16.05, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.99, "decode_tok_s": 18.47, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.91, "decode_tok_s": 16.12, "completion_tokens": 256}
+{"size": 280000, "decode_tok_s_median": 17.05, "decode_tok_s_best": 18.47}
+requests 8 tokens 2048 cycles 1078 tok/cycle 1.90 verified-draft acceptance 55.4%
+after:  phys_footprint: 22 GB; phys_footprint_peak: 23 GB;
+== 13:06:16 B3 decode at depth (before: routing fix only)
+engine 7a950e54 perf/verify-route-vs-stock
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 1.31, "decode_tok_s": 12.47, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.95, "decode_tok_s": 17.76, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.93, "decode_tok_s": 18.83, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.93, "decode_tok_s": 15.4, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.9, "decode_tok_s": 14.91, "completion_tokens": 256}
+{"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 0.96, "decode_tok_s": 16.49, "completion_tokens": 256}
+{"size": 280000, "decode_tok_s_median": 16.49, "decode_tok_s_best": 18.83}
+requests 6 tokens 1519 cycles 816 tok/cycle 1.86 verified-draft acceptance 55.8%
+engine back on serve/glimmer15
+==> ~/models/glimmer15/srv/first.err <==
+
+==> ~/models/glimmer15/srv/restart.err <==
+
+==> ~/models/glimmer15/srv/decode-after.err <==
+
+==> ~/models/glimmer15/srv/decode-before.err <==
+SRV-DONE

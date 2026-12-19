@@ -1,0 +1,170 @@
+{
+ "model": "fit48-oq4e-g128",
+ "format": "affine8",
+ "engine": {
+  "omlx": "0.8.7",
+  "mlx": "0.32.5"
+ },
+ "prefill_chunk_tokens": 2048,
+ "patches": {
+  "cache_rollback": true,
+  "verify_qmm": true,
+  "drafter_target": true,
+  "turboquant_attention": true,
+  "sdpa256_attention": true,
+  "verify_sdpa_split": true,
+  "q4_mlp": true,
+  "q4_prefill_linear": false,
+  "muse_q4_prefill": true
+ },
+ "depths": {
+  "250000": {
+   "available_gib": 32.0,
+   "cache_gib": 1.65,
+   "cache": "fabricated",
+   "prefill": {
+    "total_ms": 9871.91,
+    "runs_ms": [
+     9949.3,
+     9871.9,
+     9736.2
+    ],
+    "split_total_ms": 9454.61,
+    "split_ms": {
+     "attn_global": 4925.74,
+     "attn_sliding": 290.08,
+     "append_global": 15.24,
+     "append_sliding": 12.62,
+     "head": 0.0,
+     "rest": 4210.92
+    },
+    "peak_gib": 17.99,
+    "tok_s": 207.5
+   },
+   "floors": {
+    "layer_bytes": 132000000,
+    "dequantize_ms": 5.13
+   },
+   "decode_cache_tokens": 250000,
+   "verify9": {
+    "total_ms": 113.43,
+    "runs_ms": [
+     111.3,
+     115.6
+    ],
+    "split_total_ms": 149.43,
+    "split_ms": {
+     "attn_global": 30.34,
+     "attn_sliding": 18.75,
+     "append_global": 3.03,
+     "append_sliding": 7.96,
+     "head": 4.17,
+     "rest": 85.18
+    },
+    "peak_gib": 16.89
+   },
+   "step1": {
+    "total_ms": 69.2,
+    "runs_ms": [
+     69.2,
+     69.2
+    ],
+    "split_total_ms": 111.95,
+    "split_ms": {
+     "attn_global": 11.08,
+     "attn_sliding": 8.26,
+     "append_global": 3.35,
+     "append_sliding": 7.04,
+     "head": 4.1,
+     "rest": 78.11
+    },
+    "peak_gib": 16.8
+   }
+  },
+  "1000000": {
+   "available_gib": 28.1,
+   "cache_gib": 6.44,
+   "cache": "fabricated",
+   "prefill": {
+    "total_ms": 23659.58,
+    "runs_ms": [
+     23540.2,
+     23659.6,
+     23926.2
+    ],
+    "split_total_ms": 23836.22,
+    "split_ms": {
+     "attn_global": 19264.47,
+     "attn_sliding": 291.91,
+     "append_global": 50.83,
+     "append_sliding": 14.14,
+     "head": 0.0,
+     "rest": 4214.86
+    },
+    "peak_gib": 23.25,
+    "tok_s": 86.6
+   },
+   "floors": {
+    "layer_bytes": 528000000,
+    "dequantize_ms": 19.31
+   },
+   "decode_cache_tokens": 1000000,
+   "verify9": {
+    "total_ms": 189.88,
+    "runs_ms": [
+     189.8,
+     189.9
+    ],
+    "split_total_ms": 240.46,
+    "split_ms": {
+     "attn_global": 111.05,
+     "attn_sliding": 20.0,
+     "append_global": 3.69,
+     "append_sliding": 10.11,
+     "head": 4.39,
+     "rest": 91.23
+    },
+    "peak_gib": 21.67
+   },
+   "step1": {
+    "total_ms": 88.49,
+    "runs_ms": [
+     88.5,
+     88.5
+    ],
+    "split_total_ms": 127.02,
+    "split_ms": {
+     "attn_global": 28.75,
+     "attn_sliding": 7.79,
+     "append_global": 2.78,
+     "append_sliding": 6.62,
+     "head": 4.04,
+     "rest": 77.06
+    },
+    "peak_gib": 21.58
+   }
+  }
+ },
+ "global_layer_cache": {
+  "class": "omlx.affine4.Affine8KVCache",
+  "keys": {
+   "scales": [
+    [
+     1,
+     2,
+     1008384
+    ],
+    "mlx.core.float32"
+   ],
+   "codes": [
+    [
+     1,
+     2,
+     1008384,
+     32
+    ],
+    "mlx.core.uint32"
+   ]
+  }
+ }
+}

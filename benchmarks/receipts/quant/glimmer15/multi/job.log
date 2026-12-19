@@ -1,0 +1,27 @@
+== 13:17:56 engine 9709879b serve/glimmer15
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 13.11, "each_tok_s_best": 13.4, "round_tok_s_median": 37.31, "round_tok_s_best": 37.67}
+{"sessions": 2, "names": ["python", "essay"], "each_tok_s_median": 14.865, "each_tok_s_best": 14.95, "round_tok_s_median": 28.535, "round_tok_s_best": 28.71}
+footprint:  phys_footprint: 20 GB; phys_footprint_peak: 20 GB;
+0
+no speculation
+== 13:21:26 engine db74a2c1 serve/glimmer15-multi
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 25.06, "each_tok_s_best": 33.1, "round_tok_s_median": 67.22, "round_tok_s_best": 67.57}
+{"sessions": 2, "names": ["python", "essay"], "each_tok_s_median": 32.095, "each_tok_s_best": 38.93, "round_tok_s_median": 59.004999999999995, "round_tok_s_best": 63.62}
+footprint:  phys_footprint: 21 GB; phys_footprint_peak: 25 GB;
+0
+requests 18 tokens 4902 cycles 1451 tok/cycle 3.38 verified-draft acceptance 76.1%
+== 13:23:33 one session on the multi engine (short-cache change)
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 231.43, "decode_tok_s": 39.82}}
+
+requests 25 tokens 9600 cycles 2795 tok/cycle 3.43 verified-draft acceptance 73.4%
+== 13:27:57 greedy: each alone with the drafter, then together
+prompt 0: solo-spec diverges from solo-plain at char 1218 of 1708: 'ed three unit tests. Probably:\n\n1. test_put_and_get\n2. test_evicts_least_recentl' vs 'ed three unit tests. Probably:\n\n1. test_get_put_basic\n2. test_evicts_least_recen'
+prompt 0: concurrent diverges from solo-plain at char 739 of 1708: 'hints: Generic? Use K, V TypeVar.\n\nClass LRUCache(Generic[K, V]):\n\n__init__(self' vs 'hints: Generic? Use K, V TypeVar.\n\nClass: LRUCache(Generic[K, V]) ?\n\nMethods: __'
+prompt 0: concurrent-plain diverges from solo-plain at char 1070 of 1708: 'tests. Use unittest framework.\n\nProvide tests: test basic put/get, test eviction' vs 'tests. Use unittest framework.\n\nProvide code in single file? Probably provide im'
+prompt 1: solo-spec diverges from solo-plain at char 521 of 1952: 'Introduction, body paragraphs: military professionalization, social inequality, ' vs 'Introduction, body paragraphs: military reforms, social inequality, political co'
+prompt 1: concurrent diverges from solo-plain at char 521 of 1952: 'Introduction, body paragraphs: military professionalization, social inequality, ' vs 'Introduction, body paragraphs: military reforms, social inequality, political co'
+prompt 1: concurrent-plain diverges from solo-plain at char 625 of 1952: "ivil wars, expansion, etc. Conclusion.\n\nWe need to count words precisely. Let's " vs "ivil wars, expansion, etc. Conclusion.\n\nNeed to count words precisely. Let's dra"
+prompt 2: solo-spec diverges from solo-plain at char 932 of 1630: 'Net. Need to handle.\n\nProbably use netip.\n\nFunction signature: func UsableHosts(' vs 'Net. Need to handle.\n\nProbably use netip package (Go 1.18+). Or use net.\n\nProvid'
+prompt 2: concurrent diverges from solo-plain at char 932 of 1630: 'Net. Need to handle.\n\nProbably use netip.\n\nFunction signature: func UsableHosts(' vs 'Net. Need to handle.\n\nProbably use netip package (Go 1.18+). Or use net.\n\nProvid'
+prompt 2: concurrent-plain diverges from solo-plain at char 1021 of 1630: 'ng) (first, last netip.Addr, err error) or return strings? Better return netip.A' vs 'ng) (first, last netip.Addr, err error) ??? Or return strings? Better return net'
+MULTI-DONE
