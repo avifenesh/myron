@@ -1,0 +1,28 @@
+{
+ "size": 12000,
+ "phase": "restart",
+ "after_restart": {
+  "prompt_tokens": 11027,
+  "cached_tokens": 0,
+  "client_ttft_s": 27.69,
+  "ttft_s": 23.44,
+  "model_load_s": 3.65,
+  "prefill_tok_s": 470.4,
+  "decode_tok_s": 5.44,
+  "completion_tokens": 32,
+  "server_total_s": 29.32,
+  "wall_s": 33.03
+ },
+ "after_restart_repeat": {
+  "prompt_tokens": 11027,
+  "cached_tokens": 11025,
+  "client_ttft_s": 0.51,
+  "ttft_s": 0.32,
+  "model_load_s": null,
+  "prefill_tok_s": 6.3,
+  "decode_tok_s": 21.73,
+  "completion_tokens": 32,
+  "server_total_s": 1.79,
+  "wall_s": 1.8
+ }
+}

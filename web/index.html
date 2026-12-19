@@ -486,7 +486,7 @@
         One Apple M5 Pro with 64 GB runs three sessions of <code>Muse Glimmer 1.5 30B</code> at 988K tokens each. The process peaks at 45 GB, 59 to 60 before. Three sessions at once decode at up to 32.9 tok/s each on short prompts, 20.3 on a 64K-token document and 7.2 at 988K tokens. The model is my 16.55 GiB build with Meta's DFlash-2 drafter and 8-bit KV, on <code>oMLX 0.8.7</code> with my changes and <code>MLX 0.32.5</code>.
       </p>
       <p>
-        Slice 16 is in progress. The builds are <a href="#glimmer-published">published</a>. Six engine changes are open as pull requests to oMLX, none merged. A 48 GB Mac itself and video input are not measured.
+        I measured those speeds on the development build. The <a href="https://github.com/avifenesh/glimmer15-mac-recipe">Mac recipe</a> pins a prebuilt engine with a 50 ms pause before each large layer releases memory. On that build, three sessions at 988K reached 6.8 tok/s each, with a median of 5.4 across <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/three-988k-engine2.json">nine answers</a>. I have only tested the 64 GB Mac.
       </p>
 
       <h3 id="glimmer-three">Three Sessions at Once</h3>
@@ -583,7 +583,7 @@
         A cold read of 988,214 tokens takes 2 h 04 min. With oMLX's SSD cache it is paid once per document. The next turn starts in 7.4&nbsp;s, and the first request after a server restart in 10.8&nbsp;s. The stored session takes 46&nbsp;GB on disk.
       </p>
       <p>
-        The cache had a bug that lost long sessions. While it stored a session it evicted the first blocks of that same session. Prefill parks a snapshot of the sliding layers per block on the cache disk. The size limit counted those files as space lost to others, shrank below the session, and evicted the oldest blocks first. The next turn found no first block and read everything again. The fix is proven on the server at 398K tokens. A review found cases it does not cover yet, the hot cache and a failed write among them, so it is not offered upstream.
+        While saving a long session the cache could evict its own first blocks. Temporary snapshots of the sliding layers counted against free disk space. The next turn had to read the document again. I tested the fix on the server at 398K tokens. The hot cache and failed writes have unit tests only. A separate problem surfaced at midnight: the date in the first line of the prompt changed the cache key. The recipe leaves the date out. After a restart the server reused 11,025 of 11,027 tokens in the <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/nodate2.json">restart test</a>.
       </p>
       <div class="two-plate">
         <figure class="plate">
@@ -830,7 +830,7 @@
 
       <h3 id="glimmer-published">Published, and Open Upstream</h3>
       <p>
-        The builds are on Hugging Face. The engine work goes to oMLX. Six pull requests are open and none is merged. The shared verify, the leave, join and growth changes and the cache fixes are on branches and not offered yet.
+        The <a href="https://github.com/avifenesh/glimmer15-mac-recipe/blob/main/CHANGES.md">recipe lists all twelve changes</a> to oMLX. Alongside the six below, I submitted <a href="https://github.com/jundot/omlx/pull/6662">shared verification</a>, <a href="https://github.com/jundot/omlx/pull/6664">snapshot cleanup</a>, <a href="https://github.com/jundot/omlx/pull/6665">cache eviction</a> and a <a href="https://github.com/jundot/omlx/pull/6666">draft for freeing memory when a session ends</a>. Session joins and buffer growth are still on branches.
       </p>
       <div class="table-wrap">
         <table class="matrix-table">

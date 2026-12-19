@@ -755,10 +755,12 @@ Receipts: `benchmarks/receipts/quant/glimmer15/{all-fixes/final-build,upstream/r
 
 ## 2026-12-20 00:55 Jerusalem · Slice 16 · A recipe that does not wait for merges, and a date that empties the cache
 
-The engine with the reviewed changes is pinned, prebuilt and published (`glimmer15-recipe-2` on the oMLX fork): main ac72c2f8 plus ten pull requests and two branches. Installed from the published files on a clean folder, 8-bit KV, tok/s each: one session 40.2, three on short prompts 25.1, three on a 64K document 17.6, one at 988K tokens 14.2, three at 988K 5.4. 45 GB peak.
+I built two sets of wheels from oMLX main `ac72c2f8` plus ten pull requests and two branches. Apple M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5, 8-bit KV on all 13 global layers. No CUDA or PyTorch in the serving path.
 
-Before the memory of a finished long session is freed, the engine waits 50 ms per layer. The kernel panics of oMLX #435 came from a clear that ran 10 to 40 ms too early. No panic was seen here with or without the wait. That is one Mac and a few dozen long answers, not a proof.
+On `glimmer15-recipe-1` one session generated 9,216 tokens in 229.5 s across 24 short answers, 40.2 tok/s overall (stock 24.0). Three sessions on short prompts: median 25.1 tok/s each (stock 13.4). Three on a 64K document: 17.6 each (stock 11.9). One at 988K: 14.2. The last two numbers exclude the first round. Three at 988K: 5.5 across all nine answers.
 
-A stored session stopped matching after midnight. The chat template writes today's date at the top of every prompt, so each day starts with an empty cache and every long document is read again, two hours at 988K tokens. With the date left out a stored session survives a restart and the date change. Any model whose template does this has the same problem.
+On `glimmer15-recipe-2` three at 988K gave 5.4 tok/s each across nine answers, up to 6.8, with a 45 GB process peak. The [change](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-1...glimmer15-recipe-2) adds a 50 ms wait after synchronization before clearing each large layer's buffers. I saw no panic on this Mac. The delay is a precaution for [oMLX #435](https://github.com/jundot/omlx/issues/435). The affected hardware remains untested.
+
+At midnight the prompt template changed its date. That changed the first block of the cache key and forced a fresh prefill. The recipe now leaves the date empty. I tested a restart with that setting: 11,025 of 11,027 prompt tokens hit the cache (`nodate1.json`, `nodate2.json`). The 988K test used the date of the pre-existing cache.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/recipe/`.
