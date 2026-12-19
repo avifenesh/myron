@@ -1,0 +1,8 @@
+glimmer15-recipe-2, three-988k-engine2.json
+Captured 2026-12-19T22:50:49Z, after the last round, before stopping the server.
+Process peak from macOS footprint -p on the server PID. Counts from the same
+server log for "Aborted" and "GPU Timeout". Extract from the run's stdout:
+
+988K exit 0
+988K three: median 5.4 worst 4.44 best 6.76 n 9
+peak  phys_footprint_peak: 45 GB aborts 0 timeouts 0

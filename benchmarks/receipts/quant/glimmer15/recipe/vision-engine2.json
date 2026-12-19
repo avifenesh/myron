@@ -1,0 +1,68 @@
+{
+ "card": {
+  "answer": "Text in the image:\n\nMYRON 4821\nleft to right\n\n- Bottom-left corner: blue square\n- Bottom-right corner: red circle\n- Shape above the bottom-right one: green triangle",
+  "usage": {
+   "prompt_tokens": 1206,
+   "completion_tokens": 136,
+   "total_tokens": 1342,
+   "input_tokens": 1206,
+   "output_tokens": 136,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 86
+   },
+   "time_to_first_token": 4.32,
+   "total_time": 6.8,
+   "prompt_eval_duration": 4.32,
+   "generation_duration": 2.48,
+   "prompt_tokens_per_second": 279.01,
+   "generation_tokens_per_second": 54.84
+  }
+ },
+ "wide": {
+  "answer": "From left to right:\n\n1. **Red** border \u2013 ONE\n2. **Green** border \u2013 TWO\n3. **Blue** border \u2013 THREE\n4. **Orange** border \u2013 FOUR",
+  "usage": {
+   "prompt_tokens": 940,
+   "completion_tokens": 166,
+   "total_tokens": 1106,
+   "input_tokens": 940,
+   "output_tokens": 166,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 117
+   },
+   "time_to_first_token": 2.8,
+   "total_time": 5.83,
+   "prompt_eval_duration": 2.8,
+   "generation_duration": 3.03,
+   "prompt_tokens_per_second": 335.22,
+   "generation_tokens_per_second": 54.8
+  }
+ },
+ "tall": {
+  "answer": "- ALPHA\n- BRAVO\n- CHARLIE\n- DELTA",
+  "usage": {
+   "prompt_tokens": 923,
+   "completion_tokens": 85,
+   "total_tokens": 1008,
+   "input_tokens": 923,
+   "output_tokens": 85,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 60
+   },
+   "time_to_first_token": 2.73,
+   "total_time": 4.17,
+   "prompt_eval_duration": 2.73,
+   "generation_duration": 1.44,
+   "prompt_tokens_per_second": 337.92,
+   "generation_tokens_per_second": 59.04
+  }
+ }
+}

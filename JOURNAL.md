@@ -759,8 +759,16 @@ I built two sets of wheels from oMLX main `ac72c2f8` plus ten pull requests and 
 
 On `glimmer15-recipe-1` one session generated 9,216 tokens in 229.5 s across 24 short answers, 40.2 tok/s overall (stock 24.0). Three sessions on short prompts: median 25.1 tok/s each (stock 13.4). Three on a 64K document: 17.6 each (stock 11.9). One at 988K: 14.2. The last two numbers exclude the first round. Three at 988K: 5.5 across all nine answers.
 
+Both recipe builds quantized the drafter's remaining 11 BF16 linear layers to 4 bits, group 64. Stock left them in BF16. I missed this because the settings file said `false`. It had no version and oMLX discarded that flag during migration. The recipe now writes schema 4 and enables that pass explicitly to reproduce the measured configuration. The comparison includes the drafter difference.
+
 On `glimmer15-recipe-2` three at 988K gave 5.4 tok/s each across nine answers, up to 6.8, with a 45 GB process peak. The [change](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-1...glimmer15-recipe-2) adds a 50 ms wait after synchronization before clearing each large layer's buffers. I saw no panic on this Mac. The delay is a precaution for [oMLX #435](https://github.com/jundot/omlx/issues/435). The affected hardware remains untested.
 
 At midnight the prompt template changed its date. That changed the first block of the cache key and forced a fresh prefill. The recipe now leaves the date empty. I tested a restart with that setting: 11,025 of 11,027 prompt tokens hit the cache (`nodate1.json`, `nodate2.json`). The 988K test used the date of the pre-existing cache.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/recipe/`.
+
+## 2026-12-20 01:44 Jerusalem · Slice 16 · Public Mac install
+
+I cloned the [recipe](https://github.com/avifenesh/glimmer15-mac-recipe) without credentials and installed the five public wheels on the same M5 Pro. I reused local weights after checking both sets of model files against the pinned Hugging Face revisions. The native kernels loaded. In `check.py`, six short answers had a median of 40.4 tok/s. Three batches of three gave a median of 24.7 each. All 15 hit the 384-token limit. These are throughput tests with different prompts from the earlier eight-task run.
+
+For correctness I checked the answer to 19 + 23 and three image cards separately. The model answered 42, read the text in order on both the wide and tall cards, and identified the blue square, red circle and green triangle on the square card. The outputs stopped normally. Receipts: `benchmarks/receipts/quant/glimmer15/recipe/{check-engine2.txt,vision-engine2.json}`.

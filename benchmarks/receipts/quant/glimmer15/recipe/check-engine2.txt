@@ -1,0 +1,2 @@
+one session:     40.4 tok/s median, up to 45.9
+three at once:   24.7 tok/s each, up to 30.0
