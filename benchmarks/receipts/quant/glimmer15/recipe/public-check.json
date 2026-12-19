@@ -1,0 +1,88 @@
+{
+  "hardware": "M5 Pro 64 GB, macOS 27.2",
+  "public_engine": "glimmer15-recipe-2",
+  "benchmark_recipe_commit": "404adf4aeb84f3af94a6dc2bf5917f959decf64e",
+  "settings_check_commit": "3f90c0ef25a5348091560fbb7a39d4de5457bf60",
+  "log_extracts": {
+    "stock_single": [
+      "2026-12-19 13:53:28,121 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ],
+    "stock_batch": [
+      "2026-12-19 21:13:46,621 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ],
+    "recipe_1": [
+      "2026-12-19 23:48:25,714 - omlx.model_settings - WARNING - Settings file version 1 differs from current 4",
+      "2026-12-19 23:48:42,423 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 11 linear layers at 4 bits (group 64)",
+      "2026-12-19 23:48:42,675 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ],
+    "recipe_2_988k": [
+      "2026-12-20 00:45:02,625 - omlx.model_settings - WARNING - Settings file version 1 differs from current 4",
+      "2026-12-20 00:45:06,650 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 11 linear layers at 4 bits (group 64)",
+      "2026-12-20 00:45:06,927 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ],
+    "public_short": [
+      "2026-12-20 01:40:59,220 - omlx.model_settings - WARNING - Settings file version 1 differs from current 4",
+      "2026-12-20 01:41:03,844 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 11 linear layers at 4 bits (group 64)",
+      "2026-12-20 01:41:04,116 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ],
+    "public_64k": [
+      "2026-12-20 01:44:05,402 - omlx.model_settings - WARNING - Settings file version 1 differs from current 4",
+      "2026-12-20 01:44:21,619 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 11 linear layers at 4 bits (group 64)",
+      "2026-12-20 01:44:21,896 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ],
+    "explicit_settings": [
+      "2026-12-20 01:50:25,344 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 11 linear layers at 4 bits (group 64)",
+      "2026-12-20 01:50:25,629 - omlx.speculative.dflash - INFO - DFlash drafter loaded: kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]"
+    ]
+  },
+  "explicit_settings": {
+    "version": 4,
+    "dflash_enabled": true,
+    "dflash_draft_quant_enabled": true,
+    "turboquant_kv_enabled": true,
+    "turboquant_kv_scheme": "affine8",
+    "turboquant_kv_bits": 8,
+    "turboquant_skip_last": false,
+    "dflash_draft_quant_weight_bits": 4,
+    "dflash_draft_quant_group_size": 64
+  },
+  "arithmetic": {
+    "prompt": "What is 19 + 23? Reply with the number only.",
+    "answer": "42",
+    "finish_reason": "stop",
+    "completion_tokens": 45
+  },
+  "after_settings_change": {
+    "prompt": "What is 37 + 24? Reply with the number only.",
+    "answer": "61",
+    "finish_reason": "stop",
+    "completion_tokens": 45
+  },
+  "check_py": {
+    "summary": [
+      "one session:     40.4 tok/s median, up to 45.9",
+      "three at once:   24.7 tok/s each, up to 30.0"
+    ],
+    "warmup_requests": 4,
+    "single_completion_log": [
+      "2026-12-20 01:41:49,353 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 10.10s (40.1 tok/s), prompt: 180, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:41:59,512 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 10.15s (40.0 tok/s), prompt: 164, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:42:08,991 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 9.47s (43.2 tok/s), prompt: 173, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:42:19,024 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 10.03s (40.7 tok/s), prompt: 181, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:42:30,164 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 11.14s (36.3 tok/s), prompt: 168, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:42:39,107 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 8.94s (45.8 tok/s), prompt: 173, finish_reason=length, max_tokens=384, request_max_tokens=384"
+    ],
+    "concurrent_completion_log": [
+      "2026-12-20 01:42:56,130 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 17.02s (23.4 tok/s), prompt: 180, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:42:56,577 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 17.46s (24.7 tok/s), prompt: 177, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:42:59,818 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 20.70s (20.5 tok/s), prompt: 166, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:43:14,944 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 15.12s (27.4 tok/s), prompt: 183, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:43:15,113 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 15.29s (28.6 tok/s), prompt: 176, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:43:21,867 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 22.04s (18.4 tok/s), prompt: 165, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:43:36,464 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 14.59s (30.0 tok/s), prompt: 172, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:43:38,076 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 16.20s (25.4 tok/s), prompt: 184, finish_reason=length, max_tokens=384, request_max_tokens=384",
+      "2026-12-20 01:43:39,218 - omlx.server - INFO - Chat completion: model=glimmer15, 384 tokens in 17.34s (23.7 tok/s), prompt: 167, finish_reason=length, max_tokens=384, request_max_tokens=384"
+    ],
+    "note": "Rates in the server log are rounded separately. The check.py summary uses the generation rates in API usage."
+  }
+}

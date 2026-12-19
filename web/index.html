@@ -1267,7 +1267,7 @@
           </details>
           <details>
             <summary>What is still open?</summary>
-            <p>The cache fix does not cover the hot cache, a failed write, split-GDN models or the automatic size limit yet. Plain KV on a 64K document still loses with shared speculation, a median of 8.1 tok/s each against 8.5 on main, and the cause is not known. To measure: a 48 GB Mac with its stock GPU memory limit, and video input. Later: the trained draft block of 16, a drafter with better acceptance at long context, and the 40 KB per token of sliding-layer state on disk.</p>
+            <p>On the <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/recipe/">public engine</a> three sessions decoded at a median 24.7 tok/s each on short prompts and 17.6 on a warm 64K document. Time to first token fell from 163 s to 2.08 s on the next turn. Text and three image cards passed. The engine rejected an inline video with HTTP 400. I still need a 48 GB Mac to check its stock memory limit.</p>
           </details>
           <p><a href="#glimmer-three">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/all-fixes">Inspect the measurements</a></p>
         </article>

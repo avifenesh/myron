@@ -1,0 +1,11 @@
+{
+  "fixture": "6 s, 384x384, 8 fps, MPEG-4, 2 s each of blue, red, green",
+  "input": "video_url (data:video/mp4)",
+  "status": 400,
+  "error": {
+    "message": "Video input is not supported by oMLX.",
+    "type": "invalid_request_error",
+    "param": "messages",
+    "code": null
+  }
+}

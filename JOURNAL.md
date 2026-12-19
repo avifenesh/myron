@@ -772,3 +772,9 @@ Receipts: `benchmarks/receipts/quant/glimmer15/recipe/`.
 I cloned the [recipe](https://github.com/avifenesh/glimmer15-mac-recipe) without credentials and installed the five public wheels on the same M5 Pro. I reused local weights after checking both sets of model files against the pinned Hugging Face revisions. The native kernels loaded. In `check.py`, six short answers had a median of 40.4 tok/s. Three batches of three gave a median of 24.7 each. All 15 hit the 384-token limit. These are throughput tests with different prompts from the earlier eight-task run.
 
 For correctness I checked the answer to 19 + 23 and three image cards separately. The model answered 42, read the text in order on both the wide and tall cards, and identified the blue square, red circle and green triangle on the square card. The outputs stopped normally. Receipts: `benchmarks/receipts/quant/glimmer15/recipe/{check-engine2.txt,vision-engine2.json}`.
+
+## 2026-12-20 01:51 Jerusalem · Slice 16 · Cache hits and video input
+
+On the same public wheels a 64,286-token prompt took 163.09 s to the first token. The next turn reused 64,284 tokens and took 2.08 s. Five rounds of three sessions all hit the cache and all reached the 256-token cap. Median decode: 17.42 tok/s each, 17.59 after dropping round one, up to 18.58. No aborts or GPU timeouts. The dated cache used for the earlier 988K run was separate. A six-second inline MP4 returned HTTP 400: this engine rejects video for Glimmer.
+
+I checked the explicit schema 4 settings on a new server. The log confirmed the same 11 drafter layers at 4 bits, group 64, and all 13 global layers at 8-bit KV. I ran the throughput tests before making the settings explicit. `benchmarks/receipts/quant/glimmer15/recipe/` holds `public-check.json` (short requests and configuration), `first-64k-engine2.json`, `three-64k-engine2.json` and `video-engine2.json`.
