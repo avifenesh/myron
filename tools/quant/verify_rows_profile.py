@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time the served Glimmer language model for 1 to 16 query rows on a warm cache.
+"""Time the served Glimmer language model for 1 to 16 query rows. Each row count starts from a fresh cache.
 
 usage: verify_rows_profile.py MODEL_DIR [--prefix 512] [--rows 1,2,4,6,9,16] [--patches]
 --patches applies the oMLX runtime patches the server applies to this model.
@@ -32,12 +32,13 @@ def main():
     lm = model.language_model
     mx.random.seed(7)
     ids = mx.random.randint(1000, 150000, (1, args.prefix + 4096))
-    cache = lm.make_cache()
-    out = lm(ids[:, :args.prefix], cache=cache).logits
-    mx.eval(out, [c.state for c in cache])
-    pos = args.prefix
     report = {}
     for m in (int(r) for r in args.rows.split(",")):
+        # A fresh cache per row count, so every count is timed from the same prefix length.
+        cache = lm.make_cache()
+        out = lm(ids[:, :args.prefix], cache=cache).logits
+        mx.eval(out, [c.state for c in cache])
+        pos = args.prefix
         times = []
         for i in range(args.runs + 2):
             start = time.perf_counter()

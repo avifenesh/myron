@@ -18,7 +18,7 @@ import mlx.core as mx
 import numpy as np
 from mlx import nn
 
-from myron.quant.glimmer import Checkpoint, _Module, mlx_name, modules
+from myron.quant.glimmer import Checkpoint, _Module, mlx_name, modules, receipt_path
 
 BOS = 200000
 LM = "model.language_model."
@@ -120,7 +120,12 @@ class Imported:
 
 
 class Rounded(Dense):
-    """The BF16 release rounded to MLX affine codes on the fly: uniform bits, groups of 64, no calibration."""
+    """The BF16 release rounded to MLX affine codes on the fly: uniform bits, groups of 64, no calibration.
+
+    The weights are cast to float32 first. mx.quantize keeps the type of its input, so BF16 weights
+    get BF16 scales and biases: the codes are the same, but at 8 bits the weights then sit 0.38
+    steps rms from the release instead of 0.29.
+    """
 
     def __init__(self, root, bits):
         super().__init__(root)
@@ -128,6 +133,7 @@ class Rounded(Dense):
 
     def fill(self, module, prefix):
         super().fill(module, prefix)
+        module.set_dtype(mx.float32)
         holder = nn.Module()
         holder.leaf = module
         nn.quantize(holder, group_size=64, bits=self.bits)
@@ -199,7 +205,7 @@ def run_hidden(args):
     if not mx.all(mx.isfinite(hidden.astype(mx.float32))).item():
         raise SystemExit("non-finite hidden states")
     mx.save_safetensors(args.out, {"hidden": hidden, "ids": mx.array(ids)},
-                        metadata={"domains": json.dumps(domains), "kind": args.kind, "dir": str(args.dir),
+                        metadata={"domains": json.dumps(domains), "kind": args.kind, "dir": receipt_path(args.dir),
                                   "batch": str(args.batch), "seconds": f"{time.time() - started:.1f}"})
     print(json.dumps({"out": args.out, "windows": len(ids), "length": args.length,
                       "peak_gib": mx.get_peak_memory() / 2**30, "seconds": time.time() - started}))
@@ -253,8 +259,8 @@ def run_compare(args):
                 "ppl": float(np.exp(nll_got[rows].astype(np.float64).mean()))}
 
     every = np.arange(ids.shape[0])
-    report = {"reference": {"kind": args.ref_kind, "dir": str(args.ref_dir)},
-              "candidate": {"kind": args.kind, "dir": str(args.dir)}, "all": stats(every),
+    report = {"reference": {"kind": args.ref_kind, "dir": receipt_path(args.ref_dir)},
+              "candidate": {"kind": args.kind, "dir": receipt_path(args.dir)}, "all": stats(every),
               "domains": {d: stats(every[np.array(domains) == d]) for d in dict.fromkeys(domains)}}
     Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["all"]))

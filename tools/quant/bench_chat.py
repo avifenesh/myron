@@ -3,11 +3,11 @@
 
 usage: bench_chat.py PORT MODEL PANEL.jsonl [--sizes 1000,8000] [--runs 3] [--max-tokens 256] [--extra JSON]
 Sampling uses the model card's settings (temperature 1.0, top_p 0.95, top_k 64). Each prompt starts with
-a fresh nonce so no run reuses a cached prefix.
+a fresh random nonce, new in every invocation, so no run reuses a cached prefix.
 """
 import argparse
 import json
-import random
+import secrets
 import statistics
 import urllib.request
 
@@ -34,7 +34,6 @@ def main():
             if row["domain"] == args.domain:
                 texts.append(row["text"])
     corpus = "\n".join(texts)
-    rng = random.Random(1219)
     report = {}
     if args.prompts:
         with open(args.prompts, encoding="utf-8") as fh:
@@ -45,7 +44,7 @@ def main():
             for run in range(args.runs + (index == 0)):
                 payload = {"model": args.model, "max_tokens": args.max_tokens, "temperature": 1.0, "top_p": 0.95,
                            "top_k": 64, "chat_template_kwargs": {"reasoning_effort": "high"},
-                           "messages": [{"role": "user", "content": f"Session {rng.getrandbits(64):016x}.\n\n{row['prompt']}"}],
+                           "messages": [{"role": "user", "content": f"Session {secrets.token_hex(8)}.\n\n{row['prompt']}"}],
                            **json.loads(args.extra)}
                 req = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/chat/completions",
                                              data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
@@ -65,7 +64,7 @@ def main():
         rows = []
         for run in range(args.no_warmup, args.runs + 1):
             body = (corpus * (size * 4 // len(corpus) + 1))[: size * 4]
-            prompt = f"Session {rng.getrandbits(64):016x}.\n\n{body}\n\n{args.task}"
+            prompt = f"Session {secrets.token_hex(8)}.\n\n{body}\n\n{args.task}"
             payload = {"model": args.model, "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": args.max_tokens, "temperature": 1.0, "top_p": 0.95, "top_k": 64,
                        "chat_template_kwargs": {"reasoning_effort": "high"}, **json.loads(args.extra)}
