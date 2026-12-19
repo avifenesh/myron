@@ -27,6 +27,11 @@ _COPY = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "gene
          "USAGE_POLICY.md")
 _VISION = ("model.vision_tower.", "model.vision_adapter.", "model.vision_projection.",
            "model.perception_emb_norm.")
+# How far a stored scale or bias may sit from its exact value, as a fraction of itself: one and a
+# half units of the stored type, since the refit may move it to a neighbour. FP32 pays only
+# float32 arithmetic. Near zero the limit is one and a half of the type's smallest step.
+_SLACK = {"fp32": 2.0 ** -22, "fp16": 3 * 2.0 ** -11, "bf16": 3 * 2.0 ** -8}
+_FLOOR = {"fp32": 1.5 * 2.0 ** -149, "fp16": 1.5 * 2.0 ** -24, "bf16": 1.5 * 2.0 ** -133}
 
 
 def bf16_bits(x):
@@ -381,10 +386,17 @@ def import_checkpoint(src, out, *, group=128, dtype="bf16", refit=True, workers=
 
 
 def verify(src, out, *, workers=8):
-    """Re-read both checkpoints and check the import, independently of how it was written.
+    """Re-read both checkpoints and check the written one. Raises on a mismatch.
 
-    Every code byte must equal the source, every other tensor must be a byte copy, and every
-    stored scale and bias is scored against the trained BF16 weights. Raises on a mismatch.
+    The codes are unpacked here from the written weight bytes the way MLX reads them (little-endian
+    32-bit words, first code in the low bits), compared with the source codes and decoded with the
+    written scales and biases. Every restored weight must sit within rounding of the trained BF16
+    weight: half a BF16 unit of the weight plus one and a half units of each stored term. Every
+    other tensor must be a byte copy, and the config must describe the tensors.
+
+    Two things are shared with the importer and are not checked here: the decode of the source into
+    trained weights (_Module.rows_of) and the output names (mlx_name). The tests check both
+    against a quantizer and names of their own.
     """
     src, out = Path(src), Path(out)
     config = json.loads((out / "config.json").read_text())
@@ -427,37 +439,61 @@ def verify(src, out, *, workers=8):
             if got.shape(names[0]) != (module.rows, module.columns * module.bits // 32) \
                     or scales.shape != (module.rows, module.columns // group) or biases.shape != scales.shape:
                 raise ValueError(f"{dst}: unexpected shapes")
-            packed = got.raw(names[0]).reshape(module.rows, -1)
+            words = got.array(names[0], "<u4")
             repeat = module.group // group
 
-            def work(span, module=module, packed=packed, scales=scales, biases=biases, store=store,
+            def work(span, module=module, words=words, scales=scales, biases=biases, store=dtype[store],
                      group=group, repeat=repeat):
                 lo, hi = span
-                if not np.array_equal(packed[lo:hi], module.stored_codes(lo, hi)):
-                    return None
-                codes, scale, _, trained = module.rows_of(lo, hi)
+                shifts = np.arange(0, 32, module.bits, dtype=np.uint32)
+                codes = ((np.asarray(words[lo:hi])[..., None] >> shifts) & np.uint32((1 << module.bits) - 1)) \
+                    .astype(np.uint8).reshape(hi - lo, -1)
+                source = np.asarray(module.codes[lo:hi])
+                if module.bits == 8:  # signed source codes, stored 128 higher
+                    same = np.array_equal(codes.astype(np.int16) - 128, source)
+                else:  # two codes per source byte, the first in the low half
+                    same = np.array_equal(codes[:, 0::2] | (codes[:, 1::2] << 4), source)
+                if not same:
+                    return "codes differ from the source"
+                _, scale, _, trained = module.rows_of(lo, hi)
                 with np.errstate(invalid="ignore"):
-                    s = _value(np.asarray(scales[lo:hi]), dtype[store])[..., None]
-                    b = _value(np.asarray(biases[lo:hi]), dtype[store])[..., None]
+                    s = _value(np.asarray(scales[lo:hi]), store)[..., None]
+                    b = _value(np.asarray(biases[lo:hi]), store)[..., None]
                 if not (np.isfinite(s).all() and np.isfinite(b).all()):
-                    return None
-                restored = _grouped(codes, group).astype(np.float32) * s + b
-                steps = (restored - _grouped(trained, group)) / np.repeat(scale, repeat, 1)[..., None]
-                return float(np.square(steps, dtype=np.float64).sum()), float(np.abs(steps).max())
+                    return "a scale or bias is not finite"
+                q = _grouped(codes, group).astype(np.float32)
+                error = q * s + b - _grouped(trained, group)
+                allowed = 1.01 * (2.0 ** -8 * np.abs(_grouped(trained, group))
+                                  + q * np.maximum(_SLACK[store] * np.abs(s), _FLOOR[store])
+                                  + np.maximum(_SLACK[store] * np.abs(b), _FLOOR[store]))
+                if not (np.abs(error) <= allowed).all():
+                    return f"a restored weight is farther from the trained weight than {store} rounding allows"
+                used = np.divide(np.abs(error), allowed, out=np.zeros_like(error), where=allowed > 0)
+                step = np.repeat(scale, repeat, 1)
+                live = step != 0  # a group with a zero step has no error in steps: counted, not scored
+                steps = error[live] / step[live][:, None]
+                return (float(np.square(steps, dtype=np.float64).sum()), float(np.abs(steps).max(initial=0.0)),
+                        float(used.max()), int((~live).sum()))
 
             parts = list(pool.map(work, _chunks(module.rows, module.columns)))
-            if any(p is None for p in parts):
-                raise ValueError(f"{dst}: codes differ from the source, or a scale or bias is not finite")
+            failed = [p for p in parts if isinstance(p, str)]
+            if failed:
+                raise ValueError(f"{dst}: {failed[0]}")
             stat = kinds.setdefault(f"{kind}:g{module.group}->g{group}:{dtype[store]}", {
-                "modules": 0, "weights": 0, "sq": 0.0, "max_steps": 0.0})
+                "modules": 0, "weights": 0, "zero_step_groups": 0, "scored": 0, "sq": 0.0, "max_steps": 0.0,
+                "bound_used": 0.0})
+            zero = sum(p[3] for p in parts)
             stat["modules"] += 1
             stat["weights"] += module.rows * module.columns
+            stat["zero_step_groups"] += zero
+            stat["scored"] += module.rows * module.columns - zero * group
             stat["sq"] += sum(p[0] for p in parts)
             stat["max_steps"] = max(stat["max_steps"], max(p[1] for p in parts))
+            stat["bound_used"] = max(stat["bound_used"], max(p[2] for p in parts))
     extra = set(got.tensors) - seen
     if extra:
         raise ValueError(f"tensors with no source: {sorted(extra)[:5]}")
     for stat in kinds.values():
-        stat["rms_steps"] = (stat.pop("sq") / stat["weights"]) ** 0.5
+        stat["rms_steps"] = (stat.pop("sq") / max(stat.pop("scored"), 1)) ** 0.5
     return {"codes_identical": True, "copied_tensors": len(ck.tensors) - len(owned),
             "quantized_modules": len(found), "kinds": kinds}
