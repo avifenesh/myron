@@ -1,0 +1,1373 @@
+{
+ "mlx": "0.32.5",
+ "device": "Apple M5 Pro",
+ "differences": "[largest absolute, over largest reference output]",
+ "all_finite": true,
+ "largest_relative": {
+  "rows_vs_chunked": 0.006135,
+  "rows_vs_float": 0.118031,
+  "chunked_vs_float": 0.118143
+ },
+ "cases": [
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 1 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.001656
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003311
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003311
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 2 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.003106
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.003106
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.003106
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 3 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.001923
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003846
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003846
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 4 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.003012
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.006024
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.006024
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 5 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.00237
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.004739
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.004739
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 6 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.00365
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.007353
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.007353
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 7 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.006135
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.006173
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.006173
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 8 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.00142
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005714
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005714
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 9 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.004348
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.004348
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.004348
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 16 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.002232
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.004464
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.004464
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 48 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003571
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003571
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003571
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 3 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.001923
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003846
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003846
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 100003 tokens 3 positions no mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.001923
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003846
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003846
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 4097 tokens 1 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003205
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003205
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003205
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 4097 tokens 3 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003145
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003145
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003145
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 4097 tokens 9 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002793
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.002793
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.002793
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 4097 tokens 3 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003145
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003145
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003145
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 4097 tokens 3 positions no mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003145
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003145
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003145
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 257 tokens 1 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003571
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003571
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003571
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 257 tokens 3 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002688
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005376
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005376
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 257 tokens 9 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.015625,
+    0.004132
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.004132
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.004132
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 257 tokens 3 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002717
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005435
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005435
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 128 2x16 257 tokens 3 positions no mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002688
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005376
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005376
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 100003 tokens 1 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.001429
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.002857
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.002857
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 100003 tokens 3 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003497
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003497
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003497
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 100003 tokens 9 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.002252
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.004505
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.004505
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 100003 tokens 3 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003497
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.006993
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.006993
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 100003 tokens 3 positions no mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003497
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003497
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003497
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 4097 tokens 1 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003125
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003125
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003125
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 4097 tokens 3 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002907
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005814
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005814
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 4097 tokens 9 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002907
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005814
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005814
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 4097 tokens 3 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002907
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005814
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005814
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 4097 tokens 3 positions no mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002907
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005814
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005814
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 257 tokens 1 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003311
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003311
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003311
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 257 tokens 3 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002688
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005376
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005376
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 257 tokens 9 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002058
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.004115
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.004115
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 257 tokens 3 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.003906,
+    0.001351
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005405
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005405
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x16 257 tokens 3 positions no mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.002688
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.005376
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.005376
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 32 1x1 257 tokens 1 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000122,
+    0.000588
+   ],
+   "rows_vs_float": [
+    0.000122,
+    0.000588
+   ],
+   "chunked_vs_float": [
+    0.000122,
+    0.000588
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 64 2x3 260 tokens 1 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000488,
+    0.002083
+   ],
+   "rows_vs_float": [
+    0.000488,
+    0.002083
+   ],
+   "chunked_vs_float": [
+    0.000488,
+    0.002083
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 96 3x4 257 tokens 2 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000244,
+    0.000641
+   ],
+   "rows_vs_float": [
+    0.000244,
+    0.000641
+   ],
+   "chunked_vs_float": [
+    0.000244,
+    0.000641
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x2 513 tokens 4 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.003378
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.003378
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.003378
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 256 2x8 1025 tokens 4 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000122,
+    0.000631
+   ],
+   "rows_vs_float": [
+    0.000122,
+    0.000631
+   ],
+   "chunked_vs_float": [
+    0.000122,
+    0.000631
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 256 2x8 150000 tokens 4 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    6.1e-05,
+    0.003378
+   ],
+   "rows_vs_float": [
+    6.1e-05,
+    0.003378
+   ],
+   "chunked_vs_float": [
+    6.1e-05,
+    0.003378
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 256 1x32 150000 tokens 1 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    6.1e-05,
+    0.003571
+   ],
+   "rows_vs_float": [
+    6.1e-05,
+    0.003571
+   ],
+   "chunked_vs_float": [
+    6.1e-05,
+    0.003571
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 512 1x4 259 tokens 1 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000244,
+    0.000749
+   ],
+   "rows_vs_float": [
+    0.000488,
+    0.0015
+   ],
+   "chunked_vs_float": [
+    0.000488,
+    0.0015
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 512 4x8 1025 tokens 4 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.004032
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.004032
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.004032
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 256 4x6 1025 tokens 8 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.004367
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.004367
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.004367
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 64 8x8 1025 tokens 1 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000488,
+    0.002825
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.00565
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.00565
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 64 2x3 700 tokens 7 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000122,
+    0.000642
+   ],
+   "rows_vs_float": [
+    0.000122,
+    0.000642
+   ],
+   "chunked_vs_float": [
+    0.000122,
+    0.000642
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 256 2x3 1500 tokens 39 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.004367
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.004386
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.004386
+   ]
+  },
+  {
+   "case": "Affine4KVCache dim 128 2x4 1500 tokens 48 positions",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.005128
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.005128
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.005128
+   ]
+  },
+  {
+   "case": "Affine8KVCache dim 96 3x4 3000 tokens 5 positions sinks",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000488,
+    0.004673
+   ],
+   "rows_vs_float": [
+    0.000488,
+    0.004673
+   ],
+   "chunked_vs_float": [
+    0.000488,
+    0.004673
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [37, 0] dim 64 1 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.004808
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.004808
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.004808
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [37, 0] dim 64 1 positions, every third token masked",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.001908
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.003817
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.003817
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [37, 0] dim 64 3 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.002451
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.004902
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.004902
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [37, 0] dim 64 3 positions, every third token masked",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.001701
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.003401
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.003401
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [37, 0] dim 64 7 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.004878
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.002439
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.004878
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [37, 0] dim 64 7 positions, every third token masked",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.004032
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.004032
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.004032
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [0, 250, 590] dim 128 1 positions, causal and padding mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003571
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.003571
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.003571
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache left padding [0, 250, 590] dim 128 3 positions, causal and padding mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.004149
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.004149
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.004149
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache row ends [706, 702, 704] dim 128 1 position",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.003185
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.006369
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.006369
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache row ends [605, 607] dim 128 4 positions, causal",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.002874
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.005747
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.005747
+   ]
+  },
+  {
+   "case": "BatchAffine4KVCache row ends [605, 607] dim 128 4 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.002874
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.005747
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.005747
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [37, 0] dim 64 1 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.002551
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.002551
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.002551
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [37, 0] dim 64 1 positions, every third token masked",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.001984
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.003968
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.003968
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [37, 0] dim 64 3 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.002538
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.002538
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.002538
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [37, 0] dim 64 3 positions, every third token masked",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.001812
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.003623
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.003623
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [37, 0] dim 64 7 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.002283
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.004566
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.004566
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [37, 0] dim 64 7 positions, every third token masked",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.003906
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.003906
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.003906
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [0, 250, 590] dim 128 1 positions, causal and padding mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.003704
+   ],
+   "rows_vs_float": [
+    0.015625,
+    0.007463
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.007463
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache left padding [0, 250, 590] dim 128 3 positions, causal and padding mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.007812,
+    0.004065
+   ],
+   "rows_vs_float": [
+    0.007812,
+    0.004065
+   ],
+   "chunked_vs_float": [
+    0.007812,
+    0.004065
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache row ends [706, 702, 704] dim 128 1 position",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.003333
+   ],
+   "rows_vs_float": [
+    0.000977,
+    0.003333
+   ],
+   "chunked_vs_float": [
+    0.000977,
+    0.003333
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache row ends [605, 607] dim 128 4 positions, causal",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.003205
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.00641
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.00641
+   ]
+  },
+  {
+   "case": "BatchAffine8KVCache row ends [605, 607] dim 128 4 positions, the cache's own mask",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.000977,
+    0.003205
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.00641
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.00641
+   ]
+  },
+  {
+   "case": "Affine4KVCache every query element 60000",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.000613
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.000613
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.000613
+   ]
+  },
+  {
+   "case": "Affine4KVCache every query element 1e+06",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.001953,
+    0.000613
+   ],
+   "rows_vs_float": [
+    0.001953,
+    0.000613
+   ],
+   "chunked_vs_float": [
+    0.001953,
+    0.000613
+   ]
+  },
+  {
+   "case": "Affine4KVCache keys and values times 1e-08",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.0,
+    0.004386
+   ],
+   "rows_vs_float": [
+    0.0,
+    0.004386
+   ],
+   "chunked_vs_float": [
+    0.0,
+    0.004386
+   ]
+  },
+  {
+   "case": "Affine4KVCache keys and values times 1000",
+   "finite": true,
+   "rows_vs_chunked": [
+    16.0,
+    0.003571
+   ],
+   "rows_vs_float": [
+    72.0,
+    0.016071
+   ],
+   "chunked_vs_float": [
+    72.0,
+    0.016071
+   ]
+  },
+  {
+   "case": "Affine4KVCache keys and values times 1e+06",
+   "finite": true,
+   "rows_vs_chunked": [
+    8192.0,
+    0.001825
+   ],
+   "rows_vs_float": [
+    16384.0,
+    0.00365
+   ],
+   "chunked_vs_float": [
+    16384.0,
+    0.00365
+   ]
+  },
+  {
+   "case": "Affine8KVCache every query element 60000",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.015625,
+    0.004975
+   ],
+   "rows_vs_float": [
+    0.000488,
+    0.000155
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.004975
+   ]
+  },
+  {
+   "case": "Affine8KVCache every query element 1e+06",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.015625,
+    0.004975
+   ],
+   "rows_vs_float": [
+    0.000488,
+    0.000155
+   ],
+   "chunked_vs_float": [
+    0.015625,
+    0.004975
+   ]
+  },
+  {
+   "case": "Affine8KVCache keys and values times 1e-08",
+   "finite": true,
+   "rows_vs_chunked": [
+    0.0,
+    0.004484
+   ],
+   "rows_vs_float": [
+    0.0,
+    0.002242
+   ],
+   "chunked_vs_float": [
+    0.0,
+    0.004484
+   ]
+  },
+  {
+   "case": "Affine8KVCache keys and values times 1000",
+   "finite": true,
+   "rows_vs_chunked": [
+    8.0,
+    0.001799
+   ],
+   "rows_vs_float": [
+    525.0,
+    0.118031
+   ],
+   "chunked_vs_float": [
+    525.5,
+    0.118143
+   ]
+  },
+  {
+   "case": "Affine8KVCache keys and values times 1e+06",
+   "finite": true,
+   "rows_vs_chunked": [
+    16384.0,
+    0.003676
+   ],
+   "rows_vs_float": [
+    16384.0,
+    0.003676
+   ],
+   "chunked_vs_float": [
+    16384.0,
+    0.003676
+   ]
+  }
+ ]
+}
