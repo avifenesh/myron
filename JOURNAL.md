@@ -684,3 +684,17 @@ Three sessions on the document at once, each with its own task: 4.4 to 6.3 tok/s
 Next in the engine: bound the write pool by what the machine can spare, let a follow-up turn use a store that is still in flight, and cross a cache boundary without copying the batch.
 
 Tool: `tools/quant/conc_depth.py`. Receipts: `benchmarks/receipts/quant/glimmer15/full-cache/`.
+
+## 2026-12-19 17:55 Jerusalem · Slice 16 · 8-bit KV costs nothing, the reviews, and what three long sessions really cost
+
+8-bit KV against native KV, scored: 65,536 tokens of the clean panel through the model in 2,048-token chunks, three caches side by side (`tools/quant/kv_quality.py`). With every global layer at 8 bits: KL 0.00076, same top token 99.09%, perplexity 5.7589 against 5.7587. With the last layer left native, the engine's default: 0.00076, 99.11%, 5.7590. No drift with depth: the chunk at 0 tokens has KL 0.00055, the chunk at 63K has 0.00059. The weights cost 0.034. 8-bit KV on every global layer is the configuration from here on.
+
+Two independent reviews read the five engine branches. They found a fallback bug in the rows kernel (a kernel that failed to compile was timed as instant and attention fell to the slow path), an unchecked lane layout, a memory growth in the short-cache change for models with many KV heads, a buffer copy the lazy last layer caused in one prefill loop, and thin tests in the batched stack. All fixed, each with a test that fails before. On the serving branch with the fixes: one session 41.6 tok/s with 8-bit KV; three sessions 28.1 tok/s each, up to 32.3, 68 in total; on a 64K-token document one session decodes at 30 tok/s and three at 15 to 18.5 each. The verify forward at 1M tokens is unchanged by the layout check: 196 ms for 9 rows.
+
+Upstream: pull requests are open for the rows kernel (#6651), the lazy last layer (#6652), short caches (#6655), the wrapped-window mask (#6656) and the per-row rollback (#6657). The shared verify waits. Against main alone, three sessions, tok/s each: every global layer packed 12.7 to 22.7 at short context and 11.5 to 12.2 on a 64K document; the default packed layout 7.6 to 19.1 and 9.0 to 10.5; plain KV 9.8 to 23.1 at short context but 9.3 to 8.1 on the document, and 9.5 to 8.3 on top of #6641. The plain layers shift every lagging row's whole history on each ragged commit, the batch policy measures the loss and parks speculation, and the trial costs 13% on a 256-token answer. That realign is being removed before the pull request opens.
+
+A correction to the 16:40 entry. The cache block of this model is 2,048 tokens, not 256, so a 256-token answer rarely crosses a boundary and the boundary rebuild does not explain that run. The rebuild is real and is fixed on a branch: at three 1M-token rows it would copy 28 GB. The 60 GB peak fits a join instead: a row that joins a batch re-places every row with the old and the new bank alive, 12 GB extra for the third row by a cache-level emulation. Not measured on the server yet. And three sessions at 1M tokens together make about the tokens per second of one: the attention over a million tokens is paid per row.
+
+The cache store: the write pool is now bounded by bytes on a branch (in a replay of 200 real-size blocks it peaks at 6.5 GiB instead of 9 to 14), and a follow-up turn keeps waiting while the store makes progress instead of giving up after 4 s. Both wait for a server run.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/{kv-quality,serve-v2,upstream}/`.

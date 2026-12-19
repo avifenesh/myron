@@ -1,0 +1,600 @@
+{
+ "model": "fit48-oq4e-g128",
+ "tokens": 65536,
+ "chunk": 2048,
+ "summary": {
+  "native": {
+   "kl": 0.0,
+   "same_top_token": 1.0,
+   "perplexity": 5.7587
+  },
+  "affine8-all": {
+   "kl": 0.000764,
+   "same_top_token": 0.99088,
+   "perplexity": 5.7589
+  },
+  "affine8-skiplast": {
+   "kl": 0.000759,
+   "same_top_token": 0.99107,
+   "perplexity": 5.759
+  }
+ },
+ "chunks": [
+  {
+   "start": 0,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.4394
+   },
+   "affine8-all": {
+    "kl": 0.000547,
+    "same": 0.99268,
+    "ppl": 5.4318
+   },
+   "affine8-skiplast": {
+    "kl": 0.000548,
+    "same": 0.99365,
+    "ppl": 5.4323
+   }
+  },
+  {
+   "start": 2048,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 8.8901
+   },
+   "affine8-all": {
+    "kl": 0.000723,
+    "same": 0.98975,
+    "ppl": 8.8761
+   },
+   "affine8-skiplast": {
+    "kl": 0.000713,
+    "same": 0.99121,
+    "ppl": 8.8752
+   }
+  },
+  {
+   "start": 4096,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 8.3135
+   },
+   "affine8-all": {
+    "kl": 0.000761,
+    "same": 0.98779,
+    "ppl": 8.2981
+   },
+   "affine8-skiplast": {
+    "kl": 0.000741,
+    "same": 0.9873,
+    "ppl": 8.2995
+   }
+  },
+  {
+   "start": 6144,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 4.475
+   },
+   "affine8-all": {
+    "kl": 0.000577,
+    "same": 0.99219,
+    "ppl": 4.475
+   },
+   "affine8-skiplast": {
+    "kl": 0.000574,
+    "same": 0.9917,
+    "ppl": 4.4738
+   }
+  },
+  {
+   "start": 8192,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.2651
+   },
+   "affine8-all": {
+    "kl": 0.001228,
+    "same": 0.99219,
+    "ppl": 5.2561
+   },
+   "affine8-skiplast": {
+    "kl": 0.001222,
+    "same": 0.99219,
+    "ppl": 5.2583
+   }
+  },
+  {
+   "start": 10240,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 3.0985
+   },
+   "affine8-all": {
+    "kl": 0.001124,
+    "same": 0.99121,
+    "ppl": 3.1036
+   },
+   "affine8-skiplast": {
+    "kl": 0.001116,
+    "same": 0.9917,
+    "ppl": 3.1031
+   }
+  },
+  {
+   "start": 12288,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 3.6636
+   },
+   "affine8-all": {
+    "kl": 0.000926,
+    "same": 0.99072,
+    "ppl": 3.6623
+   },
+   "affine8-skiplast": {
+    "kl": 0.000917,
+    "same": 0.99023,
+    "ppl": 3.6622
+   }
+  },
+  {
+   "start": 14336,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 4.7789
+   },
+   "affine8-all": {
+    "kl": 0.00093,
+    "same": 0.99121,
+    "ppl": 4.7845
+   },
+   "affine8-skiplast": {
+    "kl": 0.000929,
+    "same": 0.9917,
+    "ppl": 4.7835
+   }
+  },
+  {
+   "start": 16384,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.1896
+   },
+   "affine8-all": {
+    "kl": 0.000775,
+    "same": 0.98779,
+    "ppl": 6.1998
+   },
+   "affine8-skiplast": {
+    "kl": 0.00078,
+    "same": 0.98779,
+    "ppl": 6.1999
+   }
+  },
+  {
+   "start": 18432,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.1357
+   },
+   "affine8-all": {
+    "kl": 0.000895,
+    "same": 0.99023,
+    "ppl": 6.1313
+   },
+   "affine8-skiplast": {
+    "kl": 0.000887,
+    "same": 0.99023,
+    "ppl": 6.1315
+   }
+  },
+  {
+   "start": 20480,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.8005
+   },
+   "affine8-all": {
+    "kl": 0.000629,
+    "same": 0.99365,
+    "ppl": 5.8086
+   },
+   "affine8-skiplast": {
+    "kl": 0.000636,
+    "same": 0.99268,
+    "ppl": 5.8091
+   }
+  },
+  {
+   "start": 22528,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.2836
+   },
+   "affine8-all": {
+    "kl": 0.00078,
+    "same": 0.99072,
+    "ppl": 6.2799
+   },
+   "affine8-skiplast": {
+    "kl": 0.000773,
+    "same": 0.99023,
+    "ppl": 6.2808
+   }
+  },
+  {
+   "start": 24576,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 7.3357
+   },
+   "affine8-all": {
+    "kl": 0.000756,
+    "same": 0.98877,
+    "ppl": 7.3304
+   },
+   "affine8-skiplast": {
+    "kl": 0.000761,
+    "same": 0.98779,
+    "ppl": 7.3312
+   }
+  },
+  {
+   "start": 26624,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.0543
+   },
+   "affine8-all": {
+    "kl": 0.001017,
+    "same": 0.98828,
+    "ppl": 6.0595
+   },
+   "affine8-skiplast": {
+    "kl": 0.001013,
+    "same": 0.98926,
+    "ppl": 6.0569
+   }
+  },
+  {
+   "start": 28672,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.5459
+   },
+   "affine8-all": {
+    "kl": 0.000832,
+    "same": 0.99023,
+    "ppl": 6.5628
+   },
+   "affine8-skiplast": {
+    "kl": 0.000843,
+    "same": 0.99023,
+    "ppl": 6.5648
+   }
+  },
+  {
+   "start": 30720,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.9582
+   },
+   "affine8-all": {
+    "kl": 0.000862,
+    "same": 0.9917,
+    "ppl": 5.9642
+   },
+   "affine8-skiplast": {
+    "kl": 0.000849,
+    "same": 0.99268,
+    "ppl": 5.9629
+   }
+  },
+  {
+   "start": 32768,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.9531
+   },
+   "affine8-all": {
+    "kl": 0.000814,
+    "same": 0.98389,
+    "ppl": 5.9532
+   },
+   "affine8-skiplast": {
+    "kl": 0.000798,
+    "same": 0.98438,
+    "ppl": 5.954
+   }
+  },
+  {
+   "start": 34816,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.582
+   },
+   "affine8-all": {
+    "kl": 0.000644,
+    "same": 0.99219,
+    "ppl": 5.581
+   },
+   "affine8-skiplast": {
+    "kl": 0.000635,
+    "same": 0.99268,
+    "ppl": 5.5821
+   }
+  },
+  {
+   "start": 36864,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 4.5387
+   },
+   "affine8-all": {
+    "kl": 0.000713,
+    "same": 0.99316,
+    "ppl": 4.5369
+   },
+   "affine8-skiplast": {
+    "kl": 0.000701,
+    "same": 0.9917,
+    "ppl": 4.5359
+   }
+  },
+  {
+   "start": 38912,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.6011
+   },
+   "affine8-all": {
+    "kl": 0.000752,
+    "same": 0.99268,
+    "ppl": 6.601
+   },
+   "affine8-skiplast": {
+    "kl": 0.000753,
+    "same": 0.99219,
+    "ppl": 6.6027
+   }
+  },
+  {
+   "start": 40960,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.2463
+   },
+   "affine8-all": {
+    "kl": 0.000697,
+    "same": 0.99121,
+    "ppl": 6.2515
+   },
+   "affine8-skiplast": {
+    "kl": 0.000685,
+    "same": 0.9917,
+    "ppl": 6.253
+   }
+  },
+  {
+   "start": 43008,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.4985
+   },
+   "affine8-all": {
+    "kl": 0.000771,
+    "same": 0.98877,
+    "ppl": 6.4912
+   },
+   "affine8-skiplast": {
+    "kl": 0.000764,
+    "same": 0.98877,
+    "ppl": 6.491
+   }
+  },
+  {
+   "start": 45056,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.8311
+   },
+   "affine8-all": {
+    "kl": 0.000773,
+    "same": 0.9917,
+    "ppl": 5.8296
+   },
+   "affine8-skiplast": {
+    "kl": 0.000772,
+    "same": 0.99268,
+    "ppl": 5.8322
+   }
+  },
+  {
+   "start": 47104,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 7.3943
+   },
+   "affine8-all": {
+    "kl": 0.000704,
+    "same": 0.99023,
+    "ppl": 7.3893
+   },
+   "affine8-skiplast": {
+    "kl": 0.0007,
+    "same": 0.99072,
+    "ppl": 7.3856
+   }
+  },
+  {
+   "start": 49152,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 6.5764
+   },
+   "affine8-all": {
+    "kl": 0.000578,
+    "same": 0.99219,
+    "ppl": 6.5708
+   },
+   "affine8-skiplast": {
+    "kl": 0.000584,
+    "same": 0.99316,
+    "ppl": 6.5738
+   }
+  },
+  {
+   "start": 51200,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 11.2459
+   },
+   "affine8-all": {
+    "kl": 0.000594,
+    "same": 0.99072,
+    "ppl": 11.246
+   },
+   "affine8-skiplast": {
+    "kl": 0.000599,
+    "same": 0.99121,
+    "ppl": 11.2523
+   }
+  },
+  {
+   "start": 53248,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 7.1088
+   },
+   "affine8-all": {
+    "kl": 0.000537,
+    "same": 0.99463,
+    "ppl": 7.1158
+   },
+   "affine8-skiplast": {
+    "kl": 0.000528,
+    "same": 0.99365,
+    "ppl": 7.1149
+   }
+  },
+  {
+   "start": 55296,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.1751
+   },
+   "affine8-all": {
+    "kl": 0.000727,
+    "same": 0.99268,
+    "ppl": 5.1744
+   },
+   "affine8-skiplast": {
+    "kl": 0.000716,
+    "same": 0.99512,
+    "ppl": 5.1743
+   }
+  },
+  {
+   "start": 57344,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.0809
+   },
+   "affine8-all": {
+    "kl": 0.000766,
+    "same": 0.98975,
+    "ppl": 5.0801
+   },
+   "affine8-skiplast": {
+    "kl": 0.000766,
+    "same": 0.98975,
+    "ppl": 5.0789
+   }
+  },
+  {
+   "start": 59392,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 3.9676
+   },
+   "affine8-all": {
+    "kl": 0.000826,
+    "same": 0.99121,
+    "ppl": 3.9706
+   },
+   "affine8-skiplast": {
+    "kl": 0.000817,
+    "same": 0.9917,
+    "ppl": 3.969
+   }
+  },
+  {
+   "start": 61440,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 3.2258
+   },
+   "affine8-all": {
+    "kl": 0.000598,
+    "same": 0.99316,
+    "ppl": 3.2246
+   },
+   "affine8-skiplast": {
+    "kl": 0.000591,
+    "same": 0.99365,
+    "ppl": 3.2248
+   }
+  },
+  {
+   "start": 63488,
+   "native": {
+    "kl": 0.0,
+    "same": 1.0,
+    "ppl": 5.6327
+   },
+   "affine8-all": {
+    "kl": 0.00059,
+    "same": 0.99072,
+    "ppl": 5.6406
+   },
+   "affine8-skiplast": {
+    "kl": 0.000575,
+    "same": 0.99072,
+    "ppl": 5.6416
+   }
+  }
+ ]
+}
