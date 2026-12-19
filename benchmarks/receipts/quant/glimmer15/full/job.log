@@ -1,0 +1,5 @@
+== 07:30:27 loaded:  phys_footprint: 20 GB; phys_footprint_peak: 20 GB;
+== 09:36:19 done:  phys_footprint: 28 GB; phys_footprint_peak: 29 GB;
+{"1100000": {"prompt_tokens": 988218, "runs": 1, "prefill_tok_s": 131.32, "decode_tok_s": 9.88, "ttft_s": 7525.44, "completion_tokens": [256], "cached_tokens": [0], "decode_all": [9.88], "prefill_all": [131.3]}}
+requests 2 tokens 288 cycles 137 tok/cycle 2.10 verified-draft acceptance 67.3%
+FULL-DONE

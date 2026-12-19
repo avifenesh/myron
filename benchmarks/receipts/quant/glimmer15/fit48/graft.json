@@ -1,11 +1,29 @@
 {
   "format": "myron-glimmer-graft-v1",
-  "language": "~/models/omlx-serve-glimmer/Muse-Glimmer-1.5-30B-oQ4e",
-  "vision": "~/models/glimmer15/mlx-g128-bf16",
+  "language": "oMLX oQ4e at group 128 of meta-models/Muse-Glimmer-1.5-30B@4bc2b405",
+  "vision": "meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef96 via myron quant import-glimmer, group 128",
   "language_tensors": 1463,
   "vision_tensors": 1409,
   "bytes": {
     "language": 16063230976,
     "vision": 1705579520
+  },
+  "files": {
+    "model-00001-of-00004.safetensors": {
+      "bytes": 5368519360,
+      "sha256": "e0e5ced8bb4545ce3ed9dfbdf8c05a99983028b754b8b72e1cf02f6558cfd734"
+    },
+    "model-00002-of-00004.safetensors": {
+      "bytes": 5312478432,
+      "sha256": "1faf3ab2b04a72abfd089f342cd01209e390c80b40433c9790b27114aec236aa"
+    },
+    "model-00003-of-00004.safetensors": {
+      "bytes": 5364212400,
+      "sha256": "bd82ddf7459106a6f2259bef08dc6c0362b7c7d44a6aeb97b93f56ac6f7bf453"
+    },
+    "model-00004-of-00004.safetensors": {
+      "bytes": 1723949408,
+      "sha256": "4ebf996489cf0ec74645acccb578b3dd26e10a4dd4786f0ae7fdd93121987f4c"
+    }
   }
 }

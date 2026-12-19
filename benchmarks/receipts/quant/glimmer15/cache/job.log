@@ -1,0 +1,15 @@
+== 10:53:06 up:  phys_footprint: 196 MB; phys_footprint_peak: 196 MB;
+cold {"prompt_tokens": 91345, "cached_tokens": 0, "ttft_s": 262.4, "prefill_tok_s": 348.1, "decode_tok_s": 8.74, "completion_tokens": 128, "wall_s": 280.35}
+next_turn {"prompt_tokens": 91369, "cached_tokens": 91343, "ttft_s": 2.35, "prefill_tok_s": 11.1, "decode_tok_s": 22.2, "completion_tokens": 128, "wall_s": 8.19}
+sibling_task {"prompt_tokens": 91348, "cached_tokens": 90112, "ttft_s": 4.57, "prefill_tok_s": 270.6, "decode_tok_s": 21.44, "completion_tokens": 128, "wall_s": 10.61}
+repeat {"prompt_tokens": 91345, "cached_tokens": 91343, "ttft_s": 0.54, "prefill_tok_s": 3.7, "decode_tok_s": 22.83, "completion_tokens": 128, "wall_s": 6.21}
+== 10:58:12 first done:  phys_footprint: 25 GB; phys_footprint_peak: 30 GB;; ssd   0B
+== 10:58:14 stopped; ssd 4.3G
+== 10:58:16 up again:  phys_footprint: 197 MB; phys_footprint_peak: 197 MB;
+after_restart {"prompt_tokens": 91345, "cached_tokens": 91343, "ttft_s": 1.7, "prefill_tok_s": 1.2, "decode_tok_s": 10.0, "completion_tokens": 128, "wall_s": 18.21}
+after_restart_repeat {"prompt_tokens": 91345, "cached_tokens": 91343, "ttft_s": 1.23, "prefill_tok_s": 1.6, "decode_tok_s": 17.42, "completion_tokens": 128, "wall_s": 8.67}
+== 10:58:43 restart done:  phys_footprint: 25 GB; phys_footprint_peak: 30 GB;
+==> ~/models/glimmer15/cache/first.err <==
+
+==> ~/models/glimmer15/cache/restart.err <==
+CACHE-DONE

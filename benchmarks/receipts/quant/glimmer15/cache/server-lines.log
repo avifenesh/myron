@@ -1,0 +1,9 @@
+serve-first.log: 2026-12-19 10:53:09,454 - omlx.cache.paged_ssd_cache - INFO - SSD cache scan complete: scanned=0, indexed=0, errors=0, total_size=0 B, gdn_sidecars=0
+serve-first.log: 2026-12-19 10:57:49,211 - omlx.scheduler - INFO - Prefix cache restore for 488da5aa-7021-4277-921a-d5d3d999855a: source=paged cached=91343 suffix=26 blocks=45 lookup=3.141ms reconstruct=588.036ms promote=True
+serve-first.log: 2026-12-19 10:57:55,998 - omlx.scheduler - INFO - Prefix cache restore for 8961626e-26a3-497a-8668-1eff2571a3cf: source=paged cached=90112 suffix=1236 blocks=44 lookup=3.089ms reconstruct=350.991ms promote=True
+serve-first.log: 2026-12-19 10:57:56,003 - omlx.scheduler - INFO - prefix cache: request 8961626e-26a3-497a-8668-1eff2571a3cf leaves a stored prompt at token 91325 (reused 90112); its prefill stops there to keep a shared tail
+serve-first.log: 2026-12-19 10:58:06,603 - omlx.scheduler - INFO - Prefix cache restore for aaf1cc34-2d0d-49eb-ba59-9925b7cf9563: source=paged cached=91343 suffix=2 blocks=45 lookup=3.192ms reconstruct=346.116ms promote=True
+serve-first.log: 2026-12-19 10:58:12,656 - omlx.cache.paged_ssd_cache - INFO - Flushed 48 hot cache blocks to SSD
+serve-restart.log: 2026-12-19 10:58:19,556 - omlx.cache.paged_ssd_cache - INFO - SSD cache scan complete: scanned=48, indexed=48, errors=0, total_size=4.26 GB, gdn_sidecars=0
+serve-restart.log: 2026-12-19 10:58:21,976 - omlx.scheduler - INFO - Prefix cache restore for f6a73cbe-824c-45d4-b9f9-697ecae2a072: source=paged cached=91343 suffix=2 blocks=45 lookup=3.270ms reconstruct=1112.390ms promote=True
+serve-restart.log: 2026-12-19 10:58:36,136 - omlx.scheduler - INFO - Prefix cache restore for 1938aadd-745b-4f5a-9df6-24152ad174fb: source=paged cached=91343 suffix=2 blocks=45 lookup=3.521ms reconstruct=1045.161ms promote=True

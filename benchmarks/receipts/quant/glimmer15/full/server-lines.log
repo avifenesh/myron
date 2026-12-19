@@ -1,0 +1,3 @@
+2026-12-19 07:30:27,201 - omlx.patches.mlx_lm_mtp.batch_generator - INFO - MTP[0] finish=length tokens=32 cycles=11 tok/cycle=2.91 accept=19/20 (95.0%) depth[d1=11/11,d2=6/6,d3=1/1,d4=1/1,d5=0/1,d6=0/0,d7=0/0,d8=0/0] emits[init=2,draft=19,bonus=10,verify=1] timing[backbone=1160.7ms mtp=151.1ms sample=0.4ms cache=0.2ms]
+2026-12-19 07:30:32,321 - omlx.scheduler - INFO - Reserved prefill capacity for 988218 tokens across 13 caches (+6.40GB)
+2026-12-19 09:36:19,548 - omlx.patches.mlx_lm_mtp.batch_generator - INFO - MTP[1] finish=length tokens=256 cycles=126 tok/cycle=2.03 accept=127/197 (64.5%) depth[d1=78/123,d2=33/50,d3=13/18,d4=3/6,d5=0/0,d6=0/0,d7=0/0,d8=0/0] d0=3 emits[init=2,draft=127,bonus=57,verify=70] timing[backbone=24336.9ms mtp=98.6ms sample=5.9ms cache=34.9ms]

@@ -1,0 +1,28 @@
+{
+  "format": "myron-glimmer-graft-v1",
+  "language": "~/models/omlx-serve-glimmer/Muse-Glimmer-1.5-30B-oQ4e",
+  "vision": "~/models/glimmer15/mlx-g128-bf16",
+  "language_tensors": 1463,
+  "vision_tensors": 1409,
+  "bytes": {
+    "language": 16063230976,
+    "vision": 1705579520
+  }
+}
+
+lm_head 3 tensors 1.018 GiB
+embed 3 tensors 0.861 GiB
+language 1457 tensors 13.081 GiB
+vision 1409 tensors 1.588 GiB
+total GiB 16.548
+('embed', 'BF16') 0.078
+== 07:24:10 vision
+card => {"answer": "Text in the image:\n\nMYRON 4821\nleft to right\n\n- Bottom-left corner: blue square\n- Bottom-right corner: red circle\n- Shape above the bottom-right one: green triangle", "usage": {"prompt_tokens": 1217, "completion_tokens": 140, "total_
+wide => {"answer": "From left to right:\n\n1. **ONE** \u2013 red border\n2. **TWO** \u2013 green border\n3. **THREE** \u2013 blue border\n4. **FOUR** \u2013 orange border", "usage": {"prompt_tokens": 951, "completion_tokens": 192, "total_tokens": 1143, "input_
+tall => {"answer": "ALPHA\nBRAVO\nCHARLIE\nDELTA", "usage": {"prompt_tokens": 934, "completion_tokens": 104, "total_tokens": 1038, "input_tokens": 934, "output_tokens": 104, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasonin
+== loaded:  phys_footprint: 20 GB; phys_footprint_peak: 22 GB;
+== 07:24:32 tasks
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 227.64, "decode_tok_s": 40.48}}
+
+requests 28 tokens 10039 cycles 2831 tok/cycle 3.55 verified-draft acceptance 74.2%
+FIT48-DONE
