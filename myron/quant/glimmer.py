@@ -552,3 +552,86 @@ def verify(src, out, *, workers=8):
         stat["rms_steps"] = (stat.pop("sq") / max(stat.pop("scored"), 1)) ** 0.5
     return {"codes_identical": True, "copied_tensors": len(ck.tensors) - len(owned),
             "quantized_modules": len(found), "kinds": kinds}
+
+
+VISION_PREFIXES = ("vision_tower.", "vision_adapter.", "vision_projection.")
+
+
+def _is_vision(name):
+    return name.startswith(VISION_PREFIXES)
+
+
+def graft_vision(language, vision, out, *, shard_bytes=5 << 30):
+    """Write an MLX checkpoint with the language tensors of one build and the vision tensors of another.
+
+    A build quantized from BF16 keeps a BF16 vision tower. This gives it the quantized tower of an
+    imported release. Every tensor is a byte copy, and the vision modules bring their quantization
+    entries with them. Both builds must describe the same vision modules.
+    """
+    language, vision, out = Path(language), Path(vision), Path(out)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    base, donor = Checkpoint(language), Checkpoint(vision)
+
+    def modules_of(ck):
+        return {n for n in ck.tensors if _is_vision(n) and not n.endswith((".scales", ".biases"))}
+
+    if modules_of(base) != modules_of(donor) or not modules_of(donor):
+        raise ValueError("the two builds do not hold the same vision tensors")
+    config = json.loads((language / "config.json").read_text())
+    other = json.loads((vision / "config.json").read_text())
+    if config.get("vision_config") != other.get("vision_config"):
+        raise ValueError("the two builds have different vision configs")
+    for key in ("quantization", "quantization_config"):
+        if key in config or key in other:
+            merged = {k: v for k, v in config.get(key, {}).items() if not (isinstance(v, dict) and _is_vision(k + "."))}
+            merged.update({k: v for k, v in other.get(key, {}).items() if isinstance(v, dict) and _is_vision(k + ".")})
+            config[key] = merged
+    rows = [(n, base, base.tensors[n]) for n in base.tensors if not _is_vision(n)]
+    rows += [(n, donor, donor.tensors[n]) for n in donor.tensors if _is_vision(n)]
+    shards, size = [[]], 0
+    for name, ck, (_, dtype, shape, _, nbytes) in rows:
+        if shards[-1] and size + nbytes > shard_bytes:
+            shards.append([])
+            size = 0
+        shards[-1].append((name, dtype, shape, ck.raw(name)))
+        size += nbytes
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=out.name + ".", suffix=".partial", dir=out.parent))
+    try:
+        weight_map = {}
+        for index, shard in enumerate(shards, 1):
+            file = f"model-{index:05d}-of-{len(shards):05d}.safetensors"
+            write_safetensors(tmp / file, shard)
+            weight_map.update((name, file) for name, *_ in shard)
+        (tmp / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {"format": "mlx"}, "weight_map": weight_map}, indent=2) + "\n")
+        (tmp / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+        skip = {"config.json", "model.safetensors.index.json", "README.md"}
+        for source in (language, vision):
+            for path in sorted(source.iterdir()):
+                keep = path.is_file() and path.suffix != ".safetensors" and path.name not in skip
+                if keep and not path.name.startswith("myron-") and not (tmp / path.name).exists():
+                    shutil.copyfile(path, tmp / path.name)
+        written = Checkpoint(tmp)
+        for name, ck, _ in rows:
+            if written.tensors[name][1:3] != ck.tensors[name][1:3] or not np.array_equal(written.raw(name), ck.raw(name)):
+                raise ValueError(f"{name} was not copied byte for byte")
+        receipt = {
+            "format": "myron-glimmer-graft-v1",
+            "language": receipt_path(language), "vision": receipt_path(vision),
+            "language_tensors": sum(1 for n, ck, _ in rows if ck is base),
+            "vision_tensors": sum(1 for n, ck, _ in rows if ck is donor),
+            "bytes": {"language": sum(r[2][4] for r in rows if r[1] is base),
+                      "vision": sum(r[2][4] for r in rows if r[1] is donor)},
+            "files": {q.name: {"bytes": q.stat().st_size, "sha256": _sha256(q)}
+                      for q in sorted(tmp.iterdir()) if q.suffix == ".safetensors"},
+        }
+        (tmp / "myron-graft.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        out.mkdir(exist_ok=True)
+        shutil.copymode(out, tmp)
+        os.replace(tmp, out)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return receipt

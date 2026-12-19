@@ -460,3 +460,57 @@ def test_gate_rounds_from_float32(tmp_path):
     _, scales, biases = mx.quantize(weight.astype(mx.float32), group_size=64, bits=8)
     assert leaf.scales.dtype == mx.float32 and leaf.biases.dtype == mx.float32
     assert mx.array_equal(leaf.scales, scales).item() and mx.array_equal(leaf.biases, biases).item()
+
+
+def _mlx_build(path, vision_bits, seed):
+    """A tiny MLX-layout build: one language module and one vision module, the vision one quantized or not."""
+    rng = np.random.default_rng(seed)
+    path.mkdir()
+    rows = [("language_model.model.layers.0.q.weight", "U32", (4, 2), rng.integers(0, 2**32, (4, 2), dtype=np.uint32)),
+            ("language_model.model.layers.0.q.scales", "BF16", (4, 1), rng.integers(0, 2**15, (4, 1), dtype=np.uint16)),
+            ("language_model.model.layers.0.q.biases", "BF16", (4, 1), rng.integers(0, 2**15, (4, 1), dtype=np.uint16))]
+    quantization = {"group_size": 64, "bits": 5, "mode": "affine"}
+    if vision_bits:
+        rows += [("vision_tower.layers.0.fc.weight", "U32", (4, 1), rng.integers(0, 2**32, (4, 1), dtype=np.uint32)),
+                 ("vision_tower.layers.0.fc.scales", "BF16", (4, 1), rng.integers(0, 2**15, (4, 1), dtype=np.uint16)),
+                 ("vision_tower.layers.0.fc.biases", "BF16", (4, 1), rng.integers(0, 2**15, (4, 1), dtype=np.uint16))]
+        quantization["vision_tower.layers.0.fc"] = {"group_size": 32, "bits": vision_bits}
+    else:
+        rows += [("vision_tower.layers.0.fc.weight", "BF16", (4, 8), rng.integers(0, 2**15, (4, 8), dtype=np.uint16))]
+    rows += [("vision_projection.weight", "BF16", (2, 2), rng.integers(0, 2**15, (2, 2), dtype=np.uint16))]
+    glimmer.write_safetensors(path / "model.safetensors", rows)
+    (path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer", "vision_config": {"depth": 1},
+                                                  "quantization": quantization}))
+    (path / "tokenizer.json").write_text("{}")
+    return {name: np.asarray(data).tobytes() for name, _, _, data in rows}
+
+
+def test_graft_takes_language_from_one_build_and_vision_from_the_other(tmp_path):
+    ours = _mlx_build(tmp_path / "ours", 0, seed=1)
+    meta = _mlx_build(tmp_path / "meta", 8, seed=2)
+    receipt = glimmer.graft_vision(tmp_path / "ours", tmp_path / "meta", tmp_path / "out", shard_bytes=40)
+    written = glimmer.Checkpoint(tmp_path / "out")
+    got = {name: written.raw(name).tobytes() for name in written.tensors}
+    want = {n: b for n, b in ours.items() if n.startswith("language_model.")}
+    want.update({n: b for n, b in meta.items() if n.startswith("vision_")})
+    assert got == want
+    config = json.loads((tmp_path / "out" / "config.json").read_text())
+    assert config["quantization"] == {"group_size": 64, "bits": 5, "mode": "affine",
+                                      "vision_tower.layers.0.fc": {"group_size": 32, "bits": 8}}
+    assert (tmp_path / "out" / "tokenizer.json").exists()
+    assert receipt["language_tensors"] == 3 and receipt["vision_tensors"] == 4
+    assert len(receipt["files"]) > 1  # the tiny shard limit splits the output
+    index = json.loads((tmp_path / "out" / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"]) == set(want)
+
+
+def test_graft_refuses_builds_with_different_vision_modules(tmp_path):
+    _mlx_build(tmp_path / "ours", 0, seed=1)
+    _mlx_build(tmp_path / "meta", 8, seed=2)
+    other = json.loads((tmp_path / "meta" / "config.json").read_text())
+    other["vision_config"] = {"depth": 2}
+    (tmp_path / "meta" / "config.json").write_text(json.dumps(other))
+    with pytest.raises(ValueError, match="vision configs"):
+        glimmer.graft_vision(tmp_path / "ours", tmp_path / "meta", tmp_path / "out")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["meta", "ours"]
+
