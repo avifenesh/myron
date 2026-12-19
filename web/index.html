@@ -483,7 +483,7 @@
     <section id="glimmer" class="section-block">
       <h2>Glimmer 1.5 on Apple Silicon: Three Full-Context Sessions on One Mac</h2>
       <p>
-        One Apple M5 Pro with 64 GB runs three sessions of <code>Muse Glimmer 1.5 30B</code> at 988K tokens each. The process peaks at 45 GB, 59 to 60 before. Three sessions at once decode at up to 32.9 tok/s each on short prompts, 20.3 on a 64K-token document and 7.9 at 988K tokens. The model is my 16.55 GiB build with Meta's DFlash-2 drafter and 8-bit KV, on <code>oMLX 0.8.7</code> with my changes and <code>MLX 0.32.5</code>.
+        One Apple M5 Pro with 64 GB runs three sessions of <code>Muse Glimmer 1.5 30B</code> at 988K tokens each. The process peaks at 45 GB, 59 to 60 before. Three sessions at once decode at up to 32.9 tok/s each on short prompts, 20.3 on a 64K-token document and 7.2 at 988K tokens. The model is my 16.55 GiB build with Meta's DFlash-2 drafter and 8-bit KV, on <code>oMLX 0.8.7</code> with my changes and <code>MLX 0.32.5</code>.
       </p>
       <p>
         Slice 16 is in progress. The builds are <a href="#glimmer-published">published</a>. Six engine changes are open as pull requests to oMLX, none merged. A 48 GB Mac itself and video input are not measured.
@@ -1198,11 +1198,11 @@
               <td><code>dbe3a71a5a02a9db…</code></td>
             </tr>
             <tr>
-              <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/all-fixes/big-700.json</code></a></td>
+              <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/all-fixes/final-build/big-700.json</code></a></td>
               <td class="col-ours">Apple M5 Pro</td>
               <td>64 GB</td>
-              <td>Three 988K-token sessions at once on one build with every engine change: up to 7.9 tok/s each, median 7.3, on 700-token answers.</td>
-              <td><code>a7a8bf9219be8546…</code></td>
+              <td>Three 988K-token sessions at once on the final build with every engine change: up to 7.2 tok/s each, median 5.7 on 256-token answers and 6.8 on 700-token ones.</td>
+              <td><code>a684ba8a4318344f…</code></td>
             </tr>
             <tr>
               <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/all-fixes/doc-all-2.json</code></a></td>
@@ -1257,7 +1257,7 @@
             <span>Receipts <code>quant/glimmer15/{all-fixes,three-1m-leave-fix,memory-1m,store-398k-fixed}/</code></span>
           </div>
           <h3>Everything on one engine: three full-context sessions at 45 GB</h3>
-          <p>One serving build with every change of the day, 8-bit KV, the 48 GB build and the DFlash-2 drafter. Three sessions at once, tok/s each. Short prompts: up to 32.9, median 28.0. A 64K-token document: up to 20.3, median 17.1 and 17.9 on two fresh servers. 988K tokens: up to 7.9, median 7.3 on 700-token answers and 5.5 on 256-token ones. Stock oMLX main has a median of 12.7 on short prompts and 11.5 on the document.</p>
+          <p>One serving branch with every change of the day, 8-bit KV, the 48 GB build and the DFlash-2 drafter. Three sessions at once, tok/s each. Short prompts: up to 32.9, median 28.0. A 64K-token document: up to 20.3, median 17.0 and 17.9 on two fresh servers. 988K tokens, run again on the final build: up to 7.2, median 5.7 on 256-token answers and 6.8 on 700-token ones. Stock oMLX main has a median of 12.7 on short prompts and 11.5 on the document.</p>
           <p>The memory spike of three 988K sessions was a session leaving. The finished row was kept as a view of the old three-row buffer while the two others were copied out, about 14 GB. One of two engines hit the memory guard there, the guard aborted the two running sessions, and the GPU timed out. A finished session now leaves one layer at a time. The process peaks at 45 GB, 59 to 60 before, with no aborts and no GPU timeouts.</p>
           <p>38.8 GiB of that is live: 18.9 of weights with the drafter and 19.8 of KV. The process adds about 3 GiB, and a join holds up to 6.7 GiB of freed buffers for a moment. Three 1M-token sessions do not leave a 48 GB Mac room for macOS. My estimate for 48 GB is 2.3M tokens of context in total.</p>
           <p>A stored session was read again because the cache evicted its own head. At 398K tokens 46 of 195 blocks were gone, positions 0 to 45. With the fix and 30 GB of free disk all 195 stay, and the next turn starts after 11 s.</p>
@@ -1267,7 +1267,7 @@
           </details>
           <details>
             <summary>What is still open?</summary>
-            <p>The cache fix does not cover the hot cache, a failed write, split-GDN models or the automatic size limit yet. Plain KV on a 64K document still loses with shared speculation, a median of 8.1 tok/s each against 9.3 on main, and the cause is not known. To measure: a 48 GB Mac with its stock GPU memory limit, and video input. Later: the trained draft block of 16, a drafter with better acceptance at long context, and the 40 KB per token of sliding-layer state on disk.</p>
+            <p>The cache fix does not cover the hot cache, a failed write, split-GDN models or the automatic size limit yet. Plain KV on a 64K document still loses with shared speculation, a median of 8.1 tok/s each against 8.5 on main, and the cause is not known. To measure: a 48 GB Mac with its stock GPU memory limit, and video input. Later: the trained draft block of 16, a drafter with better acceptance at long context, and the 40 KB per token of sliding-layer state on disk.</p>
           </details>
           <p><a href="#glimmer-three">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/all-fixes">Inspect the measurements</a></p>
         </article>

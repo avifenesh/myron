@@ -1835,15 +1835,15 @@
       group: "64K-token document",
       rows: [
         { name: "Stock oMLX main", best: 11.57, medians: [11.52], medianText: "11.5" },
-        { name: "My branches", best: 20.25, medians: [17.05, 17.93], medianText: "17.1, 17.9", ours: true },
+        { name: "My branches", best: 20.25, medians: [16.95, 17.9], medianText: "17.0, 17.9", ours: true },
       ],
     },
     {
       group: "988K-token document",
       rows: [
         { name: "Stock oMLX main" },
-        { name: "My branches, 256 tokens", best: 7.06, medians: [5.53], medianText: "5.5", ours: true },
-        { name: "My branches, 700 tokens", best: 7.9, medians: [7.31], medianText: "7.3", ours: true },
+        { name: "My branches, 256 tokens", best: 7.17, medians: [5.72], medianText: "5.7", ours: true },
+        { name: "My branches, 700 tokens", best: 7.12, medians: [6.78], medianText: "6.8", ours: true },
       ],
     },
   ];
@@ -2957,7 +2957,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "16 · Glimmer 1.5 on Mac",
       title: "Slice 16 [IN PROGRESS] · Muse Glimmer 1.5 30B on Apple Silicon: Meta's Trained INT4 Grid as MLX Affine Weights",
       ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), myron quant graft-glimmer-vision (a build's language weights with another build's vision tower), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py, verify_route_profile.py, context_depth_profile.py, cache_probe.py, kv_quality.py, affine_attention_bench.py, conc_bench.py, conc_depth.py, depth_decode.py. In oMLX: pull requests #6641, #6651, #6652, #6655, #6656 and #6657, open and not merged.",
-      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e 0.0082 / 97.0% / 4.015; the 48 GB build (oQ4e, 16.55 GiB) 0.0343 / 94.1% / 4.082. Three sessions at once on it with 8-bit KV, tok/s each: up to 32.9 on short prompts, 20.3 on a 64K-token document, 7.9 at 988K tokens. Stock oMLX main: up to 13.0 and 11.6 on the first two. Three 988K sessions peak at 45 GB, 59 to 60 before, with a floor of 38.8 GiB of weights and KV. 8-bit KV against native: KL 0.00076, 99.1% same top token. A 9-row verify at 1M tokens: 349 to 196 ms. Prefix cache at 988K tokens: 2 h 04 min cold, 7.4 s for the next turn. Open: the shared verify, the memory changes and the cache fixes upstream, a 48 GB Mac itself, video input.",
+      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e 0.0082 / 97.0% / 4.015; the 48 GB build (oQ4e, 16.55 GiB) 0.0343 / 94.1% / 4.082. Three sessions at once on it with 8-bit KV, tok/s each: up to 32.9 on short prompts, 20.3 on a 64K-token document, 7.2 at 988K tokens. Stock oMLX main: up to 13.0 and 11.6 on the first two. Three 988K sessions peak at 45 GB, 59 to 60 before, with a floor of 38.8 GiB of weights and KV. 8-bit KV against native: KL 0.00076, 99.1% same top token. A 9-row verify at 1M tokens: 349 to 196 ms. Prefix cache at 988K tokens: 2 h 04 min cold, 7.4 s for the next turn. Open: the shared verify, the memory changes and the cache fixes upstream, a 48 GB Mac itself, video input.",
     },
   ];
 
