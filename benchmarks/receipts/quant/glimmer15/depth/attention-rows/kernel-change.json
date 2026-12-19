@@ -1,0 +1,230 @@
+{
+ "engine": "change",
+ "mlx": "0.32.5",
+ "device": "Apple M5 Pro",
+ "shape": "32 query heads, 2 KV heads, head dim 128, affine8",
+ "layers": 13,
+ "runs": 9,
+ "cases": [
+  {
+   "tokens": 100000,
+   "positions": 1,
+   "one_layer_ms": {
+    "dispatch": 0.518
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 4.6
+   },
+   "rows_kernel_chosen": false
+  },
+  {
+   "tokens": 100000,
+   "positions": 2,
+   "one_layer_ms": {
+    "dispatch": 0.477
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 4.146
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 100000,
+   "positions": 3,
+   "one_layer_ms": {
+    "dispatch": 0.685
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 5.918
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 100000,
+   "positions": 6,
+   "one_layer_ms": {
+    "dispatch": 0.78
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 7.381
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 100000,
+   "positions": 9,
+   "one_layer_ms": {
+    "dispatch": 0.995
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 11.037
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 250000,
+   "positions": 1,
+   "one_layer_ms": {
+    "dispatch": 0.801
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 8.058
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 250000,
+   "positions": 2,
+   "one_layer_ms": {
+    "dispatch": 0.805
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 8.087
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 250000,
+   "positions": 3,
+   "one_layer_ms": {
+    "dispatch": 0.91
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 9.776
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 250000,
+   "positions": 6,
+   "one_layer_ms": {
+    "dispatch": 1.476
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 19.58
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 250000,
+   "positions": 9,
+   "one_layer_ms": {
+    "dispatch": 2.318
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 26.26
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 500000,
+   "positions": 1,
+   "one_layer_ms": {
+    "dispatch": 1.248
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 14.172
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 500000,
+   "positions": 2,
+   "one_layer_ms": {
+    "dispatch": 1.302
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 14.611
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 500000,
+   "positions": 3,
+   "one_layer_ms": {
+    "dispatch": 1.603
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 19.102
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 500000,
+   "positions": 6,
+   "one_layer_ms": {
+    "dispatch": 2.845
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 35.764
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 500000,
+   "positions": 9,
+   "one_layer_ms": {
+    "dispatch": 4.039
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 53.081
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 1000000,
+   "positions": 1,
+   "one_layer_ms": {
+    "dispatch": 2.185
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 26.347
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 1000000,
+   "positions": 2,
+   "one_layer_ms": {
+    "dispatch": 2.334
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 28.52
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 1000000,
+   "positions": 3,
+   "one_layer_ms": {
+    "dispatch": 3.03
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 38.179
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 1000000,
+   "positions": 6,
+   "one_layer_ms": {
+    "dispatch": 5.629
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 72.173
+   },
+   "rows_kernel_chosen": true
+  },
+  {
+   "tokens": 1000000,
+   "positions": 9,
+   "one_layer_ms": {
+    "dispatch": 8.577
+   },
+   "chain_13_layers_ms": {
+    "dispatch": 110.533
+   },
+   "rows_kernel_chosen": true
+  }
+ ]
+}

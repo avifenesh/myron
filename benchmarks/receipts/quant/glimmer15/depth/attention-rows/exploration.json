@@ -1,0 +1,235 @@
+{
+ "what": "Numbers behind the rows kernel's design, measured on scratch prototypes during its development. The prototypes are not kept; only the kernel that won is in the engine. Apple M5 Pro, MLX 0.32.5, one global layer (32 query heads, 2 KV heads, head dim 128, 8-bit), 1,048,576 cached tokens, 6 query positions, ms per layer (median), one layer's keys and values allocated, unless a row says otherwise.",
+ "chunked_kernel_as_shipped_ms": 11.6,
+ "first_bound_run_1m_tokens_ms": {
+  "note": "The first run of kernel_bound.py's variants (kernel-bound.json is a later run with a warm-up). Positions 1, 3, 6, 9.",
+  "as_shipped": [
+   3.514,
+   6.428,
+   11.572,
+   16.919
+  ],
+  "keys_values_from_8192_tokens": [
+   2.522,
+   5.928,
+   11.101,
+   16.202
+  ],
+  "keys_values_from_512_tokens": [
+   2.468,
+   5.927,
+   11.038,
+   16.113
+  ],
+  "no_value_product": [
+   2.164,
+   4.72,
+   8.558,
+   12.675
+  ],
+  "no_score_product": [
+   2.009,
+   4.876,
+   8.921,
+   12.859
+  ],
+  "no_products": [
+   1.392,
+   3.446,
+   6.265,
+   9.06
+  ]
+ },
+ "register_fragments_16x32x16": {
+  "note": "One simdgroup per 16 rows, every operand a hand-loaded register fragment and 16x32x16 products, as MLX's split attention kernel for the tensor unit does on BF16.",
+  "codes_unpacked_and_converted_to_half_ms": 13.2,
+  "int8_register_operands_ms": 13.9,
+  "codes_from_a_512_token_window_ms": 9.8,
+  "constants_instead_of_code_loads_ms": 3.2,
+  "no_products_ms": 1.3,
+  "cooperative_tensor_load_from_packed_tensor_ms": 11.9,
+  "packed_device_tensor_as_right_operand_ms": 9.3,
+  "float32_probabilities_as_left_operand": "wrong output: float operands use another register layout than half",
+  "relaxed_precision_descriptor": "no change",
+  "all_row_groups_of_a_kv_head_in_one_threadgroup_ms": 9.3,
+  "on_dense_bf16_keys_values": {
+   "bf16_converted_to_half_ms": 18.2,
+   "bfloat_register_operands_ms": 8.45,
+   "mlx_fused_attention_ms": 5.9
+  }
+ },
+ "one_product_per_tile_with_register_queries_and_probabilities": {
+  "note": "Scores 16x32x128 and values 16x128x32 as single products, queries and probabilities as cooperative tensors.",
+  "tile_32_tokens_ms": 12,
+  "tile_64_tokens_ms": 22.3
+ },
+ "queries_from_threadgroup_memory": {
+  "note": "Scores as N columns x 128, values as D dims x tile, probabilities as a cooperative tensor unless stated.",
+  "scores_16_cols_values_32_dims_ms": 7.95,
+  "same_with_register_queries_ms": 10.7,
+  "scores_32_cols_ms": 7.2,
+  "rows_32_per_simdgroup_ms": [
+   12.4,
+   12.7,
+   13.1
+  ],
+  "tile_64_tokens_ms": [
+   9.4,
+   11.1
+  ],
+  "probabilities_through_threadgroup_memory": {
+   "tile_32_ms": [
+    7.5,
+    7.7
+   ],
+   "tile_64_scores_64_values_64_ms": 6.4,
+   "tile_64_values_32_ms": 6.7,
+   "tile_64_values_128_ms": 7.3,
+   "tile_128_ms": [
+    11.5,
+    15.6
+   ],
+   "tile_256_ms": 20.3
+  },
+  "softmax_stage_alone_ms": {
+   "as_written": 1.45,
+   "without_exp": 0.95,
+   "without_mask_tests": 0.64
+  },
+  "with_unmasked_tiles_skipping_the_mask_test_ms": 5.3,
+  "simdgroups_per_launch_ms": {
+   "160": 9.9,
+   "240": 7.05,
+   "320": 6.4,
+   "480": 7.6,
+   "640": [
+    6.6,
+    8.2
+   ]
+  }
+ },
+ "other_head_dims_150k_tokens": {
+  "note": "Chunked kernel time over rows kernel time at 1, 3 and 6 positions (above 1 the rows kernel is faster); 8-bit then 4-bit.",
+  "dim 64, 8 KV heads x 8": [
+   [
+    2.01,
+    2.41,
+    2.83
+   ],
+   [
+    1.29,
+    2.36,
+    2.7
+   ]
+  ],
+  "dim 64, 2 KV heads x 3": [
+   [
+    1.44,
+    1.58,
+    2.32
+   ],
+   [
+    1.37,
+    1.65,
+    2.37
+   ]
+  ],
+  "dim 96, 3 KV heads x 4": [
+   [
+    1.3,
+    1.69,
+    1.89
+   ],
+   [
+    1.36,
+    1.77,
+    1.75
+   ]
+  ],
+  "dim 128, 2 KV heads x 16": [
+   [
+    0.94,
+    1.71,
+    1.96
+   ],
+   [
+    1.3,
+    1.8,
+    1.6
+   ]
+  ],
+  "dim 128, 4 KV heads x 8": [
+   [
+    1.03,
+    1.42,
+    1.61
+   ],
+   [
+    1.71,
+    1.54,
+    1.63
+   ]
+  ],
+  "dim 128, 2 KV heads x 4": [
+   [
+    1.28,
+    1.75,
+    1.42
+   ],
+   [
+    1.14,
+    1.53,
+    1.98
+   ]
+  ],
+  "dim 256, 2 KV heads x 8": [
+   [
+    0.96,
+    1.04,
+    1.13
+   ],
+   [
+    0.92,
+    1.03,
+    1.26
+   ]
+  ],
+  "dim 256, 1 KV head x 32": [
+   [
+    1.1,
+    1.12,
+    1.16
+   ],
+   [
+    0.69,
+    1.03,
+    1.07
+   ]
+  ],
+  "dim 512, 4 KV heads x 8": [
+   [
+    0.89,
+    1.05,
+    1.04
+   ],
+   [
+    0.83,
+    0.89,
+    0.86
+   ]
+  ],
+  "dim 512, 1 KV head x 4": [
+   [
+    0.92,
+    1.02,
+    1.06
+   ],
+   [
+    0.84,
+    0.93,
+    0.94
+   ]
+  ]
+ },
+ "chain_of_13_independent_launches": "Thirteen launches with no dependency between them, evaluated together, gave the rows kernel 1.4 to 1.5 times at 2 to 9 positions; with each layer's queries depending on the layer before, as in a forward, 1.8 to 2.1 times (kernel-*.json), which the whole-model forwards confirm (forward-*.json)."
+}

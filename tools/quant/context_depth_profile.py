@@ -24,6 +24,7 @@ attributes for the duration of a measurement only.
 """
 import argparse
 import collections
+import inspect
 import json
 import os
 import re
@@ -398,24 +399,34 @@ class Profile:
         if self.fmt == "affine8":
             from omlx import affine4
 
-            def kernel(q, mask):
-                return affine4._native_attention(c, q, keys, values, scale, mask)
+            # An engine with the rows kernel picks one of two kernels per shape. The experiments that change the
+            # chunked kernel's geometry pin that kernel; the row table is also taken for each kernel alone.
+            routed = "rows_kernel" in inspect.signature(affine4._native_attention).parameters
+
+            def kernel(q, mask, **route):
+                return affine4._native_attention(c, q, keys, values, scale, mask, **route)
+
+            def chunked(q, mask):
+                return kernel(q, mask, **({"rows_kernel": False} if routed else {}))
 
             # (1) The packed int8 kernel the server runs for 1 to 48 rows, by row count.
             report["int8_kernel_rows"] = table([1, 2, 3, 6, 9, 18, 48], kernel)
+            if routed:
+                report["int8_chunked_kernel_rows"] = table([1, 2, 3, 6, 9, 18, 48], chunked)
+                report["int8_rows_kernel_rows"] = table([1, 2, 3, 6, 9, 18, 48], lambda q, mask: kernel(q, mask, rows_kernel=True))
             # (2) Rows per threadgroup: fewer, wider row chunks re-read the stored keys and values fewer times.
             default_group = affine4._MAX_PADDED_ROWS
             report["int8_kernel_rows_per_group"] = {}
             for group in (8, 16, 24, 32, 48):
                 affine4._MAX_PADDED_ROWS = group
-                report["int8_kernel_rows_per_group"][str(group)] = table([1, 3, 9], kernel)
+                report["int8_kernel_rows_per_group"][str(group)] = table([1, 3, 9], chunked)
             affine4._MAX_PADDED_ROWS = default_group
             # (3) Token partitions per launch (the kernel splits the tokens over this many threadgroups per row chunk).
             default_blocks = affine4._attention_blocks
             report["int8_kernel_token_blocks"] = {"default": default_blocks(tokens, 2, 128)}
             for blocks in (21, 42, 84, 168, 336, 672):
                 affine4._attention_blocks = lambda t, heads, dim, b=blocks: min((t + 63) // 64, b)
-                report["int8_kernel_token_blocks"][str(blocks)] = table([1, 9], kernel)
+                report["int8_kernel_token_blocks"][str(blocks)] = table([1, 9], chunked)
             affine4._attention_blocks = default_blocks
             # (4) The prefill route: dequantize the whole history to BF16, then MLX's fused attention.
             rotated = [c.key_codec.dequantize_rotated(keys, mx.bfloat16), c.value_codec.dequantize_rotated(values, mx.bfloat16)]
