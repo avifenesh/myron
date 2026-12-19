@@ -5,7 +5,8 @@
   compare REF_KIND REF_DIR REF_RUN KIND DIR RUN --out R.json   full-vocabulary KL, top-1 agreement and perplexity
 
 KIND is bf16 (the full-precision release), trained (the INT4 release decoded to the BF16 weights it was
-trained with) or mlx (an import written by myron quant import-glimmer). Run it with the serving engine's
+trained with), mlx (an import written by myron quant import-glimmer) or rtn4/rtn5/rtn6/rtn8 (the BF16
+release rounded to that many bits on the fly, the floor for a build of our own). Run it with the serving engine's
 Python so the layers are the ones oMLX serves. Logits are computed in float32 for both sides.
 """
 import argparse
@@ -115,7 +116,24 @@ class Imported:
         return module
 
 
-KINDS = {"bf16": Dense, "trained": Trained, "mlx": Imported}
+class Rounded(Dense):
+    """The BF16 release rounded to MLX affine codes on the fly: uniform bits, groups of 64, no calibration."""
+
+    def __init__(self, root, bits):
+        super().__init__(root)
+        self.bits = bits
+
+    def fill(self, module, prefix):
+        super().fill(module, prefix)
+        holder = nn.Module()
+        holder.leaf = module
+        nn.quantize(holder, group_size=64, bits=self.bits)
+        return holder.leaf
+
+
+KINDS = {"bf16": Dense, "trained": Trained, "mlx": Imported,
+         **{f"rtn{b}": (lambda root, b=b: Rounded(root, b)) for b in (4, 5, 6, 8)}}
+DENSE = ("bf16", "trained")
 
 
 def filled(source, module, prefix):
@@ -186,7 +204,7 @@ def run_hidden(args):
 
 def head_of(kind, root, cfg):
     head = filled(KINDS[kind](root), nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False), "lm_head.")
-    if kind != "mlx":
+    if kind in DENSE:
         head.weight = head.weight.astype(mx.float32)
     mx.eval(head.parameters())
     return head

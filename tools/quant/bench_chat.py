@@ -21,6 +21,9 @@ def main():
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--domain", default="prose")
+    ap.add_argument("--no-warmup", action="store_true", help="count the first run too (long prompts)")
+    ap.add_argument("--task", default="Write a detailed, well organized summary of the text above in about 300 words.")
+    ap.add_argument("--prompts", help="JSONL of {name, prompt}: time each prompt instead of the sized panel prompts")
     ap.add_argument("--extra", default="{}")
     args = ap.parse_args()
     texts = []
@@ -33,12 +36,36 @@ def main():
     corpus = "\n".join(texts)
     rng = random.Random(1219)
     report = {}
+    if args.prompts:
+        with open(args.prompts, encoding="utf-8") as fh:
+            prompts = [json.loads(line) for line in fh if line.strip()]
+        tokens = seconds = 0.0
+        for index, row in enumerate(prompts):
+            rows = []
+            for run in range(args.runs + (index == 0)):
+                payload = {"model": args.model, "max_tokens": args.max_tokens, "temperature": 1.0, "top_p": 0.95,
+                           "top_k": 64, "chat_template_kwargs": {"reasoning_effort": "high"},
+                           "messages": [{"role": "user", "content": f"Session {rng.getrandbits(64):016x}.\n\n{row['prompt']}"}],
+                           **json.loads(args.extra)}
+                req = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/chat/completions",
+                                             data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=1800) as resp:
+                    usage = json.load(resp)["usage"]
+                if run or index:  # the very first request warms the kernels and is not counted
+                    rows.append(usage)
+            tokens += sum(r["completion_tokens"] for r in rows)
+            seconds += sum(r["generation_duration"] for r in rows)
+            report[row["name"]] = {"decode_tok_s": statistics.median(r["generation_tokens_per_second"] for r in rows),
+                                   "decode_all": [round(r["generation_tokens_per_second"], 1) for r in rows],
+                                   "completion_tokens": [r["completion_tokens"] for r in rows]}
+        report["all"] = {"tokens": int(tokens), "decode_seconds": round(seconds, 2), "decode_tok_s": round(tokens / seconds, 2)}
+        print(json.dumps(report))
+        return
     for size in (int(s) for s in args.sizes.split(",")):
         rows = []
-        for run in range(args.runs + 1):
-            body = corpus[: size * 4]
-            prompt = (f"Session {rng.getrandbits(64):016x}.\n\n{body}\n\n"
-                      "Write a detailed, well organized summary of the text above in about 300 words.")
+        for run in range(args.no_warmup, args.runs + 1):
+            body = (corpus * (size * 4 // len(corpus) + 1))[: size * 4]
+            prompt = f"Session {rng.getrandbits(64):016x}.\n\n{body}\n\n{args.task}"
             payload = {"model": args.model, "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": args.max_tokens, "temperature": 1.0, "top_p": 0.95, "top_k": 64,
                        "chat_template_kwargs": {"reasoning_effort": "high"}, **json.loads(args.extra)}

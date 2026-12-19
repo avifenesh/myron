@@ -1,0 +1,59 @@
+{
+  "format": "myron-glimmer-affine-v1",
+  "source": {
+    "path": "int4-assistant",
+    "revision": "1966a87abdb368b106ae19d1382667ecf6d0b928",
+    "files": {
+      "config.json": {
+        "bytes": 1356,
+        "sha256": "f513e471699003d152b5bebebe8c79eae13847deb014818500339fa0d6b6cf34"
+      },
+      "model.safetensors": {
+        "bytes": 1750416504,
+        "sha256": "65247c973f2469b9766c89d3792a57f58977aef0231b0509dab86810ba5d962e"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 10047,
+        "sha256": "7878963f57d684a9d35d4f8685e4af302aa9bdbf9f814bc0b403348ee5af37a4"
+      },
+      "packed_quant_config.json": {
+        "bytes": 1503,
+        "sha256": "825d068c2cc2506fb5ad0335a963bf6013ee655392c0dea5016e8aa65359714d"
+      }
+    }
+  },
+  "group_size": 64,
+  "scale_dtype": "bf16",
+  "refit": true,
+  "quantized_weights": 2555904000,
+  "bits_per_quantized_weight": 4.5,
+  "kinds": {
+    "q4:g256->g64": {
+      "modules": 36,
+      "weights": 2555904000,
+      "bits": 4,
+      "bytes": 1437696000,
+      "rms_steps_nearest": 0.01741832227079286,
+      "rms_steps": 0.012327762445405215
+    }
+  },
+  "files": {
+    "model-00001-of-00001.safetensors": {
+      "bytes": 1870223992,
+      "sha256": "615f1a6d941ed37f71a86e132b18ae93a784c9b463b3fea90acdf621e566971f"
+    }
+  },
+  "verify": {
+    "codes_identical": true,
+    "copied_tensors": 45,
+    "quantized_modules": 36,
+    "kinds": {
+      "q4:g256->g64:bf16": {
+        "modules": 36,
+        "weights": 2555904000,
+        "max_steps": 0.10852713137865067,
+        "rms_steps": 0.012327762452633392
+      }
+    }
+  }
+}

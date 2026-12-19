@@ -1,0 +1,131 @@
+{
+  "format": "myron-glimmer-affine-v1",
+  "source": {
+    "path": "int4",
+    "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+    "files": {
+      "config.json": {
+        "bytes": 5428,
+        "sha256": "b528fab55c1add21d3620bd6cb65b5e84d132db9930d1be86ad51563885f2711"
+      },
+      "generation_config.json": {
+        "bytes": 178,
+        "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+      },
+      "model-00001-of-00004.safetensors": {
+        "bytes": 5365367904,
+        "sha256": "86f1da0b23f94cb766313474d805bf10638b0e6fe5506bc3a3562404023b84c5"
+      },
+      "model-00002-of-00004.safetensors": {
+        "bytes": 5325425088,
+        "sha256": "2c2ada974242d0d6b67197770fcbe385422a58d6cd1aaa1277f98f2827b3d926"
+      },
+      "model-00003-of-00004.safetensors": {
+        "bytes": 3674087016,
+        "sha256": "f2e095e0014e501e72918e99f9c3dbd87198326778285f4b4df0ee9c051a0b03"
+      },
+      "model-00004-of-00004.safetensors": {
+        "bytes": 1655356584,
+        "sha256": "6508c18bc571cbda27c20d9108741641b9ac0cf4bc180efc1cf032512650acd5"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 270425,
+        "sha256": "c1dc3841b27efd919ea124e048b4222a1091caa250a2caf1ade50bc515a804c0"
+      },
+      "packed_quant_config.json": {
+        "bytes": 4524,
+        "sha256": "063f279b034c50326929bfde66c07a1ca3303e14388c5ba735f97a87d63bf791"
+      },
+      "processor_config.json": {
+        "bytes": 1119,
+        "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8"
+      },
+      "qat_quantization_spec.json": {
+        "bytes": 4856,
+        "sha256": "2b69af0930bc4a62cf8756f9c9e586fe32a20131d05e2e65ce07030e583fd87a"
+      },
+      "tokenizer.json": {
+        "bytes": 28129897,
+        "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+      },
+      "tokenizer_config.json": {
+        "bytes": 79967,
+        "sha256": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f"
+      }
+    }
+  },
+  "group_size": 128,
+  "scale_dtype": "bf16",
+  "refit": true,
+  "quantized_weights": 29701505024,
+  "bits_per_quantized_weight": 4.405226396651434,
+  "kinds": {
+    "q4:g256->g128": {
+      "modules": 418,
+      "weights": 27853389824,
+      "bits": 4,
+      "bytes": 14797113344,
+      "rms_steps_nearest": 0.019957721102080998,
+      "rms_steps": 0.013978597278718545
+    },
+    "affine4:g32->g32": {
+      "modules": 200,
+      "weights": 1042022400,
+      "bits": 4,
+      "bytes": 651264000,
+      "rms_steps_nearest": 0.019178051726484627,
+      "rms_steps": 0.013817308169819412
+    },
+    "int8:g32->g32": {
+      "modules": 100,
+      "weights": 806092800,
+      "bits": 8,
+      "bytes": 906854400,
+      "rms_steps_nearest": 0.11568650703120514,
+      "rms_steps": 0.11133598970013457
+    }
+  },
+  "files": {
+    "model-00001-of-00004.safetensors": {
+      "bytes": 5527706120,
+      "sha256": "c99665c7b8876ca50a3a4553a73c9534231e94a243cc909429c7b41f100fa375"
+    },
+    "model-00002-of-00004.safetensors": {
+      "bytes": 5485912520,
+      "sha256": "cc4f9e9058e3b9ca14ba4a05c6559c7271885f34683152c67d5b8be7fd255879"
+    },
+    "model-00003-of-00004.safetensors": {
+      "bytes": 3786465720,
+      "sha256": "9782abbe557177108efef2cede62122c98a5232efbd39a1d06c0fdd02c8754fc"
+    },
+    "model-00004-of-00004.safetensors": {
+      "bytes": 1705738048,
+      "sha256": "96ddbe366e160dcad7e34722fa8dc0c61650aab49bf60b6bb4ab89f1ac741852"
+    }
+  },
+  "verify": {
+    "codes_identical": true,
+    "copied_tensors": 718,
+    "quantized_modules": 718,
+    "kinds": {
+      "q4:g256->g128:bf16": {
+        "modules": 418,
+        "weights": 27853389824,
+        "max_steps": 0.11614005267620087,
+        "rms_steps": 0.013978597296005214
+      },
+      "affine4:g32->g32:bf16": {
+        "modules": 200,
+        "weights": 1042022400,
+        "max_steps": 0.11267605423927307,
+        "rms_steps": 0.01381730818137103
+      },
+      "int8:g32->g32:bf16": {
+        "modules": 100,
+        "weights": 806092800,
+        "max_steps": 0.9956178665161133,
+        "rms_steps": 0.11133598982106918
+      }
+    }
+  }
+}

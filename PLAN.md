@@ -292,3 +292,21 @@
 - **Files:** `myron/tether/`, `myron/cli.py`, `tests/tether/`.
 - **Gate:** the retrain (warm start from v4 mega-final, 184,927 conversations incl. 10,222 new multilingual + prose) must beat the published v4 on the per-domain validation (expected tokens per cycle) with no domain regressing, and on memra's 24-prompt Qwen4 4090 benchmark (Tether at depth 5 cutoff 0.3, 268.7 tok/s at 2.49 tokens per round) raise tokens per round.
 - **Next:** fold Slice 5's generic recipe onto this model or retire it; a GPU test that runs one training step on a tiny config; receipts into `benchmarks/receipts/tether/`.
+
+
+### Slice 16 — Muse Glimmer 1.5 on Apple Silicon: Meta's trained INT4 grid as MLX affine weights, gated against BF16
+- **Status:** `in_progress` (2026-12-19). The import, its gate and the first oMLX speed runs are measured ([receipts](benchmarks/receipts/quant/glimmer15/run.json)). Open: builds fitted to a memory budget and a session count, a quality gate for quantized KV at long context, the vision path, the oMLX changes below, publication.
+- **Why:** Meta ships Glimmer 1.5 with quantization-aware-trained INT4 weights: groups of 256 with one FP16 scale and one fractional zero point. No MLX engine loads them, and Meta measures +3.1% to +3.7% perplexity for re-rounding them on another grid. MLX affine kernels read groups of 32, 64 or 128.
+- **Scope, first cut:**
+  - `myron quant import-glimmer SRC OUT [--group 64|128] [--dtype bf16|fp16|fp32]`: copies every code byte, repeats each trained scale and bias over the finer groups, and picks the stored scale and bias pair closest to the trained BF16 weights. Works for the model (language tower, PTQ vision encoder) and for the DFlash-2 assistant. A second pass re-reads both checkpoints and refuses any changed code or copied tensor.
+  - `tools/quant/glimmer_gate.py`: scores checkpoints against the BF16 release with one layer in memory at a time, so the 59.6 GB reference runs on a 64 GB Mac. Kinds: `bf16`, `trained` (the INT4 release decoded to its trained BF16 weights), `mlx` (an import), `rtn4|5|6|8` (BF16 rounded on the fly, the floor for a build of our own).
+  - `tools/quant/bench_chat.py`: cold prefill and sampled decode against a local server, sized prompts or a task file.
+- **Files:** `myron/quant/glimmer.py`, `myron/quant/cli.py` (`import-glimmer`), `tests/quant/test_glimmer_import.py`, `tools/quant/glimmer_gate.py`, `tools/quant/glimmer_panel.py`, `tools/quant/bench_chat.py`, `benchmarks/receipts/quant/glimmer15/`.
+- **Gate:** every code byte equals the release; KL(trained‖import) sits at the noise floor of the BF16 model scored twice with different batching; report KL(BF16‖build), top-1 agreement and perplexity on held-out text, and decode speed in the serving engine with the model card's sampling settings.
+- **Measured (Mac mini M5 Pro 64 GB, oMLX 0.8.7, MLX 0.32.5, 32,704 held-out positions):**
+  - Import: 718 modules, all codes identical, 132 s. Trained against import: KL 0.00043 with BF16 scales, 0.00017 with FP16 scales; the noise floor is 0.00029. Same speed for both scale types.
+  - Against BF16: Meta INT4 KL 0.060, top-1 91.4%, perplexity 4.441 (BF16 4.272). BF16 rounded with no calibration at group 64: 4-bit 0.055 / 92.1% / 4.443, 5-bit 0.015 / 95.9% / 4.333, 6-bit 0.0043 / 97.7% / 4.287, 8-bit 0.0008 / 99.0% / 4.271.
+  - Decode over eight mixed tasks (9,216 sampled tokens each): group 128 plain 17.6 tok/s, group 64 plain 16.4. With the DFlash-2 assistant: 34.5 tok/s at group 64 against 22.6 at group 128. Greedy text with a drafter equals greedy text without one.
+  - Drafter precision on a group-128 target: BF16 assistant quantized to 4 bits by oMLX 29.7 tok/s, left in BF16 26.9, with equal acceptance (80%).
+  - 116K-token prompt, group 64, plain decode: BF16 KV 13.2 tok/s and 1.44 GB of KV; 8-bit KV 14.9 tok/s and 0.74 GB; 4-bit KV 15.1 tok/s and 0.38 GB. Prefill 331 to 339 tok/s.
+- **Next:** fit a build to a memory budget and a session count (the planner needs a Glimmer model spec and the measured 13.3 KB of BF16 KV per token); a calibrated 5- or 6-bit build from BF16 and a 3-bit-class build; score quantized KV at long context; in oMLX: the 1.5 image position order and video, group-128 verify kernels, the trained block of 16, pre-quantized drafts left as shipped.

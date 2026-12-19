@@ -1,0 +1,26 @@
+== 01:50:55 none
+], "completion_tokens": [384, 384, 384]}, "sql": {"decode_tok_s": 18.15, "decode_all": [18.2, 18.1, 18.1], "completion_tokens": [384, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 524.29, "decode_tok_s": 17.58}}
+
+no speculation
+load-time drafter quantization lines: 0
+== 02:00:23 int4grid-exact
+], "completion_tokens": [384, 384, 384]}, "sql": {"decode_tok_s": 25.44, "decode_all": [25.4, 38.3, 24.0], "completion_tokens": [384, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 407.62, "decode_tok_s": 22.61}}
+
+requests 25 tokens 9600 cycles 2771 tok/cycle 3.46 verified-draft acceptance 74.4%
+load-time drafter quantization lines: 0
+== 02:07:52 int4grid-plus11
+], "completion_tokens": [384, 384, 384]}, "sql": {"decode_tok_s": 28.72, "decode_all": [28.7, 30.0, 27.1], "completion_tokens": [384, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 403.85, "decode_tok_s": 22.82}}
+
+requests 25 tokens 9600 cycles 2643 tok/cycle 3.63 verified-draft acceptance 75.9%
+load-time drafter quantization lines: 1
+== 02:15:16 bf16-q4g64
+4], "completion_tokens": [384, 384, 384]}, "sql": {"decode_tok_s": 35.3, "decode_all": [32.2, 35.4, 35.3], "completion_tokens": [384, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 310.72, "decode_tok_s": 29.66}}
+
+requests 25 tokens 9600 cycles 3349 tok/cycle 2.87 verified-draft acceptance 80.1%
+load-time drafter quantization lines: 1
+== 02:21:02 bf16-raw
+], "completion_tokens": [384, 384, 384]}, "sql": {"decode_tok_s": 31.97, "decode_all": [32.0, 34.3, 25.8], "completion_tokens": [384, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 342.48, "decode_tok_s": 26.91}}
+
+requests 25 tokens 9600 cycles 3208 tok/cycle 2.99 verified-draft acceptance 80.6%
+load-time drafter quantization lines: 0
+TASKS-DONE

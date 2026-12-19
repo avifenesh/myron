@@ -1,0 +1,399 @@
+{
+  "machine": "Mac mini, Apple M5 Pro, 64 GB, macOS 27.2.1",
+  "engine": "oMLX 0.8.7 (ac72c2f8), MLX 0.32.5",
+  "sources": {
+    "bf16": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "int4": "meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+    "int4_assistant": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant@1966a87abdb368b106ae19d1382667ecf6d0b928",
+    "bf16_assistant": "meta-models/Muse-Glimmer-1.5-30B-assistant"
+  },
+  "panel": {
+    "sources": {
+      "prose": [
+        {
+          "dataset": "Salesforce/wikitext",
+          "config": "wikitext-2-raw-v1",
+          "split": "test",
+          "revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+        }
+      ],
+      "code": [
+        {
+          "dataset": "evalplus/humanevalplus",
+          "config": null,
+          "split": "test",
+          "revision": "d32357cf319e50e9c8d8dab5ea876c72b0fd321b"
+        }
+      ],
+      "multilingual": [
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-he_IL",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-ru_RU",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-ar_EG",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-zh_CN",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-de_DE",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-ja_JP",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-fr_FR",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-es_MX",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc"
+        }
+      ],
+      "tools": [
+        {
+          "dataset": "glaiveai/glaive-function-calling-v2",
+          "config": null,
+          "split": "train",
+          "revision": "e7f4b6456019f5d8bcb991ef0dd67d8ff23221ac"
+        }
+      ]
+    }
+  },
+  "gate": {
+    "ref--g128-bf16": {
+      "positions": 32704,
+      "kl_mean": 0.06025201001476532,
+      "kl_p50": 0.013658483047038317,
+      "kl_p99": 0.8331490790843968,
+      "kl_max": 6.617315769195557,
+      "top1_agreement_pct": 91.4261245727539,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.441192144559812
+    },
+    "ref--g128-fp16": {
+      "positions": 32704,
+      "kl_mean": 0.060018904903899925,
+      "kl_p50": 0.013678190298378468,
+      "kl_p99": 0.8335134088993091,
+      "kl_max": 6.7244415283203125,
+      "top1_agreement_pct": 91.50563049316406,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.440986614118651
+    },
+    "ref--ref-b3": {
+      "positions": 32704,
+      "kl_mean": 0.0002874806795136592,
+      "kl_p50": 4.912359872832894e-05,
+      "kl_p99": 0.004064362440258266,
+      "kl_max": 0.17950326204299927,
+      "top1_agreement_pct": 99.40068817138672,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.271433282563469
+    },
+    "ref--rtn4": {
+      "positions": 32704,
+      "kl_mean": 0.05474769369821946,
+      "kl_p50": 0.012299536727368832,
+      "kl_p99": 0.7751412522792849,
+      "kl_max": 9.198116302490234,
+      "top1_agreement_pct": 92.05601501464844,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.443388576289449
+    },
+    "ref--rtn5": {
+      "positions": 32704,
+      "kl_mean": 0.015402856232532755,
+      "kl_p50": 0.002993232454173267,
+      "kl_p99": 0.21519542708992992,
+      "kl_max": 4.5730156898498535,
+      "top1_agreement_pct": 95.8873519897461,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.332976794125048
+    },
+    "ref--rtn6": {
+      "positions": 32704,
+      "kl_mean": 0.0043369351765431925,
+      "kl_p50": 0.0007835078286007047,
+      "kl_p99": 0.0630270872265105,
+      "kl_max": 1.4910902976989746,
+      "top1_agreement_pct": 97.71588134765625,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.28749094941155
+    },
+    "ref--rtn8": {
+      "positions": 32704,
+      "kl_mean": 0.0007530876416441512,
+      "kl_p50": 0.00013173845945857465,
+      "kl_p99": 0.010584617629647295,
+      "kl_max": 0.33235111832618713,
+      "top1_agreement_pct": 98.9909439086914,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.270992295240674
+    },
+    "ref--trained": {
+      "positions": 32704,
+      "kl_mean": 0.06010375104910321,
+      "kl_p50": 0.013676398899406195,
+      "kl_p99": 0.8316764611005799,
+      "kl_max": 6.633764743804932,
+      "top1_agreement_pct": 91.53314971923828,
+      "ppl_ref": 4.271680847165453,
+      "ppl": 4.4396705804789685
+    },
+    "trained--g128-bf16": {
+      "positions": 32704,
+      "kl_mean": 0.00042852552597285996,
+      "kl_p50": 0.00010002771887229756,
+      "kl_p99": 0.004974375935271429,
+      "kl_max": 0.16310280561447144,
+      "top1_agreement_pct": 99.23251342773438,
+      "ppl_ref": 4.4396705804789685,
+      "ppl": 4.441192144559812
+    },
+    "trained--g128-fp16": {
+      "positions": 32704,
+      "kl_mean": 0.0001683642163000783,
+      "kl_p50": 4.140226519666612e-05,
+      "kl_p99": 0.0019606217811815466,
+      "kl_max": 0.07700218260288239,
+      "top1_agreement_pct": 99.49853515625,
+      "ppl_ref": 4.4396705804789685,
+      "ppl": 4.440986614118651
+    }
+  },
+  "import": {
+    "mlx-g128-bf16": {
+      "bits_per_quantized_weight": 4.405226396651434,
+      "kinds": {
+        "q4:g256->g128": {
+          "modules": 418,
+          "weights": 27853389824,
+          "bits": 4,
+          "bytes": 14797113344,
+          "rms_steps_nearest": 0.019957721102080998,
+          "rms_steps": 0.013978597278718545
+        },
+        "affine4:g32->g32": {
+          "modules": 200,
+          "weights": 1042022400,
+          "bits": 4,
+          "bytes": 651264000,
+          "rms_steps_nearest": 0.019178051726484627,
+          "rms_steps": 0.013817308169819412
+        },
+        "int8:g32->g32": {
+          "modules": 100,
+          "weights": 806092800,
+          "bits": 8,
+          "bytes": 906854400,
+          "rms_steps_nearest": 0.11568650703120514,
+          "rms_steps": 0.11133598970013457
+        }
+      },
+      "verify": {
+        "codes_identical": true,
+        "copied_tensors": 718,
+        "quantized_modules": 718,
+        "kinds": {
+          "q4:g256->g128:bf16": {
+            "modules": 418,
+            "weights": 27853389824,
+            "max_steps": 0.11614005267620087,
+            "rms_steps": 0.013978597296005214
+          },
+          "affine4:g32->g32:bf16": {
+            "modules": 200,
+            "weights": 1042022400,
+            "max_steps": 0.11267605423927307,
+            "rms_steps": 0.01381730818137103
+          },
+          "int8:g32->g32:bf16": {
+            "modules": 100,
+            "weights": 806092800,
+            "max_steps": 0.9956178665161133,
+            "rms_steps": 0.11133598982106918
+          }
+        }
+      }
+    },
+    "mlx-g64-bf16": {
+      "bits_per_quantized_weight": 4.639670659673572,
+      "kinds": {
+        "q4:g256->g64": {
+          "modules": 418,
+          "weights": 27853389824,
+          "bits": 4,
+          "bytes": 15667531776,
+          "rms_steps_nearest": 0.019957721102080998,
+          "rms_steps": 0.01391713622427851
+        },
+        "affine4:g32->g32": {
+          "modules": 200,
+          "weights": 1042022400,
+          "bits": 4,
+          "bytes": 651264000,
+          "rms_steps_nearest": 0.019178051726484627,
+          "rms_steps": 0.013817308169819412
+        },
+        "int8:g32->g32": {
+          "modules": 100,
+          "weights": 806092800,
+          "bits": 8,
+          "bytes": 906854400,
+          "rms_steps_nearest": 0.11568650703120514,
+          "rms_steps": 0.11133598970013457
+        }
+      },
+      "verify": {
+        "codes_identical": true,
+        "copied_tensors": 718,
+        "quantized_modules": 718,
+        "kinds": {
+          "q4:g256->g64:bf16": {
+            "modules": 418,
+            "weights": 27853389824,
+            "max_steps": 0.113712377846241,
+            "rms_steps": 0.013917136241552167
+          },
+          "affine4:g32->g32:bf16": {
+            "modules": 200,
+            "weights": 1042022400,
+            "max_steps": 0.11267605423927307,
+            "rms_steps": 0.01381730818137103
+          },
+          "int8:g32->g32:bf16": {
+            "modules": 100,
+            "weights": 806092800,
+            "max_steps": 0.9956178665161133,
+            "rms_steps": 0.11133598982106918
+          }
+        }
+      }
+    },
+    "drafter-g128-bf16": {
+      "bits_per_quantized_weight": 4.25,
+      "kinds": {
+        "q4:g256->g128": {
+          "modules": 36,
+          "weights": 2555904000,
+          "bits": 4,
+          "bytes": 1357824000,
+          "rms_steps_nearest": 0.01741832227079286,
+          "rms_steps": 0.01238904196801494
+        }
+      },
+      "verify": {
+        "codes_identical": true,
+        "copied_tensors": 45,
+        "quantized_modules": 36,
+        "kinds": {
+          "q4:g256->g128:bf16": {
+            "modules": 36,
+            "weights": 2555904000,
+            "max_steps": 0.10852713137865067,
+            "rms_steps": 0.012389041975130265
+          }
+        }
+      }
+    },
+    "drafter-g64-bf16": {
+      "bits_per_quantized_weight": 4.5,
+      "kinds": {
+        "q4:g256->g64": {
+          "modules": 36,
+          "weights": 2555904000,
+          "bits": 4,
+          "bytes": 1437696000,
+          "rms_steps_nearest": 0.01741832227079286,
+          "rms_steps": 0.012327762445405215
+        }
+      },
+      "verify": {
+        "codes_identical": true,
+        "copied_tensors": 45,
+        "quantized_modules": 36,
+        "kinds": {
+          "q4:g256->g64:bf16": {
+            "modules": 36,
+            "weights": 2555904000,
+            "max_steps": 0.10852713137865067,
+            "rms_steps": 0.012327762452633392
+          }
+        }
+      }
+    }
+  },
+  "speed_tasks": {
+    "bf16-q4g64": {
+      "tokens": 9216,
+      "decode_seconds": 310.72,
+      "decode_tok_s": 29.66
+    },
+    "bf16-raw": {
+      "tokens": 9216,
+      "decode_seconds": 342.48,
+      "decode_tok_s": 26.91
+    },
+    "int4grid-exact": {
+      "tokens": 9216,
+      "decode_seconds": 407.62,
+      "decode_tok_s": 22.61
+    },
+    "int4grid-plus11": {
+      "tokens": 9216,
+      "decode_seconds": 403.85,
+      "decode_tok_s": 22.82
+    },
+    "none": {
+      "tokens": 9216,
+      "decode_seconds": 524.29,
+      "decode_tok_s": 17.58
+    },
+    "t128-d64exact": {
+      "tokens": 9216,
+      "decode_seconds": 422.71,
+      "decode_tok_s": 21.8
+    },
+    "t64-bf16q4g64": {
+      "tokens": 9216,
+      "decode_seconds": 265.96,
+      "decode_tok_s": 34.65
+    },
+    "t64-d64exact": {
+      "tokens": 9216,
+      "decode_seconds": 266.85,
+      "decode_tok_s": 34.54
+    },
+    "t64-none": {
+      "tokens": 9216,
+      "decode_seconds": 561.02,
+      "decode_tok_s": 16.43
+    }
+  }
+}

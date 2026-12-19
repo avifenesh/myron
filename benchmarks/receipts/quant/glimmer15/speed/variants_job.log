@@ -1,0 +1,25 @@
+== 01:42:56 none
+greedy 295 tok 17.84 tok/s
+prose {"1000": {"prompt_tokens": 1113, "runs": 3, "prefill_tok_s": 403.65, "decode_tok_s": 17.67, "ttft_s": 2.76, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [17.4, 17.7, 17.67], "prefill_all": [381.6, 403.6, 425.6]}}
+code {"1000": {"prompt_tokens": 1224, "runs": 3, "prefill_tok_s": 443.72, "decode_tok_s": 17.86, "ttft_s": 2.76, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [17.86, 17.76, 17.9], "prefill_all": [435.6, 443.7, 445.9]}}
+== 01:45:38 int4grid
+greedy 295 tok 28.42 tok/s
+prose {"1000": {"prompt_tokens": 1113, "runs": 3, "prefill_tok_s": 422.41, "decode_tok_s": 71.87, "ttft_s": 2.64, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [74.41, 57.34, 71.87], "prefill_all": [437.5, 421.9, 422.4]}}
+code {"1000": {"prompt_tokens": 1224, "runs": 3, "prefill_tok_s": 438.97, "decode_tok_s": 45.92, "ttft_s": 2.79, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [45.92, 67.17, 41.95], "prefill_all": [430.6, 439.0, 439.7]}}
+2026-12-19 01:45:41,194 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 11 linear layers at 4 bits (group 64)
+2026-12-19 01:45:41,502 - omlx.speculative.dflash - INFO - DFlash drafter loaded: path=~/models/glimmer15/drafter-g128-bf16 kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]
+2026-12-19 01:45:41,502 - omlx.engine.vlm - INFO - DFlash drafter attached to engine: ~/models/omlx-serve-glimmer/glimmer15 (kind=dflash2, block=16, layers=[1, 13, 25, 37, 49])
+== 01:46:52 bf16-q4g64
+greedy 295 tok 26.84 tok/s
+prose {"1000": {"prompt_tokens": 1113, "runs": 3, "prefill_tok_s": 418.66, "decode_tok_s": 73.17, "ttft_s": 2.66, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [76.96, 37.73, 73.17], "prefill_all": [431.9, 411.1, 418.7]}}
+code {"1000": {"prompt_tokens": 1224, "runs": 3, "prefill_tok_s": 435.72, "decode_tok_s": 69.21, "ttft_s": 2.81, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [71.74, 69.21, 62.29], "prefill_all": [424.8, 435.7, 441.2]}}
+2026-12-19 01:46:55,443 - omlx.speculative.dflash - INFO - DFlash drafter quantized: 47 linear layers at 4 bits (group 64)
+2026-12-19 01:46:55,808 - omlx.speculative.dflash - INFO - DFlash drafter loaded: path=~/models/glimmer15/assistant-bf16 kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]
+2026-12-19 01:46:55,808 - omlx.engine.vlm - INFO - DFlash drafter attached to engine: ~/models/omlx-serve-glimmer/glimmer15 (kind=dflash2, block=16, layers=[1, 13, 25, 37, 49])
+== 01:48:04 bf16-raw
+greedy 295 tok 25.43 tok/s
+prose {"1000": {"prompt_tokens": 1113, "runs": 3, "prefill_tok_s": 427.47, "decode_tok_s": 67.57, "ttft_s": 2.6, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [69.76, 67.14, 67.57], "prefill_all": [427.5, 414.5, 427.7]}}
+code {"1000": {"prompt_tokens": 1224, "runs": 3, "prefill_tok_s": 429.08, "decode_tok_s": 61.56, "ttft_s": 2.85, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [40.54, 61.56, 65.06], "prefill_all": [429.1, 428.3, 441.2]}}
+2026-12-19 01:48:08,761 - omlx.speculative.dflash - INFO - DFlash drafter loaded: path=~/models/glimmer15/assistant-bf16 kind=dflash2 block=9 adaptive=True target_layers=[1, 13, 25, 37, 49]
+2026-12-19 01:48:08,761 - omlx.engine.vlm - INFO - DFlash drafter attached to engine: ~/models/omlx-serve-glimmer/glimmer15 (kind=dflash2, block=16, layers=[1, 13, 25, 37, 49])
+VARIANTS-DONE

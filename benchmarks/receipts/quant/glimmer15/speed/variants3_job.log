@@ -1,0 +1,17 @@
+== 02:36:54 t128-d64exact
+384, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 422.71, "decode_tok_s": 21.8}}
+
+requests 25 tokens 9600 cycles 2778 tok/cycle 3.46 verified-draft acceptance 74.2%
+== 02:44:39 t64-d64exact
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 266.85, "decode_tok_s": 34.54}}
+
+requests 25 tokens 9600 cycles 2790 tok/cycle 3.44 verified-draft acceptance 78.0%
+== 02:49:40 t64-bf16q4g64
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 265.96, "decode_tok_s": 34.65}}
+
+requests 25 tokens 9600 cycles 2804 tok/cycle 3.42 verified-draft acceptance 75.0%
+== 02:54:44 t64-none
+84, 384, 384]}, "all": {"tokens": 9216, "decode_seconds": 561.02, "decode_tok_s": 16.43}}
+
+no speculation
+G64-DONE

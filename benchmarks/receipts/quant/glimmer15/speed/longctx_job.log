@@ -1,0 +1,22 @@
+== 03:05:19 native size=128000
+{"128000": {"prompt_tokens": 116180, "runs": 1, "prefill_tok_s": 339.11, "decode_tok_s": 13.2, "ttft_s": 342.6, "completion_tokens": [256], "cached_tokens": [0], "decode_all": [13.2], "prefill_all": [339.1]}}
+ phys_footprint: 19 GB; phys_footprint_peak: 20 GB;
+2026-12-19 03:05:19,140 - omlx.process_memory_enforcer - WARNING - Metal cap (59.0GB, kernel iogpu.wired_limit_mb) is below the oMLX static ceiling (62.5GB); Metal will clamp allocations to the cap and panic if a request
+2026-12-19 03:05:19,144 - omlx.process_memory_enforcer - INFO - Metal wired limit raised: 0.0GB -> 59.0GB (target=62.5GB, iogpu sysctl cap=59.0GB)
+2026-12-19 03:05:19,145 - omlx.process_memory_enforcer - INFO - Process memory enforcer started (tier=aggressive, ceiling=40.1GB, interval=1.0s)
+2026-12-19 03:05:26,343 - omlx.scheduler - INFO - Reserved prefill capacity for 116180 tokens across 13 caches (+1.44GB)
+== 03:11:27 affine8 size=128000
+{"128000": {"prompt_tokens": 116180, "runs": 1, "prefill_tok_s": 331.57, "decode_tok_s": 14.91, "ttft_s": 350.39, "completion_tokens": [256], "cached_tokens": [0], "decode_all": [14.91], "prefill_all": [331.6]}}
+ phys_footprint: 18 GB; phys_footprint_peak: 19 GB;
+2026-12-19 03:11:27,622 - omlx.process_memory_enforcer - WARNING - Metal cap (59.0GB, kernel iogpu.wired_limit_mb) is below the oMLX static ceiling (62.5GB); Metal will clamp allocations to the cap and panic if a request
+2026-12-19 03:11:27,626 - omlx.process_memory_enforcer - INFO - Metal wired limit raised: 0.0GB -> 59.0GB (target=62.5GB, iogpu sysctl cap=59.0GB)
+2026-12-19 03:11:27,626 - omlx.process_memory_enforcer - INFO - Process memory enforcer started (tier=aggressive, ceiling=37.4GB, interval=1.0s)
+2026-12-19 03:11:35,327 - omlx.scheduler - INFO - Reserved prefill capacity for 116180 tokens across 13 caches (+0.74GB)
+== 03:17:42 affine4 size=128000
+{"128000": {"prompt_tokens": 116180, "runs": 1, "prefill_tok_s": 330.94, "decode_tok_s": 15.05, "ttft_s": 351.06, "completion_tokens": [256], "cached_tokens": [0], "decode_all": [15.05], "prefill_all": [330.9]}}
+ phys_footprint: 18 GB; phys_footprint_peak: 19 GB;
+2026-12-19 03:17:42,077 - omlx.process_memory_enforcer - WARNING - Metal cap (59.0GB, kernel iogpu.wired_limit_mb) is below the oMLX static ceiling (62.5GB); Metal will clamp allocations to the cap and panic if a request
+2026-12-19 03:17:42,081 - omlx.process_memory_enforcer - INFO - Metal wired limit raised: 0.0GB -> 59.0GB (target=62.5GB, iogpu sysctl cap=59.0GB)
+2026-12-19 03:17:42,081 - omlx.process_memory_enforcer - INFO - Process memory enforcer started (tier=aggressive, ceiling=40.0GB, interval=1.0s)
+2026-12-19 03:17:49,527 - omlx.scheduler - INFO - Reserved prefill capacity for 116180 tokens across 13 caches (+0.38GB)
+LONGCTX-DONE

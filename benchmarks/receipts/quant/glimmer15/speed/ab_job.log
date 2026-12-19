@@ -1,0 +1,5 @@
+== 01:29:35 mlx-g128-bf16
+{"1000": {"prompt_tokens": 1113, "runs": 3, "prefill_tok_s": 392.79, "decode_tok_s": 17.67, "ttft_s": 2.84, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [17.73, 17.63, 17.67], "prefill_all": [428.5, 381.4, 392.8]}, "8000": {"prompt_tokens": 7269, "runs": 3, "prefill_tok_s": 440.35, "decode_tok_s": 17.05, "ttft_s": 16.51, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [17.05, 17.07, 16.72], "prefill_all": [435.2, 440.4, 442.7]}}
+== 01:32:59 mlx-g128-fp16
+{"1000": {"prompt_tokens": 1113, "runs": 3, "prefill_tok_s": 412.73, "decode_tok_s": 17.55, "ttft_s": 2.7, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [17.56, 17.55, 17.43], "prefill_all": [447.6, 409.1, 412.7]}, "8000": {"prompt_tokens": 7269, "runs": 3, "prefill_tok_s": 443.43, "decode_tok_s": 17.08, "ttft_s": 16.4, "completion_tokens": [256, 256, 256], "cached_tokens": [0, 0, 0], "decode_all": [17.06, 17.08, 17.11], "prefill_all": [439.8, 443.4, 445.5]}}
+AB-DONE
