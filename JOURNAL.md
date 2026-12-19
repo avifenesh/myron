@@ -620,3 +620,7 @@ The 48 GB target, measured: the 5-bit build with the drafter loads at 26 GB of f
 Published: the group 64 import and its drafter on Hugging Face. 2.4 GB went over the wire for 16 GB, because the codes are the bytes Meta already hosts.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{gate-v2,gate-long,speed,fit,vision}/`.
+
+## 2026-12-19 10:20 Jerusalem · Slice 15 · Tether v4 continuation: flat, stopped
+
+Warm start from the published Tether v4 (mega-final) on 184,927 conversations (10,222 new: 6,222 multilingual in 14 languages, 4,000 prose, greedy FP8-target generations), 2x A100 40 GB with the student on the second card. Peak learning rate 5.5e-5 (the stage recipe's) regressed every domain by step 400 (expected tokens per cycle 3.932 -> 3.905, multilingual -0.051). Restarted at 1.5e-5 for 1,600 steps: step 400 3.923, step 1,200 overall -0.018 (agentic -0.052, software -0.034, multilingual -0.009, prose -0.001); the per-domain non-regression guard held `best/` at v4 throughout. Stopped at step 1,250 of 1,600 with the learning rate nearly decayed. More of the same data does not move this converged drafter; what lifts acceptance will have to change the drafter or its targets, not the volume. Receipt not written (no checkpoint beat the baseline).
