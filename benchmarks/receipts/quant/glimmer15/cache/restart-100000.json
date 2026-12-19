@@ -1,0 +1,22 @@
+{
+ "size": 100000,
+ "phase": "restart",
+ "after_restart": {
+  "prompt_tokens": 91345,
+  "cached_tokens": 91343,
+  "ttft_s": 1.7,
+  "prefill_tok_s": 1.2,
+  "decode_tok_s": 10.0,
+  "completion_tokens": 128,
+  "wall_s": 18.21
+ },
+ "after_restart_repeat": {
+  "prompt_tokens": 91345,
+  "cached_tokens": 91343,
+  "ttft_s": 1.23,
+  "prefill_tok_s": 1.6,
+  "decode_tok_s": 17.42,
+  "completion_tokens": 128,
+  "wall_s": 8.67
+ }
+}

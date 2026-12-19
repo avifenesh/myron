@@ -628,3 +628,17 @@ Receipts: `benchmarks/receipts/quant/glimmer15/fit48/`, `full/`, `gate-v2/ref--o
 ## 2026-12-19 10:20 Jerusalem · Slice 15 · Tether v4 continuation: flat, stopped
 
 Warm start from the published Tether v4 (mega-final) on 184,927 conversations (10,222 new: 6,222 multilingual in 14 languages, 4,000 prose, greedy FP8-target generations), 2x A100 40 GB with the student on the second card. Peak learning rate 5.5e-5 (the stage recipe's) regressed every domain by step 400 (expected tokens per cycle 3.932 -> 3.905, multilingual -0.051). Restarted at 1.5e-5 for 1,600 steps: step 400 3.923, step 1,200 overall -0.018 (agentic -0.052, software -0.034, multilingual -0.009, prose -0.001); the per-domain non-regression guard held `best/` at v4 throughout. Stopped at step 1,250 of 1,600 with the learning rate nearly decayed. More of the same data does not move this converged drafter; what lifts acceptance will have to change the drafter or its targets, not the volume. Receipt not written (no checkpoint beat the baseline).
+
+## 2026-12-19 11:05 Jerusalem · Slice 16 · Where full-context time goes, and the prefix cache
+
+`tools/quant/context_depth_profile.py` times a prefill chunk, a verify and a one-row step on a cache fabricated at any depth, split by component, the way the server dispatches them. A real 20K-token prefill and a fabricated cache agree within 3% on global attention. Integrating its chunk times over the 988K prompt gives 7,260 s; the server took 7,525 s.
+
+Prefill at 1M tokens, 8-bit KV: a 2,048-token chunk takes 25.8 s. Global attention is 21.9 s of it, projections and MLP 4.5 s, sliding attention 0.3 s. MLX's fused attention runs at 10.2 to 10.7e12 multiply-accumulates per second on this GPU, a plain BF16 matmul at 4.4 to 4.8e12. At the fused rate the squared work of a 988K prompt is about 4,860 s. A cold read at full context is close to what this GPU does with exact attention. One exact saving: nothing reads the last layer's attention output in prefill, but the 8-bit path evaluates it. Skipping it takes a chunk at 1M from 25.82 to 24.32 s.
+
+Decode at 1M tokens, 8-bit KV: a one-row step is 96 ms, 37 of them global attention. A 9-row verify is 319 ms, 239 in global attention; each extra row adds about 28 ms. Per layer the int8 kernel takes 18.3 ms for 9 rows and 12.6 for 6, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows over twice the bytes. The one-row step is near the memory bandwidth floor (about 28 ms per forward). A plain step at 96 ms is 10.4 tok/s, so at this depth the drafter buys nothing today. The multi-row int8 attention is the next engine change.
+
+The prefix cache was off in every run before this one. With it on, 8-bit KV and a 91,345-token prompt: first token after 262 s cold, 2.35 s for the next turn, 4.6 s for a different task on the same document, 0.54 s for a repeat, 1.7 s after a server restart. Decode at that depth runs at 21 to 23 tok/s. The cold read is paid once per document.
+
+What the cache costs: 4.26 GB on disk for 91K tokens, 47 KB per token. 40 KB of that is the BF16 K/V of the 39 sliding layers, stored for every 2,048-token block although only the last window is ever attended. At 1M tokens that is about 47 GB per session on disk. A 12 GB hot cache raised the footprint from 20 to 25 GB.
+
+Tool: `tools/quant/cache_probe.py`. Receipts: `benchmarks/receipts/quant/glimmer15/depth/`, `cache/`.

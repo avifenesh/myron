@@ -1,0 +1,40 @@
+{
+ "size": 100000,
+ "phase": "first",
+ "cold": {
+  "prompt_tokens": 91345,
+  "cached_tokens": 0,
+  "ttft_s": 262.4,
+  "prefill_tok_s": 348.1,
+  "decode_tok_s": 8.74,
+  "completion_tokens": 128,
+  "wall_s": 280.35
+ },
+ "next_turn": {
+  "prompt_tokens": 91369,
+  "cached_tokens": 91343,
+  "ttft_s": 2.35,
+  "prefill_tok_s": 11.1,
+  "decode_tok_s": 22.2,
+  "completion_tokens": 128,
+  "wall_s": 8.19
+ },
+ "sibling_task": {
+  "prompt_tokens": 91348,
+  "cached_tokens": 90112,
+  "ttft_s": 4.57,
+  "prefill_tok_s": 270.6,
+  "decode_tok_s": 21.44,
+  "completion_tokens": 128,
+  "wall_s": 10.61
+ },
+ "repeat": {
+  "prompt_tokens": 91345,
+  "cached_tokens": 91343,
+  "ttft_s": 0.54,
+  "prefill_tok_s": 3.7,
+  "decode_tok_s": 22.83,
+  "completion_tokens": 128,
+  "wall_s": 6.21
+ }
+}
