@@ -863,25 +863,32 @@ figure.plate figcaption strong {
 #qwen-style h3 {
   margin-top: 0;
 }
-#glimmer h3[id] {
+#glimmer h3[id],
+#glimmer-depth {
   scroll-margin-top: 4rem;
 }
-:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) summary {
+#glimmer .glimmer-fold {
+  margin-top: 14px;
+}
+#glimmer .glimmer-fold .plate {
+  max-width: 780px;
+}
+:is(#layby-audit, #qwen-style, #glimmer, [id^="slice16-glimmer"]) summary {
   color: var(--teal-deep);
   font-weight: 650;
   cursor: pointer;
   width: fit-content;
   padding-block: 0.6rem;
 }
-:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) summary:hover {
+:is(#layby-audit, #qwen-style, #glimmer, [id^="slice16-glimmer"]) summary:hover {
   text-decoration: underline;
   text-underline-offset: 0.18em;
 }
-:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) summary:focus-visible {
+:is(#layby-audit, #qwen-style, #glimmer, [id^="slice16-glimmer"]) summary:focus-visible {
   outline: 2px solid var(--teal);
   outline-offset: 3px;
 }
-:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) details[open] {
+:is(#layby-audit, #qwen-style, #glimmer, [id^="slice16-glimmer"]) details[open] {
   padding-bottom: 0.5rem;
 }
 .journal-entry p:last-child {

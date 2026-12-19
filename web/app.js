@@ -1726,7 +1726,8 @@
 
   // ---------------------------------------------------------------------------
   // 4D. Slice 16 Glimmer 1.5 on Apple Silicon
-  //     (#glimmer-quality-svg, #glimmer-speed-svg, #glimmer-depth-svg, #glimmer-cache-svg)
+  //     (#glimmer-three-svg, #glimmer-memory-svg, #glimmer-kv-svg, #glimmer-rows-svg, #glimmer-cache-svg,
+  //      #glimmer-head-svg, #glimmer-quality-svg, #glimmer-speed-svg, #glimmer-depth-svg)
   // ---------------------------------------------------------------------------
   // Measured in benchmarks/receipts/quant/glimmer15/gate-v2/ (Apple M5 Pro, 64 GB; clean panel, 32,704 positions).
   // kl and top1 place the point at receipt precision; klText and top1Text are the values as JOURNAL.md reports them.
@@ -1806,17 +1807,332 @@
     { depth: "1M", prefill: 25.841, prefillGlobal: 21.868, tokS: 79, step: 96.1, stepGlobal: 37.4, verify: 319.1, verifyGlobal: 239.1 },
   ];
 
-  // Measured in benchmarks/receipts/quant/glimmer15/cache/first-100000.json and restart-100000.json
-  // (the 48 GB build, 8-bit KV, oMLX's paged SSD cache on, a 91,345-token prompt). Seconds to the first token.
+  // Measured in benchmarks/receipts/quant/glimmer15/full-cache/ (cold-, restart- and turns-1100000.json):
+  // the 48 GB build, 8-bit KV, oMLX's paged SSD cache on, a 988,214-token prompt. Seconds on the client's clock.
   const GLIMMER_CACHE = [
-    { name: "Cold read", ttft: 262.4, text: "262 s", cold: true },
-    { name: "Next turn", ttft: 2.35, text: "2.35 s" },
-    { name: "Another task, same document", ttft: 4.57, text: "4.6 s" },
-    { name: "Repeat", ttft: 0.54, text: "0.54 s" },
-    { name: "After a server restart", ttft: 1.7, text: "1.7 s" },
+    { name: "Cold read", ttft: 7441.24, text: "2 h 04 min", cold: true },
+    { name: "After a server restart", ttft: 10.78, text: "10.8 s" },
+    { name: "Next turn", ttft: 7.42, text: "7.4 s" },
+    { name: "Another task, same document", ttft: 22.41, text: "22.4 s" },
+    { name: "Repeat", ttft: 6.16, text: "6.2 s" },
   ];
-  // Disk cost as recorded in JOURNAL.md, 2026-12-19 11:05: 4.26 GB on disk for 91K tokens.
+  // Disk cost per token as recorded in JOURNAL.md, 2026-12-19 11:05. The stored 988K session takes 46 GB (16:40).
   const GLIMMER_CACHE_DISK = { perTokenKb: 47, slidingKb: 40 };
+
+  // Three sessions at once, tok/s each, every global layer at 8 bits. Branches: all-fixes/short-all-{1,2}.json,
+  // doc-all-{1,2}.json (first round dropped, as job.log does), big-256.json and big-700.json.
+  // Stock main: upstream/fixed-heads/short-affine8-all-main.json and doc-affine8-all-main.json.
+  // medians holds one value per fresh server.
+  const GLIMMER_THREE = [
+    {
+      group: "Short prompts",
+      rows: [
+        { name: "Stock oMLX main", best: 13.04, medians: [12.74], medianText: "12.7" },
+        { name: "My branches", best: 32.89, medians: [28.04, 27.96], medianText: "28.0", ours: true },
+      ],
+    },
+    {
+      group: "64K-token document",
+      rows: [
+        { name: "Stock oMLX main", best: 11.57, medians: [11.52], medianText: "11.5" },
+        { name: "My branches", best: 20.25, medians: [17.05, 17.93], medianText: "17.1, 17.9", ours: true },
+      ],
+    },
+    {
+      group: "988K-token document",
+      rows: [
+        { name: "Stock oMLX main" },
+        { name: "My branches, 256 tokens", best: 7.06, medians: [5.53], medianText: "5.5", ours: true },
+        { name: "My branches, 700 tokens", best: 7.9, medians: [7.31], medianText: "7.3", ours: true },
+      ],
+    },
+  ];
+
+  // Process footprint in GB, [seconds from server start, value] at each change. One sample per second.
+  // Before: three-1m/footprint-glimmer15-v3.log. After: three-1m-leave-fix/footprint.log.
+  // peak is the process's own phys_footprint_peak from each job.log.
+  const GLIMMER_MEMORY_BEFORE = {
+    peak: 59,
+    points: [
+      [0, 0.2], [1, 11], [2, 17], [5, 19], [6, 20], [10, 22], [11, 24], [12, 26], [13, 27], [16, 29], [17, 31], [18, 33],
+      [19, 35], [20, 38], [21, 40], [22, 43], [23, 42], [24, 43], [26, 44], [35, 45], [69, 44], [70, 48], [72, 46], [73, 33],
+      [74, 27], [76, 22], [82, 25], [83, 28], [84, 29], [86, 30], [87, 32], [88, 34], [89, 37], [91, 38], [92, 42], [93, 44],
+      [95, 45], [107, 42], [112, 43], [132, 51], [133, 39], [135, 40], [136, 33], [137, 34], [141, 47], [143, 21], [145, 22], [149, 24],
+      [150, 27], [151, 29], [153, 32], [154, 34], [156, 36], [157, 39], [158, 40], [159, 42], [160, 44], [162, 45], [189, 43], [210, 42],
+      [211, 43], [254, 57], [255, 42], [256, 36], [258, 39], [259, 29], [261, 23], [266, 24], [267, 27], [268, 30], [270, 31], [271, 33],
+      [273, 35], [274, 37], [275, 38], [276, 42], [277, 45], [279, 46], [303, 43], [305, 44], [372, 55], [373, 57], [374, 41], [375, 38],
+      [376, 34], [379, 47], [381, 27], [384, 27],
+    ],
+  };
+  const GLIMMER_MEMORY_AFTER = {
+    peak: 45,
+    points: [
+      [0, 0.2], [1, 11], [2, 17], [5, 20], [10, 22], [11, 24], [12, 25], [13, 27], [16, 28], [17, 30], [18, 32], [19, 34],
+      [20, 33], [23, 34], [24, 35], [28, 37], [29, 39], [30, 40], [31, 41], [32, 40], [39, 41], [41, 42], [66, 43], [119, 42],
+      [120, 41], [122, 34], [123, 35], [127, 34], [128, 35], [129, 22], [130, 23], [136, 26], [137, 29], [139, 30], [140, 31], [141, 33],
+      [143, 34], [144, 36], [145, 38], [146, 37], [147, 43], [149, 42], [150, 43], [154, 44], [163, 43], [186, 42], [187, 43], [188, 36],
+      [191, 37], [193, 36], [194, 30], [195, 23], [199, 25], [201, 27], [202, 29], [204, 32], [205, 34], [206, 36], [207, 37], [208, 36],
+      [210, 42], [211, 44], [212, 42], [213, 43], [214, 44], [241, 43], [254, 36], [255, 37], [257, 36], [258, 29], [260, 23], [264, 24],
+      [265, 27], [266, 29], [267, 30], [268, 32], [270, 34], [271, 35], [272, 37], [273, 38], [274, 39], [275, 43], [279, 44], [282, 43],
+      [285, 44], [321, 43], [337, 44], [371, 43], [373, 44], [380, 43], [381, 30], [387, 23], [391, 25], [393, 27], [394, 29], [395, 30],
+      [396, 32], [397, 33], [398, 36], [399, 38], [402, 41], [403, 44], [404, 42], [405, 43], [406, 44], [416, 43], [417, 44], [444, 43],
+      [447, 44], [489, 43], [492, 44], [503, 36], [503, 36],
+    ],
+  };
+  // MLX's own counters with three sessions decoding: memory-1m/summary.txt (GiB).
+  const GLIMMER_FLOOR = { weights: 18.93, live: 38.76 };
+
+  // Measured in benchmarks/receipts/quant/glimmer15/kv-quality/kv-quality-65536.json:
+  // KL of 8-bit KV on every global layer to native KV, one value per 2,048-token chunk.
+  const GLIMMER_KV_KL = [
+    0.000547, 0.000723, 0.000761, 0.000577, 0.001228, 0.001124, 0.000926, 0.000930,
+    0.000775, 0.000895, 0.000629, 0.000780, 0.000756, 0.001017, 0.000832, 0.000862,
+    0.000814, 0.000644, 0.000713, 0.000752, 0.000697, 0.000771, 0.000773, 0.000704,
+    0.000578, 0.000594, 0.000537, 0.000727, 0.000766, 0.000826, 0.000598, 0.000590,
+  ];
+  const GLIMMER_KV_SUMMARY = { kl: 0.000764, weightsKl: 0.0343 };
+
+  // Measured in benchmarks/receipts/quant/glimmer15/depth/attention-rows/forward-{before,after}.json
+  // (the 48 GB build, 8-bit KV, caches fabricated at depth). Milliseconds for one whole forward.
+  const GLIMMER_ROWS = [
+    { depth: "250K", rows: [["1 row", 73.33, 71.74], ["3 rows", 109.33, 97.03], ["9 rows", 159.95, 113.56]] },
+    { depth: "1M", rows: [["1 row", 97.58, 89.55], ["3 rows", 172.65, 121.48], ["9 rows", 348.57, 196.49]] },
+  ];
+
+  // store-400k/evicted-head.txt and store-398k-fixed/{job.log,first.json}.
+  const GLIMMER_HEAD = { blocks: 195, evicted: 46 };
+
+  const GMONO = 'font-family="JetBrains Mono, monospace"';
+
+  function renderGlimmerThreeSvg() {
+    const svg = document.getElementById("glimmer-three-svg");
+    if (!svg) return;
+    const x0 = 190;
+    const wB = 212;
+    const max = 35;
+    let out = `
+      <rect x="12" y="11" width="10" height="10" rx="2" fill="#7df1bf"/>
+      <rect x="26" y="11" width="10" height="10" rx="2" fill="#a2cfff"/>
+      <text x="44" y="20" fill="#e6f2f0" ${GMONO} font-size="9.8">Best answer</text>
+      <line x1="142" y1="9" x2="142" y2="23" stroke="#ffffff" stroke-width="2"/>
+      <text x="152" y="20" fill="#e6f2f0" ${GMONO} font-size="9.8">Median, one tick per server</text>
+    `;
+    let y = 42;
+    GLIMMER_THREE.forEach((g) => {
+      out += `<text x="12" y="${y + 11}" fill="#9ce9cd" ${GMONO} font-size="10.2" font-weight="600">${esc(g.group.toUpperCase())}</text>`;
+      y += 20;
+      g.rows.forEach((r) => {
+        out += `
+          <text x="12" y="${y + 15}" fill="${r.ours ? "#e6f2f0" : "#b9cfd5"}" ${GMONO} font-size="10">${esc(r.name)}</text>
+        `;
+        if (r.best === undefined) {
+          out += `<text x="${x0}" y="${y + 15}" fill="#9bb7bf" ${GMONO} font-size="9.8">not run at this depth</text>`;
+        } else {
+          const w = (r.best / max) * wB;
+          out += `
+            <rect x="${x0}" y="${y + 3}" width="${wB}" height="16" rx="2" fill="#153540"/>
+            <rect x="${x0}" y="${y + 3}" width="${w.toFixed(1)}" height="16" rx="2" fill="${r.ours ? "#7df1bf" : "#a2cfff"}"/>
+          `;
+          r.medians.forEach((m) => {
+            const px = x0 + (m / max) * wB;
+            out += `<line x1="${px.toFixed(1)}" y1="${y + 1}" x2="${px.toFixed(1)}" y2="${y + 21}" stroke="#0c232b" stroke-width="4"/><line x1="${px.toFixed(1)}" y1="${y + 1}" x2="${px.toFixed(1)}" y2="${y + 21}" stroke="#ffffff" stroke-width="2"/>`;
+          });
+          out += `
+            <text x="${x0 + wB + 10}" y="${y + 15}" fill="${r.ours ? "#ffffff" : "#e6f2f0"}" ${GMONO} font-size="9.8"><tspan font-weight="700">up to ${r.best.toFixed(1)}</tspan><tspan fill="#9bb7bf"> · median ${r.medianText}</tspan></text>
+          `;
+        }
+        y += 27;
+      });
+      y += 14;
+    });
+    svg.setAttribute(
+      "aria-label",
+      "Decode speed of each of three sessions at once, in tokens per second. " +
+        GLIMMER_THREE.map(
+          (g) => g.group + ": " + g.rows.map((r) => (r.best === undefined ? r.name + " not run" : `${r.name} up to ${r.best.toFixed(1)}, median ${r.medianText}`)).join("; ")
+        ).join(". ") +
+        "."
+    );
+    svg.innerHTML = out;
+  }
+
+  function renderGlimmerMemorySvg() {
+    const svg = document.getElementById("glimmer-memory-svg");
+    if (!svg) return;
+    const xL = 44;
+    const xR = 596;
+    const yT = 44;
+    const yB = 226;
+    const tMax = 510;
+    const xOf = (s) => xL + (s / tMax) * (xR - xL);
+    const yOf = (gb) => yB - (gb / 64) * (yB - yT);
+    const path = (pts) =>
+      pts.map((p, i) => (i === 0 ? `M ${xOf(p[0]).toFixed(1)} ${yOf(p[1]).toFixed(1)}` : `H ${xOf(p[0]).toFixed(1)} V ${yOf(p[1]).toFixed(1)}`)).join(" ");
+    let out = `
+      <text x="12" y="20" fill="#9ce9cd" ${GMONO} font-size="10.2" font-weight="600">PROCESS FOOTPRINT (GB)</text>
+      <line x1="236" y1="16" x2="254" y2="16" stroke="#ffba83" stroke-width="2"/>
+      <text x="260" y="20" fill="#e6f2f0" ${GMONO} font-size="9.8">Before · peak ${GLIMMER_MEMORY_BEFORE.peak} GB</text>
+      <line x1="420" y1="16" x2="438" y2="16" stroke="#7df1bf" stroke-width="2"/>
+      <text x="444" y="20" fill="#e6f2f0" ${GMONO} font-size="9.8">After · peak ${GLIMMER_MEMORY_AFTER.peak} GB</text>
+    `;
+    [0, 16, 32, 48, 64].forEach((g) => {
+      const yy = yOf(g);
+      out += `
+        <line x1="${xL}" y1="${yy.toFixed(1)}" x2="${xR}" y2="${yy.toFixed(1)}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${xL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" fill="#9bb7bf" ${GMONO} font-size="9.8">${g}</text>
+      `;
+    });
+    [0, 2, 4, 6, 8].forEach((m) => {
+      out += `<text x="${xOf(m * 60).toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" ${GMONO} font-size="9.8">${m} min</text>`;
+    });
+    const yF = yOf(GLIMMER_FLOOR.live);
+    out += `
+      <path d="${path(GLIMMER_MEMORY_BEFORE.points)}" fill="none" stroke="#ffba83" stroke-width="1.6" stroke-linejoin="round"/>
+      <path d="${path(GLIMMER_MEMORY_AFTER.points)}" fill="none" stroke="#7df1bf" stroke-width="1.8" stroke-linejoin="round"/>
+      <line x1="${xL}" y1="${yF.toFixed(1)}" x2="${xR}" y2="${yF.toFixed(1)}" stroke="#a2cfff" stroke-width="1.4" stroke-dasharray="5 4"/>
+      <text x="${xR}" y="${yB - 6}" text-anchor="end" fill="#a2cfff" ${GMONO} font-size="9.8">Dashed: the floor, ${GLIMMER_FLOOR.live.toFixed(1)} GiB of weights and KV</text>
+    `;
+
+    // What three sessions hold while they decode.
+    const wB = xR - 12;
+    const scale = wB / 48;
+    const wW = GLIMMER_FLOOR.weights * scale;
+    const kv = GLIMMER_FLOOR.live - GLIMMER_FLOOR.weights;
+    const wK = kv * scale;
+    const wP = 3 * scale;
+    out += `
+      <text x="12" y="270" fill="#9ce9cd" ${GMONO} font-size="10.2" font-weight="600">THREE SESSIONS DECODING, ON A 48 GB SCALE (GiB)</text>
+      <rect x="12" y="280" width="${wB}" height="18" rx="2" fill="#153540"/>
+      <rect x="12" y="280" width="${wW.toFixed(1)}" height="18" rx="2" fill="#a2cfff"/>
+      <rect x="${(12 + wW).toFixed(1)}" y="280" width="${wK.toFixed(1)}" height="18" fill="#7df1bf"/>
+      <rect x="${(12 + wW + wK).toFixed(1)}" y="280" width="${wP.toFixed(1)}" height="18" fill="#ffba83"/>
+      <text x="12" y="315" fill="#a2cfff" ${GMONO} font-size="9.8">Weights, drafter · 18.9</text>
+      <text x="${(12 + wW).toFixed(1)}" y="315" fill="#7df1bf" ${GMONO} font-size="9.8">KV · 19.8</text>
+      <text x="${(12 + wW + wK).toFixed(1)}" y="315" fill="#ffba83" ${GMONO} font-size="9.8">Process · about 3</text>
+      <text x="12" y="333" fill="#9bb7bf" ${GMONO} font-size="9.6">A join holds up to 6.7 GiB more of freed buffers for a moment.</text>
+    `;
+    svg.setAttribute(
+      "aria-label",
+      "Process footprint over time for three 988K-token sessions. Before the leave fix it spikes when a session finishes, to a peak of 59 GB. After the fix it stays at 44 GB or less in the samples, with a process peak of 45 GB. The floor is 38.8 GiB: 18.9 of weights with the drafter and 19.8 of KV."
+    );
+    svg.innerHTML = out;
+  }
+
+  function renderGlimmerKvSvg() {
+    const svg = document.getElementById("glimmer-kv-svg");
+    if (!svg) return;
+    const xL = 62;
+    const xR = 596;
+    const yT = 48;
+    const yB = 262;
+    const lo = Math.log10(0.0001);
+    const hi = Math.log10(0.1);
+    const xOf = (tok) => xL + (tok / 65536) * (xR - xL);
+    const yOf = (kl) => yB - ((Math.log10(kl) - lo) / (hi - lo)) * (yB - yT);
+    let out = `
+      <text x="12" y="20" fill="#9ce9cd" ${GMONO} font-size="10.2" font-weight="600">KL TO THE SAME MODEL WITH NATIVE KV (log scale)</text>
+    `;
+    [0.0001, 0.001, 0.01, 0.1].forEach((k) => {
+      const yy = yOf(k);
+      out += `
+        <line x1="${xL}" y1="${yy.toFixed(1)}" x2="${xR}" y2="${yy.toFixed(1)}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${xL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" fill="#9bb7bf" ${GMONO} font-size="9.8">${k}</text>
+      `;
+    });
+    [0, 16, 32, 48, 64].forEach((k) => {
+      out += `<text x="${xOf(k * 1024).toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" ${GMONO} font-size="9.8">${k === 0 ? "0" : k + "K"}</text>`;
+    });
+    const pts = GLIMMER_KV_KL.map((k, i) => [xOf(i * 2048 + 1024), yOf(k)]);
+    const yW = yOf(GLIMMER_KV_SUMMARY.weightsKl);
+    out += `
+      <line x1="${xL}" y1="${yW.toFixed(1)}" x2="${xR}" y2="${yW.toFixed(1)}" stroke="#ffba83" stroke-width="1.6" stroke-dasharray="5 4"/>
+      <text x="${xR}" y="${(yW - 8).toFixed(1)}" text-anchor="end" fill="#ffba83" ${GMONO} font-size="9.8" font-weight="600">The weights, against BF16 · 0.034</text>
+      <polyline points="${pts.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" ")}" fill="none" stroke="#7df1bf" stroke-width="1.6"/>
+    `;
+    pts.forEach((p) => {
+      out += `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3" fill="#7df1bf" stroke="#0c232b" stroke-width="1"/>`;
+    });
+    out += `
+      <text x="${xR}" y="${(yOf(GLIMMER_KV_SUMMARY.kl) + 32).toFixed(1)}" text-anchor="end" fill="#7df1bf" ${GMONO} font-size="9.8" font-weight="600">8-bit KV · 0.00076 · 99.1% same top token</text>
+      <text x="${(xL + xR) / 2}" y="${yB + 42}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">Position in the context (tokens)</text>
+    `;
+    svg.setAttribute(
+      "aria-label",
+      "KL of 8-bit KV to native KV on a log axis, one point per 2,048-token chunk up to 65,536 tokens. The points stay between 0.0005 and 0.0012 with no drift, 0.00076 overall, 99.1% same top token. The weights of the 48 GB build cost 0.034 against BF16."
+    );
+    svg.innerHTML = out;
+  }
+
+  function renderGlimmerRowsSvg() {
+    const svg = document.getElementById("glimmer-rows-svg");
+    if (!svg) return;
+    const x0 = 78;
+    const wB = 440;
+    const max = 360;
+    let out = `
+      <text x="12" y="20" fill="#9ce9cd" ${GMONO} font-size="10.2" font-weight="600">ONE DECODE FORWARD (ms)</text>
+      <rect x="300" y="11" width="10" height="10" rx="2" fill="#ffba83"/>
+      <text x="316" y="20" fill="#e6f2f0" ${GMONO} font-size="9.8">Before</text>
+      <rect x="384" y="11" width="10" height="10" rx="2" fill="#7df1bf"/>
+      <text x="400" y="20" fill="#e6f2f0" ${GMONO} font-size="9.8">With the rows kernel</text>
+    `;
+    let y = 42;
+    GLIMMER_ROWS.forEach((d) => {
+      out += `<text x="12" y="${y + 10}" fill="#9ce9cd" ${GMONO} font-size="9.8" font-weight="600">${d.depth} TOKENS IN THE CACHE</text>`;
+      y += 18;
+      d.rows.forEach(([name, before, after]) => {
+        out += `<text x="12" y="${y + 18}" fill="#e6f2f0" ${GMONO} font-size="10">${name}</text>`;
+        [[before, "#ffba83"], [after, "#7df1bf"]].forEach(([ms, color], i) => {
+          const w = (ms / max) * wB;
+          out += `
+            <rect x="${x0}" y="${y + i * 15}" width="${wB}" height="13" rx="2" fill="#153540"/>
+            <rect x="${x0}" y="${y + i * 15}" width="${w.toFixed(1)}" height="13" rx="2" fill="${color}"/>
+            <text x="${(x0 + w + 6).toFixed(1)}" y="${y + i * 15 + 10.5}" fill="#e6f2f0" ${GMONO} font-size="9.8">${Math.round(ms)} ms</text>
+          `;
+        });
+        y += 37;
+      });
+      y += 6;
+    });
+    svg.setAttribute(
+      "aria-label",
+      "One decode forward in milliseconds before and with the rows kernel. " +
+        GLIMMER_ROWS.map((d) => `${d.depth} tokens: ` + d.rows.map(([n, b, f]) => `${n} ${Math.round(b)} to ${Math.round(f)}`).join(", ")).join(". ") +
+        "."
+    );
+    svg.innerHTML = out;
+  }
+
+  function renderGlimmerHeadSvg() {
+    const svg = document.getElementById("glimmer-head-svg");
+    if (!svg) return;
+    const cols = 39;
+    const pitch = 584 / cols;
+    const strip = (y, gone) => {
+      let s = "";
+      for (let i = 0; i < GLIMMER_HEAD.blocks; i++) {
+        const x = 18 + (i % cols) * pitch;
+        const yy = y + Math.floor(i / cols) * 14;
+        s += i < gone
+          ? `<rect x="${(x + 0.5).toFixed(1)}" y="${yy + 0.5}" width="${(pitch - 4).toFixed(1)}" height="10" rx="1.5" fill="none" stroke="#ffba83" stroke-width="1"/>`
+          : `<rect x="${x.toFixed(1)}" y="${yy}" width="${(pitch - 3).toFixed(1)}" height="11" rx="1.5" fill="#7df1bf"/>`;
+      }
+      return s;
+    };
+    const part = (y, title, gone, l1, l2, color) => `
+      <text x="18" y="${y}" fill="#9ce9cd" ${GMONO} font-size="10.2" font-weight="600">${title}</text>
+      ${strip(y + 12, gone)}
+      <text x="18" y="${y + 99}" fill="${color}" ${GMONO} font-size="10" font-weight="600">${l1}</text>
+      <text x="18" y="${y + 115}" fill="#b9cfd5" ${GMONO} font-size="9.8">${l2}</text>
+    `;
+    svg.setAttribute(
+      "aria-label",
+      "The 195 cache blocks of one 398K-token session. Before the fix the first 46 are evicted while the session is stored and the next turn reuses 0 of 398,159 tokens. After the fix all 195 stay and the next turn reuses 398,133 tokens and starts after 11 seconds."
+    );
+    svg.innerHTML =
+      part(22, "BEFORE THE FIX", GLIMMER_HEAD.evicted, "46 blocks evicted from the head, 149 left", "Next turn: 0 of 398,159 tokens reused. Everything is read again.", "#ffba83") +
+      part(178, "AFTER THE FIX", 0, "195 of 195 blocks kept", "Next turn: 398,133 of 398,159 tokens reused. First token after 11 s.", "#7df1bf");
+  }
 
   function renderGlimmerQualitySvg() {
     const svg = document.getElementById("glimmer-quality-svg");
@@ -2065,7 +2381,7 @@
     const cap = document.getElementById("glimmer-depth-caption");
     if (cap) {
       cap.textContent = isDecode
-        ? "At 1M tokens a one-row step takes 96 ms, 37 of them global attention. A 9-row verify takes 319 ms, 239 of them oMLX's int8 attention on the 13 global layers: 18.3 ms per layer for 9 rows, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows. A plain step is 10.4 tok/s, so the drafter buys nothing at this depth today. Multi-row int8 attention is the next engine change."
+        ? "At 1M tokens a one-row step takes 96 ms, 37 of them global attention. A 9-row verify takes 319 ms, 239 of them oMLX's int8 attention on the 13 global layers: 18.3 ms per layer for 9 rows, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows. This is the old kernel. The rows kernel brings a 9-row verify at this depth to 196 ms."
         : "At 1M tokens a 2,048-token chunk takes 25.8 s, 21.9 s of it global attention: the 13 global layers attend over everything read so far. The rest stays near 4 to 5 s at any depth. MLX's fused attention runs at 10.2 to 10.7e12 multiply-accumulates per second on this GPU, so a cold read at full context is close to what the GPU does with exact attention. Caches are fabricated at depth and land within 3.5% of the real run.";
     }
   }
@@ -2077,14 +2393,14 @@
     const xL = 206;
     const xR = 556;
     const lo = Math.log10(0.3);
-    const hi = Math.log10(400);
+    const hi = Math.log10(20000);
     const xOf = (s) => xL + ((Math.log10(s) - lo) / (hi - lo)) * (xR - xL);
 
     let out = `
       <text x="12" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">TIME TO FIRST TOKEN (s, log scale)</text>
-      <text x="12" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">91,345-token prompt, 8-bit KV, paged SSD cache on</text>
+      <text x="12" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">988,214-token prompt, 8-bit KV, SSD cache on</text>
     `;
-    [1, 10, 100].forEach((t) => {
+    [1, 10, 100, 1000].forEach((t) => {
       const px = xOf(t);
       out += `
         <line x1="${px.toFixed(1)}" y1="50" x2="${px.toFixed(1)}" y2="186" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
@@ -2115,12 +2431,12 @@
       <rect x="${(xL + wSliding).toFixed(1)}" y="245" width="${(wB - wSliding).toFixed(1)}" height="16" rx="2" fill="#a2cfff"/>
       <text x="${xL}" y="277" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8">Sliding layers, BF16 · ${disk.slidingKb} KB</text>
       <text x="${xR}" y="277" text-anchor="end" fill="#a2cfff" font-family="JetBrains Mono, monospace" font-size="9.8">The rest · ${disk.perTokenKb - disk.slidingKb} KB</text>
-      <text x="12" y="300" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">4.26 GB on disk for 91K tokens. About 47 GB per session at 1M tokens.</text>
+      <text x="12" y="300" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">Per-token split measured at 91K tokens. The stored 988K session takes 46 GB.</text>
     `;
 
     svg.setAttribute(
       "aria-label",
-      "Time to the first token by the server's clock on a 91,345-token prompt with the prefix cache on, in seconds on a log axis. " +
+      "Time to the first token by the client's clock on a 988,214-token prompt with the prefix cache on, in seconds on a log axis. " +
         GLIMMER_CACHE.map((r) => `${r.name}: ${r.text}`).join(". ") +
         `. On disk the cache takes ${disk.perTokenKb} KB per token, ${disk.slidingKb} KB of it the BF16 state of the sliding layers.`
     );
@@ -2640,8 +2956,8 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       label: ["Glimmer 1.5", "on Apple Silicon"],
       short: "16 · Glimmer 1.5 on Mac",
       title: "Slice 16 [IN PROGRESS] · Muse Glimmer 1.5 30B on Apple Silicon: Meta's Trained INT4 Grid as MLX Affine Weights",
-      ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), myron quant graft-glimmer-vision (a build's language weights with another build's vision tower), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py, verify_route_profile.py, context_depth_profile.py, cache_probe.py.",
-      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e 0.0082 / 97.0% / 4.015; the 48 GB build (oQ4e, 16.55 GiB) 0.0343 / 94.1% / 4.082. Decode up to 45.1 tok/s with a drafter and the routing fix, 40.5 on the 48 GB build. One session of 988,218 prompt tokens with 8-bit KV: 6.4 GB of KV, 29 GB peak, cold prefill 131 tok/s, decode 9.9 tok/s. Prefix cache at 91K tokens: 262 s cold, 2.35 s for the next turn. Open: multi-row int8 attention for verify at depth, three full-context sessions at once, a quality gate for quantized KV at long context, video input.",
+      ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), myron quant graft-glimmer-vision (a build's language weights with another build's vision tower), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py, verify_route_profile.py, context_depth_profile.py, cache_probe.py, kv_quality.py, affine_attention_bench.py, conc_bench.py, conc_depth.py, depth_decode.py. In oMLX: pull requests #6641, #6651, #6652, #6655, #6656 and #6657, open and not merged.",
+      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e 0.0082 / 97.0% / 4.015; the 48 GB build (oQ4e, 16.55 GiB) 0.0343 / 94.1% / 4.082. Three sessions at once on it with 8-bit KV, tok/s each: up to 32.9 on short prompts, 20.3 on a 64K-token document, 7.9 at 988K tokens. Stock oMLX main: up to 13.0 and 11.6 on the first two. Three 988K sessions peak at 45 GB, 59 to 60 before, with a floor of 38.8 GiB of weights and KV. 8-bit KV against native: KL 0.00076, 99.1% same top token. A 9-row verify at 1M tokens: 349 to 196 ms. Prefix cache at 988K tokens: 2 h 04 min cold, 7.4 s for the next turn. Open: the shared verify, the memory changes and the cache fixes upstream, a 48 GB Mac itself, video input.",
     },
   ];
 
@@ -2878,6 +3194,11 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     renderSaturationSvg();
     renderDogfoodSvg();
     renderHarvesterSvg();
+    renderGlimmerThreeSvg();
+    renderGlimmerMemorySvg();
+    renderGlimmerKvSvg();
+    renderGlimmerRowsSvg();
+    renderGlimmerHeadSvg();
     renderGlimmerQualitySvg();
     renderGlimmerSpeedSvg();
     renderGlimmerDepthSvg();

@@ -481,14 +481,153 @@
     <!-- SECTION 4B: SLICE 16 · GLIMMER 1.5 ON APPLE SILICON                 -->
     <!-- =================================================================== -->
     <section id="glimmer" class="section-block">
-      <h2>Glimmer 1.5 on Apple Silicon: the Trained INT4 Grid in MLX</h2>
+      <h2>Glimmer 1.5 on Apple Silicon: Three Full-Context Sessions on One Mac</h2>
       <p>
-        Meta ships <code>Muse Glimmer 1.5 30B</code> with INT4 weights trained by quantization-aware distillation: groups of 256 with one FP16 scale and one fractional zero point. No MLX engine loads them. MLX affine kernels read groups of 32, 64 or 128. <code>myron quant import-glimmer</code> copies every code byte and repeats each trained scale and bias over the finer groups. <code>glimmer_gate.py</code> scores each build against the BF16 release with one layer in memory at a time, so the 59.6 GB reference runs on a 64 GB Mac.
+        One Apple M5 Pro with 64 GB runs three sessions of <code>Muse Glimmer 1.5 30B</code> at 988K tokens each. The process peaks at 45 GB, 59 to 60 before. Three sessions at once decode at up to 32.9 tok/s each on short prompts, 20.3 on a 64K-token document and 7.9 at 988K tokens. The model is my 16.55 GiB build with Meta's DFlash-2 drafter and 8-bit KV, on <code>oMLX 0.8.7</code> with my changes and <code>MLX 0.32.5</code>.
       </p>
       <p>
-        Slice 16 is in progress. Everything here is measured on an Apple M5 Pro with 64 GB, <code>oMLX 0.8.7</code> and <code>MLX 0.32.5</code>. The import covers 718 modules with all codes identical. It equals the trained weights at the noise floor: KL 0.00043 against 0.00029 for BF16 scored twice. A second build is fitted to a 48 GB Mac: 16.55 GiB, closer to BF16 than Meta's INT4, up to 40.5 tok/s with the drafter. Both builds are <a href="#glimmer-published">published</a>. Speed at full context is open.
+        Slice 16 is in progress. The builds are <a href="#glimmer-published">published</a>. Six engine changes are open as pull requests to oMLX, none merged. A 48 GB Mac itself and video input are not measured.
       </p>
 
+      <h3 id="glimmer-three">Three Sessions at Once</h3>
+      <p>
+        Stock oMLX does not speculate when two or three sessions share this model. It falls back to one token per forward. On my branches every session drafts and all of them share one verify forward. The memory spike came from a session that finished: its row was kept as a view of the old three-row buffer while the other two were copied out. Now a session leaves one layer at a time.
+      </p>
+      <div class="two-plate">
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Three Sessions at Once · tok/s Each</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · M5 Pro, 64 GB</span>
+              <button type="button" class="svg-export-btn" data-export-svg="glimmer-three-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="glimmer-three-svg" class="wide-diagram" viewBox="0 0 620 340" role="img"></svg>
+          </div>
+
+          <figcaption>
+            Bars are the best answer, ticks the median. Sampled answers, 8-bit KV on all 13 global layers. The 64K case ran on two fresh servers. Stock main was not run at 988K tokens. One session alone at that depth decodes at up to 15.2 tok/s: three together make about the tokens per second of one, because attention over a million tokens is paid per session.
+          </figcaption>
+        </figure>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Memory of Three 988K-Token Sessions</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · Sampled Every Second</span>
+              <button type="button" class="svg-export-btn" data-export-svg="glimmer-memory-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="glimmer-memory-svg" class="wide-diagram" viewBox="0 0 620 340" role="img"></svg>
+          </div>
+
+          <figcaption>
+            Both runs read the same stored document with 256-token and then 700-token answers. The spikes are sessions leaving. Samples one second apart miss the top of a spike, so the peaks are the process's own: 59 GB before and 45 GB after. A second run before the fix reached 60 GB. The final build repeats 45 GB over 18 answers with no aborts and no GPU timeouts. The floor is 38.8 GiB: 18.9 of weights with the drafter and 19.8 of KV.
+          </figcaption>
+        </figure>
+
+      </div>
+      <p style="margin-top:14px;">
+        <strong>Estimate for a 48 GB Mac, not measured:</strong> about 2.3M tokens of context in total with 8 GB left for the system. That is two sessions of 1M tokens, or three of about 750K. Three 1M-token sessions do not fit next to macOS.
+      </p>
+
+      <h3 id="glimmer-kv">8-Bit KV and the Attention Kernel</h3>
+      <p>
+        8-bit KV costs nothing I can see in quality. Over 65,536 tokens it sits at KL 0.00076 from native KV, with the same top token 99.1% of the time and perplexity 5.7589 against 5.7587. The 4-bit weights cost KL 0.034. The attention over that KV was the slow part at depth. A new Metal kernel keeps the two matrix products and moves the softmax path from threadgroup memory into registers.
+      </p>
+      <div class="two-plate">
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">8-Bit KV Against Native KV · By Position</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · 65,536 Tokens</span>
+              <button type="button" class="svg-export-btn" data-export-svg="glimmer-kv-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="glimmer-kv-svg" class="wide-diagram" viewBox="0 0 620 316" role="img"></svg>
+          </div>
+
+          <figcaption>
+            Each point is one 2,048-token chunk of the clean panel, every global layer at 8 bits. There is no drift with depth: KL 0.00055 in the first chunk, 0.00059 in the last. The dashed line is what the weights of the 48 GB build cost against BF16 on the same axis.
+          </figcaption>
+        </figure>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">The Int8 Attention Kernel at Depth</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · The 48 GB Build</span>
+              <button type="button" class="svg-export-btn" data-export-svg="glimmer-rows-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="glimmer-rows-svg" class="wide-diagram" viewBox="0 0 620 316" role="img"></svg>
+          </div>
+
+          <figcaption>
+            One decode forward on a cache fabricated at depth. At 1M tokens a 9-row verify drops from 349 to 196 ms, and its global attention from 266 to 117 ms. On the server one session at 988K tokens decodes at up to 15.2 tok/s, 11.4 before. The kernel pays past 500K tokens: at 252K the server gains little, because most verifies carry two or three rows.
+          </figcaption>
+        </figure>
+
+      </div>
+
+      <h3 id="glimmer-cache">The Prefix Cache at 988K Tokens</h3>
+      <p>
+        A cold read of 988,214 tokens takes 2 h 04 min. With oMLX's SSD cache it is paid once per document. The next turn starts in 7.4&nbsp;s, and the first request after a server restart in 10.8&nbsp;s. The stored session takes 46&nbsp;GB on disk.
+      </p>
+      <p>
+        The cache had a bug that lost long sessions. While it stored a session it evicted the first blocks of that same session. Prefill parks a snapshot of the sliding layers per block on the cache disk. The size limit counted those files as space lost to others, shrank below the session, and evicted the oldest blocks first. The next turn found no first block and read everything again. The fix is proven on the server at 398K tokens. A review found cases it does not cover yet, the hot cache and a failed write among them, so it is not offered upstream.
+      </p>
+      <div class="two-plate">
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">Time to First Token · 988,214-Token Prompt</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · SSD Cache On</span>
+              <button type="button" class="svg-export-btn" data-export-svg="glimmer-cache-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="glimmer-cache-svg" class="wide-diagram" viewBox="0 0 620 316" role="img"></svg>
+          </div>
+
+          <figcaption>
+            The client's clock, 8-bit KV. The restart includes 3.9 s of model load. Another task on the same document reads its last 1,081 tokens again at that depth. The 40 KB per token of sliding-layer state is saved at every 2,048-token block, although only the last window is ever attended.
+          </figcaption>
+        </figure>
+
+        <figure class="plate">
+          <div class="plate-top">
+            <span class="plate-meta">The Lost Head · One 398K-Token Session</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge-tag measured">Measured · About 30 GB of Free Disk</span>
+              <button type="button" class="svg-export-btn" data-export-svg="glimmer-head-svg">Export SVG</button>
+            </div>
+          </div>
+
+          <div class="svg-scroll">
+            <svg id="glimmer-head-svg" class="wide-diagram" viewBox="0 0 620 316" role="img"></svg>
+          </div>
+
+          <figcaption>
+            Each cell is one 2,048-token block of the stored session. Before the fix 46 blocks were gone, positions 0 to 45, and the next turn reused nothing. After it all 195 stay and the next turn starts after 11 s. The cold read of this session takes 32 minutes.
+          </figcaption>
+        </figure>
+
+      </div>
+
+      <h3 id="glimmer-fit48">The Builds</h3>
+      <p>
+        Meta ships Glimmer 1.5 with INT4 weights trained by quantization-aware distillation, in groups of 256 that no MLX engine loads. <code>myron quant import-glimmer</code> copies every code byte and repeats each trained scale and bias over finer groups: 718 modules, all codes identical, KL 0.00043 to the trained weights at a noise floor of 0.00029. The 48 GB build is my own. It takes its language weights from BF16 with oMLX's calibrated oQ4e at 4 bits and group 128, and Meta's quantized vision tower. It is closer to BF16 than Meta's INT4.
+      </p>
       <div class="two-plate">
         <figure class="plate">
           <div class="plate-top">
@@ -532,7 +671,56 @@
         </figure>
       </div>
 
-      <h3>Quality on the Calibration-Clean Panel</h3>
+      <p style="margin-top:14px;">
+        Greedy text with the drafter is not identical to greedy text without it. It follows it up to the first near-tie. On three prompts stock oMLX 0.8.7 departs on two, the routing fix on one. Plain batched decode departs too, with no drafter. At all 12 departures I looked at, the top two tokens are 0 to 0.25 apart in log-probability.
+      </p>
+      <div class="table-wrap">
+        <table class="matrix-table">
+          <thead>
+            <tr>
+              <th scope="col">Measure</th>
+              <th scope="col" class="col-ours">The 48 GB build</th>
+              <th scope="col">Next to it</th>
+              <th scope="col">Receipt</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="req-name">Size</span><span class="req-sub">Language weights and vision tower</span></td>
+              <td class="col-ours num">16.55 GiB</td>
+              <td>oQ5e is 22 GB with the BF16 vision encoder</td>
+              <td><code>fit48/graft.json</code></td>
+            </tr>
+            <tr>
+              <td><span class="req-name">Quality against BF16</span><span class="req-sub">KL, top-1 agreement, perplexity on the clean panel</span></td>
+              <td class="col-ours num">0.0343 / 94.1% / 4.082</td>
+              <td>Meta INT4: 0.056 / 92.3% / 4.137</td>
+              <td><code>gate-v2/ref--oq4e.json</code></td>
+            </tr>
+            <tr>
+              <td><span class="req-name">Decode with the drafter</span><span class="req-sub">Eight mixed tasks, sampled, 8-bit KV, every engine change</span></td>
+              <td class="col-ours num">up to 41.6 tok/s</td>
+              <td>Native KV and the routing fix alone: up to 40.5 tok/s</td>
+              <td><code>serve-v2/tasks.json</code></td>
+            </tr>
+            <tr>
+              <td><span class="req-name">Memory</span><span class="req-sub">Process footprint with the drafter loaded</span></td>
+              <td class="col-ours num">20 GB loaded</td>
+              <td>27, 35 and 42 GB with one, two and three 988K-token sessions decoding</td>
+              <td><code>memory-1m/summary.txt</code></td>
+            </tr>
+            <tr>
+              <td><span class="req-name">Image input</span><span class="req-sub">Text, positions and colors on three layout cards</span></td>
+              <td class="col-ours">Passes</td>
+              <td>Video is unchecked</td>
+              <td><code>fit48/vision.json</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <details class="glimmer-fold">
+        <summary>Quality of every build on the clean panel</summary>
       <p>
         oMLX's calibration text overlapped the first panel: 52 exact texts and 106 shared 12-word runs. The panel builder now drops such rows. The rebuilt panel passes the audit with zero hits, and every reference was scored again on it. BF16 perplexity on it is 3.999.
       </p>
@@ -607,65 +795,14 @@
           </tbody>
         </table>
       </div>
+      </details>
 
-      <h3 id="glimmer-fit48">The 48 GB Build</h3>
-      <p>
-        One target: three full-context sessions on a 48 GB Mac with 8-bit KV. Three 1M-token sessions need 18.6 GiB of KV, so the weights must be about 17 GiB. The 5-bit build does not fit. It loads at 26 GB with the drafter. The 48 GB build takes its language weights from BF16 with oMLX's calibrated oQ4e at 4 bits and group 128, with 98 modules at 5 bits and 5 at 6. <code>myron quant graft-glimmer-vision</code> joins them with Meta's quantized vision tower.
-      </p>
-      <div class="table-wrap">
-        <table class="matrix-table">
-          <thead>
-            <tr>
-              <th scope="col">Measure</th>
-              <th scope="col" class="col-ours">The 48 GB build</th>
-              <th scope="col">Next to it</th>
-              <th scope="col">Receipt</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><span class="req-name">Size</span><span class="req-sub">Language weights and vision tower</span></td>
-              <td class="col-ours num">16.55 GiB</td>
-              <td>oQ5e is 22 GB with the BF16 vision encoder</td>
-              <td><code>fit48/graft.json</code></td>
-            </tr>
-            <tr>
-              <td><span class="req-name">Quality against BF16</span><span class="req-sub">KL, top-1 agreement, perplexity on the clean panel</span></td>
-              <td class="col-ours num">0.0343 / 94.1% / 4.082</td>
-              <td>Meta INT4: 0.056 / 92.3% / 4.137</td>
-              <td><code>gate-v2/ref--oq4e.json</code></td>
-            </tr>
-            <tr>
-              <td><span class="req-name">Decode with the drafter</span><span class="req-sub">Eight mixed tasks, sampled, with the routing fix</span></td>
-              <td class="col-ours num">up to 40.5 tok/s</td>
-              <td>The group-128 INT4 import: up to 45.1 tok/s</td>
-              <td><code>fit48/tasks.json</code></td>
-            </tr>
-            <tr>
-              <td><span class="req-name">Memory</span><span class="req-sub">Process footprint with the drafter loaded</span></td>
-              <td class="col-ours num">20 GB loaded</td>
-              <td>oQ5e loads at 26 GB</td>
-              <td><code>full/footprint.log</code></td>
-            </tr>
-            <tr>
-              <td><span class="req-name">Image input</span><span class="req-sub">Text, positions and colors on three layout cards</span></td>
-              <td class="col-ours">Passes</td>
-              <td>Video is unchecked</td>
-              <td><code>fit48/vision.json</code></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <h3 id="glimmer-depth">What Full Context Costs</h3>
-      <p>
-        One real session at full context on the 48 GB build: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, 9 GB above the loaded 20 GB. Three such sessions project to 39 GB by the reserved KV and to 47 GB by the peak. Three at once are not measured. The speed is the problem. Cold prefill averaged 131 tok/s, 2 h 05 min to the first token. Decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.
-      </p>
-      <p>
-        <code>context_depth_profile.py</code> times a prefill chunk, a verify and a one-row step on a cache fabricated at any depth, the way the server dispatches them. Integrating its chunk times over the 988K prompt gives 7,260 s. The server took 7,525 s. <code>cache_probe.py</code> measures the prefix cache: the cold read is paid once per document.
-      </p>
-
-      <div class="two-plate">
+      <details class="glimmer-fold">
+        <summary>Where full-context time goes, before the engine changes</summary>
+        <div id="glimmer-depth">
+          <p>
+            <code>context_depth_profile.py</code> times a prefill chunk, a verify and a one-row step on a cache fabricated at any depth. Its chunk times add up to 7,260 s over the 988K prompt. The server took 7,525 s. Skipping the last layer's unread output now takes a chunk at 1M tokens from 25.2 to 23.5 s.
+          </p>
         <figure class="plate">
           <div class="plate-top">
             <span class="plate-meta">Where Full-Context Time Goes · 8-Bit KV</span>
@@ -688,27 +825,13 @@
 
           <figcaption id="glimmer-depth-caption" aria-live="polite"></figcaption>
         </figure>
+        </div>
+      </details>
 
-        <figure class="plate">
-          <div class="plate-top">
-            <span class="plate-meta">The Prefix Cache · 91,345-Token Prompt</span>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <span class="badge-tag measured">Measured · oMLX 0.8.7</span>
-              <button type="button" class="svg-export-btn" data-export-svg="glimmer-cache-svg">Export SVG</button>
-            </div>
-          </div>
-
-          <div class="svg-scroll">
-            <svg id="glimmer-cache-svg" class="wide-diagram" viewBox="0 0 620 316" role="img"></svg>
-          </div>
-
-          <figcaption>
-            With oMLX's paged SSD cache on and 8-bit KV, the prompt costs 262 s cold. Then 2.35 s for the next turn, 4.6 s for another task on the same document, 0.54 s for a repeat and 1.7 s after a server restart. These are the server's times; on the first request after a start the client waits about 3.5 s more. Decode at that depth runs at 21 to 23 tok/s on the warm requests. On disk the cache takes 47 KB per token. 40 KB of it is the BF16 state of the 39 sliding layers, saved at every 2,048-token block although only the last window is ever attended. A 12 GB hot cache raised the footprint from 20 to 25 GB.
-          </figcaption>
-        </figure>
-      </div>
-
-      <h3 id="glimmer-published">Published</h3>
+      <h3 id="glimmer-published">Published, and Open Upstream</h3>
+      <p>
+        The builds are on Hugging Face. The engine work goes to oMLX. Six pull requests are open and none is merged. The shared verify, the leave, join and growth changes and the cache fixes are on branches and not offered yet.
+      </p>
       <div class="table-wrap">
         <table class="matrix-table">
           <thead>
@@ -740,16 +863,41 @@
               <td>The drafter for the group-64 import.</td>
             </tr>
             <tr>
-              <td>oMLX</td>
+              <td>oMLX, open</td>
               <td><a href="https://github.com/jundot/omlx/pull/6641"><code>jundot/omlx#6641</code></a></td>
-              <td>The routing fix: keep MLX's stock kernel where it beats the routed one. Decode up to 45.1 tok/s on the group-128 import, 22.6 before.</td>
+              <td>The routing fix. A verify keeps MLX's stock kernel where it beats the routed one. Decode up to 45.1 tok/s on the group-128 import, 22.6 before.</td>
+            </tr>
+            <tr>
+              <td>oMLX, open</td>
+              <td><a href="https://github.com/jundot/omlx/pull/6651"><code>jundot/omlx#6651</code></a></td>
+              <td>The rows kernel for multi-row attention over packed KV. A 9-row verify at 1M tokens: 349 to 196 ms.</td>
+            </tr>
+            <tr>
+              <td>oMLX, open</td>
+              <td><a href="https://github.com/jundot/omlx/pull/6652"><code>jundot/omlx#6652</code></a></td>
+              <td>The last layer's unread attention output stays lazy in prefill. A chunk at 1M tokens: 25.2 to 23.5 s.</td>
+            </tr>
+            <tr>
+              <td>oMLX, open</td>
+              <td><a href="https://github.com/jundot/omlx/pull/6655"><code>jundot/omlx#6655</code></a></td>
+              <td>Attention over a packed cache under 256 tokens stays lazy. One session with 8-bit KV on main: up to 30.6 tok/s, 24.0 before.</td>
+            </tr>
+            <tr>
+              <td>oMLX, open</td>
+              <td><a href="https://github.com/jundot/omlx/pull/6656"><code>jundot/omlx#6656</code></a></td>
+              <td>The mask of a multi-token update on a wrapped batch window uses its real length.</td>
+            </tr>
+            <tr>
+              <td>oMLX, open</td>
+              <td><a href="https://github.com/jundot/omlx/pull/6657"><code>jundot/omlx#6657</code></a></td>
+              <td>Each row of a batch rolls its sliding window back by its own count. The shared verify needs it.</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <p style="margin-top:14px;">
-        Receipts are under <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15"><code>benchmarks/receipts/quant/glimmer15/</code></a>: <code>run.json</code>, <code>import/</code>, <code>gate/</code> for the first panel, <code>gate-v2/</code> for the clean panel, <code>gate-long/</code> for 4096-token windows, <code>speed/</code>, <code>vision/</code>, <code>fit/</code> and <code>fit48/</code> for the 48 GB target, <code>full/</code> for the full-context session, <code>depth/</code>, <code>cache/</code> and <code>oq5e-config.json</code>.
+        Receipts are under <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15"><code>benchmarks/receipts/quant/glimmer15/</code></a>. Three sessions: <code>all-fixes/</code>, <code>upstream/fixed-heads/</code>, <code>three-1m/</code>, <code>three-1m-leave-fix/</code>, <code>memory-1m/</code>. KV and the kernel: <code>kv-quality/</code>, <code>depth/attention-rows/</code>. The cache: <code>full-cache/</code>, <code>store-400k/</code>, <code>store-398k-fixed/</code>, <code>cache/</code>. Greedy text: <code>greedy/</code>. The builds: <code>run.json</code>, <code>import/</code>, <code>gate/</code>, <code>gate-v2/</code>, <code>gate-long/</code>, <code>speed/</code>, <code>vision/</code>, <code>fit/</code>, <code>fit48/</code>, <code>serve-v2/</code>, <code>full/</code> and <code>oq5e-config.json</code>.
       </p>
     </section>
 
@@ -1032,14 +1180,14 @@
               <td><a href="#slice16-glimmer-fit48"><code>quant/glimmer15/full/prose.json</code></a></td>
               <td class="col-ours">Apple M5 Pro</td>
               <td>64 GB</td>
-              <td>One session of 988,218 prompt tokens with 8-bit KV: cold prefill 131 tok/s, 2 h 05 min to the first token, decode 9.9 tok/s, 29 GB peak.</td>
+              <td>Before the engine changes, one session of 988,218 prompt tokens with 8-bit KV: cold prefill 131 tok/s, 2 h 05 min to the first token, decode 9.9 tok/s, 29 GB peak.</td>
               <td><code>d40b0777f4767dde…</code></td>
             </tr>
             <tr>
               <td><a href="#slice16-glimmer-depth"><code>quant/glimmer15/depth/profile-affine8.json</code></a></td>
               <td class="col-ours">Apple M5 Pro</td>
               <td>64 GB</td>
-              <td>At 1M tokens a 2,048-token prefill chunk takes 25.8 s, 21.9 s of it global attention. A one-row step takes 96 ms, a 9-row verify 319 ms.</td>
+              <td>At 1M tokens a 2,048-token prefill chunk takes 25.8 s, 21.9 s of it global attention. With the old kernel a one-row step takes 96 ms, a 9-row verify 319 ms.</td>
               <td><code>423991bb0a6aad94…</code></td>
             </tr>
             <tr>
@@ -1049,11 +1197,107 @@
               <td>Prefix cache on a 91,345-token prompt: 262 s cold, 2.35 s for the next turn, 4.6 s for another task on the same document. 1.7 s after a server restart, by the server's clock (<code>restart-100000.json</code>).</td>
               <td><code>dbe3a71a5a02a9db…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/all-fixes/big-700.json</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>Three 988K-token sessions at once on one build with every engine change: up to 7.9 tok/s each, median 7.3, on 700-token answers.</td>
+              <td><code>a7a8bf9219be8546…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/all-fixes/doc-all-2.json</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>Three sessions on a 64K-token document: up to 20.3 tok/s each, median 17.9. Stock oMLX main: up to 11.6 (<code>upstream/fixed-heads/doc-affine8-all-main.json</code>).</td>
+              <td><code>b54d73d20ee7e7a7…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/memory-1m/summary.txt</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>Three 988K-token sessions hold 38.8 GiB live: 18.9 of weights with the drafter, 19.8 of KV.</td>
+              <td><code>aad9768945535976…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-full-cache"><code>quant/glimmer15/kv-quality/kv-quality-65536.json</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>8-bit KV on every global layer against native KV: KL 0.00076, 99.1% same top token, perplexity 5.7589 against 5.7587.</td>
+              <td><code>b30d9664bab22977…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-rows"><code>quant/glimmer15/depth/attention-rows/forward-after.json</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>The rows kernel at 1M tokens: a 9-row verify in 196 ms, 349 before (<code>forward-before.json</code>). A 3-row verify in 121 ms, 173 before.</td>
+              <td><code>42672c36e6f6f4fc…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-full-cache"><code>quant/glimmer15/full-cache/turns-1100000.json</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>A stored 988K-token session: 7.4 s to the first token of the next turn, 2 h 04 min cold (<code>cold-1100000.json</code>).</td>
+              <td><code>5eeb47fb19367630…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice16-glimmer-all"><code>quant/glimmer15/store-398k-fixed/first.json</code></a></td>
+              <td class="col-ours">Apple M5 Pro</td>
+              <td>64 GB</td>
+              <td>A 398K-token session keeps all 195 blocks with 30 GB of free disk. The next turn starts after 11 s.</td>
+              <td><code>1cd60584f4f1d447…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="slice16-glimmer-all">
+          <div class="journal-meta">
+            <span>19 December 2026, 18:45 to 21:20 · Slice 16 · Glimmer 1.5 on Apple Silicon</span>
+            <span>Receipts <code>quant/glimmer15/{all-fixes,three-1m-leave-fix,memory-1m,store-398k-fixed}/</code></span>
+          </div>
+          <h3>Everything on one engine: three full-context sessions at 45 GB</h3>
+          <p>One serving build with every change of the day, 8-bit KV, the 48 GB build and the DFlash-2 drafter. Three sessions at once, tok/s each. Short prompts: up to 32.9, median 28.0. A 64K-token document: up to 20.3, median 17.1 and 17.9 on two fresh servers. 988K tokens: up to 7.9, median 7.3 on 700-token answers and 5.5 on 256-token ones. Stock oMLX main has a median of 12.7 on short prompts and 11.5 on the document.</p>
+          <p>The memory spike of three 988K sessions was a session leaving. The finished row was kept as a view of the old three-row buffer while the two others were copied out, about 14 GB. One of two engines hit the memory guard there, the guard aborted the two running sessions, and the GPU timed out. A finished session now leaves one layer at a time. The process peaks at 45 GB, 59 to 60 before, with no aborts and no GPU timeouts.</p>
+          <p>38.8 GiB of that is live: 18.9 of weights with the drafter and 19.8 of KV. The process adds about 3 GiB, and a join holds up to 6.7 GiB of freed buffers for a moment. Three 1M-token sessions do not leave a 48 GB Mac room for macOS. My estimate for 48 GB is 2.3M tokens of context in total.</p>
+          <p>A stored session was read again because the cache evicted its own head. At 398K tokens 46 of 195 blocks were gone, positions 0 to 45. With the fix and 30 GB of free disk all 195 stay, and the next turn starts after 11 s.</p>
+          <details>
+            <summary>What did the reviews and the combined build find?</summary>
+            <p>A snapshot after several ragged commits copied every plain layer at once, and the alignment before a leave did the same to the packed ones. Both are fixed. Combining the branches showed a third defect: a size check that read a cache through <code>state</code> realigned it and left one batch with two masks. Its test failed on the combined build and on no branch alone.</p>
+          </details>
+          <details>
+            <summary>What is still open?</summary>
+            <p>The cache fix does not cover the hot cache, a failed write, split-GDN models or the automatic size limit yet. Plain KV on a 64K document still loses with shared speculation, a median of 8.1 tok/s each against 9.3 on main, and the cause is not known. To measure: a 48 GB Mac with its stock GPU memory limit, and video input. Later: the trained draft block of 16, a drafter with better acceptance at long context, and the 40 KB per token of sliding-layer state on disk.</p>
+          </details>
+          <p><a href="#glimmer-three">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/all-fixes">Inspect the measurements</a></p>
+        </article>
+        <article class="journal-entry" id="slice16-glimmer-full-cache">
+          <div class="journal-meta">
+            <span>19 December 2026, 16:40 and 17:55 · Slice 16 · Glimmer 1.5 on Apple Silicon</span>
+            <span>Receipts <code>quant/glimmer15/{full-cache,kv-quality,serve-v2,upstream}/</code></span>
+          </div>
+          <h3>8-bit KV costs nothing, and full context with the cache on</h3>
+          <p>8-bit KV against native KV, 65,536 tokens of the clean panel: KL 0.00076, same top token 99.09%, perplexity 5.7589 against 5.7587. No drift with depth. The weights cost 0.034. 8-bit KV on every global layer is the configuration from here on.</p>
+          <p>The cold read of 988,214 tokens ran at up to 132.9 tok/s, 2 h 04 min to the first token. The stored session takes 46 GB on disk. On the client the first token comes after 10.8 s following a server restart, 6.2 s for a repeat, 7.4 s for the next turn and 22.4 s for another task on the document. One session there decodes at up to 15.2 tok/s with the rows kernel, 11.4 without it.</p>
+          <p>Two independent reviews read the five engine branches. They found a fallback bug in the rows kernel, an unchecked lane layout, a memory growth in the short-cache change, a buffer copy in one prefill loop and thin tests in the batched stack. All are fixed, each with a test that fails before. Open as pull requests: <a href="https://github.com/jundot/omlx/pull/6651"><code>#6651</code></a>, <a href="https://github.com/jundot/omlx/pull/6652"><code>#6652</code></a>, <a href="https://github.com/jundot/omlx/pull/6655"><code>#6655</code></a>, <a href="https://github.com/jundot/omlx/pull/6656"><code>#6656</code></a>, <a href="https://github.com/jundot/omlx/pull/6657"><code>#6657</code></a>, next to <a href="https://github.com/jundot/omlx/pull/6641"><code>#6641</code></a>.</p>
+          <p><a href="#glimmer-kv">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/full-cache">Inspect the measurements</a></p>
+        </article>
+        <article class="journal-entry" id="slice16-glimmer-rows">
+          <div class="journal-meta">
+            <span>19 December 2026, 12:15 and 14:15 · Slice 16 · Glimmer 1.5 on Apple Silicon</span>
+            <span>Receipts <code>quant/glimmer15/{depth/attention-rows,multi,greedy,server,final-layer}/</code></span>
+          </div>
+          <h3>A rows kernel for int8 attention, and three sessions that speculate together</h3>
+          <p>The multi-row int8 attention was not waiting on memory. Half of its time was the softmax path, which went through threadgroup memory with four barriers per 64-token tile. The rows kernel keeps the two matrix products on the packed codes and moves the rest into registers. Whole forwards at 1M tokens: a 9-row verify from 349 to 196 ms, a 3-row verify from 173 to 121, a one-row step from 98 to 90. At 250K: 160 to 114, 109 to 97, 73 to 72.</p>
+          <p>Three sessions at once did not speculate at all, because oMLX marks this drafter target single-row. Now each row rolls its sliding window back by its own count and one verify serves all rows. That took three short sessions from a median of 13.1 to 25.1 tok/s each.</p>
+          <p>8-bit KV cost a third of the speed at short context: 27.5 tok/s against 40.5. Under 256 cached tokens the packed attention stopped the forward in every global layer. Left lazy, the eight tasks run at up to 39.8 tok/s.</p>
+          <p>Greedy text with the drafter follows greedy text without it up to the first near-tie. An earlier check on one prompt said identical. On three prompts stock oMLX 0.8.7 departs on two and the routing fix on one. Plain batched decode departs too. At all 12 departures looked at, the top two tokens are 0 to 0.25 apart in log-probability.</p>
+          <details>
+            <summary>What did not work?</summary>
+            <p>At 1M tokens and 6 rows the old kernel takes 11.6 ms a layer. MLX's split-attention layout with hand-loaded fragments took 13.2. One product per tile with queries and probabilities in registers took 12.0. 32 rows per simdgroup took 12.4. 128-token tiles took 11.5 and up. Head dims 256 and 512 gain nothing on this GPU and keep the old kernel.</p>
+          </details>
+          <p><a href="#glimmer-kv">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/depth/attention-rows">Inspect the measurements</a></p>
+        </article>
         <article class="journal-entry" id="slice16-glimmer-depth">
           <div class="journal-meta">
             <span>19 December 2026, 11:05 · Slice 16 · Glimmer 1.5 on Apple Silicon</span>
@@ -1062,15 +1306,11 @@
           <h3>Where full-context time goes, and the prefix cache</h3>
           <p><code>context_depth_profile.py</code> times a prefill chunk, a verify and a one-row step on a cache fabricated at any depth, split by component, the way the server dispatches them. A real 20K-token prefill and a fabricated cache agree within 3% on global attention. Integrating its chunk times over the 988K prompt gives 7,260 s. The server took 7,525 s.</p>
           <p>Prefill at 1M tokens, 8-bit KV: a 2,048-token chunk takes 25.8 s. Global attention is 21.9 s of it, projections and MLP 4.5 s, sliding attention 0.3 s. MLX's fused attention runs at 10.2 to 10.7e12 multiply-accumulates per second on this GPU, a plain BF16 matmul at 4.4 to 4.8e12. At the fused rate the squared work of a 988K prompt is about 4,860 s. A cold read at full context is close to what this GPU does with exact attention. One exact saving: nothing reads the last layer's attention output in prefill, but the 8-bit path evaluates it. Skipping it takes a chunk at 1M from 25.82 to 24.32 s.</p>
-          <p>Decode at 1M tokens, 8-bit KV: a one-row step is 96 ms, 37 of them global attention. A 9-row verify is 319 ms, 239 in global attention. Each extra row adds about 28 ms. Per layer the int8 kernel takes 18.3 ms for 9 rows and 12.6 for 6, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows over twice the bytes. A plain step at 96 ms is 10.4 tok/s, so at this depth the drafter buys nothing today. The multi-row int8 attention is the next engine change.</p>
+          <p>Decode at 1M tokens, 8-bit KV: a one-row step is 96 ms, 37 of them global attention. A 9-row verify is 319 ms, 239 in global attention. Each extra row adds about 28 ms. Per layer the int8 kernel takes 18.3 ms for 9 rows and 12.6 for 6, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows over twice the bytes. A plain step at 96 ms is 10.4 tok/s, so at this depth the drafter bought nothing with the old kernel. The <a href="#slice16-glimmer-rows">rows kernel</a> changed that.</p>
           <p>The prefix cache was off in every run before this one. With it on, 8-bit KV and a 91,345-token prompt: first token after 262 s cold, 2.35 s for the next turn, 4.6 s for a different task on the same document, 0.54 s for a repeat, 1.7 s after a server restart. These are the server's times; on the first request after a start the client waits about 3.5 s more. Decode at that depth runs at 21 to 23 tok/s on the warm requests. The cold read is paid once per document.</p>
           <details>
             <summary>What does the cache cost?</summary>
             <p>4.26 GB on disk for 91K tokens, 47 KB per token. 40 KB of that is the BF16 K/V of the 39 sliding layers, stored for every 2,048-token block although only the last window is ever attended. At 1M tokens that is about 47 GB per session on disk. A 12 GB hot cache raised the footprint from 20 to 25 GB.</p>
-          </details>
-          <details>
-            <summary>What is still open?</summary>
-            <p>In oMLX: multi-row int8 attention for verify at depth, the last layer's unread attention output in 8-bit prefill, the size and restore time of the cache at 250K tokens and more, batched speculation, the trained draft block of 16. To measure: three full-context sessions at once with the cache on, the stock GPU memory limit of a 48 GB Mac, quantized KV against BF16 KV on output quality, video input, greedy identity with the drafter on the 48 GB build.</p>
           </details>
           <p><a href="#glimmer-depth">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/tools/quant">Run the profile</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/depth">Inspect the measurements</a></p>
         </article>
@@ -1081,8 +1321,8 @@
           </div>
           <h3>The 48 GB build, and what full context costs</h3>
           <p>The 48 GB build: language weights quantized from BF16 at 4 bits and group 128 with oMLX's calibrated oQ4e, 103 modules raised to 5 or 6 bits, joined with Meta's quantized vision tower by the new <code>myron quant graft-glimmer-vision</code>. 16.55 GiB. Clean panel: KL 0.0343, top-1 94.1%, perplexity 4.082, against 0.056, 92.3% and 4.137 for Meta's INT4. Image input passes on the three layout cards. With the drafter and the routing fix it decodes at up to 40.5 tok/s and loads at 20 GB of footprint.</p>
-          <p>One real session at full context on it: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, 9 GB above the loaded 20 GB. Three such sessions project to 39 GB by the reserved KV and to 47 GB by the peak. Three at once are not measured. The speed is the problem: cold prefill averaged 131 tok/s, 2 h 05 min to the first token, and decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.</p>
-          <p>Prefill time over three sizes (55K, 116K, 988K tokens) fits 2.5 s per thousand tokens plus a term in the square of the context: the 13 global layers attend over everything read so far. At 1M tokens the squared term is about two thirds of the time. Decode pays the same attention once per cycle: about 205 ms per cycle at 1M tokens against 83 ms at short context. Tuning the global attention over long 8-bit KV comes before any more fit runs.</p>
+          <p>One real session at full context on it: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, 9 GB above the loaded 20 GB. Three at once are <a href="#slice16-glimmer-all">measured later</a>. Cold prefill averaged 131 tok/s, 2 h 05 min to the first token, and decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.</p>
+          <p>Prefill time over three sizes (55K, 116K, 988K tokens) fits 2.5 s per thousand tokens plus a term in the square of the context: the 13 global layers attend over everything read so far. At 1M tokens the squared term is about two thirds of the time. Decode pays the same attention once per cycle: about 205 ms per cycle at 1M tokens against 83 ms at short context. The <a href="#slice16-glimmer-rows">rows kernel</a> cuts that.</p>
           <p>Published: <a href="https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-MLX">the 48 GB build</a> and <a href="https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128">its group-128 drafter</a> on Hugging Face.</p>
           <p><a href="#glimmer-fit48">See the build</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/fit48">Inspect the measurements</a></p>
         </article>
@@ -1114,15 +1354,15 @@
           <p>The import equals the trained weights at the noise floor: KL 0.00043 against 0.00029 for BF16 scored twice. With FP16 scales it is 0.00017. Both scale types run at the same speed.</p>
           <p>On the first panel the trained INT4 model was KL 0.060 from BF16 with 91.4% top-1 agreement. BF16 rounded to 4 bits with no calibration at group 64 was not further away: 0.055 and 92.1%. So Meta's grid buys size, 4.25 bits per weight at group 128, not closeness to full precision, on this panel.</p>
           <p>A calibrated 5-bit build is closer. On the clean panel oQ5e from BF16 is KL 0.0082 with 97.0% top-1 agreement, against 0.056 and 92.3% for Meta's INT4. The build took 20 minutes, calibrating on a 4-bit proxy because BF16 does not fit, and is 22 GB with the BF16 vision encoder.</p>
-          <p>Speed over eight mixed tasks, 9,216 sampled tokens each: the INT4 import at group 64 decodes at 16.4 tok/s plain and up to 34.7 with a drafter. oQ5e decodes at 13.4 plain and up to 32.1 with a drafter. With a drafter the 5-bit build gives up 7% of the speed. Greedy text with a drafter equals greedy text without one.</p>
+          <p>Speed over eight mixed tasks, 9,216 sampled tokens each: the INT4 import at group 64 decodes at 16.4 tok/s plain and up to 34.7 with a drafter. oQ5e decodes at 13.4 plain and up to 32.1 with a drafter. With a drafter the 5-bit build gives up 7% of the speed. Greedy text with a drafter follows greedy text without one up to the first <a href="#slice16-glimmer-rows">near-tie</a>.</p>
           <p>The verify cycle is not a kernel problem. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16 on every Glimmer projection. The forward on a warm cache costs 64 ms for one row and 72 ms for nine at group 64, 56 and 69 at group 128. The server's cycle costs 88 ms at group 64 and 150 ms at group 128. So 16 ms and 80 ms per cycle come from the speculative path around the forward. The <a href="#slice16-glimmer-routing">next entry</a> finds them: kernel routing.</p>
           <details>
             <summary>What about long context and the KV cache?</summary>
-            <p>At a 116K-token prompt on the group-64 import, plain decode ran at 13.2 tok/s with 1.44 GB of BF16 KV, 14.9 tok/s with 0.74 GB of 8-bit KV and 15.1 tok/s with 0.38 GB of 4-bit KV. Prefill ran at 331 to 339 tok/s. KV stays at 8 bits. The effect of quantized KV on output is not scored yet.</p>
+            <p>At a 116K-token prompt on the group-64 import, plain decode ran at 13.2 tok/s with 1.44 GB of BF16 KV, 14.9 tok/s with 0.74 GB of 8-bit KV and 15.1 tok/s with 0.38 GB of 4-bit KV. Prefill ran at 331 to 339 tok/s. KV stays at 8 bits. Its effect on output is <a href="#slice16-glimmer-full-cache">scored later</a>: KL 0.00076.</p>
           </details>
           <details>
             <summary>What is still open?</summary>
-            <p>Closed since this entry: the build fitted to a memory budget, the vision path, the group-128 verify speed and publication. The later entries carry them. Still open: a quality gate for quantized KV at long context, video input, the trained block of 16, and speed at full context.</p>
+            <p>Closed since this entry: the build fitted to a memory budget, the vision path, the group-128 verify speed and publication. So are the quality of 8-bit KV and three sessions at full context. The later entries carry them. Still open: video input and the trained block of 16.</p>
           </details>
           <p><a href="#glimmer">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/tools/quant">Run the gate</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15">Inspect the measurements</a></p>
         </article>
