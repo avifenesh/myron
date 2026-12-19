@@ -341,8 +341,9 @@ def cmd_import_glimmer(args: argparse.Namespace) -> int:
 def cmd_graft_glimmer_vision(args: argparse.Namespace) -> int:
     from .glimmer import graft_vision
 
-    receipt = graft_vision(args.language, args.vision, args.out)
-    print(json.dumps({k: v for k, v in receipt.items() if k != "files"}, indent=2))
+    receipt = graft_vision(args.language, args.vision, args.out, language_id=args.language_id,
+                           vision_id=args.vision_id)
+    print(json.dumps(receipt, indent=2))  # the whole receipt, as written to OUT/myron-graft.json
     return 0
 
 
@@ -416,6 +417,8 @@ def main(argv=None) -> int:
     p_graft.add_argument("language", help="MLX build whose language tensors are kept")
     p_graft.add_argument("vision", help="MLX build whose vision tensors and vision quantization entries are taken")
     p_graft.add_argument("out", help="Empty output directory")
+    p_graft.add_argument("--language-id", help="Hugging Face repo id of the language build, recorded in the receipt")
+    p_graft.add_argument("--vision-id", help="Hugging Face repo id of the vision build, recorded in the receipt")
     p_graft.set_defaults(func=cmd_graft_glimmer_vision)
 
     p_glim = sub.add_parser("import-glimmer",

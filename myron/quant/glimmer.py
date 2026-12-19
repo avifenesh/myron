@@ -136,6 +136,21 @@ def _sha256(path):
     return digest.hexdigest()
 
 
+def _same_bytes(a, b, step=1 << 26):
+    """Whether two byte arrays are equal, a block at a time: one comparison of two memory maps allocates their size."""
+    return a.size == b.size and all(np.array_equal(a[i:i + step], b[i:i + step]) for i in range(0, a.size, step))
+
+
+def _require_space(out, needed, what):
+    """Refuse a write of `needed` bytes when the disk that will hold `out` has less free."""
+    base = Path(os.path.abspath(out))
+    while not base.exists():
+        base = base.parent
+    free = shutil.disk_usage(base).free
+    if free < needed:
+        raise OSError(f"{out}: the {what} needs {needed / 2**30:.2f} GiB, {free / 2**30:.2f} GiB are free")
+
+
 def unpack4(packed):
     """[N, K/2] bytes -> [N, K] codes, first code in the low nibble."""
     codes = np.empty((packed.shape[0], packed.shape[1] * 2), np.uint8)
@@ -379,12 +394,7 @@ def import_checkpoint(src, out, *, group=128, dtype="bf16", refit=True, workers=
     # The exact bytes of every file written, except the receipt of a few kB.
     needed = (sum(len(_header(rows)) + sum(row[3] for row in rows) for rows in layout.values())
               + sum(len(text.encode()) for text in texts.values()) + sum(path.stat().st_size for path in copies))
-    base = Path(os.path.abspath(out))
-    while not base.exists():
-        base = base.parent
-    free = shutil.disk_usage(base).free
-    if free < needed:
-        raise OSError(f"{out}: the import needs {needed / 2**30:.2f} GiB, {free / 2**30:.2f} GiB are free")
+    _require_space(out, needed, "import")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=out.name + ".", suffix=".partial", dir=out.parent))
     try:
@@ -462,16 +472,12 @@ def verify(src, out, *, workers=8):
     model_type = config.get("model_type", "")
     seen, kinds = set(), {}
 
-    def copy_equal(a, b):
-        return a.size == b.size and all(np.array_equal(a[i:i + (1 << 26)], b[i:i + (1 << 26)])
-                                        for i in range(0, a.size, 1 << 26))
-
     for name in ck.tensors:
         if name in owned:
             continue
         dst = mlx_name(name, model_type)
         if dst not in got.tensors or got.dtype(dst) != ck.dtype(name) or got.shape(dst) != ck.shape(name) \
-                or not copy_equal(ck.raw(name), got.raw(dst)):
+                or not _same_bytes(ck.raw(name), got.raw(dst)):
             raise ValueError(f"{dst}: not a byte copy of {name}")
         seen.add(dst)
     with ThreadPoolExecutor(workers) as pool:
@@ -555,38 +561,110 @@ def verify(src, out, *, workers=8):
 
 
 VISION_PREFIXES = ("vision_tower.", "vision_adapter.", "vision_projection.")
+_PROCESSOR = ("processor_config.json", "preprocessor_config.json")
 
 
 def _is_vision(name):
     return name.startswith(VISION_PREFIXES)
 
 
-def graft_vision(language, vision, out, *, shard_bytes=5 << 30):
+def _quantization(config):
+    """The table MLX loaders read. `quantization_config` is its copy under the Hugging Face name."""
+    return config.get("quantization") or config.get("quantization_config") or {}
+
+
+def _entry(table, module):
+    """What a loader applies to a module: its own entry, else the build's default (as verify reads it)."""
+    entry = table.get(module)
+    if not isinstance(entry, dict):
+        entry = table
+    return {key: entry[key] for key in ("group_size", "bits", "mode") if key in entry}
+
+
+def _vision_layout(ck, table, build):
+    """Kind and shape of every vision matrix of a build, and the entry of each quantized vision module.
+
+    A quantized module counts once, under its weight name, as "packed" with the shape it had before
+    packing: the packed width times 32 over the bits of its entry. Its scales and biases must have
+    the shape that entry's group size gives, so the entry is checked against the tensors. A module
+    without an entry of its own gets the build's default written out.
+    """
+    layout, entries = {}, {}
+    for name in ck.tensors:
+        if not _is_vision(name):
+            continue
+        stem, _, leaf = name.rpartition(".")
+        packed = stem + ".scales" in ck.tensors and stem + ".weight" in ck.tensors
+        if not packed or leaf not in ("weight", "scales", "biases"):
+            layout[name] = (ck.dtype(name), ck.shape(name))
+        if not packed or leaf != "weight":
+            continue
+        entry, shape = _entry(table, stem), ck.shape(name)
+        bits, group = entry.get("bits"), entry.get("group_size")
+        if not (isinstance(bits, int) and isinstance(group, int) and bits > 0 and group > 0 and shape):
+            raise ValueError(f"{build}: {stem} is quantized and the config gives it no group size and bits")
+        columns, rest = divmod(shape[-1] * 32, bits)
+        grid = shape[:-1] + (columns // group,)
+        if ck.dtype(name) != "U32" or rest or columns % group or ck.shape(stem + ".scales") != grid \
+                or (stem + ".biases" in ck.tensors and ck.shape(stem + ".biases") != grid):
+            raise ValueError(f"{build}: the tensors of {stem} do not hold groups of {group} at {bits} bits, "
+                             "as its config says")
+        layout[name] = ("packed", shape[:-1] + (columns,))
+        own = table.get(stem)
+        entries[stem] = dict(own) if isinstance(own, dict) else entry
+    return layout, entries
+
+
+def graft_vision(language, vision, out, *, shard_bytes=5 << 30, language_id=None, vision_id=None):
     """Write an MLX checkpoint with the language tensors of one build and the vision tensors of another.
 
     A build quantized from BF16 keeps a BF16 vision tower. This gives it the quantized tower of an
-    imported release. Every tensor is a byte copy, and the vision modules bring their quantization
-    entries with them. Both builds must describe the same vision modules.
+    imported release. Every tensor is a byte copy. The tensors under the three vision prefixes come
+    from the vision build. Everything else comes from the language build, `perception_emb_norm.*`
+    included when a build has it.
+
+    Every quantized vision module gets an entry of its own in the output config, with the group size
+    and bits it has in the vision build, so none falls back to the language build's default. The
+    language build's own vision entries are dropped.
+
+    The two builds must hold the same vision matrices with the same shapes, the same dtypes where
+    neither side is quantized, the same vision config and the same processor files. Of the other side
+    files the language build's copy is taken, and the vision build's where the language build has none.
+
+    Every check, the free-space check included, runs before the first write. The files go to a
+    temporary directory next to `out`. It becomes `out` after the written tensors and config were
+    read back and checked. A failure leaves nothing behind. Returns the receipt, which is also
+    written as myron-graft.json: both inputs by path, repo id and file hashes, and the written shards.
     """
     language, vision, out = Path(language), Path(vision), Path(out)
-    if out.exists() and any(out.iterdir()):
-        raise FileExistsError(f"{out} is not empty")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise FileExistsError(f"{out} is not an empty directory")
     base, donor = Checkpoint(language), Checkpoint(vision)
-
-    def modules_of(ck):
-        return {n for n in ck.tensors if _is_vision(n) and not n.endswith((".scales", ".biases"))}
-
-    if modules_of(base) != modules_of(donor) or not modules_of(donor):
-        raise ValueError("the two builds do not hold the same vision tensors")
     config = json.loads((language / "config.json").read_text())
     other = json.loads((vision / "config.json").read_text())
+    ours, _ = _vision_layout(base, _quantization(config), "language build")
+    theirs, entries = _vision_layout(donor, _quantization(other), "vision build")
+    if set(ours) != set(theirs) or not theirs:
+        raise ValueError("the two builds do not hold the same vision tensors")
+    for name, (kind, shape) in theirs.items():
+        mine = ours[name]
+        if mine[1] != shape or ("packed" not in (kind, mine[0]) and mine[0] != kind):
+            raise ValueError(f"{name}: {mine[0]} {list(mine[1])} in the language build, "
+                             f"{kind} {list(shape)} in the vision build")
     if config.get("vision_config") != other.get("vision_config"):
         raise ValueError("the two builds have different vision configs")
+    for name in _PROCESSOR:
+        pair = [json.loads((root / name).read_text()) for root in (language, vision) if (root / name).is_file()]
+        if len(pair) == 2 and pair[0] != pair[1]:
+            raise ValueError(f"the two builds have different {name}")
+    merged = dict(config)
     for key in ("quantization", "quantization_config"):
         if key in config or key in other:
-            merged = {k: v for k, v in config.get(key, {}).items() if not (isinstance(v, dict) and _is_vision(k + "."))}
-            merged.update({k: v for k, v in other.get(key, {}).items() if isinstance(v, dict) and _is_vision(k + ".")})
-            config[key] = merged
+            # A table the language build lacks starts from its other one, so the default is never missing.
+            table = config.get(key) or _quantization(config) \
+                or {k: v for k, v in _quantization(other).items() if not isinstance(v, dict)}
+            merged[key] = {k: v for k, v in table.items() if not (isinstance(v, dict) and _is_vision(k + "."))}
+            merged[key].update(entries)
     rows = [(n, base, base.tensors[n]) for n in base.tensors if not _is_vision(n)]
     rows += [(n, donor, donor.tensors[n]) for n in donor.tensors if _is_vision(n)]
     shards, size = [[]], 0
@@ -596,30 +674,47 @@ def graft_vision(language, vision, out, *, shard_bytes=5 << 30):
             size = 0
         shards[-1].append((name, dtype, shape, ck.raw(name)))
         size += nbytes
+    files = [f"model-{index:05d}-of-{len(shards):05d}.safetensors" for index in range(1, len(shards) + 1)]
+    weight_map = {name: file for file, shard in zip(files, shards) for name, *_ in shard}
+    texts = {"model.safetensors.index.json": json.dumps({"metadata": {"format": "mlx"}, "weight_map": weight_map},
+                                                        indent=2) + "\n",
+             "config.json": json.dumps(merged, indent=2) + "\n"}
+    skip = {"config.json", "model.safetensors.index.json", "README.md"}
+    copies = {}
+    for source in (language, vision):
+        for path in sorted(source.iterdir()):
+            keep = path.is_file() and path.suffix != ".safetensors" and path.name not in skip
+            if keep and not path.name.startswith("myron-"):
+                copies.setdefault(path.name, path)
+    # The exact bytes of every file written, except the receipt of a few kB.
+    needed = (sum(len(_header([(n, d, s, data.nbytes) for n, d, s, data in shard])) + sum(row[3].nbytes for row in shard)
+                  for shard in shards)
+              + sum(len(text.encode()) for text in texts.values()) + sum(path.stat().st_size for path in copies.values()))
+    _require_space(out, needed, "graft")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=out.name + ".", suffix=".partial", dir=out.parent))
     try:
-        weight_map = {}
-        for index, shard in enumerate(shards, 1):
-            file = f"model-{index:05d}-of-{len(shards):05d}.safetensors"
+        for file, shard in zip(files, shards):
             write_safetensors(tmp / file, shard)
-            weight_map.update((name, file) for name, *_ in shard)
-        (tmp / "model.safetensors.index.json").write_text(
-            json.dumps({"metadata": {"format": "mlx"}, "weight_map": weight_map}, indent=2) + "\n")
-        (tmp / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-        skip = {"config.json", "model.safetensors.index.json", "README.md"}
-        for source in (language, vision):
-            for path in sorted(source.iterdir()):
-                keep = path.is_file() and path.suffix != ".safetensors" and path.name not in skip
-                if keep and not path.name.startswith("myron-") and not (tmp / path.name).exists():
-                    shutil.copyfile(path, tmp / path.name)
+        for name, text in texts.items():
+            (tmp / name).write_text(text)
+        for name, path in copies.items():
+            shutil.copyfile(path, tmp / name)
         written = Checkpoint(tmp)
         for name, ck, _ in rows:
-            if written.tensors[name][1:3] != ck.tensors[name][1:3] or not np.array_equal(written.raw(name), ck.raw(name)):
+            if written.tensors[name][1:3] != ck.tensors[name][1:3] or not _same_bytes(written.raw(name), ck.raw(name)):
                 raise ValueError(f"{name} was not copied byte for byte")
+        # The written config must give every quantized module what its own build gave it.
+        table = _quantization(json.loads((tmp / "config.json").read_text()))
+        for name in written.tensors:
+            stem, _, leaf = name.rpartition(".")
+            source = other if _is_vision(name) else config
+            if leaf == "scales" and _entry(table, stem) != _entry(_quantization(source), stem):
+                raise ValueError(f"{stem}: the written config does not give it the quantization of its build")
         receipt = {
-            "format": "myron-glimmer-graft-v1",
-            "language": receipt_path(language), "vision": receipt_path(vision),
+            "format": "myron-glimmer-graft-v2",
+            "language": {"path": receipt_path(language), "id": language_id, "files": _source_files(language)},
+            "vision": {"path": receipt_path(vision), "id": vision_id, "files": _source_files(vision)},
             "language_tensors": sum(1 for n, ck, _ in rows if ck is base),
             "vision_tensors": sum(1 for n, ck, _ in rows if ck is donor),
             "bytes": {"language": sum(r[2][4] for r in rows if r[1] is base),
