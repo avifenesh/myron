@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--task", default="Write a detailed, well organized summary of the text above in about 300 words.")
     ap.add_argument("--prompts", help="JSONL of {name, prompt}: time each prompt instead of the sized panel prompts")
     ap.add_argument("--extra", default="{}")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds to wait for one answer")
     args = ap.parse_args()
     texts = []
     with open(args.panel, encoding="utf-8") as fh:
@@ -48,7 +49,7 @@ def main():
                            **json.loads(args.extra)}
                 req = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/chat/completions",
                                              data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=1800) as resp:
+                with urllib.request.urlopen(req, timeout=args.timeout) as resp:
                     usage = json.load(resp)["usage"]
                 if run or index:  # the very first request warms the kernels and is not counted
                     rows.append(usage)
@@ -70,7 +71,7 @@ def main():
                        "chat_template_kwargs": {"reasoning_effort": "high"}, **json.loads(args.extra)}
             req = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/chat/completions",
                                          data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=1800) as resp:
+            with urllib.request.urlopen(req, timeout=args.timeout) as resp:
                 usage = json.load(resp)["usage"]
             if run:  # the first run warms the kernels and is not counted
                 rows.append(usage)
