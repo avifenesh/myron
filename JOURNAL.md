@@ -677,7 +677,7 @@ The stored session takes 46 GB on disk. After a server restart the first token c
 
 Decode at 988K tokens, one session, five sampled answers of 256 tokens: 14.8 tok/s median and up to 15.2 with the rows kernel, 11.2 and up to 11.4 with the routing change alone. 1.8 tokens per cycle, 58% of drafts accepted.
 
-Two things broke at this size. Writing the session to the cache took the server from 30 to 49 GB for about a minute: the pool of blocks waiting for the disk is capped by a count that allows 30% of host RAM, and a block of this model is 95 MB. And the next turn, sent 36 s after the first answer while that write was still running, reused nothing and started the two-hour read again. I stopped it by hand and ran the rest from the stored cache.
+Two things broke at this size. Writing the session to the cache took the server from 30 to 49 GB for about a minute: the pool of blocks waiting for the disk is capped by a count, 252 here, sized for an estimated 27 MB a block, and a block of this model is 95 MB. And the next turn, sent 36 s after the first answer while that write was still running, reused nothing and started the two-hour read again. I stopped it by hand and ran the rest from the stored cache.
 
 Three sessions on the document at once, each with its own task: 4.4 to 6.3 tok/s each, 43 to 46 GB of footprint while they run, and a 60 GB peak. That does not fit a 48 GB Mac. The steady part is the model, three times 6.4 GB of KV and about 5 GB more. The peak and the slow decode fit what the review of the batched stack warned about and I have not measured yet: at each 256-token cache boundary the batch is taken apart and merged again, a copy of every row's KV with the old and the new alive together.
 
