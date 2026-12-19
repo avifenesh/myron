@@ -1,0 +1,132 @@
+{
+ "model": "fit48-oq4e-g128",
+ "format": "native",
+ "engine": {
+  "omlx": "0.8.7",
+  "mlx": "0.32.5"
+ },
+ "prefill_chunk_tokens": 2048,
+ "patches": {
+  "cache_rollback": true,
+  "verify_qmm": true,
+  "drafter_target": true,
+  "sdpa256_attention": true,
+  "verify_sdpa_split": true,
+  "q4_mlp": true,
+  "q4_prefill_linear": false,
+  "muse_q4_prefill": true
+ },
+ "depths": {
+  "20480": {
+   "available_gib": 31.0,
+   "cache_gib": 0.36,
+   "cache": "real prefill of 20480 tokens",
+   "prefill": {
+    "total_ms": 5164.02,
+    "runs_ms": [
+     5168.7,
+     5164.0,
+     5153.4
+    ],
+    "split_total_ms": 5225.42,
+    "split_ms": {
+     "attn_global": 391.33,
+     "attn_sliding": 312.93,
+     "append_global": 8.99,
+     "append_sliding": 16.2,
+     "head": 0.0,
+     "rest": 4495.99
+    },
+    "peak_gib": 16.62,
+    "tok_s": 396.6
+   },
+   "floors": {
+    "layer_bytes": 20971520,
+    "read_pass_ms": 0.64,
+    "read_gb_s": 32.7
+   },
+   "decode_cache_tokens": 20480,
+   "verify9": {
+    "total_ms": 109.47,
+    "runs_ms": [
+     110.2,
+     108.9,
+     110.0,
+     109.5,
+     128.5,
+     121.1,
+     110.7,
+     108.5,
+     108.1,
+     109.5,
+     108.0,
+     107.9
+    ],
+    "split_total_ms": 150.23,
+    "split_ms": {
+     "attn_global": 28.75,
+     "attn_sliding": 19.03,
+     "append_global": 2.36,
+     "append_sliding": 8.32,
+     "head": 4.33,
+     "rest": 87.44
+    },
+    "peak_gib": 15.5
+   },
+   "verify3": {
+    "total_ms": 84.5,
+    "runs_ms": [
+     84.4,
+     85.2,
+     84.3,
+     84.5,
+     84.4,
+     85.7,
+     84.8,
+     86.0,
+     84.5,
+     85.6,
+     84.1,
+     83.7
+    ],
+    "split_total_ms": 123.9,
+    "split_ms": {
+     "attn_global": 3.81,
+     "attn_sliding": 16.02,
+     "append_global": 2.21,
+     "append_sliding": 8.12,
+     "head": 4.27,
+     "rest": 89.48
+    },
+    "peak_gib": 15.42
+   },
+   "step1": {
+    "total_ms": 64.03,
+    "runs_ms": [
+     63.7,
+     63.6,
+     63.5,
+     65.4,
+     64.0,
+     65.3,
+     66.7,
+     65.0,
+     64.0,
+     66.1,
+     64.0,
+     63.8
+    ],
+    "split_total_ms": 103.74,
+    "split_ms": {
+     "attn_global": 5.06,
+     "attn_sliding": 8.04,
+     "append_global": 2.14,
+     "append_sliding": 6.75,
+     "head": 4.1,
+     "rest": 77.65
+    },
+    "peak_gib": 15.41
+   }
+  }
+ }
+}

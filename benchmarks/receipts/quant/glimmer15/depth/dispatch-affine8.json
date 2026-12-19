@@ -1,0 +1,627 @@
+{
+ "attention": [
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "causal",
+   "options": {
+    "mask": "causal",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, N, N]",
+   "rows": 2048,
+   "sliding_layer": true,
+   "count": 39
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1422:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4._native_attention",
+   "kernel_mask": "causal",
+   "keys": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "ran_int8_kernel": false,
+   "rows": 2048,
+   "sliding_layer": false,
+   "count": 117
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1445:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4.Affine4Codec.dequantize_rotated",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "rows": 2048,
+   "sliding_layer": false,
+   "state": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "to": "bfloat16",
+   "count": 117
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1448:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4.Affine4Codec.dequantize_rotated",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "rows": 2048,
+   "sliding_layer": false,
+   "state": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "to": "bfloat16",
+   "count": 117
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1454:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "options": {
+    "force_fused": "true",
+    "mask": "causal",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, N, N]",
+   "rows": 2048,
+   "sliding_layer": false,
+   "count": 117
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[N, N]",
+   "options": {
+    "mask": "bool[N, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, N, N]",
+   "rows": 2048,
+   "sliding_layer": true,
+   "count": 312
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[N, N]",
+   "options": {
+    "mask": "bool[N, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, N, N]",
+   "rows": "other",
+   "sliding_layer": true,
+   "count": 39
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1422:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4._native_attention",
+   "kernel_mask": "causal",
+   "keys": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "ran_int8_kernel": false,
+   "rows": "other",
+   "sliding_layer": false,
+   "count": 13
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1445:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4.Affine4Codec.dequantize_rotated",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "rows": "other",
+   "sliding_layer": false,
+   "state": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "to": "bfloat16",
+   "count": 13
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1448:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4.Affine4Codec.dequantize_rotated",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "rows": "other",
+   "sliding_layer": false,
+   "state": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "to": "bfloat16",
+   "count": 13
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1454:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "options": {
+    "force_fused": "true",
+    "mask": "causal",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, N, N]",
+   "rows": "other",
+   "sliding_layer": false,
+   "count": 13
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": null,
+   "options": {
+    "mask": null,
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 1, N]",
+   "rows": 1,
+   "sliding_layer": true,
+   "count": 78
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1422:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4._native_attention",
+   "kernel_mask": null,
+   "keys": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": null,
+   "ran_int8_kernel": true,
+   "rows": 1,
+   "sliding_layer": false,
+   "count": 26
+  },
+  {
+   "chain": [
+    "omlx/speculative/dflash/drafter.py:276:stock",
+    "omlx/speculative/dflash/drafter.py:291:_block_attention",
+    "omlx/speculative/dflash/drafter.py:1033:_draft_batched",
+    "omlx/speculative/dflash/drafter.py:644:draft",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:3789:_post_init_mtp",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:1538:_prepare_mtp_state_for_next"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 8, N, N]",
+   "options": {
+    "mask": "bool[1, 1, 1, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 9, N]",
+   "rows": "2-48",
+   "count": 5
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[3, N]",
+   "options": {
+    "mask": "bool[3, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 3, N]",
+   "rows": "2-48",
+   "sliding_layer": true,
+   "count": 195
+  },
+  {
+   "chain": [
+    "omlx/affine4.py:1422:attention",
+    "omlx/patches/turboquant_attention.py:1019:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "omlx.affine4._native_attention",
+   "kernel_mask": "causal",
+   "keys": "{\"norms\": \"float32[1, 2, N]\", \"indices\": \"uint32[1, 2, N, 32]\"}",
+   "layer_cache": "omlx.affine4.Affine8KVCache",
+   "layer_mask": "causal",
+   "ran_int8_kernel": true,
+   "rows": "2-48",
+   "sliding_layer": false,
+   "count": 260
+  },
+  {
+   "chain": [
+    "omlx/speculative/dflash/drafter.py:276:stock",
+    "omlx/speculative/dflash/drafter.py:291:_block_attention",
+    "omlx/speculative/dflash/drafter.py:1033:_draft_batched",
+    "omlx/speculative/dflash/drafter.py:708:predraft_batch",
+    "omlx/speculative/dflash/drafter.py:666:predraft",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:4872:_predraft"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 8, N, N]",
+   "options": {
+    "mask": "bool[1, 1, 1, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 9, N]",
+   "rows": "2-48",
+   "count": 100
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[2, N]",
+   "options": {
+    "mask": "bool[2, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 2, N]",
+   "rows": "2-48",
+   "sliding_layer": true,
+   "count": 195
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[6, N]",
+   "options": {
+    "mask": "bool[6, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 6, N]",
+   "rows": "2-48",
+   "sliding_layer": true,
+   "count": 195
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[7, N]",
+   "options": {
+    "mask": "bool[7, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 7, N]",
+   "rows": "2-48",
+   "sliding_layer": true,
+   "count": 156
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[9, N]",
+   "options": {
+    "mask": "bool[9, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 9, N]",
+   "rows": "2-48",
+   "sliding_layer": true,
+   "count": 39
+  },
+  {
+   "chain": [
+    "mlx_lm/models/base.py:132:scaled_dot_product_attention",
+    "omlx/patches/turboquant_attention.py:1145:patched_sdpa",
+    "omlx/patches/sdpa256_attention.py:500:patched_vlm_sdpa",
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:168:__call__"
+   ],
+   "fn": "mx.fast.scaled_dot_product_attention",
+   "keys": "bfloat16[1, 2, N, N]",
+   "layer_cache": "mlx_vlm.models.cache.RotatingKVCache",
+   "layer_mask": "bool[5, N]",
+   "options": {
+    "mask": "bool[5, N]",
+    "sinks": null
+   },
+   "queries": "bfloat16[1, 32, 5, N]",
+   "rows": "2-48",
+   "sliding_layer": true,
+   "count": 1
+  }
+ ],
+ "forwards": [
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:96:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/models/vlm.py:640:_omlx_prefill",
+    "omlx/scheduler.py:5082:_do_external_prefill",
+    "omlx/scheduler.py:14807:_schedule_waiting"
+   ],
+   "tokens": [
+    1,
+    2048
+   ],
+   "count": 8
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/models/vlm.py:640:_omlx_prefill",
+    "omlx/scheduler.py:5082:_do_external_prefill",
+    "omlx/scheduler.py:14807:_schedule_waiting"
+   ],
+   "tokens": [
+    1,
+    2048
+   ],
+   "count": 1
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/models/vlm.py:640:_omlx_prefill",
+    "omlx/scheduler.py:5082:_do_external_prefill",
+    "omlx/scheduler.py:14807:_schedule_waiting"
+   ],
+   "tokens": [
+    1,
+    546
+   ],
+   "count": 1
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "mlx_lm/generate.py:1450:_step",
+    "omlx/scheduler.py:983:_patched_generation_batch_step",
+    "mlx_lm/generate.py:1406:__init__"
+   ],
+   "tokens": [
+    1,
+    1
+   ],
+   "count": 1
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:3714:_post_init_mtp"
+   ],
+   "tokens": [
+    1,
+    1
+   ],
+   "count": 1
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:5080:_run_verify_cycle_chain"
+   ],
+   "tokens": [
+    1,
+    3
+   ],
+   "count": 5
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:5080:_run_verify_cycle_chain"
+   ],
+   "tokens": [
+    1,
+    2
+   ],
+   "count": 5
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:5080:_run_verify_cycle_chain"
+   ],
+   "tokens": [
+    1,
+    6
+   ],
+   "count": 5
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:5080:_run_verify_cycle_chain"
+   ],
+   "tokens": [
+    1,
+    7
+   ],
+   "count": 4
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:5080:_run_verify_cycle_chain"
+   ],
+   "tokens": [
+    1,
+    9
+   ],
+   "count": 1
+  },
+  {
+   "caches": {
+    "mlx_vlm.models.cache.RotatingKVCache": 39,
+    "omlx.affine4.Affine8KVCache": 13
+   },
+   "caller": [
+    "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py:287:__call__",
+    "omlx/patches/mlx_lm_mtp/drafter_target.py:101:__call__",
+    "omlx/models/vlm.py:776:__call__",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2392:_call_backbone_impl",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:2338:_call_backbone_captured",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py:5080:_run_verify_cycle_chain"
+   ],
+   "tokens": [
+    1,
+    5
+   ],
+   "count": 1
+  }
+ ]
+}
