@@ -1,0 +1,10 @@
+2026-12-19 18:42:43,891 - omlx.cache.paged_ssd_cache - INFO - PagedSSDCacheManager initialized: dir=~/.cache/glimmer15/ssd-cache-store, max_size=22.00 GB, auto_size=False, existing_files=0, disk_free=29.92 GB, cache_used=0 B, incompatible_files=0
+2026-12-19 19:19:29,748 - omlx.scheduler - DEBUG - Submitted async store_cache for 0dd85e20-e1f6-43ab-b48b-ed71383bca21 (398133 tokens, 398263 total: 398135 prompt + 128 output)
+2026-12-19 19:19:48,012 - omlx.cache.prefix_cache - DEBUG - Stored cache for 0dd85e20-e1f6-43ab-b48b-ed71383bca21: 195 blocks (195 saved to tiered cache), 398133 tokens
+2026-12-19 19:19:48,558 - omlx.cache.prefix_cache - DEBUG - Cache hit for 5c45528d-73a5-4f4e-b09e-6c21b9f654ab: 195 blocks, 398133 tokens
+2026-12-19 19:19:48,558 - omlx.cache.prefix_cache - DEBUG - Failed to load block 1 from tiered cache, using 0 valid blocks
+2026-12-19 19:19:48,558 - omlx.cache.prefix_cache - DEBUG - Removed missing block 1 from hash cache
+2026-12-19 19:19:48,558 - omlx.scheduler - DEBUG - Request 5c45528d-73a5-4f4e-b09e-6c21b9f654ab: paged cache reconstruction failed, released shared blocks
+2026-12-19 19:19:48,568 - omlx.scheduler - INFO - prefix cache: request 5c45528d-73a5-4f4e-b09e-6c21b9f654ab re-prefills 398159 of 398159 tokens (reused 0); closest stored sequence 0dd85e20-e1f6-43ab-b48b-ed71383bca21 shares the first 398133 of 398133 comparable tokens before diverging
+2026-12-19 19:27:09,916 - omlx.scheduler - INFO - Prefill interrupted at 126976/398159 tokens: 1 request(s) aborted
+2026-12-19 19:27:11,981 - omlx.cache.prefix_cache - DEBUG - Stored cache for 5c45528d-73a5-4f4e-b09e-6c21b9f654ab: 62 blocks (62 saved to tiered cache), 126976 tokens

@@ -710,3 +710,15 @@ Speed at that depth is settled by the work: three sessions decode at 4.4 to 6.3 
 At 252K tokens the store bounded by bytes and the follow-up that waits for the store change nothing: that store takes 5.5 s. A 400K-token session is being run to test them where they matter.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{three-1m,val-252k}/`.
+
+## 2026-12-19 19:45 Jerusalem · Slice 16 · Three full-context sessions without the spike, and why a stored session was read again
+
+A finished session now leaves the batch one layer at a time: gather the rows that stay, copy the finished row out, free the old buffer, next layer (oMLX branch `perf/leave-no-copy-v2`). By a probe on synthetic caches a leave from three 1M-token rows peaks at 1.6 GB, where main reaches 20.8 GB and 26.7 GB at the token after it. On the server, three sessions on the stored 988K-token document, five rounds, 15 answers of 256 and 700 tokens: the process peaks at 45 GB, 59 to 60 before. No aborts, no GPU timeouts. Speed is what it was, 5.2 to 7.1 tok/s each. The first round ran at 2.5 to 3.0 and I do not know why.
+
+45 GB is not a 48 GB Mac yet. The model with its drafter is 20 GB and the KV of three sessions 19.2, so about 5 GB is overhead. That is next.
+
+The follow-up turn that read a stored session again is explained, and not by the wait I blamed at 17:55. Reproduced at 398K tokens with a debug log: while the cache stores a session it evicts the head of that same session. Prefill parks one snapshot of the sliding layers per block on the cache disk, 194 of 82 MB here. The size limit takes those files for space lost to others and shrinks below the session being stored, and eviction goes oldest first, which is block 0. 46 blocks were gone, positions 0 to 45 of 195. The lookup found the chain, could not load the first block, and reused nothing. It needs a long session and a disk that is not mostly free: 29.9 GB here, 71 GB at 988K tokens. A fix is being written. The change that made the follow-up wait longer is shelved: nothing measured needs it.
+
+Plain KV rows in the shared verify no longer move on a commit (they moved the whole history of every lagging row). The server check is running.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/{three-1m-leave-fix,store-400k}/`.

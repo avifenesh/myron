@@ -1,0 +1,4 @@
+disk free: 29 GB
+== 18:42:38 glimmer15-v2 b321b92d
+MISS: 2026-12-19 19:19:48,568 - omlx.scheduler - INFO - prefix cache: request 5c45528d-73a5-4f4e-b09e-6c21b9f654ab re-prefills 398159 of 398159 tokens (reused 0); closest stored sequence 0dd85e20-e1f6-43ab-b48b-ed71383bca21 shares the first 398133 of 398133 comparab
+STORE400-DONE (stopped by hand after the first arm)
