@@ -659,7 +659,7 @@
 
       <h3 id="glimmer-depth">What Full Context Costs</h3>
       <p>
-        One real session at full context on the 48 GB build: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, so three such sessions come to about 42 GB. The memory target holds. The speed does not. Cold prefill averaged 131 tok/s, 2 h 05 min to the first token. Decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.
+        One real session at full context on the 48 GB build: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, 9 GB above the loaded 20 GB. Three such sessions project to 39 GB by the reserved KV and to 47 GB by the peak. Three at once are not measured. The speed is the problem. Cold prefill averaged 131 tok/s, 2 h 05 min to the first token. Decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.
       </p>
       <p>
         <code>context_depth_profile.py</code> times a prefill chunk, a verify and a one-row step on a cache fabricated at any depth, the way the server dispatches them. Integrating its chunk times over the 988K prompt gives 7,260 s. The server took 7,525 s. <code>cache_probe.py</code> measures the prefix cache: the cold read is paid once per document.
@@ -703,7 +703,7 @@
           </div>
 
           <figcaption>
-            With oMLX's paged SSD cache on and 8-bit KV, the prompt costs 262 s cold. Then 2.35 s for the next turn, 4.6 s for another task on the same document, 0.54 s for a repeat and 1.7 s after a server restart. Decode at that depth runs at 21 to 23 tok/s. On disk the cache takes 47 KB per token. 40 KB of it is the BF16 state of the 39 sliding layers, saved at every 2,048-token block although only the last window is ever attended. A 12 GB hot cache raised the footprint from 20 to 25 GB.
+            With oMLX's paged SSD cache on and 8-bit KV, the prompt costs 262 s cold. Then 2.35 s for the next turn, 4.6 s for another task on the same document, 0.54 s for a repeat and 1.7 s after a server restart. These are the server's times; on the first request after a start the client waits about 3.5 s more. Decode at that depth runs at 21 to 23 tok/s on the warm requests. On disk the cache takes 47 KB per token. 40 KB of it is the BF16 state of the 39 sliding layers, saved at every 2,048-token block although only the last window is ever attended. A 12 GB hot cache raised the footprint from 20 to 25 GB.
           </figcaption>
         </figure>
       </div>
@@ -1046,7 +1046,7 @@
               <td><a href="#slice16-glimmer-depth"><code>quant/glimmer15/cache/first-100000.json</code></a></td>
               <td class="col-ours">Apple M5 Pro</td>
               <td>64 GB</td>
-              <td>Prefix cache on a 91,345-token prompt: 262 s cold, 2.35 s for the next turn, 4.6 s for another task on the same document. 1.7 s after a server restart (<code>restart-100000.json</code>).</td>
+              <td>Prefix cache on a 91,345-token prompt: 262 s cold, 2.35 s for the next turn, 4.6 s for another task on the same document. 1.7 s after a server restart, by the server's clock (<code>restart-100000.json</code>).</td>
               <td><code>dbe3a71a5a02a9db…</code></td>
             </tr>
           </tbody>
@@ -1063,7 +1063,7 @@
           <p><code>context_depth_profile.py</code> times a prefill chunk, a verify and a one-row step on a cache fabricated at any depth, split by component, the way the server dispatches them. A real 20K-token prefill and a fabricated cache agree within 3% on global attention. Integrating its chunk times over the 988K prompt gives 7,260 s. The server took 7,525 s.</p>
           <p>Prefill at 1M tokens, 8-bit KV: a 2,048-token chunk takes 25.8 s. Global attention is 21.9 s of it, projections and MLP 4.5 s, sliding attention 0.3 s. MLX's fused attention runs at 10.2 to 10.7e12 multiply-accumulates per second on this GPU, a plain BF16 matmul at 4.4 to 4.8e12. At the fused rate the squared work of a 988K prompt is about 4,860 s. A cold read at full context is close to what this GPU does with exact attention. One exact saving: nothing reads the last layer's attention output in prefill, but the 8-bit path evaluates it. Skipping it takes a chunk at 1M from 25.82 to 24.32 s.</p>
           <p>Decode at 1M tokens, 8-bit KV: a one-row step is 96 ms, 37 of them global attention. A 9-row verify is 319 ms, 239 in global attention. Each extra row adds about 28 ms. Per layer the int8 kernel takes 18.3 ms for 9 rows and 12.6 for 6, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows over twice the bytes. A plain step at 96 ms is 10.4 tok/s, so at this depth the drafter buys nothing today. The multi-row int8 attention is the next engine change.</p>
-          <p>The prefix cache was off in every run before this one. With it on, 8-bit KV and a 91,345-token prompt: first token after 262 s cold, 2.35 s for the next turn, 4.6 s for a different task on the same document, 0.54 s for a repeat, 1.7 s after a server restart. Decode at that depth runs at 21 to 23 tok/s. The cold read is paid once per document.</p>
+          <p>The prefix cache was off in every run before this one. With it on, 8-bit KV and a 91,345-token prompt: first token after 262 s cold, 2.35 s for the next turn, 4.6 s for a different task on the same document, 0.54 s for a repeat, 1.7 s after a server restart. These are the server's times; on the first request after a start the client waits about 3.5 s more. Decode at that depth runs at 21 to 23 tok/s on the warm requests. The cold read is paid once per document.</p>
           <details>
             <summary>What does the cache cost?</summary>
             <p>4.26 GB on disk for 91K tokens, 47 KB per token. 40 KB of that is the BF16 K/V of the 39 sliding layers, stored for every 2,048-token block although only the last window is ever attended. At 1M tokens that is about 47 GB per session on disk. A 12 GB hot cache raised the footprint from 20 to 25 GB.</p>
@@ -1081,7 +1081,7 @@
           </div>
           <h3>The 48 GB build, and what full context costs</h3>
           <p>The 48 GB build: language weights quantized from BF16 at 4 bits and group 128 with oMLX's calibrated oQ4e, 103 modules raised to 5 or 6 bits, joined with Meta's quantized vision tower by the new <code>myron quant graft-glimmer-vision</code>. 16.55 GiB. Clean panel: KL 0.0343, top-1 94.1%, perplexity 4.082, against 0.056, 92.3% and 4.137 for Meta's INT4. Image input passes on the three layout cards. With the drafter and the routing fix it decodes at up to 40.5 tok/s and loads at 20 GB of footprint.</p>
-          <p>One real session at full context on it: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, so three such sessions come to about 42 GB. The memory target holds. The speed does not: cold prefill averaged 131 tok/s, 2 h 05 min to the first token, and decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.</p>
+          <p>One real session at full context on it: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, 9 GB above the loaded 20 GB. Three such sessions project to 39 GB by the reserved KV and to 47 GB by the peak. Three at once are not measured. The speed is the problem: cold prefill averaged 131 tok/s, 2 h 05 min to the first token, and decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.</p>
           <p>Prefill time over three sizes (55K, 116K, 988K tokens) fits 2.5 s per thousand tokens plus a term in the square of the context: the 13 global layers attend over everything read so far. At 1M tokens the squared term is about two thirds of the time. Decode pays the same attention once per cycle: about 205 ms per cycle at 1M tokens against 83 ms at short context. Tuning the global attention over long 8-bit KV comes before any more fit runs.</p>
           <p>Published: <a href="https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-MLX">the 48 GB build</a> and <a href="https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128">its group-128 drafter</a> on Hugging Face.</p>
           <p><a href="#glimmer-fit48">See the build</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/fit48">Inspect the measurements</a></p>

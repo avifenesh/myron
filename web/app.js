@@ -2120,7 +2120,7 @@
 
     svg.setAttribute(
       "aria-label",
-      "Time to the first token on a 91,345-token prompt with the prefix cache on, in seconds on a log axis. " +
+      "Time to the first token by the server's clock on a 91,345-token prompt with the prefix cache on, in seconds on a log axis. " +
         GLIMMER_CACHE.map((r) => `${r.name}: ${r.text}`).join(". ") +
         `. On disk the cache takes ${disk.perTokenKb} KB per token, ${disk.slidingKb} KB of it the BF16 state of the sliding layers.`
     );
