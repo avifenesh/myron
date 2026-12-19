@@ -139,7 +139,6 @@ Implemented all four 2025–2026 RLVR modes in `myron/recipes/rl_grpo.py` (`grpo
   - In-memory GPU delta sync median: **`19.67 ms`**; atomic PEFT `.safetensors` disk stage + sync (`vLLM`/`SGLang` hot-reload path): **`38.40 ms`**; post-sync logprob parity error: **`0.0` nats**.
 - **30-Step CUDA RLVR Policy Climb (`0 GiB` `disable_adapters()` Reference KL):** Both `DAPO` and `GSPO` climbed **`84.7×` (`0.0059 → 0.5000`)** in 30 steps at **`0.1358 GiB`** total training peak VRAM delta.
 
-
 ---
 
 ## 2026-12-14 · Entry 005 — Slice 5 Measured on Bare-Metal `24 GB RTX 4090`: Zero-KV Tether Drafters at `V = 248,320` & `oMLX` Exporter
@@ -250,7 +249,6 @@ At every pipeline boundary, execution paused under the `AGENTS.md` stop-and-perf
 - **Disassembly Diagnosis of `1.7B` Raw-Hex Synthesis & Capstone Tic-Tac-Toe Limits:**
   - Without an assembler, generating raw hex bytes that pass all 20 unseen test vectors (`test_syn pass@1 = 0.0%` across all `1.7B` arms) or play a 200-game Tic-Tac-Toe AI tournament (`0.0%` non-loss across all `1.7B` arms) hits single-bit ModR/M and signed `rel8` branch-offset precision limits at `1.7B` scale: `objdump` inspection confirms trained `1.7B` adapters emit valid, non-crashing `x86-64` instruction streams (`31 c0` `xor eax,eax`, `48 85 ff` `test rdi,rdi`, `40 0f b6 c7` `movzx eax,dil`, `80 3c 04 00`, `c3` `ret`) that execute cleanly in `PROT_EXEC` memory and pass up to `423 / 600` (`70.5%`) `ttt_1_check_winner` boards and `107 / 200` (`53.5%`) `ttt_2_legal_apply` transitions without `SIGSEGV`, while off-by-one ModR/M register bits (`c6` vs `ce`) or `rel8` jump displacements prevent multi-loop 3×3 minimax/tactical completion at `1.7B` scale.
 
-
 ---
 
 ## 2026-12-15 · Entry 009 — Slice 9 Shipped on `2× NVIDIA A100-SXM4-40GB`: Turnkey HF/`PEFT` Interop, Data/Shard Builders, CLI & Multi-GPU `torchrun` DDP
@@ -285,7 +283,6 @@ In Slice 8 (`experiments/qwen_machine_code/run_campaign_cuda.py`), `myron`'s ker
   - **2-GPU Iso-Global-Batch (`grad_accum=1`, 8 seqs/step):** **`2,769.9 tok/s` (`19.564 s` train loop = `1.68×` strong-scaling wall-clock speedup**, `2.031 GiB`/rank).
   - **2-GPU Weak Scaling (`grad_accum=2`, 16 seqs/step):** **`3,193.5 tok/s` (`1.94×` throughput scaling = `96.8%` parallel efficiency**, `2.068 GiB`/rank).
   - **2-GPU NCCL Rank-0 vs Rank-1 Weight Identity (`12` steps, skewed initial RNG):** **`max_rank_weight_diff == 0.0` and `rank_loss_abs_diff == 0.0`**.
-
 
 ---
 
@@ -347,7 +344,6 @@ The web receipt table links to the corresponding journal entry. A wide table pus
 **Design.** The library records two independent flags. A regular root marker sets `never_train` even when `held_out` remains false. A protected child must retain its own marker for export. The verifier rejects conflicting metadata, following the invalid-on-conflict option in [W3C ODRL §2.10](https://www.w3.org/TR/odrl-model/#conflict). A marker alone cannot count as a payload. A pointer to remote data cannot replace a restored copy. The guard recognizes older tag spellings, while verification requires the canonical spelling.
 
 **Measurement.** On Linux with a Core Ultra 9 275HX, Python 3.12.13 and PyTorch 2.14.0+cpu, the baseline at `602fd6f` passed 6 of 12 targeted checks on the downloaded receipt and disposable copies. The revised builder and verifier passed all 12. The prior 26 cases produced identical outcomes on the same files. These are CPU checks with no GPU or CUDA calls. On the Apple M5 Pro with Python 3.12.16 and PyTorch 2.15.0, 99 tests passed and one MLX check was skipped. [Measurement receipt](benchmarks/receipts/receipt_markers.json) and [benchmark](benchmarks/bench_receipt_markers.py).
-
 
 ---
 
@@ -575,7 +571,6 @@ The Qwen4 Tether retrain for the RTX 4090 lane was running from `tether-qwen4/sc
 
 With teacher and student on one A100 40 GB, vLLM held 11.9 GiB of the FP8 teacher and streamed the other 24 GiB of dense weights from host RAM on every forward (14–27 GB/s over PCIe 4), and the second A100 sat idle: 70–95 s per step. `TETHER_STUDENT_DEVICE=cuda:1` now puts the student on the second GPU. Batches are built there from the captured teacher features, the student uses its own copies of the frozen embedding and head, and the two teacher calls (`llm.generate`, the PLE table lookup) run under the teacher's device context. The current device is set to the student's, because a custom kernel launched on the teacher's GPU with student tensors gave an illegal memory access. With the teacher alone on GPU 0 (vLLM at 93%, 8 GiB in host RAM), the same run takes 14–15 s per step at batch 4 × 6, about 5.5× faster; warm-start validation is unchanged (agentic 4.34 expected tokens per cycle). A launcher bug cost two restarts: after `cd dir &&` the leading environment assignments applied to `cd`, not to Python.
 
-
 ## 2026-12-19 03:25 Jerusalem · Slice 16 · Glimmer 1.5: the trained INT4 grid in MLX, and what it is worth
 
 Meta released Muse Glimmer 1.5 30B on 2026-12-18 with INT4 weights trained by quantization-aware distillation. The codes use groups of 256 with a fractional zero point, a layout no MLX engine reads. Research first: no MLX conversion existed, MLX refuses group 256 (`Quantization group size must be 32, 64 or 128`), Meta's own ExecuTorch MLX backend splits each group in two, and on Gemma 4 QAT a grid-keeping conversion matched full precision on 98 to 99% of next tokens against 92 to 94% for a re-quantized one (mlx-vlm #2951).
@@ -589,7 +584,6 @@ In oMLX 0.8.7 the import loads unchanged. Group 128 decodes 6.5% faster than gro
 At a 116K-token prompt the 13 global layers hold 13.3 KB of BF16 KV per token. oMLX's 8-bit and 4-bit KV cut that to 6.4 and 3.3 KB and decode faster (14.9 and 15.1 tok/s against 13.2). Their effect on output is not scored yet.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/`.
-
 
 ## 2026-12-19 05:10 Jerusalem · Slice 16 · A calibrated 5-bit build, a clean panel, and where the verify cycle goes
 
@@ -620,6 +614,16 @@ The 48 GB target, measured: the 5-bit build with the drafter loads at 26 GB of f
 Published: the group 64 import and its drafter on Hugging Face. 2.4 GB went over the wire for 16 GB, because the codes are the bytes Meta already hosts.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{gate-v2,gate-long,speed,fit,vision}/`.
+
+## 2026-12-19 09:45 Jerusalem · Slice 16 · The 48 GB build, and what full context costs
+
+The 48 GB build: language weights quantized from BF16 at 4 bits and group 128 with oMLX's calibrated oQ4e (103 modules raised to 5 or 6 bits), joined with Meta's quantized vision tower by the new `myron quant graft-glimmer-vision`. 16.5 GiB. Clean panel: KL 0.0343 / top-1 94.1% / perplexity 4.082, against 0.056 / 92.3% / 4.137 for Meta's INT4. Image input passes on the three layout cards. With the drafter and the routing fix it decodes at 40.5 tok/s and loads at 20 GB of footprint.
+
+One real session at full context on it: 988,218 prompt tokens, 8-bit KV, drafter on. The engine reserved 6.4 GB of KV and the footprint peaked at 29 GB, so three such sessions come to about 42 GB. The memory target holds. The speed does not: cold prefill averaged 131 tok/s, 2 h 05 min to the first token, and decode ran at 9.9 tok/s with 67% of drafts accepted and 2.1 tokens per cycle.
+
+Prefill time over three sizes (55K, 116K, 988K tokens) fits 2.5 s per thousand tokens plus a term in the square of the context: the 13 global layers attend over everything read so far. At 1M tokens the squared term is about two thirds of the time. Decode pays the same attention once per cycle: about 205 ms per cycle at 1M tokens against 83 ms at short context. Tuning the global attention over long 8-bit KV comes before any more fit runs.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/fit48/`, `full/`, `gate-v2/ref--oq4e.json`.
 
 ## 2026-12-19 10:20 Jerusalem · Slice 15 · Tether v4 continuation: flat, stopped
 

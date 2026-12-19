@@ -1,0 +1,11 @@
+{
+  "format": "myron-glimmer-graft-v1",
+  "language": "~/models/omlx-serve-glimmer/Muse-Glimmer-1.5-30B-oQ4e",
+  "vision": "~/models/glimmer15/mlx-g128-bf16",
+  "language_tensors": 1463,
+  "vision_tensors": 1409,
+  "bytes": {
+    "language": 16063230976,
+    "vision": 1705579520
+  }
+}
