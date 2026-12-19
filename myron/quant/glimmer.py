@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import struct
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -104,19 +106,23 @@ class Checkpoint:
         return self.tensors[name][2]
 
 
-def write_safetensors(path, tensors):
-    """Write (name, dtype, shape, array) rows. Arrays hold the little-endian bytes."""
+def _header(rows):
+    """The bytes before the data of a safetensors file that holds (name, dtype, shape, bytes) rows."""
     header, offset = {}, 0
-    for name, dtype, shape, data in tensors:
+    for name, dtype, shape, size in rows:
         if name in header:
             raise ValueError(f"duplicate tensor {name}")
-        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + data.nbytes]}
-        offset += data.nbytes
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + size]}
+        offset += size
     blob = json.dumps(header, separators=(",", ":")).encode()
     blob += b" " * (-len(blob) % 8)
+    return struct.pack("<Q", len(blob)) + blob
+
+
+def write_safetensors(path, tensors):
+    """Write (name, dtype, shape, array) rows. Arrays hold the little-endian bytes."""
     with open(path, "wb") as fh:
-        fh.write(struct.pack("<Q", len(blob)))
-        fh.write(blob)
+        fh.write(_header([(name, dtype, shape, data.nbytes) for name, dtype, shape, data in tensors]))
         for *_, data in tensors:
             flat = np.ascontiguousarray(data).reshape(-1).view(np.uint8)
             fh.writelines(flat[start:start + (1 << 28)] for start in range(0, flat.size, 1 << 28))
@@ -247,12 +253,14 @@ def _convert(module, group, dtype, refit, pool):
         s, b, nearest, best = fit(codes, np.repeat(scale, repeat, 1), np.repeat(bias, repeat, 1), trained,
                                   out_group, dtype, refit)
         step2 = np.square(np.repeat(scale, repeat, 1).astype(np.float64))
-        return s, b, float((nearest / step2).sum()), float((best / step2).sum())
+        live = step2 > 0  # a group with a zero step has no error in steps: counted, not scored
+        return (s, b, float((nearest[live] / step2[live]).sum()), float((best[live] / step2[live]).sum()),
+                int((~live).sum()))
 
     parts = list(pool.map(work, _chunks(module.rows, module.columns)))
     scales = np.concatenate([p[0] for p in parts])
     biases = np.concatenate([p[1] for p in parts])
-    return out_group, scales, biases, sum(p[2] for p in parts), sum(p[3] for p in parts)
+    return scales, biases, sum(p[2] for p in parts), sum(p[3] for p in parts), sum(p[4] for p in parts)
 
 
 def mlx_name(name, model_type):
@@ -300,12 +308,27 @@ def _source_files(src):
             for p in sorted(Path(src).iterdir()) if p.suffix in (".safetensors", ".json")}
 
 
-def import_checkpoint(src, out, *, group=128, dtype="bf16", refit=True, workers=8, revision=None):
-    """Write an MLX affine checkpoint from a fractional_q4 release directory. Returns the receipt."""
+def receipt_path(path):
+    """How a receipt names a directory: ~/... under the home directory, the bare name elsewhere."""
+    full = Path(os.path.abspath(Path(path).expanduser()))
+    for a, b in ((full, Path.home()), (full.resolve(), Path.home().resolve())):
+        if a.is_relative_to(b):
+            return (Path("~") / a.relative_to(b)).as_posix()
+    return full.name
+
+
+def import_checkpoint(src, out, *, group=128, dtype="bf16", refit=True, workers=8, revision=None, source_id=None,
+                      check=True):
+    """Write an MLX affine checkpoint from a fractional_q4 release directory. Returns the receipt.
+
+    Every layout check and the free-space check run before the first write. The files go to a
+    temporary directory next to `out`. It becomes `out` only after `verify` passed (skipped when
+    check is False) and the receipt is written. A failure leaves nothing behind.
+    """
     src, out = Path(src), Path(out)
     if group not in GROUPS or dtype not in STORE:
         raise ValueError(f"group must be one of {GROUPS} and dtype one of {tuple(STORE)}")
-    if out.exists() and any(out.iterdir()):
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ValueError(f"{out} is not empty")
     config = json.loads((src / "config.json").read_text())
     marker = config.get("quantization_config") or {}
@@ -315,73 +338,105 @@ def import_checkpoint(src, out, *, group=128, dtype="bf16", refit=True, workers=
     found, owned = modules(ck)
     if not found:
         raise ValueError("no packed modules in the checkpoint")
-    needed = sum(size for *_, size in ck.tensors.values())
-    out.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(out).free < 1.1 * needed:
-        raise OSError(f"{out}: less than {1.1 * needed / 2**30:.1f} GiB free")
     model_type = config.get("model_type", "")
-    by_file = {}
-    for name, row in ck.tensors.items():
-        by_file.setdefault(row[0].name, []).append(name)
+    store = STORE[dtype]
+    width = np.dtype(_NP[store]).itemsize
     quant = {"group_size": group, "bits": 4, "mode": "affine"}
-    kinds, weight_map = {}, {}
-    names = sorted(by_file)
-    with ThreadPoolExecutor(workers) as pool:
-        for index, source in enumerate(names):
-            rows = []
-            for name in by_file[source]:
-                if name in owned:
-                    continue
-                dst = mlx_name(name, model_type)
-                rows.append((dst, ck.dtype(name), ck.shape(name), ck.raw(name)))
-            for stem in sorted(s for s in found if ck.tensors[s + ".weight_scale"][0].name == source):
-                module = _Module(ck, stem, found[stem])
-                if ck.tensors[stem + (".weight" if module.kind == "int8" else ".weight_packed")][0].name != source:
-                    raise ValueError(f"{stem}: codes and scales live in different files")
-                out_group, scales, biases, nearest, best = _convert(module, group, dtype, refit, pool)
-                dst = mlx_name(stem, model_type)
-                words = module.columns * module.bits // 32
-                rows.append((dst + ".weight", "U32", (module.rows, words), module.stored_codes()))
-                rows.append((dst + ".scales", STORE[dtype], scales.shape, scales))
-                rows.append((dst + ".biases", STORE[dtype], biases.shape, biases))
-                if (out_group, module.bits) != (group, 4):
-                    quant[dst] = {"group_size": out_group, "bits": module.bits}
-                stat = kinds.setdefault(f"{module.kind}:g{module.group}->g{out_group}", {
-                    "modules": 0, "weights": 0, "bits": module.bits, "bytes": 0, "sq_steps_nearest": 0.0,
-                    "sq_steps": 0.0})
-                stat["modules"] += 1
-                stat["bytes"] += module.rows * words * 4 + scales.nbytes + biases.nbytes
-                stat["weights"] += module.rows * module.columns
-                stat["sq_steps_nearest"] += nearest
-                stat["sq_steps"] += best
-            target = f"model-{index + 1:05d}-of-{len(names):05d}.safetensors"
-            write_safetensors(out / target, rows)
-            weight_map.update({row[0]: target for row in rows})
-    for stat in kinds.values():
-        stat["rms_steps_nearest"] = (stat.pop("sq_steps_nearest") / stat["weights"]) ** 0.5
-        stat["rms_steps"] = (stat.pop("sq_steps") / stat["weights"]) ** 0.5
+    # The plan, per source shard: the copied tensors, the modules, and the size of every output tensor.
+    copied, held, layout = {}, {}, {}
+    for name, row in ck.tensors.items():
+        if name not in owned:
+            copied.setdefault(row[0].name, []).append((mlx_name(name, model_type), row[1], row[2], ck.raw(name)))
+    for source, rows in copied.items():
+        layout[source] = [(name, kind, shape, data.nbytes) for name, kind, shape, data in rows]
+    for stem in sorted(found):
+        module = _Module(ck, stem, found[stem])
+        out_group, dst = module.out_group(group), mlx_name(stem, model_type)
+        if (out_group, module.bits) != (group, 4):
+            quant[dst] = {"group_size": out_group, "bits": module.bits}
+        # A module goes to the shard that holds its codes. Its scales may live in another file.
+        source = ck.tensors[stem + (".weight" if module.kind == "int8" else ".weight_packed")][0].name
+        held.setdefault(source, []).append((module, out_group, dst))
+        grid = (module.rows, module.columns // out_group)
+        layout.setdefault(source, []).extend([
+            (dst + ".weight", "U32", (module.rows, module.columns * module.bits // 32), module.codes.nbytes),
+            (dst + ".scales", store, grid, grid[0] * grid[1] * width),
+            (dst + ".biases", store, grid, grid[0] * grid[1] * width)])
+    taken = [row[0] for rows in layout.values() for row in rows]
+    if len(set(taken)) != len(taken):
+        raise ValueError("two source tensors map to one output name")
+    names = sorted(layout)
+    target = {source: f"model-{index + 1:05d}-of-{len(names):05d}.safetensors" for index, source in enumerate(names)}
     config.pop("quantization_config", None)
     config["quantization"] = quant
     config["quantization_config"] = quant
-    (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-    (out / "model.safetensors.index.json").write_text(json.dumps(
-        {"metadata": {"format": "mlx", "source_format": "fractional_q4"}, "weight_map": dict(sorted(weight_map.items()))},
-        indent=2) + "\n")
-    for name in _COPY:
-        if (src / name).is_file():
-            shutil.copyfile(src / name, out / name)
-    weights = sum(s["weights"] for s in kinds.values())
-    receipt = {
-        "format": FORMAT,
-        "source": {"path": str(src), "revision": revision, "files": _source_files(src)},
-        "group_size": group, "scale_dtype": dtype, "refit": bool(refit) and dtype != "fp32",
-        "quantized_weights": weights,
-        "bits_per_quantized_weight": 8 * sum(s["bytes"] for s in kinds.values()) / weights,
-        "kinds": kinds,
-        "files": {p.name: {"bytes": p.stat().st_size, "sha256": _sha256(p)}
-                  for p in sorted(out.iterdir()) if p.suffix == ".safetensors"},
-    }
-    (out / "myron-import.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    weight_map = {row[0]: target[source] for source in names for row in layout[source]}
+    texts = {"config.json": json.dumps(config, indent=2) + "\n",
+             "model.safetensors.index.json": json.dumps(
+                 {"metadata": {"format": "mlx", "source_format": "fractional_q4"},
+                  "weight_map": dict(sorted(weight_map.items()))}, indent=2) + "\n"}
+    copies = [src / name for name in _COPY if (src / name).is_file()]
+    # The exact bytes of every file written, except the receipt of a few kB.
+    needed = (sum(len(_header(rows)) + sum(row[3] for row in rows) for rows in layout.values())
+              + sum(len(text.encode()) for text in texts.values()) + sum(path.stat().st_size for path in copies))
+    base = Path(os.path.abspath(out))
+    while not base.exists():
+        base = base.parent
+    free = shutil.disk_usage(base).free
+    if free < needed:
+        raise OSError(f"{out}: the import needs {needed / 2**30:.2f} GiB, {free / 2**30:.2f} GiB are free")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=out.name + ".", suffix=".partial", dir=out.parent))
+    try:
+        kinds = {}
+        with ThreadPoolExecutor(workers) as pool:
+            for source in names:
+                rows = list(copied.get(source, ()))
+                for module, out_group, dst in held.get(source, ()):
+                    scales, biases, nearest, best, zero = _convert(module, group, dtype, refit, pool)
+                    words = module.columns * module.bits // 32
+                    rows.append((dst + ".weight", "U32", (module.rows, words), module.stored_codes()))
+                    rows.append((dst + ".scales", store, scales.shape, scales))
+                    rows.append((dst + ".biases", store, biases.shape, biases))
+                    stat = kinds.setdefault(f"{module.kind}:g{module.group}->g{out_group}", {
+                        "modules": 0, "weights": 0, "bits": module.bits, "bytes": 0, "zero_step_groups": 0,
+                        "scored": 0, "sq_steps_nearest": 0.0, "sq_steps": 0.0})
+                    stat["modules"] += 1
+                    stat["bytes"] += module.rows * words * 4 + scales.nbytes + biases.nbytes
+                    stat["weights"] += module.rows * module.columns
+                    stat["zero_step_groups"] += zero
+                    stat["scored"] += module.rows * module.columns - zero * out_group
+                    stat["sq_steps_nearest"] += nearest
+                    stat["sq_steps"] += best
+                write_safetensors(tmp / target[source], rows)
+        for stat in kinds.values():
+            scored = max(stat.pop("scored"), 1)
+            stat["rms_steps_nearest"] = (stat.pop("sq_steps_nearest") / scored) ** 0.5
+            stat["rms_steps"] = (stat.pop("sq_steps") / scored) ** 0.5
+        for name, text in texts.items():
+            (tmp / name).write_text(text)
+        for path in copies:
+            shutil.copyfile(path, tmp / path.name)
+        weights = sum(s["weights"] for s in kinds.values())
+        receipt = {
+            "format": FORMAT,
+            "source": {"path": receipt_path(src), "id": source_id, "revision": revision, "files": _source_files(src)},
+            "group_size": group, "scale_dtype": dtype, "refit": bool(refit) and dtype != "fp32",
+            "quantized_weights": weights,
+            "bits_per_quantized_weight": 8 * sum(s["bytes"] for s in kinds.values()) / weights,
+            "kinds": kinds,
+            "files": {p.name: {"bytes": p.stat().st_size, "sha256": _sha256(p)}
+                      for p in sorted(tmp.iterdir()) if p.suffix == ".safetensors"},
+        }
+        if check:
+            receipt["verify"] = verify(src, tmp, workers=workers)
+        (tmp / "myron-import.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
+        out.mkdir(exist_ok=True)
+        shutil.copymode(out, tmp)
+        os.replace(tmp, out)  # an empty directory gives way to the rename
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return receipt
 
 

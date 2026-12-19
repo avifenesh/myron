@@ -9,9 +9,15 @@ from collections import Counter
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 
-from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
 from .adapters import memra
-from .allocator import export_exl3_moe_plan, load_alpha_json, load_eps_2d_json, load_real_pass0_stats, parse_eps
+from .adapters.dsv41 import inspect_dsv41_checkpoint, probe_dsv41_layer_exl3_eps
+from .allocator import (
+    export_exl3_moe_plan,
+    load_alpha_json,
+    load_eps_2d_json,
+    load_real_pass0_stats,
+    parse_eps,
+)
 from .contracts import BlockAcceptance, Constraints, pair_bpw
 from .doors import DOORS, MODELS, qwen4_dflash2, qwen4_tether
 from .ledger import exl3_bank_error
@@ -30,7 +36,7 @@ def cmd_doors(_args: argparse.Namespace) -> int:
 def load_acceptance(path, width):
     data = json.loads(Path(path).read_text())
     if not isinstance(data, dict) or not isinstance(data.get("measurements"), list):
-        raise ValueError("expected a block acceptance profile with measurements")
+        raise ValueError("expected a block acceptance profile with measurements")  # noqa: TRY004
     keys = ("model", "source", "precision", "target_manifest_sha256", "workload_sha256")
     common = {k: data[k] for k in keys}
     rows = {}
@@ -301,6 +307,7 @@ def cmd_probe_layer(args: argparse.Namespace) -> int:
 def cmd_probe_2d(args: argparse.Namespace) -> int:
     import torch
     from exllamav3 import Config, Tokenizer
+
     from .exl3_stream import get_clean_exl3_text_rows, probe_exl3_layer_2d_eps
     from .gpu_lease import lease_gpu
 
@@ -322,13 +329,11 @@ def cmd_probe_2d(args: argparse.Namespace) -> int:
 
 
 def cmd_import_glimmer(args: argparse.Namespace) -> int:
-    from .glimmer import import_checkpoint, verify
+    from .glimmer import import_checkpoint
 
     receipt = import_checkpoint(args.src, args.out, group=args.group, dtype=args.dtype, refit=not args.no_refit,
-                                workers=args.workers, revision=args.revision)
-    if not args.no_verify:
-        receipt["verify"] = verify(args.src, args.out, workers=args.workers)
-        (Path(args.out) / "myron-import.json").write_text(json.dumps(receipt, indent=2) + "\n")
+                                workers=args.workers, revision=args.revision, source_id=args.source_id,
+                                check=not args.no_verify)
     print(json.dumps({k: v for k, v in receipt.items() if k not in ("source", "files")}, indent=2))
     return 0
 
@@ -410,6 +415,7 @@ def main(argv=None) -> int:
                         help="Round each scale and bias on its own, without choosing the closest stored pair")
     p_glim.add_argument("--no-verify", action="store_true", help="Skip the re-read of the written checkpoint")
     p_glim.add_argument("--revision", help="Source revision to record in the receipt")
+    p_glim.add_argument("--source-id", help="Hugging Face repo id of the source, recorded in the receipt")
     p_glim.add_argument("--workers", type=int, default=8)
     p_glim.set_defaults(func=cmd_import_glimmer)
 
