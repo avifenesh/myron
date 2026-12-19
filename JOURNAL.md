@@ -722,3 +722,21 @@ The follow-up turn that read a stored session again is explained, and not by the
 Plain KV rows in the shared verify no longer move on a commit (they moved the whole history of every lagging row). The server check is running.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{three-1m-leave-fix,store-400k}/`.
+
+## 2026-12-19 21:20 Jerusalem · Slice 16 · Everything on one engine, repeated
+
+One serving build with every change of the day at its reviewed head, 8-bit KV, the 48 GB build, the DFlash drafter, sampled answers. Three sessions at once, tok/s each:
+
+- 988K-token document: 5.5 median and up to 7.1 on 256-token answers, 7.3 and up to 7.9 on 700-token answers. Peak 45 GB, no aborts, no GPU timeouts in 18 answers.
+- 64K-token document, two fresh servers: 17.1 and 17.9 median with every global layer packed, up to 20.3. 15.1 and 15.4 in the engine's default layout, where the last global layer stays native. Stock oMLX main does 11.5 and 9.0.
+- Short prompts: 28.0 and 28.0, up to 32.9, 64 to 68 in total. Main does 12.7.
+
+Where the memory of three 988K sessions goes, from MLX's own counters: 38.8 GiB live, of which 18.9 is the model with its drafter and 19.8 the KV. The process adds about 3 GiB, and a join holds up to 6.7 GiB of freed buffers for a moment. The live part is the floor for this model at 8-bit KV. Three 1M-token sessions do not leave a 48 GB Mac room to run macOS. With 8 GB for the system my estimate is 2.3M tokens of context in total: two sessions of 1M, or three of about 750K.
+
+The cache that evicted its own head is fixed for this setup and proven on the server: the same 398K-token session with 30 GB of free disk keeps all 195 blocks, and the next turn starts after 11 s where it read everything again. A review found cases the fix does not cover yet (the hot cache, a failed write, split-GDN models, the automatic size limit), so it is not offered upstream yet. The bound on the write pool made no difference at that size and waits for a measured case.
+
+Reviews of the memory changes found two real defects, both fixed: a snapshot after several ragged commits copied every plain layer at once, and the alignment before a leave did the same to the packed ones. Combining the branches showed a third: a size check that read a cache through `state` realigned it and left one batch with two masks. The test for that failed on the combined build and on no branch alone.
+
+Plain KV on a 64K document still loses with speculation (8.1 against 9.3 on main) although its commits now move nothing. The cause is not known. 8-bit KV is the configuration used here.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/{all-fixes,memory-1m,store-398k-fixed}/`.

@@ -1,0 +1,24 @@
+engine c76443bc
+======================= 849 passed, 1 warning in 11.53s ========================
+disk free before: 39 GB, after the ballast: 30 GB
+cold {"prompt_tokens": 398135, "cached_tokens": 0, "client_ttft_s": 1943.02, "ttft_s": 1937.62, "model_load_s": 3.81, "prefill_tok_s": 205.5, "decode_tok_s": 8.18, "completion_tokens": 128, "server_total_s": 1953.28, "wall_s": 1957.5}
+next_turn {"prompt_tokens": 398159, "cached_tokens": 398133, "client_ttft_s": 10.95, "ttft_s": 10.4, "model_load_s": null, "prefill_tok_s": 2.5, "decode_tok_s": 29.85, "completion_tokens": 128, "server_total_s": 14.69, "wall_s": 15.03}
+sibling_task {"prompt_tokens": 398138, "cached_tokens": 397312, "client_ttft_s": 7.24, "ttft_s": 6.74, "model_load_s": null, "prefill_tok_s": 122.5, "decode_tok_s": 29.38, "completion_tokens": 128, "server_total_s": 11.1, "wall_s": 11.38}
+repeat {"prompt_tokens": 398135, "cached_tokens": 398133, "client_ttft_s": 1.88, "ttft_s": 1.39, "model_load_s": null, "prefill_tok_s": 1.4, "decode_tok_s": 21.41, "completion_tokens": 128, "server_total_s": 7.37, "wall_s": 7.65}
+2026-12-19 20:37:23,672 - omlx.scheduler - DEBUG - Submitted async store_cache for 8c2f027a-7a8b-495c-b24e-fd25f05db60e (398133 tokens, 398263 total: 398135 prompt + 128 output)
+2026-12-19 20:37:32,225 - omlx.cache.prefix_cache - DEBUG - Stored cache for 8c2f027a-7a8b-495c-b24e-fd25f05db60e: 195 blocks (195 saved to tiered cache), 398133 tokens
+2026-12-19 20:37:32,952 - omlx.cache.prefix_cache - DEBUG - Cache hit for 2f49d7a5-b633-48d1-a9bc-3a5b0d5d6d87: 195 blocks, 398133 tokens
+2026-12-19 20:37:33,322 - omlx.scheduler - INFO - Prefix cache restore for 2f49d7a5-b633-48d1-a9bc-3a5b0d5d6d87: source=paged cached=398133 suffix=26 blocks=195 lookup=14.806ms reconstruct=369.918ms promote=True
+2026-12-19 20:37:38,710 - omlx.scheduler - DEBUG - Submitted async store_cache for 2f49d7a5-b633-48d1-a9bc-3a5b0d5d6d87 (398157 tokens, 398287 total: 398159 prompt + 128 output)
+2026-12-19 20:37:38,746 - omlx.cache.prefix_cache - DEBUG - Stored cache for 2f49d7a5-b633-48d1-a9bc-3a5b0d5d6d87: 195 blocks (1 saved to tiered cache), 398157 tokens
+2026-12-19 20:37:39,712 - omlx.cache.prefix_cache - DEBUG - Cache hit for 550b0bba-6983-49e9-92d4-a9dd3a17d7fa: 194 blocks, 397312 tokens
+2026-12-19 20:37:40,025 - omlx.scheduler - INFO - Prefix cache restore for 550b0bba-6983-49e9-92d4-a9dd3a17d7fa: source=paged cached=397312 suffix=826 blocks=194 lookup=13.594ms reconstruct=313.236ms promote=True
+2026-12-19 20:37:50,092 - omlx.scheduler - DEBUG - Submitted async store_cache for 550b0bba-6983-49e9-92d4-a9dd3a17d7fa (398136 tokens, 398266 total: 398138 prompt + 128 output)
+2026-12-19 20:37:50,129 - omlx.cache.prefix_cache - DEBUG - Stored cache for 550b0bba-6983-49e9-92d4-a9dd3a17d7fa: 195 blocks (1 saved to tiered cache), 398136 tokens
+2026-12-19 20:37:50,144 - omlx.cache.prefix_cache - DEBUG - Cache hit for 550b0bba-6983-49e9-92d4-a9dd3a17d7fa#system: 194 blocks, 397312 tokens
+2026-12-19 20:37:50,165 - omlx.cache.prefix_cache - DEBUG - Stored cache for 550b0bba-6983-49e9-92d4-a9dd3a17d7fa#system: 195 blocks (1 saved to tiered cache), 398115 tokens
+2026-12-19 20:37:51,155 - omlx.cache.prefix_cache - DEBUG - Cache hit for 497c4bac-298e-4291-a9cc-e9d7f1068529: 195 blocks, 398133 tokens
+2026-12-19 20:37:51,475 - omlx.scheduler - INFO - Prefix cache restore for 497c4bac-298e-4291-a9cc-e9d7f1068529: source=paged cached=398133 suffix=2 blocks=195 lookup=15.696ms reconstruct=319.588ms promote=True
+v2 (before): ('19:19:29', 'before', 24.0, 'peak in the 60 s after', 25.0)
+v6 (after):  ('20:37:23', 'before', 24.0, 'peak in the 60 s after', 25.0)
+STORE6-DONE

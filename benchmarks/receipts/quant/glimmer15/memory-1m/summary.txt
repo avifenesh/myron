@@ -1,0 +1,8 @@
+warm           secs   15 | steady: live  19.00 pool  0.26 footprint 20.0 | max live  19.24 max pool  1.16 max footprint 21.0
+loaded         secs   15 | steady: live  18.92 pool  0.00 footprint 20.0 | max live  18.95 max pool  1.31 max footprint 21.0
+1 sessions     secs   35 | steady: live  25.60 pool  0.51 footprint 27.0 | max live  25.63 max pool  0.59 max footprint 27.0
+end 1          secs   20 | steady: live  18.92 pool  0.00 footprint 20.0 | max live  25.62 max pool  0.33 max footprint 20.0
+2 sessions     secs   65 | steady: live  32.08 pool  1.35 footprint 35.0 | max live  32.91 max pool  6.50 max footprint 35.0
+end 2          secs   19 | steady: live  18.93 pool  0.00 footprint 20.0 | max live  18.93 max pool  6.87 max footprint 27.0
+3 sessions     secs   94 | steady: live  38.76 pool  1.02 footprint 42.0 | max live  39.83 max pool  6.69 max footprint 44.0
+end 3          secs   22 | steady: live  18.93 pool  0.00 footprint 20.0 | max live  25.59 max pool  6.57 max footprint 27.0

@@ -1,0 +1,122 @@
+{
+ "size": 1100000,
+ "sessions": 3,
+ "rounds": [
+  {
+   "wall_s": 75.58,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 17.39,
+     "decode_tok_s": 4.81,
+     "completion_tokens": 256,
+     "wall_s": 75.57
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 13.64,
+     "decode_tok_s": 4.54,
+     "completion_tokens": 256,
+     "wall_s": 75.03
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 17.59,
+     "decode_tok_s": 4.83,
+     "completion_tokens": 256,
+     "wall_s": 75.56
+    }
+   ]
+  },
+  {
+   "wall_s": 65.73,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 17.83,
+     "decode_tok_s": 7.06,
+     "completion_tokens": 256,
+     "wall_s": 55.28
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 17.67,
+     "decode_tok_s": 5.51,
+     "completion_tokens": 256,
+     "wall_s": 65.34
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 13.74,
+     "decode_tok_s": 5.04,
+     "completion_tokens": 256,
+     "wall_s": 65.7
+    }
+   ]
+  },
+  {
+   "wall_s": 64.22,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 16.86,
+     "decode_tok_s": 5.53,
+     "completion_tokens": 256,
+     "wall_s": 64.21
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 13.45,
+     "decode_tok_s": 5.82,
+     "completion_tokens": 256,
+     "wall_s": 58.4
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 16.7,
+     "decode_tok_s": 5.88,
+     "completion_tokens": 256,
+     "wall_s": 61.33
+    }
+   ]
+  },
+  {
+   "wall_s": 61.52,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 13.47,
+     "decode_tok_s": 5.46,
+     "completion_tokens": 256,
+     "wall_s": 61.51
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 16.69,
+     "decode_tok_s": 6.25,
+     "completion_tokens": 256,
+     "wall_s": 58.82
+    },
+    {
+     "prompt_tokens": 988211,
+     "cached_tokens": 988209,
+     "ttft_s": 16.84,
+     "decode_tok_s": 5.92,
+     "completion_tokens": 256,
+     "wall_s": 61.26
+    }
+   ]
+  }
+ ]
+}

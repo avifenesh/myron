@@ -1,0 +1,28 @@
+tests kept as they were at f8bf636d
+tests kept as they were at fee77981
+tests kept as they were at 671fc9b4
+tests kept as they were at c2fc6d26
+engine 5e2a613b
+FAILED tests/test_mlx_lm_mtp_patch.py::test_snapshot_and_leave_keep_one_mask_for_a_ragged_skip_last_batch
+============ 1 failed, 1499 passed, 7 skipped, 1 warning in 26.80s =============
+== 20:38:35 three at 988K
+988K, 256 tokens: each tok/s: median 5.53 worst 4.54 best 7.06 answers 12
+988K, 700 tokens: each tok/s: median 7.31 worst 6.64 best 7.9 answers 6
+peak  phys_footprint_peak: 45 GB aborts 0 gpu-timeouts 0 parked 0
+== 20:47:00 64K, all, server 1
+64K all: each tok/s: median 17.05 worst 16.17 best 19.63 answers 12
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 28.04, "each_tok_s_best": 32.89, "round_tok_s_median": 67.94, "round_tok_s_best": 76.39}
+peak  phys_footprint_peak: 26 GB aborts 0 gpu-timeouts 0 parked 0
+== 20:53:20 64K, skiplast, server 1
+64K skiplast: each tok/s: median 15.13 worst 10.71 best 17.53 answers 12
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 26.62, "each_tok_s_best": 32.65, "round_tok_s_median": 67.62, "round_tok_s_best": 69.92}
+peak  phys_footprint_peak: 28 GB aborts 0 gpu-timeouts 0 parked 1
+== 20:59:52 64K, all, server 2
+64K all: each tok/s: median 17.93 worst 16.07 best 20.25 answers 12
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 27.96, "each_tok_s_best": 30.97, "round_tok_s_median": 64.36, "round_tok_s_best": 68.31}
+peak  phys_footprint_peak: 27 GB aborts 0 gpu-timeouts 0 parked 0
+== 21:06:11 64K, skiplast, server 2
+64K skiplast: each tok/s: median 15.37 worst 13.62 best 17.59 answers 12
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 26.3, "each_tok_s_best": 31.61, "round_tok_s_median": 62.53, "round_tok_s_best": 72.92}
+peak  phys_footprint_peak: 27 GB aborts 0 gpu-timeouts 0 parked 0
+V7-DONE

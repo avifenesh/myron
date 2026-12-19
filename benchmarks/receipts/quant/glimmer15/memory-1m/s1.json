@@ -1,0 +1,19 @@
+{
+ "size": 1100000,
+ "sessions": 1,
+ "rounds": [
+  {
+   "wall_s": 35.75,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 7.33,
+     "decode_tok_s": 14.53,
+     "completion_tokens": 400,
+     "wall_s": 35.75
+    }
+   ]
+  }
+ ]
+}

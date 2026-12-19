@@ -1,0 +1,24 @@
+engine 100a4c6f on main ac72c2f8
+== 19:36:29 plain
+repeat {"prompt_tokens": 64297, "cached_tokens": 64295, "client_ttft_s": 0.84, "ttft_s": 0.45, "model_load_s": null, "prefill_tok_s": 4.5, "decode_tok_s": 11.55, "completion_tokens": 256, "server_tota
+64K doc, three sessions: each tok/s median 8.11 best 8.9 worst 7.63
+parked on the document: 2
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 20.96, "each_tok_s_best": 29.08, "round_tok_s_median": 55.67, "round_tok_s_best": 56.43}
+requests 26 tokens 3706 cycles 1199 tok/cycle 3.09 verified-draft acceptance 73.2%
+footprint:  phys_footprint: 21 GB; phys_footprint_peak: 29 GB;
+== 19:44:43 affine8-skiplast
+repeat {"prompt_tokens": 64301, "cached_tokens": 64299, "client_ttft_s": 0.65, "ttft_s": 0.38, "model_load_s": null, "prefill_tok_s": 5.2, "decode_tok_s": 20.33, "completion_tokens": 256, "server_tota
+64K doc, three sessions: each tok/s median 12.63 best 15.27 worst 11.74
+parked on the document: 0
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 20.83, "each_tok_s_best": 26.2, "round_tok_s_median": 51.36, "round_tok_s_best": 54.6}
+requests 27 tokens 4451 cycles 1455 tok/cycle 3.06 verified-draft acceptance 74.3%
+footprint:  phys_footprint: 20 GB; phys_footprint_peak: 29 GB;
+== 19:51:57 affine8-all
+repeat {"prompt_tokens": 64299, "cached_tokens": 64297, "client_ttft_s": 0.7, "ttft_s": 0.42, "model_load_s": null, "prefill_tok_s": 4.8, "decode_tok_s": 20.95, "completion_tokens": 256, "server_total
+64K doc, three sessions: each tok/s median 15.07 best 18.21 worst 12.72
+parked on the document: 0
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 23.46, "each_tok_s_best": 27.76, "round_tok_s_median": 59.03, "round_tok_s_best": 59.1}
+requests 28 tokens 4537 cycles 1393 tok/cycle 3.26 verified-draft acceptance 76.9%
+footprint:  phys_footprint: 20 GB; phys_footprint_peak: 26 GB;
+engine back on serve/glimmer15-v5
+UPSTREAM3-DONE
