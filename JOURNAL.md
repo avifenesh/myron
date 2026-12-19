@@ -602,3 +602,21 @@ Speed over the same eight tasks: oQ5e 13.4 tok/s plain, 31.7 with the BF16 assis
 The verify cycle is not a kernel problem. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16 on every Glimmer projection, at group 64 and 128, 4 to 8 bits (0.43 ms for the 6656 to 19968 projection at 4 bits). The language model's forward on a warm cache costs 64 ms for one row and 72 ms for nine at group 64, 56 and 69 at group 128. The server's cycle costs 88 ms at group 64 and 150 ms at group 128. So 16 ms and 80 ms per cycle come from the speculative path around the forward. Finding them is next.
 
 KV: 8 bits. The 4-bit format decodes 1% faster at 116K tokens and halves the cache, but it is not the format the weights were trained with and its effect on output is unscored.
+
+## 2026-12-19 07:10 Jerusalem · Slice 16 · The verify overhead is kernel routing, the review fixes, and the 48 GB fit
+
+An independent review of the import found two real gaps. Verify accepted any finite scale or bias, and it checked codes through the same helpers that wrote them. Verify now bounds every restored weight by the rounding the stored types allow and unpacks the codes from the written bytes itself. The import writes into a temporary directory, runs every layout check before the first byte, and writes the receipt only after verify passes. Receipts name the source by repo id, not by a home path. 30 tests, each new one shown to fail on the old code.
+
+The gate rounded BF16 weights with BF16 scales, which costs up to half a step at 8 bits. It now rounds from float32. Rounded rows again on the clean panel (KL / top-1 / perplexity): 4-bit 0.0527 / 92.4% / 4.155, 5-bit 0.0146 / 96.2% / 4.048, 6-bit 0.0039 / 97.8% / 4.012, 8-bit 0.0005 / 99.4% / 3.999. The 8-bit row moved most. Nothing else in the table used that path.
+
+The first panels never passed the 2048-token sliding window. A long pass now does: 16 windows of 4096 tokens, 65,520 positions, BF16 perplexity 3.029. Meta INT4 import 0.072 / 92.7% / 3.184. oQ5e 0.0116 / 97.3% / 3.050. Same order as the short panel, slightly wider gaps.
+
+Image input works on both builds, Meta's quantized vision tower included: text, positions, colors, a wide and a tall image, three cards each, all answers right. Video is not checked.
+
+The verify overhead is found. While a verify is armed, oMLX 0.8.7 sends multi-row quantized projections to its own kernels. MLX 0.32.5 runs 6 to 16 rows on the tensor unit by itself, and for Glimmer's wide projections that is faster. Forward with 9 rows, ms: group 128 stock 69.2, armed 160.2 (the mma kernel); group 64 stock 71.4, armed 94.1 (the skinny kernel). Sixteen rows cost 71.2 ms on stock at group 128, so the trained block of 16 is nearly free in the forward. With a one-time timing of each routed shape against stock, the server does 45.1 tok/s on the group 128 import (22.6 before) and 41.2 on group 64 (34.5 before), eight mixed tasks, sampled. Tool: `tools/quant/verify_route_profile.py`. The engine change goes upstream.
+
+The 48 GB target, measured: the 5-bit build with the drafter loads at 26 GB of footprint. Three sessions at once with prompts of 55K, 72K and 78K tokens and 8-bit KV peaked at 31 GB. Three full-context sessions need 18.6 GiB of KV alone, so the 5-bit build does not fit 48 GB with three of them. The build for that target has to be about 17 GiB of weights. The sessions also showed the engine limits: prefill is served one request after another (365 tok/s for the first, 126 to 128 effective for the two that queued), decode fell to 7.4 to 7.9 tok/s while two ran together, and at this context with 8-bit KV a cycle spends 139 to 159 ms in the model with 58 to 69% of drafts accepted.
+
+Published: the group 64 import and its drafter on Hugging Face. 2.4 GB went over the wire for 16 GB, because the codes are the bytes Meta already hosts.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/{gate-v2,gate-long,speed,fit,vision}/`.

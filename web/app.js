@@ -1730,12 +1730,12 @@
   // Meta INT4 comes before 4-bit rounding so the smaller dot draws on top of it: the two land together.
   const GLIMMER_BUILDS = [
     { name: "BF16 scored twice", kl: 0.000298, top1: 99.47, klText: "0.0003", top1Text: "99.5%", color: "#b9cfd5", label: [9, -9, "start"] },
-    { name: "8-bit rounding", kl: 0.000757, top1: 99.07, klText: "0.0008", top1Text: "99.1%", color: "#a2cfff", label: [10, 4, "start"] },
-    { name: "6-bit rounding", kl: 0.00421, top1: 97.84, klText: "0.0042", top1Text: "97.8%", color: "#a2cfff", label: [10, 4, "start"] },
+    { name: "8-bit rounding", kl: 0.000464, top1: 99.36, klText: "0.0005", top1Text: "99.4%", color: "#a2cfff", label: [10, 4, "start"] },
+    { name: "6-bit rounding", kl: 0.00392, top1: 97.83, klText: "0.0039", top1Text: "97.8%", color: "#a2cfff", label: [10, 4, "start"] },
     { name: "oQ5e from BF16", kl: 0.00821, top1: 96.98, klText: "0.0082", top1Text: "97.0%", color: "#7df1bf", label: [10, 4, "start"], strong: true },
-    { name: "5-bit rounding", kl: 0.01482, top1: 96.13, klText: "0.0148", top1Text: "96.1%", color: "#a2cfff", label: [-10, 4, "end"] },
+    { name: "5-bit rounding", kl: 0.01462, top1: 96.18, klText: "0.0146", top1Text: "96.2%", color: "#a2cfff", label: [-10, 4, "end"] },
     { name: "Meta INT4", kl: 0.05585, top1: 92.3, klText: "0.056", top1Text: "92.3%", color: "#ffba83", label: [-11, 18, "end"], strong: true },
-    { name: "4-bit rounding", kl: 0.05285, top1: 92.38, klText: "0.053", top1Text: "92.4%", color: "#a2cfff", label: [-9, -10, "end"] },
+    { name: "4-bit rounding", kl: 0.05270, top1: 92.38, klText: "0.053", top1Text: "92.4%", color: "#a2cfff", label: [-9, -10, "end"] },
   ];
 
   // Measured in benchmarks/receipts/quant/glimmer15/speed/tasks-*.json (oMLX 0.8.7, eight mixed tasks, 9,216 sampled tokens each).

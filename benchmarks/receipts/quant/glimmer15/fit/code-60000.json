@@ -1,0 +1,1 @@
+{"60000": {"prompt_tokens": 72068, "runs": 1, "prefill_tok_s": 126.2, "decode_tok_s": 7.41, "ttft_s": 571.08, "completion_tokens": [256], "cached_tokens": [0], "decode_all": [7.41], "prefill_all": [126.2]}}
