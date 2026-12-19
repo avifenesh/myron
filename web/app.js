@@ -21,7 +21,8 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: clampInt(parseInt(params.get("slice"), 10), 1, 11, 11),
+    slice: parseInt(params.get("slice"), 10) === 16 ? 16 : clampInt(parseInt(params.get("slice"), 10), 1, 11, 11),
+    gview: params.get("gview") === "cycle" ? "cycle" : "decode",
     dfmodel: ["inkling2_mini", "gemma3_12b", "qwen3_1_7b"].includes(params.get("dfmodel"))
       ? params.get("dfmodel")
       : "inkling2_mini",
@@ -50,6 +51,7 @@
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
     if (state.slice !== 11) p.set("slice", String(state.slice));
+    if (state.gview !== "decode") p.set("gview", state.gview);
     if (state.dfmodel !== "inkling2_mini") p.set("dfmodel", state.dfmodel);
     if (state.dfview !== "pareto_test") p.set("dfview", state.dfview);
     if (state.dfarm !== 3) p.set("dfarm", String(state.dfarm));
@@ -1721,6 +1723,231 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 4D. Slice 16 Glimmer 1.5 on Apple Silicon (#glimmer-quality-svg, #glimmer-speed-svg)
+  // ---------------------------------------------------------------------------
+  // Measured in benchmarks/receipts/quant/glimmer15/gate-v2/ (Apple M5 Pro, 64 GB; clean panel, 32,704 positions).
+  // kl and top1 place the point at receipt precision; klText and top1Text are the values as JOURNAL.md reports them.
+  // Meta INT4 comes before 4-bit rounding so the smaller dot draws on top of it: the two land together.
+  const GLIMMER_BUILDS = [
+    { name: "BF16 scored twice", kl: 0.000298, top1: 99.47, klText: "0.0003", top1Text: "99.5%", color: "#b9cfd5", label: [9, -9, "start"] },
+    { name: "8-bit rounding", kl: 0.000757, top1: 99.07, klText: "0.0008", top1Text: "99.1%", color: "#a2cfff", label: [10, 4, "start"] },
+    { name: "6-bit rounding", kl: 0.00421, top1: 97.84, klText: "0.0042", top1Text: "97.8%", color: "#a2cfff", label: [10, 4, "start"] },
+    { name: "oQ5e from BF16", kl: 0.00821, top1: 96.98, klText: "0.0082", top1Text: "97.0%", color: "#7df1bf", label: [10, 4, "start"], strong: true },
+    { name: "5-bit rounding", kl: 0.01482, top1: 96.13, klText: "0.0148", top1Text: "96.1%", color: "#a2cfff", label: [-10, 4, "end"] },
+    { name: "Meta INT4", kl: 0.05585, top1: 92.3, klText: "0.056", top1Text: "92.3%", color: "#ffba83", label: [-11, 18, "end"], strong: true },
+    { name: "4-bit rounding", kl: 0.05285, top1: 92.38, klText: "0.053", top1Text: "92.4%", color: "#a2cfff", label: [-9, -10, "end"] },
+  ];
+
+  // Measured in benchmarks/receipts/quant/glimmer15/speed/tasks-*.json (oMLX 0.8.7, eight mixed tasks, 9,216 sampled tokens each).
+  const GLIMMER_DECODE = [
+    {
+      group: "INT4 import · group 64",
+      rows: [
+        { name: "No drafter", tokS: 16.43, text: "16.4" },
+        { name: "INT4 assistant, trained grid", tokS: 34.54, text: "34.5", drafter: true },
+        { name: "BF16 assistant, 4-bit by oMLX", tokS: 34.65, text: "34.7", drafter: true },
+      ],
+    },
+    {
+      group: "INT4 import · group 128",
+      rows: [
+        { name: "No drafter", tokS: 17.58, text: "17.6" },
+        { name: "INT4 assistant, trained grid", tokS: 22.61, text: "22.6", drafter: true },
+        { name: "BF16 assistant, 4-bit by oMLX", tokS: 29.66, text: "29.7", drafter: true },
+        { name: "BF16 assistant, left in BF16", tokS: 26.91, text: "26.9", drafter: true },
+      ],
+    },
+    {
+      group: "oQ5e · 5-bit build from BF16",
+      rows: [
+        { name: "No drafter", tokS: 13.36, text: "13.4" },
+        { name: "INT4 assistant", tokS: 32.12, text: "32.1", drafter: true },
+        { name: "BF16 assistant, 4-bit by oMLX", tokS: 31.71, text: "31.7", drafter: true },
+      ],
+    },
+  ];
+
+  // Measured in benchmarks/receipts/quant/glimmer15/speed/qmm-rows.json (MLX 0.32.5, 6656 to 19968 projection, 4 bits, ms).
+  const GLIMMER_QMM_ROWS = [1, 2, 3, 4, 5, 6, 8, 9, 12, 16];
+  const GLIMMER_QMM = [
+    { name: "group 64", color: "#7df1bf", ms: [0.44, 0.431, 0.44, 0.433, 0.435, 0.435, 0.434, 0.435, 0.435, 0.436], labelDy: -10 },
+    { name: "group 128", color: "#a2cfff", ms: [0.426, 0.441, 0.444, 0.412, 0.415, 0.418, 0.421, 0.42, 0.419, 0.421], labelDy: 18 },
+  ];
+
+  // Forward and server cycle times as recorded in JOURNAL.md, 2026-12-19 05:10 (tools/quant/verify_rows_profile.py).
+  const GLIMMER_CYCLE = [
+    { group: "Group 64", forward1: 64, forward9: 72, cycle: 88, gap: 16 },
+    { group: "Group 128", forward1: 56, forward9: 69, cycle: 150, gap: 80 },
+  ];
+
+  function renderGlimmerQualitySvg() {
+    const svg = document.getElementById("glimmer-quality-svg");
+    if (!svg) return;
+
+    const xL = 56;
+    const xR = 596;
+    const yT = 34;
+    const yB = 250;
+    const lo = Math.log10(0.0002);
+    const hi = Math.log10(0.1);
+    const xOf = (kl) => xL + ((Math.log10(kl) - lo) / (hi - lo)) * (xR - xL);
+    const yOf = (pct) => yB - ((pct - 90) / 10) * (yB - yT);
+
+    let out = "";
+    [0.0003, 0.001, 0.003, 0.01, 0.03, 0.1].forEach((kx) => {
+      const px = xOf(kx);
+      out += `
+        <line x1="${px.toFixed(1)}" y1="${yT}" x2="${px.toFixed(1)}" y2="${yB}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${px.toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${kx}</text>
+      `;
+    });
+    [90, 92, 94, 96, 98, 100].forEach((py) => {
+      const yy = yOf(py);
+      out += `
+        <line x1="${xL}" y1="${yy.toFixed(1)}" x2="${xR}" y2="${yy.toFixed(1)}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${xL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${py}%</text>
+      `;
+    });
+
+    GLIMMER_BUILDS.forEach((b) => {
+      const cx = xOf(b.kl);
+      const cy = yOf(b.top1);
+      out += `
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${b.strong ? "6.5" : "5"}" fill="${b.color}" stroke="#0c232b" stroke-width="1.5"/>
+        <text x="${(cx + b.label[0]).toFixed(1)}" y="${(cy + b.label[1]).toFixed(1)}" text-anchor="${b.label[2]}" fill="${b.strong ? "#ffffff" : b.color}" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="${b.strong ? "700" : "500"}">${esc(b.name)} · ${b.klText} · ${b.top1Text}</text>
+      `;
+    });
+
+    out += `
+      <text x="${(xL + xR) / 2}" y="294" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">KL to BF16 (log scale)</text>
+      <text x="15" y="${(yT + yB) / 2}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11" transform="rotate(-90 15 ${(yT + yB) / 2})">Top-1 agreement with BF16 (%)</text>
+    `;
+
+    svg.innerHTML = out;
+  }
+
+  function renderGlimmerSpeedSvg() {
+    const svg = document.getElementById("glimmer-speed-svg");
+    if (!svg) return;
+
+    const isCycle = state.gview === "cycle";
+    let out = "";
+
+    if (!isCycle) {
+      const x0 = 232;
+      const wB = 296;
+      const maxTokS = 40;
+      let y = 12;
+      GLIMMER_DECODE.forEach((g) => {
+        out += `<text x="12" y="${y + 11}" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">${esc(g.group.toUpperCase())}</text>`;
+        y += 20;
+        g.rows.forEach((r) => {
+          const w = (r.tokS / maxTokS) * wB;
+          out += `
+            <text x="12" y="${y + 14}" fill="${r.drafter ? "#e6f2f0" : "#b9cfd5"}" font-family="JetBrains Mono, monospace" font-size="10">${esc(r.name)}</text>
+            <rect x="${x0}" y="${y + 3}" width="${wB}" height="14" rx="2" fill="#153540"/>
+            <rect x="${x0}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="2" fill="${r.drafter ? "#7df1bf" : "#a2cfff"}"/>
+            <text x="${(x0 + w + 6).toFixed(1)}" y="${y + 14}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">${r.text} tok/s</text>
+          `;
+          y += 22;
+        });
+        y += 6;
+      });
+      svg.setAttribute(
+        "aria-label",
+        "Sampled decode speed in tokens per second over eight mixed tasks. " +
+          GLIMMER_DECODE.map((g) => g.group + ": " + g.rows.map((r) => r.name + " " + r.text).join(", ")).join(". ") +
+          "."
+      );
+    } else {
+      // Left: one quantized matmul against the number of query rows.
+      const xL = 44;
+      const xR = 286;
+      const yT = 52;
+      const yB = 250;
+      const xOf = (rows) => xL + ((rows - 1) / 15) * (xR - xL);
+      const yOf = (ms) => yB - (ms / 0.6) * (yB - yT);
+      out += `
+        <text x="${xL}" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">ONE QUANTIZED MATMUL (ms)</text>
+        <text x="${xL}" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">6656 → 19968 projection, 4 bits</text>
+      `;
+      [1, 4, 8, 12, 16].forEach((rx) => {
+        const px = xOf(rx);
+        out += `
+          <line x1="${px.toFixed(1)}" y1="${yT}" x2="${px.toFixed(1)}" y2="${yB}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+          <text x="${px.toFixed(1)}" y="${yB + 16}" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${rx}</text>
+        `;
+      });
+      [0, 0.2, 0.4, 0.6].forEach((my) => {
+        const yy = yOf(my);
+        out += `
+          <line x1="${xL}" y1="${yy.toFixed(1)}" x2="${xR}" y2="${yy.toFixed(1)}" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+          <text x="${xL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${my.toFixed(1)}</text>
+        `;
+      });
+      GLIMMER_QMM.forEach((s) => {
+        const pts = s.ms.map((v, i) => `${xOf(GLIMMER_QMM_ROWS[i]).toFixed(1)},${yOf(v).toFixed(1)}`).join(" ");
+        out += `<polyline points="${pts}" fill="none" stroke="${s.color}" stroke-width="2"/>`;
+        s.ms.forEach((v, i) => {
+          out += `<circle cx="${xOf(GLIMMER_QMM_ROWS[i]).toFixed(1)}" cy="${yOf(v).toFixed(1)}" r="2.6" fill="${s.color}" stroke="#0c232b" stroke-width="1"/>`;
+        });
+        const last = s.ms[s.ms.length - 1];
+        out += `<text x="${xR}" y="${(yOf(last) + s.labelDy).toFixed(1)}" text-anchor="end" fill="${s.color}" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${esc(s.name)} · ${s.ms[0].toFixed(3)} → ${last.toFixed(3)} ms</text>`;
+      });
+      out += `<text x="${(xL + xR) / 2}" y="294" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">Query rows in one call</text>`;
+
+      // Right: the forward against the server's cycle.
+      const xC = 334;
+      const x0 = 440;
+      const wB = 118;
+      const maxMs = 160;
+      out += `
+        <text x="${xC}" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">ONE VERIFY CYCLE (ms)</text>
+        <text x="${xC}" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">Forward on a warm cache, server cycle</text>
+      `;
+      let y = 52;
+      GLIMMER_CYCLE.forEach((g) => {
+        out += `<text x="${xC}" y="${y + 11}" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${esc(g.group.toUpperCase())}</text>`;
+        y += 20;
+        [
+          ["Forward, 1 row", g.forward1, "#a2cfff"],
+          ["Forward, 9 rows", g.forward9, "#7df1bf"],
+          ["Server cycle", g.cycle, "#ffba83"],
+        ].forEach(([name, ms, color]) => {
+          const w = (ms / maxMs) * wB;
+          out += `
+            <text x="${xC}" y="${y + 14}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${name}</text>
+            <rect x="${x0}" y="${y + 3}" width="${wB}" height="14" rx="2" fill="#153540"/>
+            <rect x="${x0}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="2" fill="${color}"/>
+            <text x="${(x0 + w + 6).toFixed(1)}" y="${y + 14}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">${ms} ms</text>
+          `;
+          y += 22;
+        });
+        out += `<text x="${xC}" y="${y + 12}" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8">${g.gap} ms around the forward</text>`;
+        y += 28;
+      });
+      svg.setAttribute(
+        "aria-label",
+        "Left: one MLX quantized matmul in milliseconds against 1 to 16 query rows, flat for group 64 (0.440 to 0.436) and group 128 (0.426 to 0.421). " +
+          "Right: one verify cycle in milliseconds. " +
+          GLIMMER_CYCLE.map((g) => `${g.group}: forward with 1 row ${g.forward1}, forward with 9 rows ${g.forward9}, server cycle ${g.cycle}`).join(". ") +
+          "."
+      );
+    }
+
+    svg.innerHTML = out;
+    document.querySelectorAll("[data-gview-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-gview-btn") === state.gview ? "true" : "false");
+    });
+    const cap = document.getElementById("glimmer-speed-caption");
+    if (cap) {
+      cap.textContent = isCycle
+        ? "The verify cycle is not a kernel problem. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16, at group 64 and 128 and at 4 to 8 bits. The server's cycle costs 88 ms at group 64 and 150 ms at group 128. So 16 ms and 80 ms per cycle come from the speculative path around the forward. Open."
+        : "Sampled decode over eight mixed tasks, 9,216 tokens each. The group-64 import decodes at up to 34.7 tok/s with the DFlash-2 assistant, against 16.4 without. Group 128 is 6.5% faster without a drafter and much slower with one: the fast multi-row verify path is written for group 64. With a drafter oQ5e gives up 7% of the speed.";
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // 5A. Clean-Sheet Repository File-Tree & Protocol Inspector
   // ---------------------------------------------------------------------------
   const REPO_MODULES = [
@@ -2180,6 +2407,14 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "30.0-softcapped giant-vocab kernels, Thin-QR SVD anchored WiSE-FT, grouped_mm + Triton sconv, hybrid-cache RL rollouts, myron data seal/restore/clean, atomic runner guards & bounded RNN-T/beam primitives.",
       gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,570+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms). Follow-up: opt-in signature terms trailed the default on 3 seeds (matched_dev 40.64% vs 42.64%) and stay off; healed 4-bit drafter matched BF16 (top-1 12.62% vs 12.52%) at 1,583 vs 2,976 MiB inference peak. Triton vocabulary head: 1.74–2.75× on A100, 1.17–2.11× on RTX 5090, log-prob err ≤ 1e-6.",
     },
+    {
+      id: 16,
+      status: "ACTIVE",
+      short: "16 · Glimmer 1.5 on Mac",
+      title: "Slice 16 [IN PROGRESS] · Muse Glimmer 1.5 30B on Apple Silicon: Meta's Trained INT4 Grid as MLX Affine Weights",
+      ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py.",
+      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e from BF16 0.0082 / 97.0% / 4.015. Decode up to 34.7 tok/s with a drafter, 16.4 without. Open: builds fitted to a memory budget, a quality gate for quantized KV at long context, the vision path, publication.",
+    },
   ];
 
   function renderSlicesSvg() {
@@ -2202,22 +2437,26 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
         ["Turnkey CLI,", "PEFT & 2×DDP"],
         ["Gemma-3 12B", "262K VLM"],
         ["Inkling-2 26B", "594B MoE + Gov"],
+        ["Glimmer 1.5", "on Apple Silicon"],
       ][idx];
       const shipped = s.status === "SHIPPED";
-      const isNext = s.status === "NEXT";
-      const headLabel = shipped ? `S${s.id} · SHIPPED` : isNext ? `S${s.id} · NEXT UP` : `SLICE ${s.id}`;
+      const isActive = s.status === "ACTIVE";
+      const isNext = s.status === "NEXT" || isActive;
+      const headLabel = shipped ? `S${s.id} · SHIPPED` : isActive ? `S${s.id} · IN PROGRESS` : isNext ? `S${s.id} · NEXT UP` : `SLICE ${s.id}`;
       const strokeCol = active ? "#7df1bf" : shipped ? "#48a992" : isNext ? "#ffba83" : "#2f505a";
       out += `
         <g class="svg-interactive-node" data-slice-id="${s.id}" tabindex="0" role="button" aria-label="Inspect ${esc(s.title)}">
           <rect x="${x}" y="12" width="114" height="68" rx="6" fill="${active ? "#194856" : shipped ? "#133741" : "#0e262f"}" stroke="${strokeCol}" stroke-width="${active ? "2" : "1.2"}" shape-rendering="crispEdges"/>
-          <text x="${x + 10}" y="31" fill="${shipped ? "#7df1bf" : isNext ? "#ffba83" : "#9bb7bf"}" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${esc(headLabel)}</text>
+          <text x="${x + 10}" y="31" fill="${shipped ? "#7df1bf" : isNext ? "#ffba83" : "#9bb7bf"}" font-family="JetBrains Mono, monospace" font-size="${isActive ? "9.2" : "9.8"}" font-weight="600">${esc(headLabel)}</text>
           <text x="${x + 10}" y="49" fill="${active ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="10.8" font-weight="600">${esc(lines[0])}</text>
           <text x="${x + 10}" y="65" fill="${active ? "#bfe3dc" : "#9bb7bf"}" font-family="Public Sans, sans-serif" font-size="10.4">${esc(lines[1])}</text>
         </g>
       `;
       if (idx < DELIVERY_SLICES.length - 1) {
+        // A dashed link marks slices that this strip does not show.
+        const skips = DELIVERY_SLICES[idx + 1].id !== s.id + 1;
         out += `
-          <line x1="${x + 114}" y1="46" x2="${x + 124}" y2="46" stroke="#53cbb8" stroke-width="1.6"/>
+          <line x1="${x + 114}" y1="46" x2="${x + 124}" y2="46" stroke="#53cbb8" stroke-width="1.6"${skips ? ' stroke-dasharray="2 2"' : ""}/>
         `;
       }
     });
@@ -2353,6 +2592,14 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       });
     });
 
+    document.querySelectorAll("[data-gview-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.gview = btn.getAttribute("data-gview-btn");
+        syncUrl();
+        renderGlimmerSpeedSvg();
+      });
+    });
+
     document.querySelectorAll("[data-export-svg]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = btn.getAttribute("data-export-svg");
@@ -2391,6 +2638,8 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     renderSaturationSvg();
     renderDogfoodSvg();
     renderHarvesterSvg();
+    renderGlimmerQualitySvg();
+    renderGlimmerSpeedSvg();
     renderRepoExplorer();
     renderSlicesSvg();
   }

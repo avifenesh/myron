@@ -27,6 +27,7 @@ Every interactive control synchronizes its selection to the URL query string (`?
 | **Multi-GPU DDP Rank Timeline & Saturation** | `#saturation-svg` | `LengthMatchedGroupSampler` (`26.61×` straggler bubble reduction) + `2× A100` `96.8%` weak-scaling efficiency (`slice9_usability_ddp_cuda.json`). |
 | **Cross-Family 8-Arm Head-to-Head vs `TRL 1.20.0`** | `#dogfood-svg` | Interactive toggle between **`Qwen3-1.7B` (`152K` vocab, Blackwell)** and **`Gemma-3 12B-IT` (`262K` vocab VLM, `2× A100` DDP)** across Dev Pareto, Test Pareto, and VRAM/Speed (`slice8_qwen_vs_trl_cuda.json`, `slice10_gemma3_12b_vs_trl_cuda.json`). |
 | **Roofline Harvester Pace & Hot `control.json`** | `#harvester-svg` | Uncached `qwen4-max` + `qwen3.8-flash` flight-recorder trajectory (`62.4%` ceiling, `4.41×` speedup, `3.53×` lower token waste, `slice8_harvester_control.json`). |
+| **Glimmer 1.5 Builds Against BF16, Decode Speed & Verify Cycle** | `#glimmer-quality-svg`, `#glimmer-speed-svg` | Clean-panel KL and top-1 agreement per build, decode speed with and without the drafter, and matmul time by row count against the server's verify cycle (`quant/glimmer15/run.json`, `quant/glimmer15/gate-v2/`, `quant/glimmer15/speed/`). |
 | **Codebase Blueprint & Continuous Delivery Gates** | `#repo-tree`, `#slices-svg` | Interactive module interface inspector and 10-slice verification gate explorer. |
 
 ---
