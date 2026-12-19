@@ -1,0 +1,16 @@
+{
+ "size": 1100000,
+ "phase": "first",
+ "cold": {
+  "prompt_tokens": 988214,
+  "cached_tokens": 0,
+  "client_ttft_s": 7441.24,
+  "ttft_s": 7436.76,
+  "model_load_s": 2.94,
+  "prefill_tok_s": 132.9,
+  "decode_tok_s": 12.09,
+  "completion_tokens": 256,
+  "server_total_s": 7457.93,
+  "wall_s": 7461.76
+ }
+}

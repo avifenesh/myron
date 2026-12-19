@@ -668,3 +668,19 @@ A 252,544-token prompt on the real server with the cache on and the new engine: 
 The last layer's attention output in 8-bit prefill, left lazy (`perf/affine-prefill-final-layer`): a 2,048-token chunk at 1M tokens goes from 25.2 to 23.5 s, at 250K from 10.8 to 9.9 s, two interleaved runs each.
 
 Tools: `tools/quant/depth_decode.py`, `conc_bench.py`, `conc_depth.py`, `context_depth_profile.py --final-layer`. Receipts: `benchmarks/receipts/quant/glimmer15/{server,greedy,multi,upstream,final-layer}/`.
+
+## 2026-12-19 16:40 Jerusalem · Slice 16 · Full context on the real server with the cache on: what works and what does not fit
+
+The cold read again, 988,214 tokens, 8-bit KV, the SSD cache on, the engine with every change of today: 132.9 tok/s, 2 h 04 min to the first token, 29 GB of footprint while reading. Without the cache it was 131.3. What the cache writes cost during the read is not separated.
+
+The stored session takes 46 GB on disk. After a server restart the first token comes 10.8 s after the request on the client: 3.9 s of model load, 1.3 s to rebuild the cache from 483 blocks. A repeat takes 6.2 s, the next turn 7.4 s, another task on the same document 22.4 s because it reads the last 1,081 tokens again at that depth. The footprint with the restored session is 27 to 31 GB.
+
+Decode at 988K tokens, one session, five sampled answers of 256 tokens: 14.8 tok/s median and up to 15.2 with the rows kernel, 11.2 and up to 11.4 with the routing change alone. 1.8 tokens per cycle, 58% of drafts accepted.
+
+Two things broke at this size. Writing the session to the cache took the server from 30 to 49 GB for about a minute: the pool of blocks waiting for the disk is capped by a count that allows 30% of host RAM, and a block of this model is 95 MB. And the next turn, sent 36 s after the first answer while that write was still running, reused nothing and started the two-hour read again. I stopped it by hand and ran the rest from the stored cache.
+
+Three sessions on the document at once, each with its own task: 4.4 to 6.3 tok/s each, 43 to 46 GB of footprint while they run, and a 60 GB peak. That does not fit a 48 GB Mac. The steady part is the model, three times 6.4 GB of KV and about 5 GB more. The peak and the slow decode fit what the review of the batched stack warned about and I have not measured yet: at each 256-token cache boundary the batch is taken apart and merged again, a copy of every row's KV with the old and the new alive together.
+
+Next in the engine: bound the write pool by what the machine can spare, let a follow-up turn use a store that is still in flight, and cross a cache boundary without copying the batch.
+
+Tool: `tools/quant/conc_depth.py`. Receipts: `benchmarks/receipts/quant/glimmer15/full-cache/`.
