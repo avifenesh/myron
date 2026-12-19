@@ -9,6 +9,8 @@ dequantize_rotated. No engine file is changed. Every call is recorded with the q
 class, the mask it got and the calling chain as file:line, counted per distinct record. The report also lists the
 language-model forwards by token shape and cache classes, which shows the server's prefill chunk size.
 Send the server one request (tools/quant/bench_chat.py), stop it, and read FILE.
+The counts reach FILE on a new record, every 2,000 calls and when the server exits, so they are exact only after
+a clean stop: a killed server can leave up to 1,999 calls uncounted.
 """
 import collections
 import json
