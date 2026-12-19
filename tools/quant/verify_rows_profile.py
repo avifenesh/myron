@@ -20,7 +20,9 @@ def main():
     ap.add_argument("--runs", type=int, default=12)
     ap.add_argument("--patches", action="store_true")
     args = ap.parse_args()
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import apply_mlx_vlm_muse_glimmer_compat_patch
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
     apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.utils import load
     model, _ = load(args.model)

@@ -75,7 +75,7 @@ def main():
                 usage = json.load(resp)["usage"]
             if run:  # the first run warms the kernels and is not counted
                 rows.append(usage)
-        med = lambda key: statistics.median(r[key] for r in rows)
+        med = lambda key, rows=rows: statistics.median(r[key] for r in rows)
         report[str(size)] = {"prompt_tokens": rows[0]["prompt_tokens"], "runs": len(rows),
                              "prefill_tok_s": med("prompt_tokens_per_second"),
                              "decode_tok_s": med("generation_tokens_per_second"),

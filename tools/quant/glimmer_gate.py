@@ -11,12 +11,12 @@ Python so the layers are the ones oMLX serves. Logits are computed in float32 fo
 """
 import argparse
 import json
-from pathlib import Path
 import time
+from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 from myron.quant.glimmer import Checkpoint, _Module, mlx_name, modules
 
@@ -25,7 +25,9 @@ LM = "model.language_model."
 
 
 def engine():
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import apply_mlx_vlm_muse_glimmer_compat_patch
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
     apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.models.muse_glimmer import language
     from mlx_vlm.models.muse_glimmer.config import TextConfig

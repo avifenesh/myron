@@ -63,8 +63,7 @@ def main():
     with open(args.out, "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"sources": sources, "excluded_rows": dropped,
                              "exclude": "12-word runs and exact texts of the quantizer's calibration data" if args.exclude else None}) + "\n")
-        for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     print(json.dumps({"rows": {d: sum(r["domain"] == d for r in rows) for d in sources}, "dropped": dropped}))
 
 

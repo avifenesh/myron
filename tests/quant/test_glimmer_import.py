@@ -5,8 +5,17 @@ import json
 import numpy as np
 import pytest
 
-from myron.quant.glimmer import (Checkpoint, bf16_bits, bf16_value, fit, import_checkpoint, mlx_name, unpack4,
-                                 verify, write_safetensors)
+from myron.quant.glimmer import (
+    Checkpoint,
+    bf16_bits,
+    bf16_value,
+    fit,
+    import_checkpoint,
+    mlx_name,
+    unpack4,
+    verify,
+    write_safetensors,
+)
 
 
 def _pack4(codes):
