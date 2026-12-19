@@ -1,0 +1,20 @@
+  - 'ignore' -> 'lint.ignore'
+  - 'select' -> 'lint.select'
+[*] 10 fixable with `--fix`.
+Found 15 errors.
+omlx/turboquant_kv.py: E741 Ambiguous variable name: `l`
+omlx/turboquant_kv.py: E741 Ambiguous variable name: `l`
+omlx/turboquant_kv.py: F401 [*] `mlx_lm.models.cache._BaseCache` imported but unused
+omlx/turboquant_kv.py: F401 [*] `mlx_lm.models.cache.KVCache` imported but unused
+omlx/turboquant_kv.py: F401 [*] `mlx_vlm.turboquant._state_nbytes` imported but unused
+omlx/turboquant_kv.py: F401 [*] `mlx_vlm.turboquant._validate_bits` imported but unused
+omlx/turboquant_kv.py: F401 [*] `mlx_vlm.turboquant._write_state` imported but unused
+omlx/turboquant_kv.py: N803 Argument name `N` should be lowercase
+omlx/turboquant_kv.py: N806 Variable `T_new` in function should be lowercase
+omlx/turboquant_kv.py: UP006 [*] Use `list` instead of `List` for type annotation
+omlx/turboquant_kv.py: UP006 [*] Use `list` instead of `List` for type annotation
+omlx/turboquant_kv.py: UP035 `typing.List` is deprecated, use `list` instead
+omlx/turboquant_kv.py: UP037 [*] Remove quotes from type annotation
+omlx/turboquant_kv.py: UP037 [*] Remove quotes from type annotation
+omlx/turboquant_kv.py: UP045 [*] Use `X | None` for type annotations
+warning: The top-level linter settings are deprecated in favour of their counterparts in the `lint` section. Please update the following options in `pyproject.toml`:

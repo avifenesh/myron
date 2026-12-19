@@ -1,0 +1,17 @@
+perf(cache): grow large packed batch banks one layer per pool clear
+
+A packed batch bank grows by 1/64 of its length, and every layer runs
+out of columns at the same token. That decode step copied the whole
+batch in one lazy graph: all old and new banks were live together, and
+all old banks then sat in the pool.
+
+Banks of at least 256 MB now grow early, as the dense batch caches do.
+Once the spare columns fall under half a growth step, one bank grows per
+decode step, and the scheduler clears the pool before it lets the next
+one grow. Smaller banks still grow in the step that needs the columns.
+
+Synthetic affine8 caches (13 layers, 2 KV heads x 128, three rows, CPU
+stream), measured at 196K and 262K tokens per row and scaled to 1M: the
+growth step peaked 20.3 GB above the batch, left 20.6 GB in the pool and
+took 3.1 s. Paced, the peak is 2.1 GB (0.5 GB of it the new columns),
+the pool holds one old bank, and the slowest step takes 0.35 s.

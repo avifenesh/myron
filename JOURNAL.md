@@ -663,7 +663,7 @@ Three sessions at once did not speculate at all. oMLX marks this drafter target 
 
 Greedy text with the drafter is not identical to greedy text without it. The earlier check used one prompt. On three prompts with 8-bit KV, stock oMLX 0.8.7 departs from the plain greedy text on two, at tokens 97 and 22. With the routing change one prompt departs, at token 229, and two are identical to the end. Plain batched decode of three rows departs from the solo plain run in the same way, with no drafter involved, and so does batched speculation. At each of the 12 departures looked at, the top two tokens are 0 to 0.25 apart in log-probability and the other run took the runner-up. A BF16 logit near 20 moves in steps of 0.125, and a verify block, a batch and a one-row step run different kernels. The model cards and the oMLX pull request now say this.
 
-A 252,544-token prompt on the real server with the cache on and the new engine: cold prefill 272 tok/s, first token on the client after 933 s. Then 8.0 s for the next turn, 5.0 s for another task on the document, 1.4 s for a repeat, 6.0 s after a restart with 3.8 s of model load. 11 GB on disk. The footprint is 22 GB with the restored cache and peaked at 27 GB in the cold read. Decode with the rows kernel ran at 17.1 tok/s median against 16.5 before it. At this depth a cycle carries 1.9 tokens, because 52 to 58% of first drafts are accepted under sampling at temperature 1.0, so most verifies have two or three rows. The kernel pays past 500K tokens.
+A 252,544-token prompt on the real server with the cache on and the new engine: cold prefill 272 tok/s, first token on the client after 933 s. Then 8.0 s for the next turn, 5.0 s for another task on the document, 1.4 s for a repeat, 6.0 s after a restart with 3.8 s of model load. 11 GB on disk. The footprint is 22 GB with the restored cache and peaked at 27 GB in the cold read. Decode with the rows kernel ran at 17.1 tok/s median against 16.5 before it. At this depth a cycle carries 1.9 tokens, because 52 to 62% of first drafts are accepted under sampling at temperature 1.0, so most verifies have two or three rows. The kernel pays past 500K tokens.
 
 The last layer's attention output in 8-bit prefill, left lazy (`perf/affine-prefill-final-layer`): a 2,048-token chunk at 1M tokens goes from 25.2 to 23.5 s, at 250K from 10.8 to 9.9 s, two interleaved runs each.
 
@@ -705,7 +705,7 @@ The 17:55 entry guessed that the memory peak of three 1M-token sessions comes fr
 
 On this 64 GB Mac that is the edge. Of two engines run on the same stored document, one got through with a 59 GB peak. The other hit the memory guard at 56.8 GB, the guard aborted the two sessions that were still running, and the GPU then timed out. The change under test did not touch leaves, and one run per engine does not say it made this more likely. Three full-context sessions are not safe yet, on this machine or on a 48 GB one. The leave is being fixed on top of the open #5729, which handles two sessions and not three.
 
-Speed at that depth is settled by the work: three sessions decode at 4.4 to 6.3 tok/s each on 256-token answers and 6.1 to 7.4 on 700-token answers.
+Speed at that depth is settled by the work: three sessions decode at 3.9 to 6.3 tok/s each on 256-token answers and 6.1 to 7.4 on 700-token answers, leaving out the round that failed.
 
 At 252K tokens the store bounded by bytes and the follow-up that waits for the store change nothing: that store takes 5.5 s. A 400K-token session is being run to test them where they matter.
 
@@ -725,10 +725,10 @@ Receipts: `benchmarks/receipts/quant/glimmer15/{three-1m-leave-fix,store-400k}/`
 
 ## 2026-12-19 21:20 Jerusalem · Slice 16 · Everything on one engine, repeated
 
-One serving build with every change of the day at its reviewed head, 8-bit KV, the 48 GB build, the DFlash drafter, sampled answers. Three sessions at once, tok/s each:
+One serving branch with every change of the day, 8-bit KV, the 48 GB build, the DFlash drafter, sampled answers. One test failed on it when the run started. The fix went in after the 988K part and before the rest; the next entry has the 988K part again on the fixed build. Three sessions at once, tok/s each:
 
-- 988K-token document: 5.5 median and up to 7.1 on 256-token answers, 7.3 and up to 7.9 on 700-token answers. Peak 45 GB, no aborts, no GPU timeouts in 18 answers.
-- 64K-token document, two fresh servers: 17.1 and 17.9 median with every global layer packed, up to 20.3. 15.1 and 15.4 in the engine's default layout, where the last global layer stays native. Stock oMLX main does 11.5 and 9.0.
+- 988K-token document: 5.5 median and up to 7.1 on 256-token answers, 7.2 and up to 7.9 on 700-token answers. Peak 45 GB, no aborts, no GPU timeouts in 18 answers.
+- 64K-token document, two fresh servers: 17.0 and 17.9 median with every global layer packed, up to 20.3. 14.9 and 15.1 in the engine's default layout, where the last global layer stays native. Stock oMLX main does 11.5 and 9.0.
 - Short prompts: 28.0 and 28.0, up to 32.9, 64 to 68 in total. Main does 12.7.
 
 Where the memory of three 988K sessions goes, from MLX's own counters: 38.8 GiB live, of which 18.9 is the model with its drafter and 19.8 the KV. The process adds about 3 GiB, and a join holds up to 6.7 GiB of freed buffers for a moment. The live part is the floor for this model at 8-bit KV. Three 1M-token sessions do not leave a 48 GB Mac room to run macOS. With 8 GB for the system my estimate is 2.3M tokens of context in total: two sessions of 1M, or three of about 750K.
@@ -737,6 +737,18 @@ The cache that evicted its own head is fixed for this setup and proven on the se
 
 Reviews of the memory changes found two real defects, both fixed: a snapshot after several ragged commits copied every plain layer at once, and the alignment before a leave did the same to the packed ones. Combining the branches showed a third: a size check that read a cache through `state` realigned it and left one batch with two masks. The test for that failed on the combined build and on no branch alone.
 
-Plain KV on a 64K document still loses with speculation (8.1 against 9.3 on main) although its commits now move nothing. The cause is not known. 8-bit KV is the configuration used here.
+Plain KV on a 64K document still does not gain from speculation (8.1 against 8.5 on main in one pair of runs, 8.3 against 9.5 in another) although its commits now move nothing. The cause is not known. 8-bit KV is the configuration used here.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{all-fixes,memory-1m,store-398k-fixed}/`.
+
+## 2026-12-19 23:05 Jerusalem · Slice 16 · The review, and the 988K run on the final build
+
+An independent review found that the 21:20 numbers did not all come from one build. The 988K part ran before a fix for a failing test, the rest after it. The job scripts now stop when the engine's tests fail, and the 988K part ran again on the final build, 1,500 tests passing: three sessions at 5.7 tok/s each on 256-token answers (4.9 to 7.2, 12 answers) and 6.8 on 700-token answers (6.6 to 7.1, 6 answers), 45 GB peak, no aborts. The failing test covers the layout with a native last layer, which this run does not use.
+
+The same review found a wrong median for even counts in three job scripts. The figures above are corrected in place, by at most 0.3 tok/s except plain KV on main, which was 8.5 and not 9.3. At 64K tokens the first round is left out because it compiles kernels. At 988K every round is counted.
+
+The KV score above used prefill chunks, which take a different attention path than decoding. Scored again in blocks of 8 tokens, 16,384 positions, through the decode kernels: KL 0.0010, same top token 98.9%, perplexity 5.172 against 5.172. With the last layer native: 0.0010 and 98.8%.
+
+The shared verify against main on fresh servers, one after the other, three sessions, tok/s each: short prompts 13.4 to 24.0, a 64K document 11.9 to 13.7. In the default layout 13.4 to 22.7 and 11.7 to 13.6. It is open as #6662. Both cache fixes are through their second review round and wait for their pull requests.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/{all-fixes/final-build,upstream/reviewed-heads,engine-probes,helpers}/`.

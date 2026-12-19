@@ -1,0 +1,13 @@
+perf(cache): free the old batch layer by layer when a row finishes
+
+A finished row was extracted as views of the batch, so filtering the rows
+that stay kept every old layer alive until the scheduler copied the row
+out. With three quantized 1M-token rows that was a second copy of the two
+rows that stay, and the old batch then waited in the buffer pool.
+
+The finished row is now copied out of a layer right after that layer is
+filtered, and the old layer leaves the pool before the next one. When no
+row stays, the finished rows keep the batch and nothing is copied.
+
+BatchTurboQuantKVCache.filter cuts the shared left padding before it
+gathers the rows. The cut gather was a view, and the next token copied it.

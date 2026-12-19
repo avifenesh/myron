@@ -1,0 +1,15 @@
+perf(cache): bound the SSD pending-write pool by bytes
+
+Serialized blocks wait in host RAM until the background writer commits
+them. The only limit was a queue length sized from an estimated block
+size, so a model whose blocks are larger than the estimate could buffer
+most of a long session ahead of the writer.
+
+- Count the bytes held in the pending-write buffers. save_block waits for
+  the writer once they reach a budget: the target fraction of host RAM
+  that the queue sizing already documents. Two blocks are always admitted,
+  so the writer has the next block ready while it commits one.
+- bounded_pending_writes() takes max_bytes to lower the budget.
+- The store worker lowers it to the headroom under the memory limit.
+
+A store smaller than the budget never waits.

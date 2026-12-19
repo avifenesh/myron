@@ -48,6 +48,8 @@ def main():
             t.start()
         for t in threads:
             t.join()
+        if None in out:
+            raise SystemExit(f"round {number}: a session failed")
         tokens = sum(r["completion_tokens"] for r in out)
         wall = max(r["end"] for r in out) - min(r["start"] for r in out)
         row = {"each_tok_s": [r["decode_tok_s"] for r in out], "tokens": tokens, "round_tok_s": round(tokens / wall, 2)}

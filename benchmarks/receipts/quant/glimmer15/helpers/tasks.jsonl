@@ -1,0 +1,8 @@
+{"name":"essay","prompt":"Write a 400-word essay on why the Roman Republic collapsed."}
+{"name":"story","prompt":"Write a short story about a lighthouse keeper who finds a message in a bottle."}
+{"name":"python","prompt":"Implement an LRU cache class in Python with O(1) get and put, with type hints, then write three unit tests for it."}
+{"name":"go","prompt":"Write a Go function that parses an IPv4 CIDR string and returns the first and last usable host address, with error handling, and a table-driven test."}
+{"name":"math","prompt":"A tank is filled by pipe A in 6 hours and by pipe B in 9 hours, and a drain empties it in 12 hours. Starting empty with all three open, after how long is the tank three quarters full? Show the steps."}
+{"name":"explain","prompt":"Explain how TCP congestion control works: slow start, congestion avoidance, fast retransmit and fast recovery."}
+{"name":"hebrew","prompt":"כתוב הסבר בשלוש פסקאות על ההבדל בין זיכרון RAM לבין כונן SSD, ומתי כדאי לשדרג כל אחד מהם."}
+{"name":"sql","prompt":"Given tables orders(id, customer_id, total, created_at) and customers(id, name, country), write a SQL query for the top 5 customers by revenue in each country for 2025, then explain how it works."}

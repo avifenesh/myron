@@ -1,0 +1,12 @@
+fix(cache): free staged boundary snapshots as the store consumes them
+
+Boundary snapshots staged during prefill stay in the SSD cache directory
+until the request's store has finished. While they are there they count
+as disk used by others, so the effective SSD limit drops by their size
+just when the store needs the room. A long session on a model with a
+snapshot per block could not keep its own blocks.
+
+- The store deletes each staged snapshot once the block built from it is
+  saved, unless the request keeps its staged files for a later store.
+- A limit derived from free disk space is measured again before it
+  evicts, so space freed since the last 30 s sample is not evicted for.

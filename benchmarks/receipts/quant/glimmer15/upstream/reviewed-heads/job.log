@@ -1,0 +1,17 @@
+== 21:13:41 all main ac72c2f8
+64K: each tok/s median 11.95 worst 11.61 best 12.11
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 13.38, "each_tok_s_best": 13.69, "round_tok_s_median": 38.3, "round_tok_s_best": 38.32}
+ phys_footprint_peak: 27 GB parked 0
+== 21:21:39 all stack 85341a5c
+64K: each tok/s median 13.83 worst 12.4 best 17.11
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 24.0, "each_tok_s_best": 32.09, "round_tok_s_median": 59.48, "round_tok_s_best": 63.07}
+ phys_footprint_peak: 27 GB parked 0
+== 21:28:43 skiplast main ac72c2f8
+64K: each tok/s median 11.67 worst 11.35 best 11.85
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 13.36, "each_tok_s_best": 13.69, "round_tok_s_median": 38.24, "round_tok_s_best": 38.24}
+ phys_footprint_peak: 26 GB parked 0
+== 21:36:30 skiplast stack 85341a5c
+64K: each tok/s median 13.66 worst 12.44 best 15.53
+{"sessions": 3, "names": ["python", "essay", "sql"], "each_tok_s_median": 22.66, "each_tok_s_best": 29.52, "round_tok_s_median": 52.72, "round_tok_s_best": 61.84}
+ phys_footprint_peak: 28 GB parked 0
+UPSTREAM4-DONE

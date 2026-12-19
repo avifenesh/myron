@@ -1,0 +1,53 @@
+{
+ "label": "ne_pr1b2_2",
+ "omlx": "~/projects/omlx.worktrees/ssd-pending-bytes/omlx",
+ "blocks": 100,
+ "block_mb": 91.0,
+ "total_gb": 8.89,
+ "max_pending_writes": 252,
+ "default_byte_limit_gb": 6.4,
+ "budget_gb": 2.0,
+ "save_failures": 0,
+ "inline_write_fallbacks": 0,
+ "drained": true,
+ "baseline_footprint_gb": 0.16,
+ "peak_pending_gb": 2.04,
+ "peak_pending_blocks": 23,
+ "peak_footprint_gb": 2.47,
+ "saves_returned_s": 3.4,
+ "drained_s": 4.9,
+ "write_gb_per_s": 1.81,
+ "dir_gb_after": 8.89,
+ "per_second": [
+  {
+   "t": 0.0,
+   "pending_gb": 0.0,
+   "footprint_gb": 0.16,
+   "saved": 0
+  },
+  {
+   "t": 1.05,
+   "pending_gb": 2.04,
+   "footprint_gb": 2.39,
+   "saved": 49
+  },
+  {
+   "t": 2.09,
+   "pending_gb": 2.04,
+   "footprint_gb": 2.4,
+   "saved": 72
+  },
+  {
+   "t": 3.14,
+   "pending_gb": 2.04,
+   "footprint_gb": 2.47,
+   "saved": 94
+  },
+  {
+   "t": 4.19,
+   "pending_gb": 0.98,
+   "footprint_gb": 2.47,
+   "saved": 100
+  }
+ ]
+}

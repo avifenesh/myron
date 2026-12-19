@@ -1,0 +1,20 @@
+perf(cache): start early growth in time for every large packed layer
+
+One bank grows per deferred clear, so about one every 9 decode steps. The
+head start was half a growth step whatever the model. At 64K tokens that is
+512 columns: 56 layers that take 4 tokens per step need about 2,000, and the
+layers that had no turn yet still grew together.
+
+Large packed banks now count the tokens they take in a scheduler step. That
+count covers the number of layers and the tokens each one adds, and 9 steps
+of it is the number of spare columns at which a bank grows. A bank that grows
+gets twice that, so it does not come up again before the others. Half a
+growth step stays the minimum, so long contexts keep the old timing.
+
+A join into a large batch leaves the same room, because a new bank could
+start with only 64 spare columns. The first join of two single requests has
+no count yet and keeps the 64. A request that was never batched uses the
+plain packed cache and still grows all layers in one step.
+
+The peak memory check in the growth test is replaced by the capacity of every
+layer after every step.

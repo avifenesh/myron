@@ -1,0 +1,18 @@
+perf(cache): clear the pool at a leave only for large layers
+
+The clear after each filtered layer ran for every model once the pool held
+256 MB, whatever the size of the layer. It now depends on the layer: a layer
+that keeps at least 256 MB synchronizes and clears the pool when the pool
+holds more than the layer. Smaller layers keep the 4 GiB check that filter
+already had and are not synchronized.
+
+For large layers this clear runs in the step in which the row finishes,
+before the 8-step wait of the deferred clear (#435) starts. Each one follows
+an evaluation and a synchronize of the decode stream, and goes through
+_sync_and_clear_cache like the 4 GiB check. The deferred clear still runs 8
+steps later. MLX hands out a pooled buffer only for a request of the same
+size, within two pages, and the bank that stays has fewer rows than the old
+one, so no later layer can take an old bank from the pool.
+
+The tests now cover two rows that leave in one step, all rows leaving, the
+order of the work on each layer, and the size check.

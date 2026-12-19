@@ -593,6 +593,8 @@ def main():
                     help="mark the last layer's packed cache as the scheduler does (engines with that flag)")
     ap.add_argument("--out")
     args = ap.parse_args()
+    if args.final_layer and args.format != "affine8":
+        ap.error("--final-layer needs --format affine8")
     profile = Profile(args)
     import omlx
 
@@ -600,7 +602,7 @@ def main():
         "model": os.path.basename(args.model.rstrip("/")),
         "format": args.format,
         "engine": {"omlx": getattr(omlx, "__version__", None), "mlx": mx.__version__},
-        "prefill_chunk_tokens": profile.chunk,
+        "final_layer": args.final_layer, "prefill_chunk_tokens": profile.chunk,
         "patches": profile.patches,
         "depths": {},
     }

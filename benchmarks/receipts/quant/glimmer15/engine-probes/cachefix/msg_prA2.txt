@@ -1,0 +1,10 @@
+fix(cache): cover sidecars, spills and rewrites in the chain eviction rule
+
+- A split-GDN sidecar commit keeps the block it belongs to, that block's
+  parent and the parent's sidecar. It fails when the room could only come
+  from them, so the store stops with a block and sidecar it can restore.
+  A block save keeps its parent's sidecar as well.
+- Nothing is evicted for a block whose chain has lost a block. After a
+  refused hot cache spill or a failed write, the blocks before the gap
+  stay.
+- A block that replaces its own copy is charged only for its growth.

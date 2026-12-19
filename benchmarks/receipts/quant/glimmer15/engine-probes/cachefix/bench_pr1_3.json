@@ -1,0 +1,101 @@
+{
+ "label": "pr1_3",
+ "omlx": "~/projects/omlx.worktrees/ssd-pending-bytes/omlx",
+ "blocks": 200,
+ "block_mb": 91.0,
+ "total_gb": 17.77,
+ "max_pending_writes": 252,
+ "default_byte_limit_gb": 6.4,
+ "budget_gb": null,
+ "save_failures": 0,
+ "inline_write_fallbacks": 0,
+ "drained": true,
+ "baseline_footprint_gb": 0.16,
+ "peak_pending_gb": 6.49,
+ "peak_pending_blocks": 73,
+ "peak_footprint_gb": 6.89,
+ "saves_returned_s": 8.1,
+ "drained_s": 14.0,
+ "write_gb_per_s": 1.27,
+ "dir_gb_after": 8.0,
+ "per_second": [
+  {
+   "t": 0.0,
+   "pending_gb": 0.0,
+   "footprint_gb": 0.16,
+   "saved": 0
+  },
+  {
+   "t": 1.09,
+   "pending_gb": 6.49,
+   "footprint_gb": 6.79,
+   "saved": 99
+  },
+  {
+   "t": 2.19,
+   "pending_gb": 6.4,
+   "footprint_gb": 6.72,
+   "saved": 120
+  },
+  {
+   "t": 3.29,
+   "pending_gb": 6.49,
+   "footprint_gb": 6.76,
+   "saved": 143
+  },
+  {
+   "t": 4.37,
+   "pending_gb": 6.49,
+   "footprint_gb": 6.83,
+   "saved": 165
+  },
+  {
+   "t": 5.44,
+   "pending_gb": 6.49,
+   "footprint_gb": 6.83,
+   "saved": 179
+  },
+  {
+   "t": 6.52,
+   "pending_gb": 6.49,
+   "footprint_gb": 6.83,
+   "saved": 180
+  },
+  {
+   "t": 7.62,
+   "pending_gb": 6.4,
+   "footprint_gb": 6.83,
+   "saved": 187
+  },
+  {
+   "t": 8.73,
+   "pending_gb": 5.33,
+   "footprint_gb": 6.83,
+   "saved": 200
+  },
+  {
+   "t": 9.82,
+   "pending_gb": 3.38,
+   "footprint_gb": 6.83,
+   "saved": 200
+  },
+  {
+   "t": 10.92,
+   "pending_gb": 2.22,
+   "footprint_gb": 6.83,
+   "saved": 200
+  },
+  {
+   "t": 12.0,
+   "pending_gb": 1.42,
+   "footprint_gb": 6.83,
+   "saved": 200
+  },
+  {
+   "t": 13.09,
+   "pending_gb": 0.71,
+   "footprint_gb": 6.83,
+   "saved": 200
+  }
+ ]
+}

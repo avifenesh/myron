@@ -1,0 +1,113 @@
+{
+ "label": "main_3",
+ "omlx": "~/projects/omlx.worktrees/cache-freshness-wait/omlx",
+ "blocks": 200,
+ "block_mb": 91.0,
+ "total_gb": 17.77,
+ "max_pending_writes": 252,
+ "default_byte_limit_gb": null,
+ "budget_gb": null,
+ "save_failures": 0,
+ "inline_write_fallbacks": 0,
+ "drained": true,
+ "baseline_footprint_gb": 0.16,
+ "peak_pending_gb": 14.4,
+ "peak_pending_blocks": 162,
+ "peak_footprint_gb": 14.89,
+ "saves_returned_s": 2.0,
+ "drained_s": 16.0,
+ "write_gb_per_s": 1.11,
+ "dir_gb_after": 8.0,
+ "per_second": [
+  {
+   "t": 0.0,
+   "pending_gb": 0.0,
+   "footprint_gb": 0.16,
+   "saved": 0
+  },
+  {
+   "t": 1.07,
+   "pending_gb": 8.98,
+   "footprint_gb": 9.35,
+   "saved": 125
+  },
+  {
+   "t": 2.18,
+   "pending_gb": 13.86,
+   "footprint_gb": 14.89,
+   "saved": 200
+  },
+  {
+   "t": 3.31,
+   "pending_gb": 12.53,
+   "footprint_gb": 13.73,
+   "saved": 200
+  },
+  {
+   "t": 4.42,
+   "pending_gb": 12.35,
+   "footprint_gb": 13.73,
+   "saved": 200
+  },
+  {
+   "t": 5.54,
+   "pending_gb": 10.58,
+   "footprint_gb": 13.73,
+   "saved": 200
+  },
+  {
+   "t": 6.65,
+   "pending_gb": 9.6,
+   "footprint_gb": 13.73,
+   "saved": 200
+  },
+  {
+   "t": 7.77,
+   "pending_gb": 9.51,
+   "footprint_gb": 13.73,
+   "saved": 200
+  },
+  {
+   "t": 8.87,
+   "pending_gb": 8.26,
+   "footprint_gb": 13.73,
+   "saved": 200
+  },
+  {
+   "t": 9.98,
+   "pending_gb": 6.04,
+   "footprint_gb": 6.75,
+   "saved": 200
+  },
+  {
+   "t": 11.07,
+   "pending_gb": 4.35,
+   "footprint_gb": 6.75,
+   "saved": 200
+  },
+  {
+   "t": 12.18,
+   "pending_gb": 3.47,
+   "footprint_gb": 6.75,
+   "saved": 200
+  },
+  {
+   "t": 13.29,
+   "pending_gb": 2.13,
+   "footprint_gb": 6.75,
+   "saved": 200
+  },
+  {
+   "t": 14.38,
+   "pending_gb": 2.04,
+   "footprint_gb": 6.75,
+   "saved": 200
+  },
+  {
+   "t": 15.49,
+   "pending_gb": 0.98,
+   "footprint_gb": 6.75,
+   "saved": 200
+  }
+ ]
+}

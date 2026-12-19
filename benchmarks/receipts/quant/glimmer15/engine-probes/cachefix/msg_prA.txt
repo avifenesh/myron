@@ -1,0 +1,13 @@
+fix(cache): keep a chain's head when the SSD cache runs out of room
+
+SSD eviction took the least recently used block. The blocks of a chain
+are written and read head first, so that block is a chain's head, and a
+prefix match stops at the first missing block: the rest of the chain
+stays on disk and can never be restored. A store larger than the space
+left evicted its own head while it wrote its tail.
+
+- Evict a chain from its tail: the least recently used block that no
+  indexed block continues, as the hot cache budget already does.
+- Never evict the block that a new block extends. When nothing else is
+  left, save_block refuses the block and the store keeps its prefix.
+- Log when blocks are evicted for space and when a store stops for it.

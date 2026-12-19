@@ -1,0 +1,45 @@
+engine 5e8a276e fix(cache): size a replaced bank without realigning it
+================= 1500 passed, 7 skipped, 1 warning in 32.49s ==================
+256 tokens exit 0
+700 tokens exit 0
+peak  phys_footprint_peak: 45 GB aborts 0 gpu-timeouts 0
+kv decode exit 0
+{"native": {"kl": 0.0, "same_top_token": 1.0, "perplexity": 5.1715}, "affine8-all": {"kl": 0.000995, "same_top_token": 0.98907, "perplexity": 5.1722}, "affine8-skiplast": {"kl": 0.000992, "same_top_token": 0.9884, "perplexity": 5.1725}}
+main/stack afternoon   doc-affine8-all-main-multi2.json       median  12.17 worst  11.02 best  13.82 n 6
+main/stack afternoon   doc-affine8-all-main.json              median  11.50 worst  11.25 best  11.57 n 6
+main/stack afternoon   doc-affine8-skiplast-main-multi2.json  median  10.51 worst  10.13 best  10.79 n 6
+main/stack afternoon   doc-affine8-skiplast-main.json         median   8.88 worst   8.70 best   9.05 n 6
+main/stack afternoon   doc-plain-main-multi2.json             median   8.01 worst   7.73 best   8.74 n 6
+main/stack afternoon   doc-plain-main.json                    median   8.47 worst   7.54 best   9.37 n 6
+val                    doc-plain-route-multi.json             median   8.27 worst   7.86 best   9.15 n 9
+val                    doc-plain-verify-route-vs-stock.json   median   9.51 worst   9.30 best   9.80 n 9
+plain in place         doc-affine8-all.json                   median  15.07 worst  12.72 best  18.21 n 9
+plain in place         doc-affine8-skiplast.json              median  12.63 worst  11.74 best  15.27 n 9
+plain in place         doc-plain.json                         median   8.11 worst   7.63 best   8.90 n 9
+v7 64K                 doc-all-1.json                         median  16.95 worst  16.17 best  19.63 n 12
+v7 64K                 doc-all-2.json                         median  17.90 worst  16.07 best  20.25 n 12
+v7 64K                 doc-skiplast-1.json                    median  14.89 worst  10.71 best  17.53 n 12
+v7 64K                 doc-skiplast-2.json                    median  15.11 worst  13.62 best  17.59 n 12
+v7 988K                big-256.json                           median   5.52 worst   4.54 best   7.06 n 12
+v7 988K                big-700.json                           median   7.22 worst   6.64 best   7.90 n 6
+final 988K             big-256.json                           median   5.72 worst   4.87 best   7.17 n 12
+final 988K             big-700.json                           median   6.78 worst   6.63 best   7.12 n 6
+main/stack evening     doc-all-main.json                      median  11.93 worst  11.61 best  12.11 n 12
+main/stack evening     doc-all-stack.json                     median  13.71 worst  12.40 best  17.11 n 12
+main/stack evening     doc-skiplast-main.json                 median  11.66 worst  11.35 best  11.85 n 12
+main/stack evening     doc-skiplast-stack.json                median  13.57 worst  12.44 best  15.53 n 12
+short upstream2 short-affine8-all-main-multi2.json 22.66 28.42 58.56
+short upstream2 short-affine8-all-main.json 12.74 13.04 36.18
+short upstream2 short-affine8-skiplast-main-multi2.json 19.14 28.88 49.75
+short upstream2 short-affine8-skiplast-main.json 7.57 10.83 20.23
+short upstream2 short-plain-main-multi2.json 23.13 33.55 56.71
+short upstream2 short-plain-main.json 9.8 10.33 25.96
+short upstream4 short-all-main.json 13.38 13.69 38.3
+short upstream4 short-all-stack.json 24.0 32.09 59.48
+short upstream4 short-skiplast-main.json 13.36 13.69 38.24
+short upstream4 short-skiplast-stack.json 22.66 29.52 52.72
+short v7 short-all-1.json 28.04 32.89 67.94
+short v7 short-all-2.json 27.96 30.97 64.36
+short v7 short-skiplast-1.json 26.62 32.65 67.62
+short v7 short-skiplast-2.json 26.3 31.61 62.53
+FINAL-RUN-DONE

@@ -1,0 +1,116 @@
+      61
+============================= test session starts ==============================
+platform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0
+rootdir: ~/projects/omlx.worktrees/join-per-layer
+configfile: pytest.ini
+plugins: anyio-4.16.0, huggingface_hub-2.8.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collected 2969 items / 7 deselected / 2962 selected
+
+tests/test_affine4_integration.py ...............................        [  1%]
+tests/test_affine4_prefix_cache.py ..................                    [  1%]
+tests/test_affine4.py ...........s.......s.............................. [  3%]
+......................................................................   [  5%]
+tests/test_bailing_hybrid_patch.py ..................................... [  6%]
+...                                                                      [  7%]
+tests/test_batched_engine.py ........................................... [  8%]
+.............................                                            [  9%]
+tests/test_boundary_snapshot_store.py .................................. [ 10%]
+.                                                                        [ 10%]
+tests/test_cluster_hybrid_kv.py ........                                 [ 10%]
+tests/test_deepseek_v4_batch_padding.py ..                               [ 11%]
+tests/test_deepseek_v41_mtp.py ..............................            [ 12%]
+tests/test_dflash_batched.py ........................................... [ 13%]
+....................                                                     [ 14%]
+tests/test_dflash_model_types.py ............                            [ 14%]
+tests/test_gemma4_vlm_mtp_runtime.py ..............                      [ 15%]
+tests/test_glm_mtp_patch.py ........................                     [ 15%]
+tests/test_glm5_next_mtp.py ............................................ [ 17%]
+....................................                                     [ 18%]
+tests/test_hybrid_cache.py ....................................          [ 19%]
+tests/test_inkling_vlm_mtp.py .......................................... [ 21%]
+........................................................................ [ 23%]
+..................................                                       [ 24%]
+tests/test_inkling2_verify_attention.py ...........                      [ 25%]
+tests/test_inkling2_verify_experts.py ..................sss...           [ 25%]
+tests/test_mlx_lm_mtp_patch.py ..................................s...... [ 27%]
+........................................................................ [ 29%]
+..............................................................s.s.s..... [ 32%]
+.............ss......................................................... [ 34%]
+........................................................................ [ 37%]
+.................................................................        [ 39%]
+tests/test_mtp_depth_controller.py ..................................... [ 40%]
+..................                                                       [ 41%]
+tests/test_mtp_prompt_priming.py ....................................... [ 42%]
+......................................                                   [ 43%]
+tests/test_mtp_trunk_norm.py ....                                        [ 43%]
+tests/test_mtp_xtc_sampling.py ............                              [ 44%]
+tests/test_nemotron_mtp_patch.py .........                               [ 44%]
+tests/test_prefill_boundary_paths.py ................................... [ 45%]
+....................................                                     [ 46%]
+tests/test_prefix_cache_cachelist_mixed.py ........................      [ 47%]
+tests/test_prefix_cache_cachelist_per_member.py .............            [ 48%]
+tests/test_prefix_cache_dedup_backfill.py ......                         [ 48%]
+tests/test_prefix_cache_gdn_split.py ...............                     [ 48%]
+tests/test_prefix_cache_restore_stats.py ..............                  [ 49%]
+tests/test_prefix_cache_rotating_tip_strip.py ..............             [ 49%]
+tests/test_prefix_cache_v4_block_storage.py ....                         [ 49%]
+tests/test_prefix_cache.py ............................................. [ 51%]
+........................................................................ [ 53%]
+....................................                                     [ 55%]
+tests/test_qsa_batch_join_ranks.py .........                             [ 55%]
+tests/test_qwen4_batch_qsa_indexer.py .......                            [ 55%]
+tests/test_qwen4_exp_mtp_admin_gate.py ........                          [ 55%]
+tests/test_qwen4_exp_mtp_expert_count.py ...                             [ 56%]
+tests/test_qwen4_qsa_decode_gather.py .................................. [ 57%]
+.........................................ss.......ss.......ss........... [ 59%]
+...........................................................              [ 61%]
+tests/test_qwen4_qsa_incremental_cache.py ...........                    [ 61%]
+tests/test_qwen4_qsa_native_indexer.py ..........................        [ 62%]
+tests/test_qwen4_qsa_native_topk.py ...........                          [ 63%]
+tests/test_qwen4_qsa_position_reconstruction.py ...............          [ 63%]
+tests/test_qwen4_qsa_prefill_memory.py .....                             [ 63%]
+tests/test_qwen4_qsa_reserved_capacity.py .............                  [ 64%]
+tests/test_qwen4_qsa_sparse_gqa.py ................................      [ 65%]
+tests/test_scheduler_admission.py ......                                 [ 65%]
+tests/test_scheduler_boundary_completion.py ............................ [ 66%]
+...........                                                              [ 66%]
+tests/test_scheduler_chunked_prefill.py ................................ [ 68%]
+........................................................................ [ 70%]
+...................                                                      [ 71%]
+tests/test_scheduler_logits_processors.py .............................. [ 72%]
+.........                                                                [ 72%]
+tests/test_scheduler_prefill_eviction_progress.py ........               [ 72%]
+tests/test_scheduler_prefill_memory_guard.py ........................... [ 73%]
+.........................                                                [ 74%]
+tests/test_scheduler_prompt_boundary_store.py ..................         [ 75%]
+tests/test_scheduler.py ................................................ [ 76%]
+........................................................................ [ 79%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+.........................................                                [ 90%]
+tests/test_turboquant.py ............................................... [ 91%]
+................................................                         [ 93%]
+tests/test_vlm_batch_kv_capacity.py .................................... [ 94%]
+.......................................                                  [ 95%]
+tests/test_vlm_mtp_chunked_prefill.py ............                       [ 96%]
+tests/test_vlm_mtp_proxy.py ..............                               [ 96%]
+tests/test_vlm_mtp_thinking_budget.py .................................. [ 97%]
+..                                                                       [ 98%]
+tests/test_vlm_mtp.py .................................................. [ 99%]
+........                                                                 [100%]
+
+=============================== warnings summary ===============================
+omlx/api/openai_models.py:272
+  ~/projects/omlx.worktrees/join-per-layer/omlx/api/openai_models.py:272: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    class ResponseFormatJsonSchema(BaseModel):
+
+tests/test_vlm_batch_kv_capacity.py: 27 warnings
+  ~/opt/omlx-glimmer/.venv/lib/python3.12/site-packages/mlx_lm/models/cache.py:12: DeprecationWarning: __package__ != __spec__.parent
+    from .base import create_causal_mask
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+========= 2945 passed, 17 skipped, 7 deselected, 28 warnings in 53.27s =========
+exit 0

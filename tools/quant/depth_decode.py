@@ -49,6 +49,8 @@ def main():
                "decode_tok_s": round(usage["generation_tokens_per_second"], 2),
                "completion_tokens": usage["completion_tokens"]}
         print(json.dumps(row), flush=True)
+        if run and not row["cached_tokens"]:
+            raise SystemExit("the prompt was not restored from the cache")
         if run:  # the first request after a start compiles kernels and is not counted
             rows.append(row)
     report = {"size": args.size, "runs": rows,

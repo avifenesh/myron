@@ -1,0 +1,10 @@
+fix(scheduler): keep the cache freshness wait while the store progresses
+
+A request that shares a prefix with an in-flight store_cache was released
+after a fixed 4 s. A store that takes longer than that had its prefix
+looked up while only part of it was stored.
+
+The 4 s deadline is now a stall timeout. It restarts whenever the store's
+block table changes, and it does not run while the store is still queued
+behind another one. A failed or cancelled store releases the waiter as
+before.

@@ -1,0 +1,53 @@
+{
+ "label": "main_1",
+ "omlx": "~/projects/omlx.worktrees/cache-freshness-wait/omlx",
+ "blocks": 200,
+ "block_mb": 91.0,
+ "total_gb": 17.77,
+ "max_pending_writes": 252,
+ "default_byte_limit_gb": null,
+ "budget_gb": null,
+ "save_failures": 0,
+ "inline_write_fallbacks": 0,
+ "drained": true,
+ "baseline_footprint_gb": 0.16,
+ "peak_pending_gb": 9.06,
+ "peak_pending_blocks": 102,
+ "peak_footprint_gb": 9.41,
+ "saves_returned_s": 1.6,
+ "drained_s": 4.6,
+ "write_gb_per_s": 3.87,
+ "dir_gb_after": 8.0,
+ "per_second": [
+  {
+   "t": 0.0,
+   "pending_gb": 0.0,
+   "footprint_gb": 0.16,
+   "saved": 0
+  },
+  {
+   "t": 1.07,
+   "pending_gb": 6.49,
+   "footprint_gb": 6.84,
+   "saved": 140
+  },
+  {
+   "t": 2.18,
+   "pending_gb": 4.71,
+   "footprint_gb": 9.41,
+   "saved": 200
+  },
+  {
+   "t": 3.3,
+   "pending_gb": 2.4,
+   "footprint_gb": 4.6,
+   "saved": 200
+  },
+  {
+   "t": 4.4,
+   "pending_gb": 0.36,
+   "footprint_gb": 4.6,
+   "saved": 200
+  }
+ ]
+}

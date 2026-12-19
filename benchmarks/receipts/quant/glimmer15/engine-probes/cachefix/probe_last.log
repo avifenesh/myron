@@ -1,0 +1,7 @@
+ERROR:omlx.cache.paged_ssd_cache:SSD cache disk full, cannot write block f87736d7eb8ed56b via background: [Errno 28] No space left on device (subsequent saves will recompute disk pressure)
+ERROR:omlx.cache.paged_ssd_cache:SSD cache disk full, cannot write block f87736d7eb8ed56b via background: [Errno 28] No space left on device (subsequent saves will recompute disk pressure)
+{"scenario": "plain", "reported": 24, "restorable": 24}
+{"scenario": "hot cache on", "reported": 64, "restorable": 36, "ssd_blocks": 6}
+{"scenario": "failed write, seen at once", "reported": 28, "restorable": 8}
+{"scenario": "failed write, seen 3 blocks later", "reported": 28, "restorable": 8}
+{"scenario": "split GDN", "reported": 16, "restorable": 16, "ssd_blocks": 4, "sidecars": 1}

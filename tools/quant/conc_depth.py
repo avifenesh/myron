@@ -56,6 +56,7 @@ def main():
     body = (corpus * (args.size * 4 // len(corpus) + 1))[: args.size * 4]
     doc = f"Session {args.session}.\n\n{body}\n\n"
     report = {"size": args.size, "sessions": args.sessions, "rounds": []}
+    failed = False
     for number in range(args.rounds):
         out = [None] * args.sessions
         threads = [threading.Thread(target=ask, args=(args.port, args.model, doc, TASKS[i], args.max_tokens, out, i, args.timeout))
@@ -67,9 +68,12 @@ def main():
             t.join()
         row = {"wall_s": round(time.time() - start, 2), "each": out}
         report["rounds"].append(row)
+        failed = failed or None in out
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=1)
         print(json.dumps(row), flush=True)
+    if failed:
+        raise SystemExit("a session failed: its entry is null")
 
 
 if __name__ == "__main__":

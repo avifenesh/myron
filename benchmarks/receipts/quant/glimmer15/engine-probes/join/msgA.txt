@@ -1,0 +1,19 @@
+perf(cache): clear the pool after each large layer of a batch join
+
+A join places each layer's rows in a bank with one more row, one layer
+at a time (#5321). The old bank and the joining row then go to the MLX
+pool, where no later layer can reuse them: every next bank is wider than
+its donors. The pool was cleared only above 4 GiB, so a long join kept up
+to that much dead KV next to the live cache.
+
+A joined or merged layer of at least 256 MB, the size from which a dense
+bank already grows one layer per pool clear, now clears the pool once the
+pool holds more than that layer. Smaller layers keep the 4 GiB gate, and
+so does the filter of a finished row. The stream is synchronized before
+the pool is read: Metal returns the donors only after the eval has
+returned, and without it the check saw about half of them.
+
+Synthetic affine8 caches (13 layers, 2 KV heads x 128, CPU stream), a
+third row joining two, measured at 196K and 262K tokens per row and
+scaled to 1M: memory above the three rows peaks at 2.2 GB instead of
+5.4 GB. Live memory peaks at one layer's new bank in both, 1.6 GB.

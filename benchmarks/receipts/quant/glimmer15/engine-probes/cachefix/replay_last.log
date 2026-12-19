@@ -1,0 +1,17 @@
+omlx.cache.paged_ssd_cache - INFO - Scanning SSD cache directory: ~/.cache/glimmer15/cachefix/bench-scratch/replay
+omlx.cache.paged_ssd_cache - INFO - SSD cache scan complete: scanned=0, indexed=0, errors=0, total_size=0 B, gdn_sidecars=0
+omlx.cache.paged_ssd_cache - INFO - PagedSSDCacheManager initialized: dir=~/.cache/glimmer15/cachefix/bench-scratch/replay, max_size=22.00 MB, auto_size=False, existing_files=0, disk_free=29.90 MB, cache_used=0 B, incompatible_files=0
+omlx.cache.paged_cache - INFO - PagedCacheManager initialized: block_size=16, initial_blocks=1000, max_blocks=1000, max_tokens=16000
+omlx.cache.paged_cache - INFO - paged SSD cache manager connected to PagedCacheManager
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2432 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2480 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2528 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2560 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2656 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2688 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2720 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2752 inline
+omlx.cache.boundary_snapshot_store - WARNING - Boundary snapshot write queue full, writing snapshot first/2784 inline
+omlx.cache.paged_ssd_cache - INFO - PagedSSDCacheManager adopted layer cache signature (2 layers, 2 unique types)
+omlx.cache.paged_ssd_cache - INFO - Shutting down PagedSSDCacheManager...
+{"omlx": "cachefix-merge-scratch", "staged_mib": 15.8, "store_reported_blocks": 195, "blocks_left_on_ssd": 195, "ssd_mib": 17.4, "evictions": 0, "peak_dir_mib": 17.5, "volume_free_mib": 29.9, "lookup_matched_tokens": 3120, "follow_up_reused_tokens": 3120, "of_tokens": 3120}

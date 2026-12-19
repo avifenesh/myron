@@ -1,0 +1,8 @@
+fix(cache): re-measure in auto size mode and release deduplicated snapshots
+
+- The disk limit is measured again before it evicts in auto size mode
+  too, which is the default setting. The sidecar budget test now mocks
+  free space that shrinks as the cache directory grows.
+- A staged snapshot is also deleted when its block was already stored.
+- Tests check that the staged file itself is gone, and that a snapshot
+  whose write is in flight stays.

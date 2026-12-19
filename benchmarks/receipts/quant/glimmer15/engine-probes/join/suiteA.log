@@ -1,0 +1,44 @@
+omlx from ~/projects/omlx.worktrees/join-per-layer/omlx/__init__.py
+=== tests/test_affine4_integration.py
+omlx/api/openai_models.py:272
+  ~/projects/omlx.worktrees/join-per-layer/omlx/api/openai_models.py:272: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    class ResponseFormatJsonSchema(BaseModel):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 28 passed, 1 warning in 3.09s =========================
+=== tests/test_affine4.py
+omlx/api/openai_models.py:272
+  ~/projects/omlx.worktrees/join-per-layer/omlx/api/openai_models.py:272: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    class ResponseFormatJsonSchema(BaseModel):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 118 passed, 2 skipped, 1 warning in 2.69s ===================
+=== tests/test_turboquant.py
+omlx/api/openai_models.py:272
+  ~/projects/omlx.worktrees/join-per-layer/omlx/api/openai_models.py:272: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    class ResponseFormatJsonSchema(BaseModel):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 95 passed, 1 warning in 4.97s =========================
+=== tests/test_vlm_batch_kv_capacity.py
+tests/test_vlm_batch_kv_capacity.py: 27 warnings
+  ~/opt/omlx-glimmer/.venv/lib/python3.12/site-packages/mlx_lm/models/cache.py:12: DeprecationWarning: __package__ != __spec__.parent
+    from .base import create_causal_mask
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 75 passed, 28 warnings in 3.60s ========================
+=== tests/test_scheduler.py
+omlx/api/openai_models.py:272
+  ~/projects/omlx.worktrees/join-per-layer/omlx/api/openai_models.py:272: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    class ResponseFormatJsonSchema(BaseModel):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 449 passed, 1 warning in 2.63s ========================
+=== tests/test_mlx_lm_mtp_patch.py
+omlx/api/openai_models.py:272
+  ~/projects/omlx.worktrees/join-per-layer/omlx/api/openai_models.py:272: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    class ResponseFormatJsonSchema(BaseModel):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 389 passed, 5 skipped, 1 warning in 36.04s ==================
+=== DONE

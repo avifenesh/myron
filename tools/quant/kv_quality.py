@@ -63,8 +63,9 @@ def main():
     total = {kind: {"kl": 0.0, "same": 0, "nll": 0.0} for kind in KINDS}
     chunks, positions = [], 0
     for start in range(0, args.tokens, args.chunk):
-        x = mx.array(ids[start:start + args.chunk])[None]
-        y = mx.array(ids[start + 1:start + args.chunk + 1])
+        end = min(start + args.chunk, args.tokens)
+        x = mx.array(ids[start:end])[None]
+        y = mx.array(ids[start + 1:end + 1])
         row = {"start": start}
         ref_lp = ref_top = None
         for kind in KINDS:

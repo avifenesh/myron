@@ -1,0 +1,10 @@
+perf(cache): share the large-layer pool clear and test it without the pool
+
+The clear after a large joined layer moves out of _eval_cache_layer into
+_clear_replaced_bank. The behavior of joins and merges does not change,
+except that the 4 GiB check now runs before the one for large layers.
+
+The test counted pool clears, which depends on when Metal returns a buffer.
+It now checks the order for each layer: the donors are dropped, the stream is
+synchronized, and the pool is checked against the size of the new bank. It
+covers merges as well as joins, and layers below 256 MB.
