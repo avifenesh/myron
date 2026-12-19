@@ -850,11 +850,11 @@ figure.plate figcaption strong {
   margin-bottom: 0.7em;
   max-width: 75ch;
 }
-:is(#layby-audit, #qwen-style, #slice16-glimmer) {
+:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) {
   scroll-margin-top: 4rem;
   overflow-wrap: anywhere;
 }
-:is(#layby-audit, #qwen-style, #slice16-glimmer) h3 {
+:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) h3 {
   font-size: 1.34rem;
   line-height: 1.28;
   margin: 0.75em 0 0.5em;
@@ -863,22 +863,25 @@ figure.plate figcaption strong {
 #qwen-style h3 {
   margin-top: 0;
 }
-:is(#layby-audit, #qwen-style, #slice16-glimmer) summary {
+#glimmer h3[id] {
+  scroll-margin-top: 4rem;
+}
+:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) summary {
   color: var(--teal-deep);
   font-weight: 650;
   cursor: pointer;
   width: fit-content;
   padding-block: 0.6rem;
 }
-:is(#layby-audit, #qwen-style, #slice16-glimmer) summary:hover {
+:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) summary:hover {
   text-decoration: underline;
   text-underline-offset: 0.18em;
 }
-:is(#layby-audit, #qwen-style, #slice16-glimmer) summary:focus-visible {
+:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) summary:focus-visible {
   outline: 2px solid var(--teal);
   outline-offset: 3px;
 }
-:is(#layby-audit, #qwen-style, #slice16-glimmer) details[open] {
+:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) details[open] {
   padding-bottom: 0.5rem;
 }
 .journal-entry p:last-child {

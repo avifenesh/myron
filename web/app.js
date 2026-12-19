@@ -21,8 +21,9 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: parseInt(params.get("slice"), 10) === 16 ? 16 : clampInt(parseInt(params.get("slice"), 10), 1, 11, 11),
+    slice: clampInt(parseInt(params.get("slice"), 10), 1, 16, 16),
     gview: params.get("gview") === "cycle" ? "cycle" : "decode",
+    gdepth: params.get("gdepth") === "decode" ? "decode" : "prefill",
     dfmodel: ["inkling2_mini", "gemma3_12b", "qwen3_1_7b"].includes(params.get("dfmodel"))
       ? params.get("dfmodel")
       : "inkling2_mini",
@@ -50,8 +51,9 @@
     if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
-    if (state.slice !== 11) p.set("slice", String(state.slice));
+    if (state.slice !== 16) p.set("slice", String(state.slice));
     if (state.gview !== "decode") p.set("gview", state.gview);
+    if (state.gdepth !== "prefill") p.set("gdepth", state.gdepth);
     if (state.dfmodel !== "inkling2_mini") p.set("dfmodel", state.dfmodel);
     if (state.dfview !== "pareto_test") p.set("dfview", state.dfview);
     if (state.dfarm !== 3) p.set("dfarm", String(state.dfarm));
@@ -1723,7 +1725,8 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 4D. Slice 16 Glimmer 1.5 on Apple Silicon (#glimmer-quality-svg, #glimmer-speed-svg)
+  // 4D. Slice 16 Glimmer 1.5 on Apple Silicon
+  //     (#glimmer-quality-svg, #glimmer-speed-svg, #glimmer-depth-svg, #glimmer-cache-svg)
   // ---------------------------------------------------------------------------
   // Measured in benchmarks/receipts/quant/glimmer15/gate-v2/ (Apple M5 Pro, 64 GB; clean panel, 32,704 positions).
   // kl and top1 place the point at receipt precision; klText and top1Text are the values as JOURNAL.md reports them.
@@ -1734,11 +1737,13 @@
     { name: "6-bit rounding", kl: 0.00392, top1: 97.83, klText: "0.0039", top1Text: "97.8%", color: "#a2cfff", label: [10, 4, "start"] },
     { name: "oQ5e from BF16", kl: 0.00821, top1: 96.98, klText: "0.0082", top1Text: "97.0%", color: "#7df1bf", label: [10, 4, "start"], strong: true },
     { name: "5-bit rounding", kl: 0.01462, top1: 96.18, klText: "0.0146", top1Text: "96.2%", color: "#a2cfff", label: [-10, 4, "end"] },
+    { name: "oQ4e, the 48 GB build", kl: 0.034256, top1: 94.09, klText: "0.0343", top1Text: "94.1%", color: "#7df1bf", label: [-11, 4, "end"], strong: true },
     { name: "Meta INT4", kl: 0.05585, top1: 92.3, klText: "0.056", top1Text: "92.3%", color: "#ffba83", label: [-11, 18, "end"], strong: true },
     { name: "4-bit rounding", kl: 0.05270, top1: 92.38, klText: "0.053", top1Text: "92.4%", color: "#a2cfff", label: [-9, -10, "end"] },
   ];
 
-  // Measured in benchmarks/receipts/quant/glimmer15/speed/tasks-*.json (oMLX 0.8.7, eight mixed tasks, 9,216 sampled tokens each).
+  // Measured in benchmarks/receipts/quant/glimmer15/speed/tasks-*.json and fit48/tasks.json
+  // (oMLX 0.8.7, eight mixed tasks, 9,216 sampled tokens each). Routing-fix rows: tasks-routefix-*.json.
   const GLIMMER_DECODE = [
     {
       group: "INT4 import · group 64",
@@ -1746,6 +1751,7 @@
         { name: "No drafter", tokS: 16.43, text: "16.4" },
         { name: "INT4 assistant, trained grid", tokS: 34.54, text: "34.5", drafter: true },
         { name: "BF16 assistant, 4-bit by oMLX", tokS: 34.65, text: "34.7", drafter: true },
+        { name: "INT4 assistant + routing fix", tokS: 41.15, text: "41.2", drafter: true, fix: true },
       ],
     },
     {
@@ -1755,6 +1761,7 @@
         { name: "INT4 assistant, trained grid", tokS: 22.61, text: "22.6", drafter: true },
         { name: "BF16 assistant, 4-bit by oMLX", tokS: 29.66, text: "29.7", drafter: true },
         { name: "BF16 assistant, left in BF16", tokS: 26.91, text: "26.9", drafter: true },
+        { name: "INT4 assistant + routing fix", tokS: 45.07, text: "45.1", drafter: true, fix: true },
       ],
     },
     {
@@ -1765,20 +1772,51 @@
         { name: "BF16 assistant, 4-bit by oMLX", tokS: 31.71, text: "31.7", drafter: true },
       ],
     },
+    {
+      group: "oQ4e · the 48 GB build",
+      rows: [{ name: "INT4 assistant + routing fix", tokS: 40.48, text: "40.5", drafter: true, fix: true }],
+    },
   ];
 
   // Measured in benchmarks/receipts/quant/glimmer15/speed/qmm-rows.json (MLX 0.32.5, 6656 to 19968 projection, 4 bits, ms).
   const GLIMMER_QMM_ROWS = [1, 2, 3, 4, 5, 6, 8, 9, 12, 16];
   const GLIMMER_QMM = [
-    { name: "group 64", color: "#7df1bf", ms: [0.44, 0.431, 0.44, 0.433, 0.435, 0.435, 0.434, 0.435, 0.435, 0.436], labelDy: -10 },
+    { name: "group 64", color: "#7df1bf", ms: [0.44, 0.431, 0.44, 0.433, 0.435, 0.435, 0.434, 0.435, 0.435, 0.436], labelDy: -12 },
     { name: "group 128", color: "#a2cfff", ms: [0.426, 0.441, 0.444, 0.412, 0.415, 0.418, 0.421, 0.42, 0.419, 0.421], labelDy: 18 },
   ];
 
-  // Forward and server cycle times as recorded in JOURNAL.md, 2026-12-19 05:10 (tools/quant/verify_rows_profile.py).
+  // One-row forward as recorded in JOURNAL.md, 2026-12-19 05:10 (tools/quant/verify_rows_profile.py).
+  // Nine-row forward, stock MLX against oMLX's routed kernels: speed/route-mlx-g{64,128}-bf16-{stock,armed}.json.
+  // before and after are server decode in tok/s without and with the routing fix.
   const GLIMMER_CYCLE = [
-    { group: "Group 64", forward1: 64, forward9: 72, cycle: 88, gap: 16 },
-    { group: "Group 128", forward1: 56, forward9: 69, cycle: 150, gap: 80 },
+    { group: "Group 64", forward1: 64, stock9: 71.4, routed9: 94.1, before: "34.5", after: "41.2" },
+    { group: "Group 128", forward1: 56, stock9: 69.2, routed9: 160.2, before: "22.6", after: "45.1" },
   ];
+
+  // Measured in benchmarks/receipts/quant/glimmer15/depth/profile-affine8.json
+  // (the 48 GB build, 8-bit KV, caches fabricated at depth). Seconds for one 2,048-token prefill chunk,
+  // milliseconds for a one-row step and a 9-row verify. The totals are the plain timings; the global
+  // attention share comes from the instrumented pass, the way JOURNAL.md pairs them.
+  const GLIMMER_DEPTH = [
+    { depth: "0", prefill: 4.118, prefillGlobal: 0.057, tokS: 497, step: 62.3, stepGlobal: 3.8, verify: 81.1, verifyGlobal: 5.5 },
+    { depth: "50K", prefill: 5.986, prefillGlobal: 1.113, tokS: 342, step: 64.7, stepGlobal: 5.8, verify: 98.8, verifyGlobal: 18.4 },
+    { depth: "100K", prefill: 6.653, prefillGlobal: 2.051, tokS: 308, step: 69.2, stepGlobal: 7.8, verify: 108.4, verifyGlobal: 29.7 },
+    { depth: "250K", prefill: 10.222, prefillGlobal: 5.454, tokS: 200, step: 72.4, stepGlobal: 13.2, verify: 149.0, verifyGlobal: 67.3 },
+    { depth: "500K", prefill: 14.931, prefillGlobal: 10.584, tokS: 137, step: 79.6, stepGlobal: 20.7, verify: 199.5, verifyGlobal: 120.6 },
+    { depth: "1M", prefill: 25.841, prefillGlobal: 21.868, tokS: 79, step: 96.1, stepGlobal: 37.4, verify: 319.1, verifyGlobal: 239.1 },
+  ];
+
+  // Measured in benchmarks/receipts/quant/glimmer15/cache/first-100000.json and restart-100000.json
+  // (the 48 GB build, 8-bit KV, oMLX's paged SSD cache on, a 91,345-token prompt). Seconds to the first token.
+  const GLIMMER_CACHE = [
+    { name: "Cold read", ttft: 262.4, text: "262 s", cold: true },
+    { name: "Next turn", ttft: 2.35, text: "2.35 s" },
+    { name: "Another task, same document", ttft: 4.57, text: "4.6 s" },
+    { name: "Repeat", ttft: 0.54, text: "0.54 s" },
+    { name: "After a server restart", ttft: 1.7, text: "1.7 s" },
+  ];
+  // Disk cost as recorded in JOURNAL.md, 2026-12-19 11:05: 4.26 GB on disk for 91K tokens.
+  const GLIMMER_CACHE_DISK = { perTokenKb: 47, slidingKb: 40 };
 
   function renderGlimmerQualitySvg() {
     const svg = document.getElementById("glimmer-quality-svg");
@@ -1787,7 +1825,7 @@
     const xL = 56;
     const xR = 596;
     const yT = 34;
-    const yB = 250;
+    const yB = 338;
     const lo = Math.log10(0.0002);
     const hi = Math.log10(0.1);
     const xOf = (kl) => xL + ((Math.log10(kl) - lo) / (hi - lo)) * (xR - xL);
@@ -1819,7 +1857,7 @@
     });
 
     out += `
-      <text x="${(xL + xR) / 2}" y="294" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">KL to BF16 (log scale)</text>
+      <text x="${(xL + xR) / 2}" y="${yB + 44}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">KL to BF16 (log scale)</text>
       <text x="15" y="${(yT + yB) / 2}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11" transform="rotate(-90 15 ${(yT + yB) / 2})">Top-1 agreement with BF16 (%)</text>
     `;
 
@@ -1836,7 +1874,7 @@
     if (!isCycle) {
       const x0 = 232;
       const wB = 296;
-      const maxTokS = 40;
+      const maxTokS = 50;
       let y = 12;
       GLIMMER_DECODE.forEach((g) => {
         out += `<text x="12" y="${y + 11}" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">${esc(g.group.toUpperCase())}</text>`;
@@ -1864,7 +1902,7 @@
       const xL = 44;
       const xR = 286;
       const yT = 52;
-      const yB = 250;
+      const yB = 330;
       const xOf = (rows) => xL + ((rows - 1) / 15) * (xR - xL);
       const yOf = (ms) => yB - (ms / 0.6) * (yB - yT);
       out += `
@@ -1894,43 +1932,49 @@
         const last = s.ms[s.ms.length - 1];
         out += `<text x="${xR}" y="${(yOf(last) + s.labelDy).toFixed(1)}" text-anchor="end" fill="${s.color}" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${esc(s.name)} · ${s.ms[0].toFixed(3)} → ${last.toFixed(3)} ms</text>`;
       });
-      out += `<text x="${(xL + xR) / 2}" y="294" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">Query rows in one call</text>`;
+      out += `<text x="${(xL + xR) / 2}" y="${yB + 44}" text-anchor="middle" fill="#b9cfd5" font-family="Public Sans, sans-serif" font-size="11">Query rows in one call</text>`;
 
-      // Right: the forward against the server's cycle.
+      // Right: one verify forward, MLX's stock kernel against the kernels oMLX routed to.
       const xC = 334;
       const x0 = 440;
-      const wB = 118;
-      const maxMs = 160;
+      const wB = 112;
+      const maxMs = 170;
       out += `
-        <text x="${xC}" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">ONE VERIFY CYCLE (ms)</text>
-        <text x="${xC}" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">Forward on a warm cache, server cycle</text>
+        <text x="${xC}" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">ONE VERIFY FORWARD (ms)</text>
+        <text x="${xC}" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">Warm cache, stock MLX against oMLX routing</text>
       `;
-      let y = 52;
+      let y = 60;
       GLIMMER_CYCLE.forEach((g) => {
         out += `<text x="${xC}" y="${y + 11}" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${esc(g.group.toUpperCase())}</text>`;
-        y += 20;
+        y += 22;
         [
-          ["Forward, 1 row", g.forward1, "#a2cfff"],
-          ["Forward, 9 rows", g.forward9, "#7df1bf"],
-          ["Server cycle", g.cycle, "#ffba83"],
+          ["1 row", g.forward1, "#a2cfff"],
+          ["9 rows, stock", g.stock9, "#7df1bf"],
+          ["9 rows, routed", g.routed9, "#ffba83"],
         ].forEach(([name, ms, color]) => {
           const w = (ms / maxMs) * wB;
           out += `
             <text x="${xC}" y="${y + 14}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${name}</text>
             <rect x="${x0}" y="${y + 3}" width="${wB}" height="14" rx="2" fill="#153540"/>
             <rect x="${x0}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="2" fill="${color}"/>
-            <text x="${(x0 + w + 6).toFixed(1)}" y="${y + 14}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">${ms} ms</text>
+            <text x="${(x0 + w + 6).toFixed(1)}" y="${y + 14}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">${Math.round(ms)} ms</text>
           `;
-          y += 22;
+          y += 24;
         });
-        out += `<text x="${xC}" y="${y + 12}" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8">${g.gap} ms around the forward</text>`;
-        y += 28;
+        out += `
+          <text x="${xC}" y="${y + 14}" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8">Routing cost ${Math.round(g.routed9 - g.stock9)} ms per cycle</text>
+          <text x="${xC}" y="${y + 30}" fill="#7df1bf" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">With the fix: ${g.before} → ${g.after} tok/s</text>
+        `;
+        y += 84;
       });
       svg.setAttribute(
         "aria-label",
         "Left: one MLX quantized matmul in milliseconds against 1 to 16 query rows, flat for group 64 (0.440 to 0.436) and group 128 (0.426 to 0.421). " +
-          "Right: one verify cycle in milliseconds. " +
-          GLIMMER_CYCLE.map((g) => `${g.group}: forward with 1 row ${g.forward1}, forward with 9 rows ${g.forward9}, server cycle ${g.cycle}`).join(". ") +
+          "Right: one verify forward in milliseconds. " +
+          GLIMMER_CYCLE.map(
+            (g) =>
+              `${g.group}: 1 row ${g.forward1}, 9 rows on MLX's stock kernel ${g.stock9}, 9 rows on the kernels oMLX routed to ${g.routed9}; server decode ${g.before} tok/s before the routing fix and ${g.after} after`
+          ).join(". ") +
           "."
       );
     }
@@ -1942,9 +1986,145 @@
     const cap = document.getElementById("glimmer-speed-caption");
     if (cap) {
       cap.textContent = isCycle
-        ? "The verify cycle is not a kernel problem. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16, at group 64 and 128 and at 4 to 8 bits. The server's cycle costs 88 ms at group 64 and 150 ms at group 128. So 16 ms and 80 ms per cycle come from the speculative path around the forward. Open."
-        : "Sampled decode over eight mixed tasks, 9,216 tokens each. The group-64 import decodes at up to 34.7 tok/s with the DFlash-2 assistant, against 16.4 without. Group 128 is 6.5% faster without a drafter and much slower with one: the fast multi-row verify path is written for group 64. With a drafter oQ5e gives up 7% of the speed.";
+        ? "The verify overhead was kernel routing. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16, at group 64 and 128 and at 4 to 8 bits. While a verify was armed, oMLX sent multi-row projections to its own kernels. For Glimmer's wide projections MLX's stock kernel is faster: 69 ms against 160 ms for 9 rows at group 128, 71 against 94 at group 64. With each routed shape timed once against stock, the server decodes at up to 45.1 tok/s on group 128 and 41.2 on group 64."
+        : "Sampled decode over eight mixed tasks, 9,216 tokens each. With the DFlash-2 assistant and the routing fix the group-128 import decodes at up to 45.1 tok/s, against 17.6 without a drafter. The 48 GB build decodes at up to 40.5 tok/s. Before the fix group 128 ran at 22.6 with a drafter and group 64 at 34.5.";
     }
+  }
+
+  function renderGlimmerDepthSvg() {
+    const svg = document.getElementById("glimmer-depth-svg");
+    if (!svg) return;
+
+    const isDecode = state.gdepth === "decode";
+    const restCol = "#a2cfff";
+    const globalCol = "#ffba83";
+    let out = `
+      <text x="12" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">${isDecode ? "ONE DECODE FORWARD (ms)" : "ONE 2,048-TOKEN PREFILL CHUNK (s)"}</text>
+      <text x="12" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">By tokens already in the cache</text>
+      <rect x="330" y="11" width="10" height="10" rx="2" fill="${restCol}"/>
+      <text x="346" y="20" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">Everything else</text>
+      <rect x="330" y="26" width="10" height="10" rx="2" fill="${globalCol}"/>
+      <text x="346" y="35" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">Global attention, 13 layers</text>
+    `;
+
+    // One stacked bar: the constant part first, global attention at the growing end.
+    const bar = (x0, y, h, wB, max, total, global, text) => {
+      const wRest = ((total - global) / max) * wB;
+      const wGlobal = (global / max) * wB;
+      return `
+        <rect x="${x0}" y="${y}" width="${wB}" height="${h}" rx="2" fill="#153540"/>
+        <rect x="${x0}" y="${y}" width="${wRest.toFixed(1)}" height="${h}" rx="2" fill="${restCol}"/>
+        <rect x="${(x0 + wRest).toFixed(1)}" y="${y}" width="${wGlobal.toFixed(1)}" height="${h}" rx="2" fill="${globalCol}"/>
+        <text x="${(x0 + wRest + wGlobal + 6).toFixed(1)}" y="${y + h - 3}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="9.8">${text}</text>
+      `;
+    };
+
+    if (!isDecode) {
+      const x0 = 64;
+      const wB = 410;
+      let y = 58;
+      GLIMMER_DEPTH.forEach((d) => {
+        out += `<text x="${x0 - 10}" y="${y + 13}" text-anchor="end" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10.4" font-weight="600">${d.depth}</text>`;
+        out += bar(x0, y, 18, wB, 28, d.prefill, d.prefillGlobal, `${d.prefill.toFixed(1)} s · ${d.tokS} tok/s`);
+        y += 40;
+      });
+      svg.setAttribute(
+        "aria-label",
+        "Time for one 2,048-token prefill chunk in seconds on the 48 GB build with 8-bit KV, by tokens already in the cache, split into global attention and everything else. " +
+          GLIMMER_DEPTH.map((d) => `${d.depth} tokens: ${d.prefill.toFixed(1)} s, ${d.prefillGlobal.toFixed(1)} s of it global attention, ${d.tokS} tokens per second`).join(". ") +
+          "."
+      );
+    } else {
+      const x0 = 112;
+      const wB = 384;
+      let y = 54;
+      GLIMMER_DEPTH.forEach((d) => {
+        out += `
+          <text x="12" y="${y + 19}" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10.4" font-weight="600">${d.depth}</text>
+          <text x="${x0 - 8}" y="${y + 10}" text-anchor="end" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="9.4">1 row</text>
+          <text x="${x0 - 8}" y="${y + 26}" text-anchor="end" fill="#b9cfd5" font-family="JetBrains Mono, monospace" font-size="9.4">9 rows</text>
+        `;
+        out += bar(x0, y, 13, wB, 340, d.step, d.stepGlobal, `${Math.round(d.step)} ms`);
+        out += bar(x0, y + 16, 13, wB, 340, d.verify, d.verifyGlobal, `${Math.round(d.verify)} ms`);
+        y += 42;
+      });
+      svg.setAttribute(
+        "aria-label",
+        "Time for one decode forward in milliseconds on the 48 GB build with 8-bit KV, by tokens already in the cache, split into global attention and everything else. " +
+          GLIMMER_DEPTH.map(
+            (d) => `${d.depth} tokens: a one-row step ${Math.round(d.step)} ms with ${Math.round(d.stepGlobal)} in global attention, a 9-row verify ${Math.round(d.verify)} ms with ${Math.round(d.verifyGlobal)} in global attention`
+          ).join(". ") +
+          "."
+      );
+    }
+
+    svg.innerHTML = out;
+    document.querySelectorAll("[data-gdepth-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute("data-gdepth-btn") === state.gdepth ? "true" : "false");
+    });
+    const cap = document.getElementById("glimmer-depth-caption");
+    if (cap) {
+      cap.textContent = isDecode
+        ? "At 1M tokens a one-row step takes 96 ms, 37 of them global attention. A 9-row verify takes 319 ms, 239 of them oMLX's int8 attention on the 13 global layers: 18.3 ms per layer for 9 rows, where MLX's fused attention on BF16 takes 6.1 ms for 6 rows. A plain step is 10.4 tok/s, so the drafter buys nothing at this depth today. Multi-row int8 attention is the next engine change."
+        : "At 1M tokens a 2,048-token chunk takes 25.8 s, 21.9 s of it global attention: the 13 global layers attend over everything read so far. The rest stays near 4 to 5 s at any depth. MLX's fused attention runs at 10.2 to 10.7e12 multiply-accumulates per second on this GPU, so a cold read at full context is close to what the GPU does with exact attention. Caches are fabricated at depth and land within 3.5% of the real run.";
+    }
+  }
+
+  function renderGlimmerCacheSvg() {
+    const svg = document.getElementById("glimmer-cache-svg");
+    if (!svg) return;
+
+    const xL = 206;
+    const xR = 556;
+    const lo = Math.log10(0.3);
+    const hi = Math.log10(400);
+    const xOf = (s) => xL + ((Math.log10(s) - lo) / (hi - lo)) * (xR - xL);
+
+    let out = `
+      <text x="12" y="20" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">TIME TO FIRST TOKEN (s, log scale)</text>
+      <text x="12" y="35" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">91,345-token prompt, 8-bit KV, paged SSD cache on</text>
+    `;
+    [1, 10, 100].forEach((t) => {
+      const px = xOf(t);
+      out += `
+        <line x1="${px.toFixed(1)}" y1="50" x2="${px.toFixed(1)}" y2="186" stroke="#24434c" stroke-width="1" shape-rendering="crispEdges"/>
+        <text x="${px.toFixed(1)}" y="200" text-anchor="middle" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.8">${t} s</text>
+      `;
+    });
+    let y = 64;
+    GLIMMER_CACHE.forEach((r) => {
+      const px = xOf(r.ttft);
+      const color = r.cold ? "#ffba83" : "#7df1bf";
+      out += `
+        <text x="12" y="${y + 4}" fill="${r.cold ? "#ffffff" : "#e6f2f0"}" font-family="JetBrains Mono, monospace" font-size="10" font-weight="${r.cold ? "700" : "500"}">${esc(r.name)}</text>
+        <line x1="${xL}" y1="${y}" x2="${xR}" y2="${y}" stroke="#1d3d47" stroke-width="1" shape-rendering="crispEdges"/>
+        <circle cx="${px.toFixed(1)}" cy="${y}" r="${r.cold ? "6.5" : "5"}" fill="${color}" stroke="#0c232b" stroke-width="1.5"/>
+        <text x="${(px + 11).toFixed(1)}" y="${y + 4}" fill="${color}" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600">${r.text}</text>
+      `;
+      y += 27;
+    });
+
+    // Disk cost per token: the sliding layers' saved state against everything else.
+    const disk = GLIMMER_CACHE_DISK;
+    const wB = xR - xL;
+    const wSliding = (disk.slidingKb / disk.perTokenKb) * wB;
+    out += `
+      <text x="12" y="232" fill="#9ce9cd" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600">ON DISK PER TOKEN (KB)</text>
+      <text x="12" y="257" fill="#e6f2f0" font-family="JetBrains Mono, monospace" font-size="10">${disk.perTokenKb} KB per token</text>
+      <rect x="${xL}" y="245" width="${wSliding.toFixed(1)}" height="16" rx="2" fill="#ffba83"/>
+      <rect x="${(xL + wSliding).toFixed(1)}" y="245" width="${(wB - wSliding).toFixed(1)}" height="16" rx="2" fill="#a2cfff"/>
+      <text x="${xL}" y="277" fill="#ffba83" font-family="JetBrains Mono, monospace" font-size="9.8">Sliding layers, BF16 · ${disk.slidingKb} KB</text>
+      <text x="${xR}" y="277" text-anchor="end" fill="#a2cfff" font-family="JetBrains Mono, monospace" font-size="9.8">The rest · ${disk.perTokenKb - disk.slidingKb} KB</text>
+      <text x="12" y="300" fill="#9bb7bf" font-family="JetBrains Mono, monospace" font-size="9.6">4.26 GB on disk for 91K tokens. About 47 GB per session at 1M tokens.</text>
+    `;
+
+    svg.setAttribute(
+      "aria-label",
+      "Time to the first token on a 91,345-token prompt with the prefix cache on, in seconds on a log axis. " +
+        GLIMMER_CACHE.map((r) => `${r.name}: ${r.text}`).join(". ") +
+        `. On disk the cache takes ${disk.perTokenKb} KB per token, ${disk.slidingKb} KB of it the BF16 state of the sliding layers.`
+    );
+    svg.innerHTML = out;
   }
 
   // ---------------------------------------------------------------------------
@@ -2316,12 +2496,13 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
   }
 
   // ---------------------------------------------------------------------------
-  // 5B. 7-Slice Continuous "Deliver & Measure" Pipeline (#slices-svg)
+  // 5B. 16-Slice Continuous "Deliver & Measure" Pipeline (#slices-svg)
   // ---------------------------------------------------------------------------
   const DELIVERY_SLICES = [
     {
       id: 1,
       status: "SHIPPED",
+      label: ["Contracts &", "Dual Runners"],
       short: "1 · Contracts & Runners",
       title: "Slice 1 [MEASURED & SHIPPED] — Layer 0 Contracts + Dual Runners (CUDA & MLX)",
       ships: "LeakageGuard, ShardFormat (962.48× compression), ValDeltaGate, ParityGate, LengthMatchedGroupSampler, atomic slot resume.",
@@ -2330,6 +2511,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 2,
       status: "SHIPPED",
+      label: ["LoRA, Sidecar", "& WiSE-FT"],
       short: "2 · LoRA/Sidecar & WiSE-FT",
       title: "Slice 2 [MEASURED & SHIPPED] — 248K Fused Kernels, DoRA/DeltaSidecar, SMPO & WiSE-FT",
       ships: "chunked_head.py, shortlist_kl.py (1-GEMM), LoRA/RsLoRA/DoRA/QDoRA, moe_qlora.py (3D-MoE NF4 + checkpointed packed_varlen), zero-init DeltaSidecar, SMPO/DPO, CpuEmaTracker + SWA + WiSE-FT, train-style.",
@@ -2338,6 +2520,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 3,
       status: "SHIPPED",
+      label: ["4-Regime", "Distillation"],
       short: "3 · 4-Regime Distillation",
       title: "Slice 3 [MEASURED & SHIPPED] — 4-Regime Distillation & 2.44 GiB Preallocated Tiles",
       ships: "uld_loss.py (complement-mass Hybrid ULD), distill_offline.py, distill_online.py (0-GiB OPD), distill_nudge.py + preallocated tiles.",
@@ -2346,6 +2529,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 4,
       status: "SHIPPED",
+      label: ["Online RL", "GRPO / GSPO"],
       short: "4 · Online RL (GRPO/GSPO)",
       title: "Slice 4 [MEASURED & SHIPPED] — Online GRPO / DAPO / Dr.GRPO / GSPO + Live Delta Sync",
       ships: "chunked_token_logprobs, rollout_sync.py (InProcess / vLLM load_inplace / SGLang), rl_grpo.py (4 RLVR modes + 0-GiB disable_adapters() Ref-KL).",
@@ -2354,6 +2538,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 5,
       status: "SHIPPED",
+      label: ["Zero-KV", "Drafters"],
       short: "5 · Speculative Drafters",
       title: "Slice 5 [MEASURED & SHIPPED] — Zero-KV Tether / DFlash2 Drafters & oMLX Exporter",
       ships: "drafter_tether.py (0.00 B draft KV, 1-GEMM 248K shortlist+KL, D-PACE survival, Rank-128 TrilinearSelector), omlx_bridge.py (uint32 guard + safetensors bundle).",
@@ -2362,6 +2547,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 6,
       status: "SHIPPED",
+      label: ["Audio RNNT", "& Multimodal"],
       short: "6 · Audio RNNT & VLM",
       title: "Slice 6 [MEASURED & SHIPPED] — Streaming Multi-Chunk RNNT & Verifiable Dual-Script ASR",
       ships: "rnnt_loss.py (>2^31 INT32-safe CUDA rnnt_loss + vectorized anti-diagonal DP + 3D u=0 silence blank loss), audio_mm.py ({0,3,6,13} streaming FastConformer-RNNT).",
@@ -2370,6 +2556,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 7,
       status: "SHIPPED",
+      label: ["Autonomous", "Fleet Sealer"],
       short: "7 · Autonomous Fleet",
       title: "Slice 7 [MEASURED & SHIPPED] — 3-Stage Autonomous Chainer, WiSE-FT & ml-library Sealer",
       ships: "fleet/chainer.py + verify_sha256_manifest (0.069 ms pre-flight LeakageGuard -> LoRA SFT -> Top-64 KD -> GSPO RL -> SWA + WiSE-FT -> ParityGate -> MANIFEST.json).",
@@ -2378,6 +2565,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 8,
       status: "SHIPPED",
+      label: ["Qwen3-1.7B", "vs TRL 1.20"],
       short: "8 · Qwen3-1.7B vs TRL",
       title: "Slice 8 [MEASURED & SHIPPED] — Real Qwen3-1.7B x86-64 Machine-Code Campaign vs TRL 1.20 & Harvester Control Plane",
       ships: "harvester.py (4.41× pace, 62.4% ceiling, live control.json), LoRALinear 4.745 GiB fix, token_weights, selective token_alpha_kl, On-Policy Self-Replay, lora_wise_ft.",
@@ -2386,6 +2574,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 9,
       status: "SHIPPED",
+      label: ["Turnkey CLI,", "PEFT & 2×DDP"],
       short: "9 · CLI, PEFT & 2×DDP",
       title: "Slice 9 [MEASURED & SHIPPED] — Turnkey HF/PEFT Bridge, Data/Shard Builders, CLI & 2-GPU torchrun DDP",
       ships: "hf.py (auto trunk/head split + canonical PEFT & WiSE-FT I/O), data.py (chat tokenizer + Top-K shard builder), dist.py (coalesced fp32 all_reduce DDP), cli.py + README.md.",
@@ -2394,6 +2583,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 10,
       status: "SHIPPED",
+      label: ["Gemma-3 12B", "262K VLM"],
       short: "10 · Gemma-3 12B/27B VLM",
       title: "Slice 10 [MEASURED & SHIPPED] — Cross-Family Google Gemma-3 12B/27B VLM (V = 262,208) vs TRL 1.20 over 2-GPU DDP",
       ships: "VLM .language_model scoping + exclude_modules, multi-token </think> matching, eval_cot_stub, template-safe run_leak_audit, post-EOS/DAPO RL, split-GPU vLLM rollout sync, SVG + 5-README suite.",
@@ -2402,18 +2592,56 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     {
       id: 11,
       status: "SHIPPED",
+      label: ["Inkling-2 26B", "594B MoE + Gov"],
       short: "11 · Inkling-2 Looped MoE",
       title: "Slice 11 [MEASURED & SHIPPED] — Inkling-2-Mini (26.4B Looped MoE, 200K, softcap=30) + drinkme 594B Teacher, Governance & Speech Hardening",
       ships: "30.0-softcapped giant-vocab kernels, Thin-QR SVD anchored WiSE-FT, grouped_mm + Triton sconv, hybrid-cache RL rollouts, myron data seal/restore/clean, atomic runner guards & bounded RNN-T/beam primitives.",
       gate: "MEASURED on RTX PRO 6000 Blackwell (9.78M matched LoRA): 594B Top-128 KD in 61.36 GiB (+744 KiB teacher) vs TRL 87.24 GiB OOM; 88.33% SFT (1.18×) & 85.00% Chained (100% Hebrew, +20 pp vs TRL RL) retention; 0.0 bf16 PEFT err; 1,570+ tests (limit: 0% raw-hex syn across 200-step r=16 attn-only arms). Follow-up: opt-in signature terms trailed the default on 3 seeds (matched_dev 40.64% vs 42.64%) and stay off; healed 4-bit drafter matched BF16 (top-1 12.62% vs 12.52%) at 1,583 vs 2,976 MiB inference peak. Triton vocabulary head: 1.74–2.75× on A100, 1.17–2.11× on RTX 5090, log-prob err ≤ 1e-6.",
     },
     {
+      id: 12,
+      status: "SHIPPED",
+      label: ["One Package:", "drinkme → quant"],
+      short: "12 · One Package",
+      title: "Slice 12 [MEASURED & SHIPPED] · One Package: drinkme's Quantization Moves into Myron",
+      ships: "myron/quant/ (drinkme's package moved whole with its 88 commits, every module byte for byte), a drinkme import alias (drinkme.X is the same module object as myron.quant.X), the myron quant CLI subcommand, a [quant] extra with version ranges and a constraints file with the exact versions the receipts used, one reader for disk, 9p and tmpfs.",
+      gate: "PASSED on one A100-SXM4-40GB: both public W8 packs load from the merged tree, and Qwen3.8 and Qwen4 match the earlier A100 receipts on frozen identity, host digest, peak memory and validation. The merged tree passes 1,903 tests (38 skipped). The dual reader loaded Qwen4 in 134.5 s with the n-gram table in tmpfs and no second copy.",
+    },
+    {
+      id: 13,
+      status: "SHIPPED",
+      label: ["quant export:", "10 Engine Formats"],
+      short: "13 · quant export",
+      title: "Slice 13 [MEASURED & SHIPPED · FIRST CUT] · Universal myron quant: Any Hugging Face Model to the Formats Serving Engines Load",
+      ships: "myron quant export MODEL --format F --out DIR for any Hugging Face causal LM: compressed-tensors for vLLM and SGLang through llm-compressor (w4a16-gptq, w4a16-awq, fp8, nvfp4, mxfp4, w8a8-int8), GGUF for llama.cpp and Ollama (q8_0, q6_k, q5_k_m, q4_k_m), calibration text checked by LeakageGuard, a quality gate against BF16 on every export, a receipt per export.",
+      gate: "MEASURED on one RTX PRO 6000 Blackwell, plus an L4 for INT8: Qwen3-8B and Granite-3.3-8B-Instruct in all ten formats. Qwen3-8B in vLLM (BF16 perplexity 13.71): FP8 13.85 at 95.2% top-1 agreement, W4A16 GPTQ 14.27 at 89.2%. GGUF Q8_0 mean KL 0.0015, Q4_K_M 0.0288 at 93.3% top-1. Each export gets a noise floor, tail statistics, a PASS/WARN/FAIL verdict and a BF16 repair ladder for failing GGUFs. Open: INT8 W8A8 is not served by vLLM 0.35 on SM100/SM120; Granite Q8_0 keeps a flash-attention tail; head-to-head against AutoRound, GPTQModel and Unsloth GGUFs is next.",
+    },
+    {
+      id: 14,
+      status: "MEASURED",
+      label: ["Co-serve: QLoRA", "on the Served Base"],
+      short: "14 · Co-serve",
+      title: "Slice 14 [MEASURED · FIRST CUT] · Co-serve: One GPU Serves a Quantized Model and Trains QLoRA on the Same Base",
+      ships: "myron coserve: verify (a compressed-tensors W4A16/W8A16 checkpoint imported exactly into Myron's group-affine codes), train (QLoRA beside vllm serve with a greedy, polite or idle governor and gated hot swaps through load_lora_adapter), parity (per-token log-probs, trainer against server), bench (closed-loop load for each trainer mode).",
+      gate: "MEASURED on one RTX 5090 (Qwen3-8B W4A16 GPTQ, vLLM 0.35): the import is bit-exact on all 252 matrices. Trainer and server differ by 0.024 mean |Δ log-prob|, against the adapter's own 0.45. Eight gated hot swaps under load were all accepted at about 30 ms each (held-out loss 1.536 to 1.304). Training alone runs at 2,957 tok/s. The idle governor keeps per-session decode unchanged at 4 sessions (165 tok/s) and at 8K prompts (120 tok/s) while training at 733 to 802 tok/s; at one session it costs 20% (176 to 140).",
+    },
+    {
+      id: 15,
+      status: "ACTIVE",
+      label: ["myron tether", "Qwen4 Tether v4"],
+      short: "15 · myron tether",
+      title: "Slice 15 [IN PROGRESS] · myron tether: the Production Qwen4 Tether Trainer in Myron",
+      ships: "myron/tether/model.py (Tether v1 to v4; v4: 393M dense trunk, rank-256 trilinear selector codebooks, zero draft KV), myron/tether/train.py (online trainer with an in-process vLLM FP8 teacher, DPACE survival-weighted top-16 shortlist loss, top-128 soft KL, DAgger on-policy rollouts, per-domain non-regression guard), myron/tether/vllm_patch.py, myron tether {train,patch-vllm}.",
+      gate: "IN PROGRESS: a retrain is running on 2× A100 40 GB through myron tether train; no receipt yet. The retrain warm-starts from v4 over 184,927 conversations, 10,222 of them new multilingual and prose. It must beat the published v4 on the per-domain validation with no domain regressing, and raise tokens per round on the 24-prompt Qwen4 RTX 4090 benchmark (268.7 tok/s at 2.49 tokens per round).",
+    },
+    {
       id: 16,
       status: "ACTIVE",
+      label: ["Glimmer 1.5", "on Apple Silicon"],
       short: "16 · Glimmer 1.5 on Mac",
       title: "Slice 16 [IN PROGRESS] · Muse Glimmer 1.5 30B on Apple Silicon: Meta's Trained INT4 Grid as MLX Affine Weights",
-      ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py.",
-      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e from BF16 0.0082 / 97.0% / 4.015. Decode up to 34.7 tok/s with a drafter, 16.4 without. Open: builds fitted to a memory budget, a quality gate for quantized KV at long context, the vision path, publication.",
+      ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), myron quant graft-glimmer-vision (a build's language weights with another build's vision tower), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py, verify_route_profile.py, context_depth_profile.py, cache_probe.py.",
+      gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e 0.0082 / 97.0% / 4.015; the 48 GB build (oQ4e, 16.55 GiB) 0.0343 / 94.1% / 4.082. Decode up to 45.1 tok/s with a drafter and the routing fix, 40.5 on the 48 GB build. One session of 988,218 prompt tokens with 8-bit KV: 6.4 GB of KV, 29 GB peak, cold prefill 131 tok/s, decode 9.9 tok/s. Prefix cache at 91K tokens: 262 s cold, 2.35 s for the next turn. Open: multi-row int8 attention for verify at depth, three full-context sessions at once, a quality gate for quantized KV at long context, video input.",
     },
   ];
 
@@ -2421,43 +2649,47 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     const svg = document.getElementById("slices-svg");
     if (!svg) return;
 
+    // Two rows of eight. Each box is 114 wide on a 124 pitch; rows sit 84 apart.
+    const perRow = 8;
+    const xOf = (idx) => 10 + (idx % perRow) * 124;
+    const yOf = (idx) => 12 + Math.floor(idx / perRow) * 84;
+
     let out = "";
     DELIVERY_SLICES.forEach((s, idx) => {
-      const x = 10 + idx * 124;
+      const x = xOf(idx);
+      const y = yOf(idx);
       const active = s.id === state.slice;
-      const lines = [
-        ["Contracts &", "Dual Runners"],
-        ["LoRA, Sidecar", "& WiSE-FT"],
-        ["4-Regime", "Distillation"],
-        ["Online RL", "GRPO / GSPO"],
-        ["Zero-KV", "Drafters"],
-        ["Audio RNNT", "& Multimodal"],
-        ["Autonomous", "Fleet Sealer"],
-        ["Qwen3-1.7B", "vs TRL 1.20"],
-        ["Turnkey CLI,", "PEFT & 2×DDP"],
-        ["Gemma-3 12B", "262K VLM"],
-        ["Inkling-2 26B", "594B MoE + Gov"],
-        ["Glimmer 1.5", "on Apple Silicon"],
-      ][idx];
+      const lines = s.label;
       const shipped = s.status === "SHIPPED";
+      const measured = s.status === "MEASURED";
+      const done = shipped || measured;
       const isActive = s.status === "ACTIVE";
       const isNext = s.status === "NEXT" || isActive;
-      const headLabel = shipped ? `S${s.id} · SHIPPED` : isActive ? `S${s.id} · IN PROGRESS` : isNext ? `S${s.id} · NEXT UP` : `SLICE ${s.id}`;
-      const strokeCol = active ? "#7df1bf" : shipped ? "#48a992" : isNext ? "#ffba83" : "#2f505a";
+      const headLabel = shipped ? `S${s.id} · SHIPPED` : measured ? `S${s.id} · MEASURED` : isActive ? `S${s.id} · IN PROGRESS` : isNext ? `S${s.id} · NEXT UP` : `SLICE ${s.id}`;
+      const strokeCol = active ? "#7df1bf" : done ? "#48a992" : isNext ? "#ffba83" : "#2f505a";
       out += `
         <g class="svg-interactive-node" data-slice-id="${s.id}" tabindex="0" role="button" aria-label="Inspect ${esc(s.title)}">
-          <rect x="${x}" y="12" width="114" height="68" rx="6" fill="${active ? "#194856" : shipped ? "#133741" : "#0e262f"}" stroke="${strokeCol}" stroke-width="${active ? "2" : "1.2"}" shape-rendering="crispEdges"/>
-          <text x="${x + 10}" y="31" fill="${shipped ? "#7df1bf" : isNext ? "#ffba83" : "#9bb7bf"}" font-family="JetBrains Mono, monospace" font-size="${isActive ? "9.2" : "9.8"}" font-weight="600">${esc(headLabel)}</text>
-          <text x="${x + 10}" y="49" fill="${active ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="10.8" font-weight="600">${esc(lines[0])}</text>
-          <text x="${x + 10}" y="65" fill="${active ? "#bfe3dc" : "#9bb7bf"}" font-family="Public Sans, sans-serif" font-size="10.4">${esc(lines[1])}</text>
+          <rect x="${x}" y="${y}" width="114" height="68" rx="6" fill="${active ? "#194856" : done ? "#133741" : "#0e262f"}" stroke="${strokeCol}" stroke-width="${active ? "2" : "1.2"}" shape-rendering="crispEdges"/>
+          <text x="${x + 10}" y="${y + 19}" fill="${done ? "#7df1bf" : isNext ? "#ffba83" : "#9bb7bf"}" font-family="JetBrains Mono, monospace" font-size="${isActive ? "9.2" : "9.8"}" font-weight="600">${esc(headLabel)}</text>
+          <text x="${x + 10}" y="${y + 37}" fill="${active ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="10.8" font-weight="600">${esc(lines[0])}</text>
+          <text x="${x + 10}" y="${y + 53}" fill="${active ? "#bfe3dc" : "#9bb7bf"}" font-family="Public Sans, sans-serif" font-size="10.4">${esc(lines[1])}</text>
         </g>
       `;
       if (idx < DELIVERY_SLICES.length - 1) {
         // A dashed link marks slices that this strip does not show.
         const skips = DELIVERY_SLICES[idx + 1].id !== s.id + 1;
-        out += `
-          <line x1="${x + 114}" y1="46" x2="${x + 124}" y2="46" stroke="#53cbb8" stroke-width="1.6"${skips ? ' stroke-dasharray="2 2"' : ""}/>
-        `;
+        const dash = skips ? ' stroke-dasharray="2 2"' : "";
+        if ((idx + 1) % perRow === 0) {
+          // The last box of a row links down and back to the first box of the next row.
+          const xNext = xOf(idx + 1) + 57;
+          out += `
+            <path d="M ${x + 57} ${y + 68} V ${y + 76} H ${xNext} V ${y + 84}" fill="none" stroke="#53cbb8" stroke-width="1.6"${dash}/>
+          `;
+        } else {
+          out += `
+            <line x1="${x + 114}" y1="${y + 34}" x2="${x + 124}" y2="${y + 34}" stroke="#53cbb8" stroke-width="1.6"${dash}/>
+          `;
+        }
       }
     });
 
@@ -2600,6 +2832,14 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       });
     });
 
+    document.querySelectorAll("[data-gdepth-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.gdepth = btn.getAttribute("data-gdepth-btn");
+        syncUrl();
+        renderGlimmerDepthSvg();
+      });
+    });
+
     document.querySelectorAll("[data-export-svg]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = btn.getAttribute("data-export-svg");
@@ -2640,6 +2880,8 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     renderHarvesterSvg();
     renderGlimmerQualitySvg();
     renderGlimmerSpeedSvg();
+    renderGlimmerDepthSvg();
+    renderGlimmerCacheSvg();
     renderRepoExplorer();
     renderSlicesSvg();
   }
