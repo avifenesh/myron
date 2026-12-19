@@ -1,0 +1,27 @@
+2026-12-19 18:34:52,833 - omlx.patches.mlx_lm_mtp.batch_generator - INFO - MTP[1] finish=length tokens=250 cycles=129 tok/cycle=1.94 accept=119/183 (65.0%) depth[d1=93/129,d2=17/31,d3=7/15,d4=2/6,d5=0/2,d6=0/0,d7=0/0,d8=0/0] emits[init=2,draft=119,bonus=65,verify=64] timing[backbone=15223.7ms mtp=71.2ms sample=1.1ms cache=35.5ms]
+2026-12-19 18:34:53,923 - omlx.process_memory_enforcer - INFO - Memory pressure level: ok -> soft (current=50.2GB, soft=49.8GB, hard=51.4GB, ceiling=52.4GB)
+2026-12-19 18:34:53,993 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:34:53,993 - omlx.process_memory_enforcer - INFO - Soft memory pressure: deferring enforcement (poll 1/5) while pooled Metal buffers drain on 1 scheduler(s)
+2026-12-19 18:34:55,010 - omlx.process_memory_enforcer - INFO - Memory pressure level: soft -> ok (current=56.4GB, soft=58.0GB, hard=59.8GB, ceiling=61.0GB)
+2026-12-19 18:34:58,041 - omlx.process_memory_enforcer - INFO - Memory pressure level: ok -> soft (current=56.8GB, soft=55.9GB, hard=57.6GB, ceiling=58.8GB)
+2026-12-19 18:34:58,200 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:34:58,285 - omlx.process_memory_enforcer - INFO - Soft memory pressure: deferring enforcement (poll 1/5) while pooled Metal buffers drain on 1 scheduler(s)
+2026-12-19 18:34:59,392 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:34:59,393 - omlx.process_memory_enforcer - INFO - Soft memory pressure: deferring enforcement (poll 2/5) while pooled Metal buffers drain on 1 scheduler(s)
+2026-12-19 18:35:00,394 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:35:00,395 - omlx.process_memory_enforcer - INFO - Soft memory pressure: deferring enforcement (poll 3/5) while pooled Metal buffers drain on 1 scheduler(s)
+2026-12-19 18:35:01,397 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:35:01,397 - omlx.process_memory_enforcer - INFO - Soft memory pressure: deferring enforcement (poll 4/5) while pooled Metal buffers drain on 1 scheduler(s)
+2026-12-19 18:35:02,398 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:35:02,399 - omlx.process_memory_enforcer - INFO - Soft memory pressure: deferring enforcement (poll 5/5) while pooled Metal buffers drain on 1 scheduler(s)
+2026-12-19 18:35:04,423 - omlx.process_memory_enforcer - INFO - Memory pressure level: soft -> hard (current=56.8GB, soft=54.1GB, hard=55.8GB, ceiling=56.9GB)
+2026-12-19 18:35:04,550 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:35:04,599 - omlx.engine_core - WARNING - Aborted 2 requests due to memory pressure
+2026-12-19 18:35:04,600 - omlx.process_memory_enforcer - WARNING - Hard memory pressure: aborted 2 request(s) on 'glimmer15' and kept model loaded
+2026-12-19 18:35:04,615 - omlx.server - WARNING - JSON keepalive prefill rejected: Request aborted during generation: process memory limit exceeded (usage 56.8 GB, abort threshold (hard watermark) 55.8 GB, dynamic ceiling 56.9 GB). Close other apps to free RAM (macOS and other apps leave oMLX 56.90 GB of the 62.50 GB static cap, and oMLX itself uses 56.81 GB of that), raise memory_guard_tier (safe → balanced → aggressive), or reduce context length.
+2026-12-19 18:35:04,635 - omlx.server - WARNING - JSON keepalive prefill rejected: Request aborted during generation: process memory limit exceeded (usage 56.8 GB, abort threshold (hard watermark) 55.8 GB, dynamic ceiling 56.9 GB). Close other apps to free RAM (macOS and other apps leave oMLX 56.90 GB of the 62.50 GB static cap, and oMLX itself uses 56.81 GB of that), raise memory_guard_tier (safe → balanced → aggressive), or reduce context length.
+2026-12-19 18:35:05,603 - omlx.process_memory_enforcer - INFO - Requested pressure cache reclaim on 1 scheduler(s) (freed_hot=0.0GB, pool=2.5GB)
+2026-12-19 18:35:05,603 - omlx.process_memory_enforcer - WARNING - Hard memory pressure: aborted 0 request(s) on 'glimmer15' and kept model loaded
+2026-12-19 18:35:06,605 - omlx.process_memory_enforcer - INFO - Memory pressure level: hard -> soft (current=56.8GB, soft=56.7GB, hard=58.5GB, ceiling=59.7GB)
+2026-12-19 18:35:42,438 - omlx.engine_core - ERROR - Engine loop error: [METAL] Command buffer execution failed: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout).
+RuntimeError: [METAL] Command buffer execution failed: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout).

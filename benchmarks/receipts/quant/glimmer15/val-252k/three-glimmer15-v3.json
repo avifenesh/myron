@@ -1,0 +1,64 @@
+{
+ "size": 280000,
+ "sessions": 3,
+ "rounds": [
+  {
+   "wall_s": 26.27,
+   "each": [
+    {
+     "prompt_tokens": 252550,
+     "cached_tokens": 252548,
+     "ttft_s": 3.21,
+     "decode_tok_s": 11.68,
+     "completion_tokens": 256,
+     "wall_s": 25.43
+    },
+    {
+     "prompt_tokens": 252544,
+     "cached_tokens": 252527,
+     "ttft_s": 1.22,
+     "decode_tok_s": 11.27,
+     "completion_tokens": 256,
+     "wall_s": 24.21
+    },
+    {
+     "prompt_tokens": 252544,
+     "cached_tokens": 252527,
+     "ttft_s": 3.11,
+     "decode_tok_s": 11.2,
+     "completion_tokens": 256,
+     "wall_s": 26.26
+    }
+   ]
+  },
+  {
+   "wall_s": 25.44,
+   "each": [
+    {
+     "prompt_tokens": 252550,
+     "cached_tokens": 252548,
+     "ttft_s": 1.22,
+     "decode_tok_s": 11.76,
+     "completion_tokens": 256,
+     "wall_s": 23.24
+    },
+    {
+     "prompt_tokens": 252544,
+     "cached_tokens": 252542,
+     "ttft_s": 3.62,
+     "decode_tok_s": 11.88,
+     "completion_tokens": 256,
+     "wall_s": 25.44
+    },
+    {
+     "prompt_tokens": 252544,
+     "cached_tokens": 252542,
+     "ttft_s": 3.51,
+     "decode_tok_s": 11.85,
+     "completion_tokens": 256,
+     "wall_s": 25.39
+    }
+   ]
+  }
+ ]
+}

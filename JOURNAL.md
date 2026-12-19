@@ -698,3 +698,15 @@ A correction to the 16:40 entry. The cache block of this model is 2,048 tokens, 
 The cache store: the write pool is now bounded by bytes on a branch (in a replay of 200 real-size blocks it peaks at 6.5 GiB instead of 9 to 14), and a follow-up turn keeps waiting while the store makes progress instead of giving up after 4 s. Both wait for a server run.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{kv-quality,serve-v2,upstream}/`.
+
+## 2026-12-19 18:45 Jerusalem · Slice 16 · The 60 GB peak is a session leaving, not joining
+
+The 17:55 entry guessed that the memory peak of three 1M-token sessions comes from a join. It does not. With the footprint sampled every second and a change that clears the buffer pool after each layer of a join, three sessions join in clean steps: 27, 34, 41, 43 GB. The jump comes when the first session finishes. The finished row is kept as a view of the old three-row buffer while the two others are copied out of it, about 14 GB, and the process goes from 43 to 57 GB.
+
+On this 64 GB Mac that is the edge. Of two engines run on the same stored document, one got through with a 59 GB peak. The other hit the memory guard at 56.8 GB, the guard aborted the two sessions that were still running, and the GPU then timed out. The change under test did not touch leaves, and one run per engine does not say it made this more likely. Three full-context sessions are not safe yet, on this machine or on a 48 GB one. The leave is being fixed on top of the open #5729, which handles two sessions and not three.
+
+Speed at that depth is settled by the work: three sessions decode at 4.4 to 6.3 tok/s each on 256-token answers and 6.1 to 7.4 on 700-token answers.
+
+At 252K tokens the store bounded by bytes and the follow-up that waits for the store change nothing: that store takes 5.5 s. A 400K-token session is being run to test them where they matter.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/{three-1m,val-252k}/`.

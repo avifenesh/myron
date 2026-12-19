@@ -1,0 +1,79 @@
+3e16e21e fix(scheduler): keep the cache freshness wait while the store progresses
+c95a2fb7 perf(cache): bound the SSD pending-write pool by bytes
+bcb9df4c perf(mtp): forward a row's boundary token inside the batch
+================== 607 passed, 5 skipped, 1 warning in 18.51s ==================
+== 17:43:50 plain KV, 64K, verify-route-vs-stock 7a950e54
+repeat {"prompt_tokens": 64296, "cached_tokens": 64294, "client_ttft_s": 0.7, "ttft_s": 0.39, "model_load_s": null, "prefill_tok_s": 5.1, "decode_tok_s": 18.08, "completion_tokens": 256, "server_total
+64K doc, three sessions: each tok/s median 9.51 best 9.8
+0
+requests 8 tokens 1028 cycles 350 tok/cycle 2.94 verified-draft acceptance 68.2%
+== 17:49:46 plain KV, 64K, route-multi 57bea46b
+64K doc, three sessions: each tok/s median 8.27 best 9.15
+3
+requests 8 tokens 310 cycles 95 tok/cycle 3.26 verified-draft acceptance 76.8%
+== 17:52:09 252K with the cache, glimmer15-v2 b321b92d
+cold {"prompt_tokens": 252547, "cached_tokens": 0, "client_ttft_s": 865.13, "ttft_s": 861.13, "model_load_s": 3.2, "prefill_tok_s": 293.3, "decode_tok_s": 13.95, "completion_tokens": 256, "server_total_s": 879.47, "wall_s": 882.93}
+next_turn {"prompt_tokens": 252571, "cached_tokens": 252545, "client_ttft_s": 7.03, "ttft_s": 6.62, "model_load_s": null, "prefill_tok_s": 3.9, "decode_tok_s": 21.18, "completion_tokens": 256, "server_total_s": 18.7, "wall_s": 18.92}
+sibling_task {"prompt_tokens": 252550, "cached_tokens": 251904, "client_ttft_s": 4.52, "ttft_s": 4.01, "model_load_s": null, "prefill_tok_s": 161.1, "decode_tok_s": 20.89, "completion_tokens": 256, "server_total_s": 16.27, "wall_s": 16.57}
+repeat {"prompt_tokens": 252547, "cached_tokens": 252545, "client_ttft_s": 1.24, "ttft_s": 0.86, "model_load_s": null, "prefill_tok_s": 2.3, "decode_tok_s": 21.42, "completion_tokens": 256, "server_total_s": 12.81, "wall_s": 13.0}
+after turns:  phys_footprint: 23 GB; phys_footprint_peak: 27 GB;
+{"wall_s": 26.8, "each": [{"prompt_tokens": 252550, "cached_tokens": 252548, "ttft_s": 2.97, "decode_tok_s": 10.99, "completion_tokens": 256, "wall_s": 26.5}, {"prompt_tokens": 252544, "cached_tokens": 252527, "ttft_s": 1.08, "decode_tok_s": 10.7, "completion_tokens": 256, "wall_s": 25.23}, {"prompt_tokens": 252544, "cached_tokens": 252527, "ttft_s": 2.87, "decode_tok_s": 10.8, "completion_tokens": 256, "wall_s": 26.8}]}
+{"wall_s": 27.4, "each": [{"prompt_tokens": 252550, "cached_tokens": 252548, "ttft_s": 1.37, "decode_tok_s": 10.47, "completion_tokens": 256, "wall_s": 26.12}, {"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 3.64, "decode_tok_s": 10.92, "completion_tokens": 256, "wall_s": 27.39}, {"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 3.55, "decode_tok_s": 10.88, "completion_tokens": 256, "wall_s": 27.39}]}
+three sessions:  phys_footprint: 24 GB; phys_footprint_peak: 36 GB;
+2026-12-19 18:06:54,581 - omlx.scheduler - DEBUG - Submitted async store_cache for 9cf5e3eb-41d3-4cf6-ae67-75f571866bde (252545 tokens, 252803 total: 252547 prompt + 256 output)
+2026-12-19 18:06:54,807 - omlx.scheduler - DEBUG - Deferring admission up to 4.0s for in-flight store_cache 9cf5e3eb-41d3-4cf6-ae67-75f571866bde before prefix lookup for 3b1c724c-0ad2-4fe1-a107-4cc6197ff4da (common_prefix=252545/2
+2026-12-19 18:07:00,133 - omlx.cache.prefix_cache - DEBUG - Stored cache for 9cf5e3eb-41d3-4cf6-ae67-75f571866bde: 124 blocks (124 saved to tiered cache), 252545 tokens
+2026-12-19 18:07:00,406 - omlx.scheduler - DEBUG - Completed cache freshness deferral for store_cache 9cf5e3eb-41d3-4cf6-ae67-75f571866bde before prefix lookup for 3b1c724c-0ad2-4fe1-a107-4cc6197ff4da
+2026-12-19 18:07:00,975 - omlx.scheduler - INFO - Prefix cache restore for 3b1c724c-0ad2-4fe1-a107-4cc6197ff4da: source=paged cached=252545 suffix=26 blocks=124 lookup=9.289ms reconstruct=188.433ms promote=True
+2026-12-19 18:07:13,504 - omlx.scheduler - DEBUG - Submitted async store_cache for 3b1c724c-0ad2-4fe1-a107-4cc6197ff4da (252569 tokens, 252827 total: 252571 prompt + 256 output)
+2026-12-19 18:07:13,652 - omlx.cache.prefix_cache - DEBUG - Stored cache for 3b1c724c-0ad2-4fe1-a107-4cc6197ff4da: 124 blocks (1 saved to tiered cache), 252569 tokens
+2026-12-19 18:07:14,550 - omlx.scheduler - INFO - Prefix cache restore for 4a77d7c4-6ca2-4d5e-90d7-a57c8b154a8d: source=paged cached=251904 suffix=646 blocks=123 lookup=8.852ms reconstruct=250.806ms promote=True
+2026-12-19 18:07:30,080 - omlx.scheduler - DEBUG - Submitted async store_cache for 4a77d7c4-6ca2-4d5e-90d7-a57c8b154a8d (252548 tokens, 252806 total: 252550 prompt + 256 output)
+2026-12-19 18:07:30,119 - omlx.cache.prefix_cache - DEBUG - Stored cache for 4a77d7c4-6ca2-4d5e-90d7-a57c8b154a8d: 124 blocks (1 saved to tiered cache), 252548 tokens
+2026-12-19 18:07:30,151 - omlx.cache.prefix_cache - DEBUG - Stored cache for 4a77d7c4-6ca2-4d5e-90d7-a57c8b154a8d#system: 124 blocks (1 saved to tiered cache), 252527 tokens
+2026-12-19 18:07:30,903 - omlx.scheduler - INFO - Prefix cache restore for 37d4bbe5-297a-4880-b07a-acdce95800e7: source=paged cached=252545 suffix=2 blocks=124 lookup=9.411ms reconstruct=193.601ms promote=True
+2026-12-19 18:08:04,105 - omlx.scheduler - INFO - Prefix cache restore for 2213ce26-0eb0-454b-86c2-a281f882baeb: source=paged cached=252527 suffix=17 blocks=124 lookup=9.416ms reconstruct=206.260ms promote=True
+2026-12-19 18:08:04,816 - omlx.scheduler - INFO - Prefix cache restore for 5c98ac03-f91a-4c9e-9cda-06e8dd55fc64: source=paged cached=252527 suffix=17 blocks=124 lookup=9.561ms reconstruct=199.608ms promote=True
+2026-12-19 18:08:05,781 - omlx.scheduler - INFO - Prefix cache restore for fe788272-397e-4cc2-b5ad-949d0a6c6497: source=paged cached=252548 suffix=2 blocks=124 lookup=11.478ms reconstruct=234.559ms promote=True
+2026-12-19 18:08:28,447 - omlx.scheduler - DEBUG - Submitted async store_cache for 2213ce26-0eb0-454b-86c2-a281f882baeb (252542 tokens, 252800 total: 252544 prompt + 256 output)
+2026-12-19 18:08:28,557 - omlx.cache.prefix_cache - DEBUG - Stored cache for 2213ce26-0eb0-454b-86c2-a281f882baeb: 124 blocks (1 saved to tiered cache), 252542 tokens
+2026-12-19 18:08:30,023 - omlx.scheduler - DEBUG - Submitted async store_cache for 5c98ac03-f91a-4c9e-9cda-06e8dd55fc64 (252542 tokens, 252800 total: 252544 prompt + 256 output)
+2026-12-19 18:08:30,084 - omlx.cache.prefix_cache - DEBUG - Stored cache for 5c98ac03-f91a-4c9e-9cda-06e8dd55fc64: 124 blocks (1 saved to tiered cache), 252542 tokens
+2026-12-19 18:08:31,421 - omlx.scheduler - INFO - Prefix cache restore for 291e45b8-65bb-4a6d-8eb9-78d89e1d8942: source=paged cached=252548 suffix=2 blocks=124 lookup=12.996ms reconstruct=259.406ms promote=True
+2026-12-19 18:08:32,378 - omlx.scheduler - INFO - Prefix cache restore for cb34b521-f730-4cb7-9922-39b141af85df: source=paged cached=252542 suffix=2 blocks=124 lookup=11.604ms reconstruct=245.416ms promote=True
+2026-12-19 18:08:33,326 - omlx.scheduler - INFO - Prefix cache restore for c0a63702-bdd7-4789-b908-92918868a5aa: source=paged cached=252542 suffix=2 blocks=124 lookup=10.495ms reconstruct=289.513ms promote=True
+requests 10 tokens 1555 cycles 718 tok/cycle 2.17 verified-draft acceptance 62.6%
+== 18:08:59 252K with the cache, glimmer15-v3 3e16e21e
+cold {"prompt_tokens": 252547, "cached_tokens": 0, "client_ttft_s": 893.84, "ttft_s": 888.67, "model_load_s": 4.23, "prefill_tok_s": 284.2, "decode_tok_s": 13.98, "completion_tokens": 256, "server_total_s": 906.98, "wall_s": 911.52}
+next_turn {"prompt_tokens": 252571, "cached_tokens": 252545, "client_ttft_s": 7.41, "ttft_s": 6.96, "model_load_s": null, "prefill_tok_s": 3.7, "decode_tok_s": 21.31, "completion_tokens": 256, "server_total_s": 18.97, "wall_s": 19.22}
+sibling_task {"prompt_tokens": 252550, "cached_tokens": 251904, "client_ttft_s": 4.57, "ttft_s": 4.14, "model_load_s": null, "prefill_tok_s": 156.2, "decode_tok_s": 21.98, "completion_tokens": 256, "server_total_s": 15.78, "wall_s": 16.0}
+repeat {"prompt_tokens": 252547, "cached_tokens": 252545, "client_ttft_s": 1.56, "ttft_s": 1.07, "model_load_s": null, "prefill_tok_s": 1.9, "decode_tok_s": 20.74, "completion_tokens": 256, "server_total_s": 13.41, "wall_s": 13.66}
+after turns:  phys_footprint: 25 GB; phys_footprint_peak: 26 GB;
+{"wall_s": 26.27, "each": [{"prompt_tokens": 252550, "cached_tokens": 252548, "ttft_s": 3.21, "decode_tok_s": 11.68, "completion_tokens": 256, "wall_s": 25.43}, {"prompt_tokens": 252544, "cached_tokens": 252527, "ttft_s": 1.22, "decode_tok_s": 11.27, "completion_tokens": 256, "wall_s": 24.21}, {"prompt_tokens": 252544, "cached_tokens": 252527, "ttft_s": 3.11, "decode_tok_s": 11.2, "completion_tokens": 256, "wall_s": 26.26}]}
+{"wall_s": 25.44, "each": [{"prompt_tokens": 252550, "cached_tokens": 252548, "ttft_s": 1.22, "decode_tok_s": 11.76, "completion_tokens": 256, "wall_s": 23.24}, {"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 3.62, "decode_tok_s": 11.88, "completion_tokens": 256, "wall_s": 25.44}, {"prompt_tokens": 252544, "cached_tokens": 252542, "ttft_s": 3.51, "decode_tok_s": 11.85, "completion_tokens": 256, "wall_s": 25.39}]}
+three sessions:  phys_footprint: 24 GB; phys_footprint_peak: 35 GB;
+2026-12-19 18:24:12,976 - omlx.scheduler - DEBUG - Submitted async store_cache for f98ab19c-4937-4ab3-a7eb-2043b8e09661 (252545 tokens, 252803 total: 252547 prompt + 256 output)
+2026-12-19 18:24:13,240 - omlx.scheduler - DEBUG - Deferring admission while in-flight store_cache f98ab19c-4937-4ab3-a7eb-2043b8e09661 progresses before prefix lookup for 89fd4776-a92e-4668-b757-08881f5574e0 (common_prefix=252545
+2026-12-19 18:24:18,798 - omlx.cache.prefix_cache - DEBUG - Stored cache for f98ab19c-4937-4ab3-a7eb-2043b8e09661: 124 blocks (124 saved to tiered cache), 252545 tokens
+2026-12-19 18:24:19,035 - omlx.scheduler - DEBUG - Completed cache freshness deferral for store_cache f98ab19c-4937-4ab3-a7eb-2043b8e09661 before prefix lookup for 89fd4776-a92e-4668-b757-08881f5574e0
+2026-12-19 18:24:19,725 - omlx.scheduler - INFO - Prefix cache restore for 89fd4776-a92e-4668-b757-08881f5574e0: source=paged cached=252545 suffix=26 blocks=124 lookup=9.706ms reconstruct=206.116ms promote=True
+2026-12-19 18:24:32,204 - omlx.scheduler - DEBUG - Submitted async store_cache for 89fd4776-a92e-4668-b757-08881f5574e0 (252569 tokens, 252827 total: 252571 prompt + 256 output)
+2026-12-19 18:24:32,238 - omlx.cache.prefix_cache - DEBUG - Stored cache for 89fd4776-a92e-4668-b757-08881f5574e0: 124 blocks (1 saved to tiered cache), 252569 tokens
+2026-12-19 18:24:33,215 - omlx.scheduler - INFO - Prefix cache restore for 74ff5434-dee2-47de-8b35-619ae8664b2b: source=paged cached=251904 suffix=646 blocks=123 lookup=9.040ms reconstruct=255.780ms promote=True
+2026-12-19 18:24:48,208 - omlx.scheduler - DEBUG - Submitted async store_cache for 74ff5434-dee2-47de-8b35-619ae8664b2b (252548 tokens, 252806 total: 252550 prompt + 256 output)
+2026-12-19 18:24:48,242 - omlx.cache.prefix_cache - DEBUG - Stored cache for 74ff5434-dee2-47de-8b35-619ae8664b2b: 124 blocks (1 saved to tiered cache), 252548 tokens
+2026-12-19 18:24:48,279 - omlx.cache.prefix_cache - DEBUG - Stored cache for 74ff5434-dee2-47de-8b35-619ae8664b2b#system: 124 blocks (1 saved to tiered cache), 252527 tokens
+2026-12-19 18:24:49,282 - omlx.scheduler - INFO - Prefix cache restore for cc61a7b8-b31f-4af1-bf64-6544a37258c0: source=paged cached=252545 suffix=2 blocks=124 lookup=10.257ms reconstruct=229.835ms promote=True
+2026-12-19 18:25:23,089 - omlx.scheduler - INFO - Prefix cache restore for 00c94499-2086-4e66-bbb6-e611c2cbb557: source=paged cached=252527 suffix=17 blocks=124 lookup=9.631ms reconstruct=257.642ms promote=True
+2026-12-19 18:25:23,994 - omlx.scheduler - INFO - Prefix cache restore for e3a96a56-2f22-4d17-b18c-5bf5bc715c44: source=paged cached=252527 suffix=17 blocks=124 lookup=10.046ms reconstruct=234.794ms promote=True
+2026-12-19 18:25:24,922 - omlx.scheduler - INFO - Prefix cache restore for 2e1aa8a2-f422-4609-a19d-54efb8038644: source=paged cached=252548 suffix=2 blocks=124 lookup=8.947ms reconstruct=258.303ms promote=True
+2026-12-19 18:25:46,073 - omlx.scheduler - DEBUG - Submitted async store_cache for 00c94499-2086-4e66-bbb6-e611c2cbb557 (252542 tokens, 252800 total: 252544 prompt + 256 output)
+2026-12-19 18:25:46,169 - omlx.cache.prefix_cache - DEBUG - Stored cache for 00c94499-2086-4e66-bbb6-e611c2cbb557: 124 blocks (1 saved to tiered cache), 252542 tokens
+2026-12-19 18:25:48,311 - omlx.scheduler - DEBUG - Submitted async store_cache for e3a96a56-2f22-4d17-b18c-5bf5bc715c44 (252542 tokens, 252800 total: 252544 prompt + 256 output)
+2026-12-19 18:25:48,364 - omlx.cache.prefix_cache - DEBUG - Stored cache for e3a96a56-2f22-4d17-b18c-5bf5bc715c44: 124 blocks (1 saved to tiered cache), 252542 tokens
+2026-12-19 18:25:49,517 - omlx.scheduler - INFO - Prefix cache restore for b59bd25c-e765-434e-98a6-5249c4f4905f: source=paged cached=252548 suffix=2 blocks=124 lookup=9.895ms reconstruct=264.611ms promote=True
+2026-12-19 18:25:50,499 - omlx.scheduler - INFO - Prefix cache restore for 894ded22-e6fc-46ac-8669-641a1f20325a: source=paged cached=252542 suffix=2 blocks=124 lookup=9.913ms reconstruct=261.962ms promote=True
+2026-12-19 18:25:51,492 - omlx.scheduler - INFO - Prefix cache restore for 5d255249-b7e6-4853-9178-6b90268059d4: source=paged cached=252542 suffix=2 blocks=124 lookup=11.008ms reconstruct=307.374ms promote=True
+requests 10 tokens 1598 cycles 684 tok/cycle 2.34 verified-draft acceptance 65.0%
+engine on serve/glimmer15-v3
+VAL-DONE
