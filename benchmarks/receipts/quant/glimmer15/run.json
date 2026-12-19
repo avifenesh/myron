@@ -375,6 +375,21 @@
       "decode_seconds": 524.29,
       "decode_tok_s": 17.58
     },
+    "oq5e-bf16q4g64": {
+      "tokens": 9216,
+      "decode_seconds": 290.62,
+      "decode_tok_s": 31.71
+    },
+    "oq5e-int4draft": {
+      "tokens": 9216,
+      "decode_seconds": 286.95,
+      "decode_tok_s": 32.12
+    },
+    "oq5e-none": {
+      "tokens": 9216,
+      "decode_seconds": 689.97,
+      "decode_tok_s": 13.36
+    },
     "t128-d64exact": {
       "tokens": 9216,
       "decode_seconds": 422.71,
@@ -395,5 +410,191 @@
       "decode_seconds": 561.02,
       "decode_tok_s": 16.43
     }
+  },
+  "gate_clean_panel": {
+    "ref--g64-bf16": {
+      "positions": 32704,
+      "kl_mean": 0.056118253536542484,
+      "kl_p50": 0.01047868700698018,
+      "kl_p99": 0.7992671084404006,
+      "kl_max": 6.60263729095459,
+      "top1_agreement_pct": 92.22418975830078,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 4.138053568944458
+    },
+    "ref--oq5e": {
+      "positions": 32704,
+      "kl_mean": 0.00820728742687806,
+      "kl_p50": 0.0011180841829627752,
+      "kl_p99": 0.12322507314383987,
+      "kl_max": 2.3897314071655273,
+      "top1_agreement_pct": 96.97896575927734,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 4.015258361763411
+    },
+    "ref--ref-b3": {
+      "positions": 32704,
+      "kl_mean": 0.0002977886850939275,
+      "kl_p50": 3.929264494217932e-05,
+      "kl_p99": 0.004063089080154896,
+      "kl_max": 0.4934980571269989,
+      "top1_agreement_pct": 99.47101593017578,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 3.998856861709846
+    },
+    "ref--rtn4": {
+      "positions": 32704,
+      "kl_mean": 0.05285451512806716,
+      "kl_p50": 0.009555364958941936,
+      "kl_p99": 0.7772381448745752,
+      "kl_max": 9.198116302490234,
+      "top1_agreement_pct": 92.38319396972656,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 4.155515812468223
+    },
+    "ref--rtn5": {
+      "positions": 32704,
+      "kl_mean": 0.014822401806598107,
+      "kl_p50": 0.0023456185590475798,
+      "kl_p99": 0.22056899651885095,
+      "kl_max": 4.5730156898498535,
+      "top1_agreement_pct": 96.12891387939453,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 4.048810089331994
+    },
+    "ref--rtn6": {
+      "positions": 32704,
+      "kl_mean": 0.004209684767350923,
+      "kl_p50": 0.000616714998614043,
+      "kl_p99": 0.06198902908712722,
+      "kl_max": 1.4910902976989746,
+      "top1_agreement_pct": 97.83512878417969,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 4.01599251800798
+    },
+    "ref--rtn8": {
+      "positions": 32704,
+      "kl_mean": 0.0007568403262820114,
+      "kl_p50": 0.00010556107008596882,
+      "kl_p99": 0.010702314488589784,
+      "kl_max": 0.4250187873840332,
+      "top1_agreement_pct": 99.06739044189453,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 3.998562510432095
+    },
+    "ref--trained": {
+      "positions": 32704,
+      "kl_mean": 0.05585244496940626,
+      "kl_p50": 0.010396673809736967,
+      "kl_p99": 0.7945359766483309,
+      "kl_max": 6.633764743804932,
+      "top1_agreement_pct": 92.29757690429688,
+      "ppl_ref": 3.9987935584643575,
+      "ppl": 4.1371388909680995
+    },
+    "trained--g64-bf16": {
+      "positions": 32704,
+      "kl_mean": 0.0003897134018844933,
+      "kl_p50": 8.29958007670939e-05,
+      "kl_p99": 0.0045882458006963195,
+      "kl_max": 0.10876697301864624,
+      "top1_agreement_pct": 99.2997817993164,
+      "ppl_ref": 4.1371388909680995,
+      "ppl": 4.138053568944458
+    }
+  },
+  "panel_clean": {
+    "sources": {
+      "prose": [
+        {
+          "dataset": "Salesforce/wikitext",
+          "config": "wikitext-2-raw-v1",
+          "split": "test",
+          "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+          "start": 0
+        }
+      ],
+      "code": [
+        {
+          "dataset": "evalplus/humanevalplus",
+          "config": null,
+          "split": "test",
+          "revision": "d32357cf319e50e9c8d8dab5ea876c72b0fd321b",
+          "start": 0
+        }
+      ],
+      "multilingual": [
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-he_IL",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-ru_RU",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-ar_EG",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-zh_CN",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-de_DE",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-ja_JP",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-fr_FR",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        },
+        {
+          "dataset": "google/wmt24pp",
+          "config": "en-es_MX",
+          "split": "train",
+          "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+          "start": 0
+        }
+      ],
+      "tools": [
+        {
+          "dataset": "glaiveai/glaive-function-calling-v2",
+          "config": null,
+          "split": "train",
+          "revision": "e7f4b6456019f5d8bcb991ef0dd67d8ff23221ac",
+          "start": 60000
+        }
+      ]
+    },
+    "excluded_rows": {
+      "prose": 37,
+      "tools": 1260
+    },
+    "exclude": "12-word runs and exact texts of the quantizer's calibration data"
   }
 }

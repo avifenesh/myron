@@ -84,7 +84,8 @@ class Imported:
     def __init__(self, root):
         self.root = Path(root)
         self.quant = json.loads((self.root / "config.json").read_text())["quantization"]
-        self.index = json.loads((self.root / "model.safetensors.index.json").read_text())["weight_map"]
+        # Not every writer records a weight map; the shard headers always name their tensors.
+        self.index = {name: row[0].name for name, row in Checkpoint(self.root).tensors.items()}
 
     def fill(self, module, prefix):
         prefix = mlx_name(prefix, "muse_glimmer")

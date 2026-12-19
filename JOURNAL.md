@@ -589,3 +589,16 @@ In oMLX 0.8.7 the import loads unchanged. Group 128 decodes 6.5% faster than gro
 At a 116K-token prompt the 13 global layers hold 13.3 KB of BF16 KV per token. oMLX's 8-bit and 4-bit KV cut that to 6.4 and 3.3 KB and decode faster (14.9 and 15.1 tok/s against 13.2). Their effect on output is not scored yet.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/`.
+
+
+## 2026-12-19 05:10 Jerusalem · Slice 16 · A calibrated 5-bit build, a clean panel, and where the verify cycle goes
+
+Before scoring a build calibrated by oMLX, LeakageGuard compared oMLX's three calibration files (3,286 texts) with the gate panel: 52 exact texts and 106 shared 12-word runs. All 120 tool-call rows came from the same dataset rows oMLX calibrates on, and 35 prose rows matched. The panel builder now takes `--exclude` and drops any row that shares an exact text or a 12-word run with the given texts. Every glaive row opens with the same system sentence, so the tool-call text keeps the function schemas and the chat only. The rebuilt panel passes the audit with zero hits, and every reference was scored again on it.
+
+Clean panel, 32,704 positions, KL to BF16 / top-1 / perplexity (BF16 3.999, noise floor 0.0003 / 99.5%): Meta INT4 0.056 / 92.3% / 4.137. BF16 rounded with no calibration: 4-bit 0.053 / 92.4% / 4.156, 5-bit 0.0148 / 96.1% / 4.049, 6-bit 0.0042 / 97.8% / 4.016, 8-bit 0.0008 / 99.1% / 3.999. oQ5e from BF16 (base 5 bits at group 64, 23 modules at 6 bits, the head at 8): 0.0082 / 97.0% / 4.015. Calibration cut the 5-bit error by 45% and put it 6.8 times closer to full precision than Meta's INT4. The build took 20 minutes on the M5 Pro, calibrating on a 4-bit proxy because BF16 does not fit, and is 22 GB with the BF16 vision encoder.
+
+Speed over the same eight tasks: oQ5e 13.4 tok/s plain, 31.7 with the BF16 assistant quantized by oMLX, 32.1 with Meta's INT4 assistant. The INT4 import at group 64 does 16.4 and 34.5. With a drafter the 5-bit build gives up 7% of the speed.
+
+The verify cycle is not a kernel problem. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16 on every Glimmer projection, at group 64 and 128, 4 to 8 bits (0.43 ms for the 6656 to 19968 projection at 4 bits). The language model's forward on a warm cache costs 64 ms for one row and 72 ms for nine at group 64, 56 and 69 at group 128. The server's cycle costs 88 ms at group 64 and 150 ms at group 128. So 16 ms and 80 ms per cycle come from the speculative path around the forward. Finding them is next.
+
+KV: 8 bits. The 4-bit format decodes 1% faster at 116K tokens and halves the cache, but it is not the format the weights were trained with and its effect on output is unscored.
