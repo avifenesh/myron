@@ -752,3 +752,13 @@ The KV score above used prefill chunks, which take a different attention path th
 The shared verify against main on fresh servers, one after the other, three sessions, tok/s each: short prompts 13.4 to 24.0, a 64K document 11.9 to 13.7. In the default layout 13.4 to 22.7 and 11.7 to 13.6. It is open as #6662. Both cache fixes are through their second review round and wait for their pull requests.
 
 Receipts: `benchmarks/receipts/quant/glimmer15/{all-fixes/final-build,upstream/reviewed-heads,engine-probes,helpers}/`.
+
+## 2026-12-20 00:55 Jerusalem · Slice 16 · A recipe that does not wait for merges, and a date that empties the cache
+
+The engine with the reviewed changes is pinned, prebuilt and published (`glimmer15-recipe-2` on the oMLX fork): main ac72c2f8 plus ten pull requests and two branches. Installed from the published files on a clean folder, 8-bit KV, tok/s each: one session 40.2, three on short prompts 25.1, three on a 64K document 17.6, one at 988K tokens 14.2, three at 988K 5.4. 45 GB peak.
+
+Before the memory of a finished long session is freed, the engine waits 50 ms per layer. The kernel panics of oMLX #435 came from a clear that ran 10 to 40 ms too early. No panic was seen here with or without the wait. That is one Mac and a few dozen long answers, not a proof.
+
+A stored session stopped matching after midnight. The chat template writes today's date at the top of every prompt, so each day starts with an empty cache and every long document is read again, two hours at 988K tokens. With the date left out a stored session survives a restart and the date change. Any model whose template does this has the same problem.
+
+Receipts: `benchmarks/receipts/quant/glimmer15/recipe/`.

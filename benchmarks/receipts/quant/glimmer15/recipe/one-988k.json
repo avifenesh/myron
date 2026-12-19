@@ -1,0 +1,45 @@
+{
+ "size": 1100000,
+ "sessions": 1,
+ "rounds": [
+  {
+   "wall_s": 35.62,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 6.01,
+     "decode_tok_s": 10.03,
+     "completion_tokens": 256,
+     "wall_s": 35.61
+    }
+   ]
+  },
+  {
+   "wall_s": 25.0,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 5.58,
+     "decode_tok_s": 13.73,
+     "completion_tokens": 256,
+     "wall_s": 25.0
+    }
+   ]
+  },
+  {
+   "wall_s": 23.66,
+   "each": [
+    {
+     "prompt_tokens": 988217,
+     "cached_tokens": 988215,
+     "ttft_s": 5.23,
+     "decode_tok_s": 14.6,
+     "completion_tokens": 256,
+     "wall_s": 23.65
+    }
+   ]
+  }
+ ]
+}
