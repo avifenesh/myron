@@ -328,19 +328,15 @@ class Profile:
         return report
 
     def floors(self, cache):
-        """One global layer's stored keys and values: bytes, a read-only pass, and the 8-bit dequantization."""
+        """One global layer's stored keys and values: bytes, and the 8-bit dequantization.
+
+        The memory rate is the copy pass of --experiments. A reduction over these arrays is no lower bound for
+        attention: the int8 kernel serves a row faster than one.
+        """
         c = next(c for c in cache if not is_sliding(c))
         keys, values = c.state
         arrays = arrays_of(keys) + arrays_of(values)
         report = {"layer_bytes": sum(a.nbytes for a in arrays)}
-        passes = []
-        for _ in range(4):
-            mx.synchronize()
-            start = time.perf_counter()
-            settle(*[mx.max(a) for a in arrays])
-            passes.append(time.perf_counter() - start)
-        report["read_pass_ms"] = round(1e3 * statistics.median(passes[1:]), 2)
-        report["read_gb_s"] = round(report["layer_bytes"] / statistics.median(passes[1:]) / 1e9, 1)
         if self.fmt == "affine8":
             passes = []
             for _ in range(4):
