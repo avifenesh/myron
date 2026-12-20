@@ -1610,6 +1610,27 @@
               <td>All 18 answers passed. Six tasks took 56.32 seconds plain, 47.44 with the first-proposal draft and 47.20 with the probability-distilled draft.</td>
               <td><code>ed8db2d2a89de56a…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/balanced-export.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>With balanced expert placement, native MTP and plain decode fit in one signed text core. Flare captured 14 graphs per rank.</td>
+              <td><code>6ca293ea638a1552…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/gdp-mxfp8.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>First GDP mixer, four tokens: 0.79–0.81 ms with BF16 and 0.43 ms with MXFP8. Relative L2 error was 2.61% after summing the two slices.</td>
+              <td><code>f69e2febccc761c6…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-balanced.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>48 cold prompts: 12.23 tokens/s plain, 21.05 with adaptive MTP and 21.06 with three fixed proposals. Fixed three finished six separate tasks correctly in 27.87 seconds.</td>
+              <td><code>9c41c38492353ce6…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -1621,7 +1642,9 @@
             <span>Receipt <code>quant/flash/pilot.json</code></span>
           </div>
           <h3>How many channels can each expert spare?</h3>
-          <p>On 48 held-out prompts, the draft trained for one proposal reached 14.06 generated tokens/s on two Sparks. Plain decode reached 12.15, the original draft 13.58 and the probability-distilled draft 13.77. The winning draft beat plain decode on every prompt. All its samples reached 64 tokens while still reasoning. On the smaller four-prompt test the probability-distilled draft led at 14.35 tokens/s.</p>
+          <p>With an even split of the expert channels, the original multi-token prediction (MTP) layer fit on the two Sparks. On 48 cold prompts, fixed three delivered 21.06 tokens/s, adaptive MTP 21.05 and plain decode 12.23. Including prompt processing, fixed three delivered 19.20 tokens/s. Eight prompts exceeded 25 tokens/s with fixed three. Both MTP runs reached the 64-token limit during reasoning on every prompt.</p>
+          <p>Fixed three answered all six longer questions correctly in 27.87 seconds. The Tether draft trained for one proposal took 47.44 seconds. Both runs generated 622 tokens in total. All three balanced runs matched 92 of 92 cold replay choices. On a separate teacher check, balanced plain matched 142 of 144 choices, one fewer than the earlier split.</p>
+          <p>With the earlier 55/45 split, the Tether draft trained for one proposal reached 14.06 generated tokens/s. Plain decode reached 12.15, the original draft 13.58 and the probability-distilled draft 13.77. The first-proposal draft beat plain decode on every prompt. All its samples reached 64 tokens while still reasoning. On the smaller four-prompt test the probability-distilled draft led the Tether variants at 14.35 tokens/s.</p>
           <p>I kept one proposal per round. The same draft reached 13.79 tokens/s with adaptive verification and 12.42 with three proposals on the 48 prompts. On the shorter test, the target accepted 163 tokens in both fixed runs. Checking three proposals took 106 ms per round versus 91 ms for one.</p>
           <p>I also let six tasks finish naturally. All three methods returned six correct answers. The probability-distilled draft took 47.20 seconds in total, the first-proposal draft 47.44 and plain decode 56.32. Each method generated a different number of tokens. The two drafts finished within a quarter of a second of each other across the six tasks.</p>
           <p>Replaying the same tokens can still change the top choice. At two selected histories I reproduced the change by splitting the prompt after 13 tokens. Restoring the complete prefix gave the same five highest scores as a fresh prefill.</p>

@@ -2966,7 +2966,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "17 · Mistral 5 Flash",
       title: "Slice 17 [MEASURED] · Mistral 5 Flash on two DGX Sparks",
       ships: "Myron keeps the original MXFP4 values and scale groups while choosing a width for each of 18,432 experts. The packed text weights occupy 191.71 GiB. I trained Tether drafts and tested them in a modified Flare engine.",
-      gate: "The pack fit the 195 GiB budget and matched 259 of 262 top choices on five short passages. On 48 cold prompts, one fixed proposal reached 14.06 generated tokens/s versus 12.15 plain. The 64-token Tether samples ended during reasoning. All 18 separate complete answers passed.",
+      gate: "On 48 cold prompts, native MTP reached 21.06 tokens/s with three fixed proposals and 21.05 with adaptive verification. Balanced plain decode reached 12.23. The earlier split reached 14.06 with Tether and 12.15 plain. All 64-token MTP samples ended during reasoning. Fixed three finished six separate tasks correctly in 27.87 seconds.",
     },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
