@@ -2,6 +2,21 @@
 
 I used the [public Mac recipe](https://github.com/avifenesh/glimmer15-mac-recipe), a 64 GB M5 Pro, macOS 27.2 and MLX 0.32.5. The oQ4e target and INT4 assistant use groups of 128. At load time oMLX quantizes the assistant's 11 remaining linear layers to 4 bits in groups of 64. The 13 global layers use affine8 KV. The other 39 layers keep a dense sliding window.
 
+## Installed engine 4: longer responses
+
+The installed engine is [oMLX `glimmer15-recipe-4`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-4) at `f6dc5aa9`. It includes both the decode changes and the selective SSD prefetch and packed join changes. The earlier decode-only experiment used `4ff42dd0` and read all snapshots.
+
+I ran the [released wheels](https://github.com/avifenesh/omlx/releases/tag/glimmer15-recipe-4) on the same cached 988K document, this time allowing 512 generated tokens per request. I ran three rounds with one request, followed by three rounds with three requests. The three-request test reused the loaded model. I repeated the sequence on a fresh process with `dflash_block_size=2` and `dflash_verify_mode="dflash"`, which verifies the anchor and one proposal each cycle.
+
+| Mode | Sessions | Median decode tok/s each | Median first token, s | Median wall tok/s total | Peak so far |
+|---|---:|---:|---:|---:|---:|
+| [Adaptive](installed-988k.json) | 1 | 14.44 | 1.67 | 13.52 | 28 GB |
+| Adaptive | 3 | 8.00 | 13.75 | 19.00 | 45 GB |
+| [Fixed](fixed-988k.json) | 1 | 14.67 | 1.63 | 13.69 | 28 GB |
+| Fixed | 3 | 7.75 | 14.20 | 19.15 | 45 GB |
+
+All 24 responses reached the cap during reasoning. The three-session median wall times differed by less than a second: 80.86 s adaptive, 80.19 s fixed. That is smaller than the variation across rounds. I kept the adaptive default. Do not compare these rates directly with the 256-token test: the longer generations spread admission and calibration across more tokens.
+
 ## Engine 3 versus implicit masks and shorter draft blocks
 
 I compared `glimmer15-recipe-3` (`c5c70c0d`) with [the two decode changes](https://github.com/avifenesh/omlx/compare/c5c70c0d...4ff42dd0). The first column in each pair is the installed wheel. The second uses the source checkout on the same installation. The changes keep causal masks inside packed attention and fit the anchors and proposals of a three-request batch into 15 matrix rows.
@@ -28,6 +43,20 @@ I repeated the same three cached rounds with [both cache changes](https://github
 See `cache-comparison.json` for the three additional rounds. Each answer again reached the token cap while reasoning.
 
 ## What limits decode
+
+I measured an operating limit for the current weights, exact attention and DFlash assistant. The projection and KV reads approach the Mac's measured read rate. That does not establish an absolute token limit: a better assistant can accept more tokens per read, and the cost of admitting and removing requests is separate.
+
+I replayed [all 417 quantized target projections](projections.json) with synthetic BF16 inputs, retaining the outputs until the pass finished. I checked that their codes, scales and biases add up to the same 15,135,877,120 bytes as the checkpoint. Each shape alternated nine timed passes per route after three warm-ups. The largest per-layer relative L2 difference was 0.000104. This is a microbenchmark; it omits dependencies between projections, activations, norms and attention.
+
+| Batch × positions | Stock MLX, ms | Verify routing, ms | Effective GB/s with verify routing |
+|---|---:|---:|---:|
+| 1 × 1 | 54.98 | 54.35 | 278.51 |
+| 3 × 2 | 56.30 | 58.72 | 257.79 |
+| 3 × 5 | 64.19 | 66.45 | 227.78 |
+| 3 × 6 | 83.89 | 82.44 | 183.60 |
+| 3 × 9 | 88.01 | 87.84 | 172.31 |
+
+Stock MLX won several isolated shapes. On the server I also tested leaving target verification to MLX for 6 to 16 total positions, with drafting unchanged (`stock_` in `batch3` and `million5`). Across five rounds of three short responses of 384 tokens, mean wall throughput was 69.00 tok/s on the recipe and 69.29 on the alternative. At 988K with one verified proposal the [median stable three-request cycle](million5-stable.json) took 183.02 ms on the recipe and 185.15 ms on the alternative. I pooled 295 and 307 intervals respectively where the requested and actual depths both equaled one. I kept the current routing.
 
 I synchronized after the target, sampling and draft operations in [a separate run](stage-medians.json). At 988K the most common verify used the anchor and one proposal per session. Over 128 cycles, the median was 189.33 ms: 167.59 ms on the target, 19.59 ms drafting, 0.64 ms sampling. A second proposal brought the cycle to 240.11 ms. On short prompts the most common verify was five positions per session. Its median was 106.28 ms: 83.22 ms target, 20.06 ms draft, 0.73 ms sampling. Medians of components need not sum to the median total.
 
@@ -107,6 +136,7 @@ P="$HOME/glimmer15/venv/bin/python"
 T="$HOME/glimmer15/models/glimmer15"
 D="$HOME/glimmer15/drafter"
 "$P" tools/quant/glimmer_bandwidth.py "$T" "$D" --out bandwidth.json
+"$P" tools/quant/glimmer_projections.py "$T" --out projections.json
 "$P" tools/quant/context_depth_profile.py "$T" --format affine8 --depths 0,2048,64000,988000 --real-depths 2048 \
     --chunk 256 --rows 2,3,4,5,6,8,9,12,16 --runs 2 --step-runs 8 --final-layer --out profile.json
 "$P" tools/quant/affine_batch_mask.py --out masks.json
