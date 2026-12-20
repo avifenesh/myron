@@ -815,3 +815,91 @@ def test_cache_probe_refuses_a_server_error_and_a_stream_without_usage():
         probe.read_stream([_sse({"error": {"message": "out of memory", "type": "server_error"}}), _sse("[DONE]")], time.time)
     with pytest.raises(RuntimeError, match="usage"):
         probe.read_stream([_sse(_chunk({"content": "Yes"})), _sse("[DONE]")], time.time)
+
+
+def test_cycle_receipt_counts_verified_tokens_across_cohort_changes():
+    from tools.quant.glimmer_cycles import summarize
+
+    lines = [
+        "SSD prefetch for private-id done: 483/483 blocks, 43.12 GB in 4.8s (9155 MB/s)",
+        "Prefix cache restore for private-id: source=paged cached=988215 suffix=2 blocks=483 lookup=1ms reconstruct=4404.611ms",
+        ("MTP[1] finish=batch-standard-calibration tokens=11 cycles=5 tok/cycle=2.20 accept=4/7 (57%) "
+         "depth[d1=3/5,d2=1/2] emits[init=2,draft=4,bonus=1,verify=4]"),
+        "MTP[1] finish=length tokens=4 cycles=2 tok/cycle=2.00 accept=1/2 (50%) emits[init=2,draft=1,bonus=0,verify=1]",
+    ]
+    result = summarize(lines)
+    assert result["row_cycles"] == 7
+    assert result["tokens_per_row_cycle_excluding_init"] == pytest.approx(11 / 7)
+    assert result["nominal_tokens_per_row_cycle"] == pytest.approx(12 / 7)
+    assert result["stages"][0]["depth"][2] == [1, 2]
+    assert result["restores"] == [{"cached": 988215, "suffix": 2, "blocks": 483, "ms": 4404.611}]
+    assert result["prefetches"] == [{"blocks": 483, "planned": 483, "gib": 43.12, "elapsed_s": 4.8}]
+    assert "private-id" not in json.dumps(result)
+    with pytest.raises(ValueError, match="abort"):
+        summarize([*lines, "GPU Timeout"])
+
+
+def test_depth_workload_accepts_local_prose_and_records_truncation(tmp_path):
+    from tools.quant.conc_depth import document, response_stats
+
+    text = tmp_path / "body.txt"
+    text.write_text("abc")
+    assert document(text, "prose", 2, "name", plain=True) == "Session name.\n\nabcabcab\n\n"
+    panel = tmp_path / "input.jsonl"
+    panel.write_text('{}\n{"domain":"prose","text":"abc"}\n')
+    assert document(panel, "prose", 2, "name") == document(text, "prose", 2, "name", plain=True)
+    response = {"choices": [{"finish_reason": "length", "message": {"content": None, "reasoning": "private"}}]}
+    assert response_stats(response) == {"finish_reason": "length", "answer_chars": 0, "reasoning_chars": 7}
+    text.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        document(text, "prose", 2, "name", plain=True)
+
+
+def test_prefetch_workload_uses_the_longest_complete_chain(tmp_path):
+    from tools.quant.glimmer_prefetch import longest_prefix
+
+    for key, parent, n in [("a", "", 8), ("b", "a", 3), ("c", "a", 2), ("d", "gone", 32)]:
+        meta = {"block_hash": key, "parent_hash": parent, "token_count": str(n), "model_name": "tiny"}
+        header = json.dumps({"__metadata__": meta}).encode()
+        (tmp_path / f"{key}.safetensors").write_bytes(len(header).to_bytes(8, "little") + header)
+    tokens, files = longest_prefix(tmp_path, "tiny")
+    assert tokens == 11
+    assert [p.stem for p, _ in files] == ["a", "b"]
+    with pytest.raises(ValueError, match="complete prefix"):
+        longest_prefix(tmp_path, "missing")
+
+
+def test_recall_requires_the_requested_answer_and_omits_prompt_and_reasoning(monkeypatch):
+    import io
+
+    from tools.quant import conc_depth
+
+    replies = iter(["hidden", "Session hidden.", "hidden plus extra words"])
+
+    def respond(request, timeout):
+        data = {
+            "choices": [{"message": {"content": next(replies), "reasoning_content": "private"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 101, "time_to_first_token": 0.1, "generation_tokens_per_second": 12,
+                      "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 90}},
+        }
+        return io.BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr(conc_depth.urllib.request, "urlopen", respond)
+    rows = [None] * 3
+    for i, task in enumerate(conc_depth.RECALL):
+        conc_depth.ask(8017, "test", "private input", task, 256, rows, i, 1, "hidden")
+    assert [r["matched"] for r in rows] == [True, True, False]
+    assert all(r["reasoning_chars"] == 7 for r in rows)
+    assert "hidden" not in json.dumps(rows) and "private" not in json.dumps(rows)
+
+
+def test_stage_profile_separates_actual_widths_and_decomposes_each_cycle():
+    from tools.quant.glimmer_cycles import stage_medians
+
+    record = {"batch": 3, "forwards": [[3, 2]], "total_ms": 20, "target_ms": 11, "draft_ms": 4, "sampling_ms": 1}
+    result = stage_medians(map(json.dumps, [
+        record, {**record, "draft_ms": 6}, {**record, "target_ms": 12}, {**record, "forwards": [[3, 4]]},
+        {**record, "forwards": [[1, 2], [2, 2]]},
+    ]))
+    assert [(row["width"], row["cycles"]) for row in result] == [(2, 3), (4, 1)]
+    assert result[0]["other_ms"] == 3

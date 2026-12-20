@@ -8,7 +8,7 @@ usage: context_depth_profile.py MODEL_DIR --format native|affine8 [--depths 0,50
 For each depth it times one prefill chunk, one multi-row verify forward and one one-row step, as oMLX runs them:
 the same runtime patches, the same cache classes (a sliding-window RotatingKVCache on 39 layers, and on the 13
 global layers a KVCache for native BF16 or an Affine8KVCache for the 8-bit format), the server's prefill chunk
-size and its evaluation points. No prefill of that length is paid: two real chunks build the caches, then the
+size and its evaluation points. At least two real chunks build the caches and fill the sliding windows, then the
 global layers' keys and values are replaced by random ones of the wanted length in the same class, dtype and
 layout, with the spare capacity the server reserves.
 
@@ -294,13 +294,29 @@ class Profile:
         mx.eval([c.state for c in cache])
 
     def rewind(self, cache, depth):
-        """Drop what a timed prefill chunk appended to the global layers, so every run starts at the same depth."""
+        """Reset global write cursors. No timed append overwrites the prefix."""
         for c in cache:
             if is_sliding(c):
                 continue
             c.offset = depth
             if hasattr(c, "_cached_state"):
                 c._cached_state, c._cached_state_offset = None, -1
+
+    def fixed_depth(self, cache):
+        """Restore the overwritten sliding banks and global cursors between timed calls."""
+        depth = next(c.offset for c in cache if not is_sliding(c))
+        windows = [(c, c.meta_state, c.keys, c.values) for c in cache if is_sliding(c)]
+
+        def trial():
+            self.rewind(cache, depth)
+            for c, metadata, keys, values in windows:
+                c.keys, c.values = keys + 0, values + 0
+                c.meta_state = metadata
+                c._mtp_undo = None
+            mx.eval([c.state for c, *_ in windows])
+            return cache, lambda: None
+
+        return trial
 
     def cache_bytes(self, depth):
         tokens = depth + 4 * self.chunk
@@ -549,26 +565,33 @@ class Profile:
         if depth == 0:
             report["prefill"] = self.time_case("prefill", self.chunk, args.runs, lambda: (self.fresh_cache(), nothing))
         cache = self.fresh_cache()
-        for _ in range(2):
+        # Setting a fabricated offset assumes every rotating window is already full.
+        warm_chunks = 2
+        if depth and depth not in self.real_depths:
+            window = max((c.max_size for c in cache if is_sliding(c)), default=0)
+            warm_chunks = max(warm_chunks, -(-window // self.chunk))
+        for _ in range(warm_chunks):
             self.forward("prefill", cache, self.ids(self.chunk), False)
         if depth in self.real_depths:
-            for _ in range(2, -(-depth // self.chunk)):
+            for _ in range(warm_chunks, -(-depth // self.chunk)):
                 self.forward("prefill", cache, self.ids(self.chunk), False)
             depth = next(c for c in cache if not is_sliding(c)).offset
             report["cache"] = f"real prefill of {depth} tokens"
         elif depth:
             self.inflate(cache, depth)
             report["cache"] = "fabricated"
+        trial = self.fixed_depth(cache)
         if depth:
-            report["prefill"] = self.time_case(
-                "prefill", self.chunk, args.runs, lambda: (cache, lambda: self.rewind(cache, depth)))
+            report["prefill"] = self.time_case("prefill", self.chunk, args.runs, trial)
+            trial()
             report["floors"] = self.floors(cache)
         report["prefill"]["tok_s"] = round(self.chunk / report["prefill"]["total_ms"] * 1e3, 1)
         report["decode_cache_tokens"] = depth or 2 * self.chunk
         for rows in [int(r) for r in args.rows.split(",")] + [1]:
             name = "step1" if rows == 1 else f"verify{rows}"
-            report[name] = self.time_case("decode", rows, args.step_runs, lambda: (cache, nothing))
+            report[name] = self.time_case("decode", rows, args.step_runs, trial)
         if depth and args.experiments:
+            trial()
             report["experiments"] = self.experiments(cache, depth)
             if self.fmt == "affine8":
                 report["experiments"]["prefill_chunk_without_dead_attention"] = self.skip_dead_attention(cache, depth)
