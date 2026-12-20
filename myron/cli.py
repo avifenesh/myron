@@ -601,7 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("quant", add_help=False,
                    help="Quantization tools (formerly the drinkme CLI); run 'myron quant --help'")
     sub.add_parser("tether", add_help=False,
-                   help="Train Qwen4 Tether drafters against a live vLLM teacher; 'myron tether --help'")
+                   help="Train Qwen4, Mistral 5 Flash or Glimmer Tether drafters; 'myron tether --help'")
     sub.add_parser("coserve", add_help=False,
                    help="Serve a quantized model with vLLM and train QLoRA on the same base; 'myron coserve --help'")
 
