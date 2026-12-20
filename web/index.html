@@ -1666,6 +1666,41 @@
               <td>Grouping weight reads across four rows saved 10.62% on layer 86 with two shared experts. With distinct experts, layer 12 slowed by 1.30%. These tests use synthetic routes.</td>
               <td><code>d70d4fbb7f20d688…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-expert-bands.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>With automatic MXFP8 inputs, banding raised 8K decode from 25.22 to 26.65 tokens/s using the same 106 weight files.</td>
+              <td><code>1d22ecec75f6fdd1…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-width5-8k.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>A fourth proposal raised accepted tokens per round to 2.92 but lowered 8K decode to 23.84 tokens/s.</td>
+              <td><code>44b6ab14278f4fdb…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-precision-matched.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Against a BF16 target from the same engine, MXFP8 weights with BF16 GDP inputs matched 143 of 144 teacher choices and 91 of 92 replay choices, with lower mean NLL.</td>
+              <td><code>58e26f6e5ab00d1c…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-a16-bands.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>MXFP8 weights with BF16 GDP inputs and banding delivered 26.88 decode tokens/s and 17.05 end to end on 12 cold 8K requests.</td>
+              <td><code>0a7dfdc60abc09e5…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-bf16-bands.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>The BF16 target with an MXFP8 draft head and banding delivered 22.83 decode tokens/s versus 20.83 for the BF16 export.</td>
+              <td><code>51d24cc910457e0b…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>

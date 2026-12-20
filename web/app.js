@@ -2966,7 +2966,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "17 · Mistral 5 Flash",
       title: "Slice 17 [MEASURED] · Mistral 5 Flash on two DGX Sparks",
       ships: "Myron keeps the original MXFP4 values and scale groups while choosing a width for each of 18,432 experts. The packed text weights occupy 191.71 GiB. I trained Tether drafts and tested them in a modified Flare engine.",
-      gate: "On 12 cold LongBench requests with 8,192 input tokens each, BF16 reached 20.83 decode tokens/s and experimental MXFP8 reached 25.22–25.32. End-to-end rates were 14.49 and 16.42–17.68. On 48 short prompts, the earlier split reached 14.06 with Tether and 12.15 plain.",
+      gate: "On 12 cold LongBench requests with 8,192 input tokens each, MXFP8 GDP weights with BF16 inputs and banded expert launches reached 26.88 decode tokens/s, compared with 20.83 for the BF16 reference. Against a BF16 target from the same engine, it passed the likelihood, replay and answer checks. A fourth proposal lowered speed to 23.84. On 48 short prompts, the earlier split reached 14.06 with Tether and 12.15 plain.",
     },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
