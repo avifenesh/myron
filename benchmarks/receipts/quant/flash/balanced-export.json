@@ -1,0 +1,58 @@
+{
+  "scope": "Two GB10s, native MTP and plain text graphs. Both ranks passed signed metadata inspection. Export alone does not measure generation or numerical fidelity.",
+  "pack_sha256": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+  "index_sha256": "0a6247cee884a8f1e2b48eb81910f85765f40100f40411a91f0156f9fb72c13f",
+  "params_sha256": "78130cab9b051318165d6c87224da05bc133965afb2e4fc57f5759a58d9bf5cc",
+  "mtp_sha256": "b72a9b1e804d0dce315c2ed45ebecfa562ec355502293ec4ac0a7d5cac02d7d6",
+  "core_metadata_sha256": "66e2c43fc1eb97cb64e0bf7f06aca3aec1c74ba38056f89a02e49c5b646b1dc8",
+  "source_identity": "79a43e6c2348f25aa405804e79c4900b5602a905b4c03b11733230980533cf2b",
+  "torch": "2.14.1+cu132",
+  "cuda": "13.2",
+  "blocks": 52,
+  "routed_layers": 36,
+  "widths_match_55_45": true,
+  "routed_channels_per_rank": [55269120, 55266560],
+  "expert_bytes_per_rank": [88210460304, 88327621264],
+  "index_total_including_mtp_and_vision_bytes": 219174737782,
+  "plan": {
+    "tensor_parallel": 2,
+    "language_model_only": true,
+    "max_concurrency": 1,
+    "prefill_chunk": 256,
+    "draft_tokens": 3,
+    "verification_widths": [1, 2, 4],
+    "include_plain": true,
+    "compile_forwards": false,
+    "autotune_effort": "off",
+    "stream_overlap": true,
+    "rank_weights_bytes": [107831647675, 107948808635],
+    "graph_bytes": 8589934592
+  },
+  "ranks": [
+    {
+      "rank": 0,
+      "initial_available_gib": 115.18294906616211,
+      "minimum_available_bytes": 6564945920,
+      "verified_data_bytes": 110183873261,
+      "retained_mib": 105428.49,
+      "graphs": 14,
+      "kernels": 317,
+      "modules": 250,
+      "unresolved_distinct_argument_values": 1367
+    },
+    {
+      "rank": 1,
+      "initial_available_gib": 116.84811782836914,
+      "minimum_available_bytes": 6653198336,
+      "verified_data_bytes": 110301034221,
+      "retained_mib": 105538.49,
+      "graphs": 14,
+      "kernels": 325,
+      "modules": 258,
+      "unresolved_distinct_argument_values": 1510
+    }
+  ],
+  "argument_scan": "The exporter flags values in gaps or inactive address ranges. The scan cannot distinguish stale pointers from numeric constants.",
+  "core_files_bytes": {"metadata": 18334884, "weights": 220474257528, "deployments": 33363515},
+  "export_seconds": 588.7
+}

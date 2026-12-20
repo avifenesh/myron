@@ -1019,3 +1019,31 @@ I let [six cold requests](benchmarks/receipts/quant/flash/native-answers.json) f
 | Probability-distilled Tether | 667 | 4.06 s | 5.93 s | 47.20 s |
 
 The probability-distilled draft finished all six requests faster than plain decode and cut total response time by 16.2%. The two drafts finished within 0.25 seconds of each other in total and generated different token counts. Six single runs give little evidence for choosing between them. The first-proposal draft remains the default based on the larger fixed-length comparison. The launcher checked authentication and one arithmetic answer before each run. Startup took 265.5 to 267.2 seconds, excluded from the response timings.
+
+## 2026-12-20 10:40 Jerusalem · Slice 17 · Native MTP on two GB10s
+
+With over 115 GiB available on each Spark, I could [export the original MTP layer](benchmarks/receipts/quant/flash/balanced-export.json) alongside plain text generation. I split the 110,535,680 routed channels equally to the nearest 128-channel tiles within each layer. This left 55,269,120 channels on the first host and 55,266,560 on the second. The largest difference from the 55/45 Tether run is the placement of the same expert values. Native MTP also needs its own cache and a replicated embedding.
+
+Flare with PyTorch 2.14.1+cu132 captured 14 graphs per rank in a 588.7-second export. The two ranks verified 220,484,907,482 bytes in total. Available memory stayed above 6.11 GiB on both hosts. The kernel argument scan flagged values inside gaps in the address range, as it also did on the Tether export. It cannot distinguish numeric constants from stale pointers. Both signatures passed inspection. Generation and likelihood checks are separate.
+
+## 2026-12-20 11:08 Jerusalem · Slice 17 · First GDP mixer
+
+The native trace put about 30 ms per verification round in the 40 Gated DeltaProduct input projections. I tested the [optional MXFP8 projections](benchmarks/receipts/quant/flash/gdp-mxfp8.json) on the first mixer with PyTorch 2.14.1+cu132 on one GB10. Each TP2 slice ran separately. At width four, the two medians fell from 0.792 and 0.808 ms with BF16 to 0.431 and 0.426 ms with MXFP8. I used nine CUDA event intervals of 40 graph replays each.
+
+I checked 144 suffixes of the 48 held-out prompts, resetting state for each one. Only 56 final tokens were distinct. At width four there were 104 distinct suffixes. After summing the partial outputs in FP32, the aggregate cosine was 0.99966 and the worst token cosine was 0.99947. Relative L2 error was 2.61%. These local measurements exclude communication, recurrent history and downstream routing. BF16 remains the reference until a full lower-precision core passes the generation and likelihood checks.
+
+## 2026-12-20 11:19 Jerusalem · Slice 17 · Native MTP delivers 21 tokens/s
+
+I ran the [balanced signed text core](benchmarks/receipts/quant/flash/native-balanced.json) through the same Flare executable as the Tether comparison on two GB10s. The core used BF16 GDP projections and the original MTP layer. I kept one request active, the same 48 cold prompts, sampling defaults and seeds, and a 65,536-token KV allocation. The rates below count the 63 delivery intervals in each 64-token sample. They exclude startup and prompt processing.
+
+| Policy | Delivered tokens/s | Accepted / offered | Tokens per round | Prompts above 25 tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Balanced plain | 12.23 | — | 1.00 | 0 |
+| Adaptive MTP, up to three proposals | 21.05 | 1,890 / 3,100 | 2.67 | 6 |
+| Fixed three proposals | 21.06 | 1,913 / 3,139 | 2.72 | 8 |
+
+Fixed three won 21 of 48 prompt pairs against adaptive. Its aggregate advantage was 0.05%, with a paired 95% bootstrap interval of −2.41% to +2.64% across prompts. Both beat focused Tether on all 48 pairs. That comparison includes the change from a 55/45 split to balanced expert placement. At 2.72 tokens per round, fixed three would need to cut about 20.4 ms from its 129.3 ms average round to reach 25 tokens/s.
+
+All 96 MTP samples ended during reasoning. Each policy passed four separate short answers and matched 92/92 cold replay choices. I let fixed three finish the [six longer tasks](benchmarks/receipts/quant/flash/native-answers.json) after the cohort. The request hashes matched the earlier trials. All six answers passed in 27.87 seconds, including prompt processing. Focused Tether took 47.44 seconds. Both generated 622 tokens in total, with different lengths per task. Fixed three finished five tasks faster. The runs used different warmups.
+
+Balanced plain agreed with the teacher on 142 of 144 positions, down from 143. Both disagreements were at offset 16 and neither was a near tie. On the additional disagreement the reference token’s negative log likelihood rose from 0.67 to 1.90. The mean change across all positions was +0.0138, with a paired 95% bootstrap interval of −0.0130 to +0.0443. I resampled whole prompts within each domain, keeping the three offsets together. These checks leave long-context accuracy and repeatability across prefill boundaries open.
