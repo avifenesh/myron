@@ -27,6 +27,7 @@ def main():
     apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.utils import load
     from omlx.patches import qwen35_verify_qmm as qmm
+    from omlx.patches.mlx_lm_mtp import cache_rollback, drafter_target
     from omlx.speculative.dflash import load_dflash_drafter, selection
     from omlx.utils.sampling import make_sampler
 
@@ -36,6 +37,8 @@ def main():
     mx.eval(model.parameters())
     mx.synchronize()
     target_bytes = mx.get_active_memory() - before
+    cache_rollback.apply()
+    drafter_target.apply(model.language_model)
     qmm.apply_verify_qmm_patch()
     tokenizer = processor.tokenizer
     draft = load_dflash_drafter(args.draft, model, tokenizer=tokenizer, quant_enabled=True)

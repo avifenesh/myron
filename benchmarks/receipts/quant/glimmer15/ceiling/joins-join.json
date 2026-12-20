@@ -1,0 +1,69 @@
+{
+ "lengths": [
+  988209,
+  988215,
+  988211
+ ],
+ "samples": {
+  "2": [
+   {
+    "ms": 98.528,
+    "peak_extra_bytes": 1054310440
+   },
+   {
+    "ms": 245.454,
+    "peak_extra_bytes": 1054310440
+   },
+   {
+    "ms": 152.767,
+    "peak_extra_bytes": 1054310440
+   },
+   {
+    "ms": 205.896,
+    "peak_extra_bytes": 1054310440
+   },
+   {
+    "ms": 143.262,
+    "peak_extra_bytes": 1054310440
+   },
+   {
+    "ms": 220.694,
+    "peak_extra_bytes": 1054310440
+   },
+   {
+    "ms": 116.7,
+    "peak_extra_bytes": 1054310440
+   }
+  ],
+  "3": [
+   {
+    "ms": 250.897,
+    "peak_extra_bytes": 1581482016
+   },
+   {
+    "ms": 245.916,
+    "peak_extra_bytes": 1581482016
+   },
+   {
+    "ms": 230.06,
+    "peak_extra_bytes": 1581482016
+   },
+   {
+    "ms": 238.973,
+    "peak_extra_bytes": 1581482016
+   },
+   {
+    "ms": 233.236,
+    "peak_extra_bytes": 1581482016
+   },
+   {
+    "ms": 235.622,
+    "peak_extra_bytes": 1581482016
+   },
+   {
+    "ms": 139.859,
+    "peak_extra_bytes": 1581482016
+   }
+  ]
+ }
+}
