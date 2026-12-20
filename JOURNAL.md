@@ -1075,3 +1075,17 @@ With three proposals, automatic MXFP8 delivered 10,698 tokens after the first to
 I tested the routed projections on a single NVIDIA GB10 (SM121, PyTorch 2.14.1+cu132, CUDA 13.2) with real rank-zero weights from layers 5, 12 and 86. The [tile measurements](benchmarks/receipts/quant/flash/expert-tiles.json) use random ten-expert routes, seven randomized timing trials and 36 captured replays per trial. Each of 63 configurations matched the baseline output with `torch.equal` across 14 input sets, including invalid routes and scratch filled with NaNs.
 
 Keeping four output rows per warp and increasing the down projection from one warp to four changed median time at five input rows from 0.641 to 0.648 ms on layer 5, 0.467 to 0.434 ms on layer 12 and 1.345 to 1.275 ms on layer 86. Four input rows already used four warps. These component timings omit communication, sampling and every other layer.
+
+## 2026-12-20 12:54 Jerusalem · Slice 17 · Activation precision at 8K
+
+The [three 8K runs](benchmarks/receipts/quant/flash/native-longbench-8k.json) used the same reader on two NVIDIA GB10s with PyTorch 2.14.1+cu132 for export. I checked that the two MXFP8 exports shared all 106 weight files. Rebuilding the requests with the pinned tokenizer and rescoring the visible responses reproduced all 36 request hashes and scores. No request reused a prefix or triggered a sampling clamp.
+
+Keeping BF16 inputs to the GDP projections delivered 25.32 decode tokens/s, compared with 25.22 for automatic inputs. The paired 95% interval for the relative change was −1.03% to +1.95%. Median time to the first token increased from 15.09 to 17.41 seconds. Two GovReport answers reached the limit with BF16 inputs, compared with one for each other configuration. Both ended mid-sentence. I kept the budget and the scoring rule fixed. A single longer answer reduced 2Wiki F1 from 58.33 to 48.81. MultiFieldQA F1 increased from 21.28 to 26.47 and GovReport ROUGE-L fell from 34.23 to 33.46.
+
+The BF16-input run accepted 2,790 first, 1,995 second and 1,405 third proposals in 3,623 rounds. At the observed first three acceptance counts, adding a token in every round that accepted three would raise 9,798 delivered intervals to at most 11,203. With no added latency that would mean 28.95 tokens/s. This calculation holds the histories fixed. It directs the next measurement toward reducing round time.
+
+## 2026-12-20 12:55 Jerusalem · Slice 17 · Reusing expert weights across adjacent tokens
+
+I used [Triton's grouped launch ordering](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html) to test whether repeated routes could reuse weights in L2. On one GB10, I compared six alternative grids with the ordinary grid on the same [three real banks](benchmarks/receipts/quant/flash/expert-bands.json). Each test used synthetic inputs, randomized trial order and identical routes across variants. I checked the BF16 bits of both intermediate buffers and the final output across 15 inputs before timing each shape.
+
+At four rows, visiting 16 output tiles at a time across routes reduced median layer 86 projection time by 2.15% for distinct experts, 10.62% for two shared experts out of ten, and 22.85% for five. With distinct experts the same grid slowed layer 12 by 1.30%. I restricted the candidate to wider banks. The actual number of repeated experts during generation remains unmeasured.

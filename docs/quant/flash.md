@@ -62,11 +62,41 @@ Use separate output directories on the same filesystem. The resident layout shar
 
 I removed another 2,312,448 channels by checking each down-projection column for all-zero magnitudes, including negative zero. The split rounds to 128 channels. Each up-projection row uses 24 bytes of exponent deltas and one base byte. For the down projection, each group of 128 exponents uses 64 bytes of deltas and one base byte. The kernel reads four adjacent rows together, so each packed byte pairs rows 64 apart. When any delta exceeds 15, Myron keeps the original bytes for that layer, rank and projection. Nine of 72 down-projection banks needed this fallback. Keeping the same codes and scales preserves individual weights. The BF16 outputs can still change with the summation order.
 
+## Cold 8K results on two DGX Sparks
+
+On [12 matched LongBench requests](../../benchmarks/receipts/quant/flash/native-longbench-8k.json), both experimental configurations decoded faster than the BF16 reference on every request. The reference keeps the GDP projections and vocabulary head at BF16. All three configurations use the same MXFP4 routed experts. The two MXFP8 exports share all 106 weight files.
+
+| GDP inputs and weights | Decode tok/s | End-to-end tok/s | Median first token | Median first visible text | Generated tokens | Natural stops |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 reference | 20.83 | 14.49 | 15.78 s | 33.42 s | 9,041 | 11/12 |
+| Automatic inputs, MXFP8 weights | 25.22 | 17.68 | 15.09 s | 26.21 s | 10,710 | 11/12 |
+| BF16 inputs, MXFP8 weights | 25.32 | 16.42 | 17.41 s | 29.86 s | 9,810 | 10/12 |
+
+| Configuration | MultiFieldQA-en F1 | 2WikiMultihopQA F1 | GovReport ROUGE-L | Total request time |
+|---|---:|---:|---:|---:|
+| BF16 reference | 25.47 | 58.33 | 34.88 | 624.06 s |
+| Automatic inputs, MXFP8 weights | 21.28 | 58.33 | 34.23 | 605.74 s |
+| BF16 inputs, MXFP8 weights | 26.47 | 48.81 | 33.46 | 597.45 s |
+
+The fastest decode rate and the shortest wait for the first visible answer came from different configurations. The MXFP8 run with BF16 inputs finished only two requests sooner than automatic inputs. It generated 900 fewer tokens overall. Its decode rate was 0.36% higher, with a paired 95% interval of −1.03% to +1.95% from 10,000 resamples within tasks. The interval measures sensitivity to the chosen prompts. Each configuration ran once.
+
+Every request produced visible content. The 2,048-token cap cut off four GovReport responses across the three runs. They remain in the scores. On 2Wiki, one longer answer with the same overlapping reference word accounts for the entire 9.52-point F1 drop. With four examples per task, phrasing and response length can strongly affect the results. Keep BF16 as the reference for accuracy comparisons.
+
 ## Reproduce the 8K LongBench subset
 
 This test uses four MultiFieldQA-en items, four 2WikiMultihopQA items and four GovReport items from [LongBench](https://github.com/THUDM/LongBench/tree/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench). The [selection](../../benchmarks/flash-longbench-8k.json) fixes IDs, character cuts, rendered-text hashes and token hashes. It contains no source documents or answers. Each input originally occupied 8,224–8,516 tokens. I removed a middle span of context, keeping the questions and both ends of each document. The server must report the exact 8,192 expected tokens, including chat framing. Cropping can remove relevant evidence, and the sample is too small for a leaderboard comparison.
 
-Start an isolated native Flash server with one active request, `--mtp-draft-tokens 3 --no-mtp-adaptive-verification`, and room for at least 10,240 tokens. The test uses [Mistral's recommended sampling](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/5941d164b2d55751022d52304750b9878eafac29/README.md): temperature 1, top-p 1 and min-p 0.005. It requests high reasoning effort, seeds 7810–7821 and normal stopping with a 2,048-token output cap. Each request uses its own cache namespace. Run the client on the server host and point `KEY_FILE` to the local API key file.
+The measured runs used two DGX Sparks, two RoCE links, an even split of the routed channels and the same native [Flare reader](https://github.com/NVIDIA/hyperflare-inference/commit/2b017b6ab705fb9efd0db31024afdda85f77294e). Preparing the checkpoint also requires the variable-width Flash recipe. In addition to your local TP2 and signing options, use these export flags:
+
+```text
+--language-model-only --max-concurrency 1 --prefill-chunk-size 256
+--compile-workers 1 --autotune-effort off --no-compile
+--mtp-draft-tokens 3 --include-no-mtp
+```
+
+For the BF16 reference, leave both the GDP projections and the vocabulary head at checkpoint precision. The experimental exports add `--draft-head-quantization mxfp8` and either `--gdp-quantization mxfp8` or `--gdp-quantization mxfp8-a16`. The latter keeps BF16 inputs at all GDP capacities. Both keep the target vocabulary head in BF16. The reference used an earlier export with a different vocabulary sampling path, so the comparison with BF16 measures the combined changes.
+
+Start an isolated native Flash server with `--max-concurrency 1 --mtp-draft-tokens 3 --no-mtp-adaptive-verification --kv-cache-limit 65536 --kv-cache-extend off`. Each request needs room for 10,240 tokens. The test uses [Mistral's recommended sampling](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/5941d164b2d55751022d52304750b9878eafac29/README.md): temperature 1, top-p 1 and min-p 0.005. It requests high reasoning effort, seeds 7810–7821 and normal stopping with a 2,048-token output cap. Each request uses its own cache namespace. Run the client on the server host and point `KEY_FILE` to the local API key file.
 
 ```bash
 hf download THUDM/LongBench data.zip --repo-type dataset \
