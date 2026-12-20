@@ -600,6 +600,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_arguments(sub.add_parser("train-style", help="Train a PEFT text classifier on frozen Qwen weights"))
     sub.add_parser("quant", add_help=False,
                    help="Quantization tools (formerly the drinkme CLI); run 'myron quant --help'")
+    sub.add_parser("dflash2", add_help=False,
+                   help="Regenerate data and fine-tune DFlash2 drafters against the served target; 'myron dflash2 --help'")
     sub.add_parser("tether", add_help=False,
                    help="Train Qwen4 Tether drafters against a live vLLM teacher; 'myron tether --help'")
     sub.add_parser("coserve", add_help=False,
@@ -766,6 +768,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:2] == ["quant", "export"]:
         from myron.quant.export.cli import main as export_main
         return int(export_main(argv[2:]) or 0)
+    if argv[:1] == ["dflash2"]:
+        from myron.dflash2.cli import main as dflash2_main
+        return int(dflash2_main(argv[1:]) or 0)
     if argv[:1] == ["tether"]:
         from myron.tether.cli import main as tether_main
         return int(tether_main(argv[1:]) or 0)

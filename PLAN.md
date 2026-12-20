@@ -294,6 +294,19 @@
 - **Next:** fold Slice 5's generic recipe onto this model or retire it; a GPU test that runs one training step on a tiny config; receipts into `benchmarks/receipts/tether/`.
 
 
+### Slice 17 — `myron dflash2`: fine-tune the Qwen4 DFlash2 drafter against the target as served
+- **Status:** `in_progress` (2026-12-20). Model, parity, regeneration and trainer written; parity passes; regeneration running on an RTX PRO 6000; no trained receipt yet.
+- **Why:** DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2) is the drafter memra serves Qwen4 with on the 4090. Under the provider's sampling settings it commits 2.43 to 2.48 tokens per round (255 tok/s on memra's 24-prompt benchmark). Tether was dropped for it. Raising acceptance under real sampling is the largest remaining lever toward 300 tok/s.
+- **Scope, first cut:**
+  - `myron/dflash2/model.py`: the SGLang export in PyTorch (fc + hidden_norm over 5 target taps, 5 conv-wrapped sliding-window layers, candidate selector). Loads and writes the export's 81 tensors unchanged.
+  - `myron/dflash2/parity.py`: checks the model against the z-lab reference dump from memra's `tools/dflash2_oracle.py`.
+  - `myron/dflash2/regen.py`: regenerates assistant turns with the FP8 target under the provider's sampling (thinking T 1.0, top_p 0.95, top_k 20; non-thinking T 0.7, top_p 0.8, top_k 20, presence 1.5), token ids out.
+  - `myron/dflash2/train.py`: online trainer with an in-process vLLM FP8 teacher. Taps are the input of attention at layer tap+1 (memra's definition). Targets are the serving sampler's distribution (temperature, top-k, top-p), not hard labels: soft cross-entropy on the unary head over the vocabulary and on the selector over the unary top-16, slot weights exp(-(i-1)/7). Held-out metric: per-slot acceptance sum_c min(p_serve, q) with the 0.9 proposal nucleus, and expected tokens per round.
+  - `myron dflash2 {regen,train}`.
+- **Files:** `myron/dflash2/`, `myron/cli.py`, `tests/test_dflash2_model.py`.
+- **Gate:** tokens per round and tok/s on memra's 24-prompt Qwen4 4090 benchmark under provider sampling (seeds 1, 2, 3) must beat the published checkpoint (255.1 / 254.0 tok/s at 2.44 / 2.43 tokens per round, q4 drafter, cutoff 0.3).
+- **Measured so far:** parity against the reference: final hidden rel 1.9e-6, selector path exact. Published checkpoint on 48 held-out regenerated rows: acceptance by slot 0.772, 0.664, 0.588, 0.530, 0.483, 0.442, 0.405; expected 2.87 tokens per round with all 7 drafts. 20 steps at a 1.5e-4 peak with a 5-step warmup lowered it to 2.77: the converged checkpoint needs a lower peak and a longer warmup.
+
 ### Slice 16 — Muse Glimmer 1.5 on Apple Silicon: Meta's trained INT4 grid as MLX affine weights, gated against BF16
 - **Status:** `in_progress` (2026-12-20). The [import](benchmarks/receipts/quant/glimmer15/run.json), 8-bit KV quality at 64K and three sessions at 988K are measured on an M5 Pro with 64 GB. I published the [Mac recipe](https://github.com/avifenesh/glimmer15-mac-recipe). The 48 GB capacity figure remains an estimate.
 - **Why:** Meta ships Glimmer 1.5 with quantization-aware-trained INT4 weights: groups of 256 with one FP16 scale and one fractional zero point. No MLX engine loads them, and Meta measures +3.1% to +3.7% perplexity for re-rounding them on another grid. MLX affine kernels read groups of 32, 64 or 128.
