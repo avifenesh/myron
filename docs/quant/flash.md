@@ -62,6 +62,26 @@ Use separate output directories on the same filesystem. The resident layout shar
 
 I removed another 2,312,448 channels by checking each down-projection column for all-zero magnitudes, including negative zero. The split rounds to 128 channels. Each up-projection row uses 24 bytes of exponent deltas and one base byte. For the down projection, each group of 128 exponents uses 64 bytes of deltas and one base byte. The kernel reads four adjacent rows together, so each packed byte pairs rows 64 apart. When any delta exceeds 15, Myron keeps the original bytes for that layer, rank and projection. Nine of 72 down-projection banks needed this fallback. Keeping the same codes and scales preserves individual weights. The BF16 outputs can still change with the summation order.
 
+## Reproduce the 8K LongBench subset
+
+This test uses four MultiFieldQA-en items, four 2WikiMultihopQA items and four GovReport items from [LongBench](https://github.com/THUDM/LongBench/tree/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench). The [selection](../../benchmarks/flash-longbench-8k.json) fixes IDs, character cuts, rendered-text hashes and token hashes. It contains no source documents or answers. Each input originally occupied 8,224–8,516 tokens. I removed a middle span of context, keeping the questions and both ends of each document. The server must report the exact 8,192 expected tokens, including chat framing. Cropping can remove relevant evidence, and the sample is too small for a leaderboard comparison.
+
+Start an isolated native Flash server with one active request, `--mtp-draft-tokens 3 --no-mtp-adaptive-verification`, and room for at least 10,240 tokens. The test uses [Mistral's recommended sampling](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/5941d164b2d55751022d52304750b9878eafac29/README.md): temperature 1, top-p 1 and min-p 0.005. It requests high reasoning effort, seeds 7810–7821 and normal stopping with a 2,048-token output cap. Each request uses its own cache namespace. Run the client on the server host and point `KEY_FILE` to the local API key file.
+
+```bash
+hf download THUDM/LongBench data.zip --repo-type dataset \
+  --revision 5e628be450b7e67fb7ae6e201bd6d8f7056f7672 --local-dir "$EVAL"
+curl -fsSL https://raw.githubusercontent.com/THUDM/LongBench/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2prompt.json \
+  -o "$EVAL/prompts.json"
+uv run --no-project --with rouge==1.0.1 python -m myron.quant.flash_longbench \
+  "$EVAL/data.zip" "$EVAL/prompts.json" benchmarks/flash-longbench-8k.json \
+  "$RUN/longbench-8k.jsonl" --key-file "$KEY_FILE" --port 19876 --depth 3
+```
+
+Run from the repository root with `EVAL`, `RUN` and `KEY_FILE` set. The output path must be unused. Keep the source archive and references held out of training. The client sends only the task text and generation settings to the model. It scores the visible response with English QA token F1 or ROUGE-L F1 and retains capped responses in the totals.
+
+Decode speed divides the sum of generated tokens after each first token by the sum of first-to-last token delivery times. End-to-end speed divides all generated tokens by the sum of request-to-stream-end times. Both include reasoning. Time to first token includes prompt processing and request overhead. Server startup and offline scoring are excluded.
+
 ## Train and verify Tether
 
 `DATA` points to the registered `nemotron-tether-30b-replay` archive's `domains.jsonl.gz` beside `pilot.jsonl.gz` and `turns.jsonl.gz`. Myron uses the latter two to reconstruct prior held-out prompt hashes. Keep the run private: `features.safetensors` contains replay token IDs, embeddings and hidden states. Inspect each receipt before starting the next process.
