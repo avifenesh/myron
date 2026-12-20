@@ -952,3 +952,16 @@ def test_depth_receipt_classifies_failures_without_saving_private_details(monkey
     if case == "http":
         assert out[0]["status"] == 503
     assert "private" not in json.dumps(out)
+
+
+def test_projection_replay_covers_every_weight_once_and_skips_the_embedding():
+    from tools.quant.glimmer_projections import projections
+
+    def layer(i):
+        return types.SimpleNamespace(
+            self_attn=types.SimpleNamespace(q_proj=i, k_proj=i + 1, v_proj=i + 2, gate_proj=i + 3, o_proj=i + 4),
+            mlp=types.SimpleNamespace(gate_proj=i + 5, up_proj=i + 6, down_proj=i + 7),
+        )
+
+    body = types.SimpleNamespace(layers=[layer(0), layer(8)], embed_tokens=-1)
+    assert list(projections(types.SimpleNamespace(model=body, lm_head=16))) == list(range(17))
