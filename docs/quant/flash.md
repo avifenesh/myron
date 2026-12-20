@@ -177,6 +177,8 @@ The [plain-decode comparison](../../benchmarks/receipts/quant/flash/native-preci
 
 Unbanded MXFP8 weights with BF16 GDP inputs meet all four thresholds relative to the BF16 export in the table. Against the original BF16 export, the same candidate misses two thresholds: mean NLL rises by 0.00086 and cold replay matches 91 of the required 92 choices. Replay drift also occurs with a BF16 target; the comparison does not isolate its cause.
 
+Running [both readers on the original signed BF16 core](../../benchmarks/receipts/quant/flash/native-reader-control.json) gave 92/92 cold replay matches on each. All 144 teacher observations were identical (142/144 top-1; mean NLL 2.50448), and all four short answers matched in text. Six of the 12 non-warmup sampled streams differed between readers. Replay checks compare each run to its own cold replay; they do not require identical generated sequences across launches. With one launch per reader, changing the reader alone did not reproduce the replay failures seen on other cores.
+
 The [plain-decode checks on the exact banded cores](../../benchmarks/receipts/quant/flash/native-bound-quality.json) give the following results. The 256-token core produced the same 144 likelihood observations as its unbanded counterpart. It is the fastest measured core for decode, but it misses the original quality gate. The 1,024-token core misses both gates.
 
 | Banded core | 8K decode tokens/s | Teacher top-1 | Mean NLL change vs original BF16 | Cold replay | Short answers |
