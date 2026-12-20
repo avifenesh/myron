@@ -9,6 +9,19 @@ I want the highest fidelity I can get under a 195 GiB text-weight budget across 
 * [GEMQ](https://proceedings.mlr.press/v306/deng26t.html) allocates a global precision budget. [NatScale](https://arxiv.org/abs/2610.20353) shows the importance of sensitivity contrast, and [What to Measure When Allocating Precision](https://arxiv.org/abs/2612.20436) separates fixed-route distortion from route changes. Myron minimizes the worst discarded energy fraction, with no dependence on sample routing frequency. That protects seldom-selected experts from an undersampled calibration set. It cannot capture channel correlations or the actual distribution of routed inputs. The replay recomputes routes independently and reports next-token KL.
 * [Mia’s EXL3 build](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) reports 0.00274 mean KL on its own assistant positions at 155 GiB for text. [Magnitude](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF) and [ds4](https://github.com/antirez/ds4/blob/main/docs/MISTRAL5.md) give other compact baselines. Comparing systems requires the same positions, reference, precision and tokenizer. None of their scores are Myron measurements.
 
+## Download the tested weights
+
+The [MXFP4 checkpoint](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-MXFP4/tree/2de9704f6d66491ec06ce11361c729661f55cfb1) includes the original MTP layer. The [Tether repository](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Tether/tree/c08644ff2b7db3b622b6bd21017814e5d6ebfc30) contains two optional draft heads for this specific pack. Both releases include Mistral's license. Neither includes a signed Flare core.
+
+```bash
+hf download Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-MXFP4 \
+  --revision 2de9704f6d66491ec06ce11361c729661f55cfb1 --local-dir "$PACK"
+hf download Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Tether \
+  --revision c08644ff2b7db3b622b6bd21017814e5d6ebfc30 --local-dir "$HEADS"
+```
+
+Skip the second download for native MTP. Set the directory variables before running these commands. Allow about 650 GiB of free storage for the packed checkpoint and conversion to one resident layout. Preparing a signed core requires additional storage. Use a CUDA PyTorch environment with `numpy`, `safetensors` and `tiktoken`.
+
 ## Convert and check
 
 If you already have a Myron pack, start at [Memory at inference](#memory-at-inference). The measured pack has manifest SHA-256 `455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd`. Its 191.71 GiB text payload excludes separate MTP and vision files. The full download is about 200 GiB.
@@ -30,12 +43,20 @@ The replay uses five short, fixed passages and the native Tekken vocabulary. Wit
 
 `read_dense` restores BF16 sign, mantissa and exponent, including outlier exponents. `read_expert` restores packed E2M1 weights, E8M0 scales and the optional source group map. On a two-way split the two ranks both need the original down scale table for a narrowed expert. The allocation includes those duplicate tables. The reference reader expands scale deltas and BF16 exponents on use. A serving engine that expands them permanently must budget those extra bytes, plus scratch, KV and any optional drafter. The packed byte count alone cannot establish a serving fit.
 
-For Flare, I measured 204.08 GiB of expanded text weights in the equal split. I needed an unequal split because the second GPU had less free memory. The [55/45 layout](../../benchmarks/receipts/quant/flash/resident-inventory.json) uses 194.95 GiB across the two ranks before replicated tensors, graphs, KV and the drafter. The percentage applies to channels in the routed experts. The other layers keep their normal tensor-parallel partitions.
+Flare's intermediate layout expands the text weights to 204.08 GiB. After scale packing and zero-column removal, the [balanced layout](../../benchmarks/receipts/quant/flash/balanced-export.json) uses 194.89 GiB and the [55/45 layout](../../benchmarks/receipts/quant/flash/resident-inventory.json) uses 194.95 GiB across two ranks before replication, graphs, KV and draft weights. The percentage applies to routed channels assigned to rank zero. Use 50 for the measured native MTP deployment:
 
 ```bash
 python -m myron.quant.flash_flare "$PACK" "$BASE"
-python -m myron.quant.flash_resident "$PACK" "$BASE" "$RESIDENT" --percent 55
+python -m myron.quant.flash_resident "$PACK" "$BASE" "$RESIDENT" --percent 50
 ```
+
+For the measured Tether deployment, use `--percent 55` in the second command instead, then attach the downloaded head:
+
+```bash
+python -m myron.quant.flash_flare "$RESIDENT" "$TETHER" --from-flare --draft "$HEADS/focused"
+```
+
+Use `$HEADS/distilled` for the probability-distilled variant. On [48 cold prompts](../../benchmarks/receipts/quant/flash/native-balanced.json), balanced native MTP delivered 21.06 tokens/s at fixed depth three and 21.05 with adaptive verification. Balanced plain decode reached 12.23. All MTP samples reached 64 tokens while reasoning. Fixed three finished six separate tasks correctly in 27.87 seconds. The balanced target matched 142 of 144 teacher choices, one fewer than the 55/45 layout.
 
 Use separate output directories on the same filesystem. The resident layout shares the baseline dense weights, MTP, vision and tokenizer by hard link. Complete all links before opening either checkpoint in Ignition. The checkpoint reader checks file identity, including changes to link counts.
 

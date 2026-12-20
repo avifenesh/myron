@@ -1631,6 +1631,13 @@
               <td>48 cold prompts: 12.23 tokens/s plain, 21.05 with adaptive MTP and 21.06 with three fixed proposals. Fixed three finished six separate tasks correctly in 27.87 seconds.</td>
               <td><code>9c41c38492353ce6…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/public-models.json</code></a></td>
+              <td class="col-ours">Hugging Face</td>
+              <td>214.73 GB</td>
+              <td>Verified public access, sizes and SHA-256 for 45 MXFP4 files and eight Tether files at the published revisions.</td>
+              <td><code>219b7b8e7476af2a…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -1642,6 +1649,7 @@
             <span>Receipt <code>quant/flash/pilot.json</code></span>
           </div>
           <h3>How many channels can each expert spare?</h3>
+          <p>Download the <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-MXFP4">MXFP4 checkpoint</a> for native MTP or add the optional <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Tether">Tether heads</a>. The packed format requires Myron’s reader and a compatible Flare recipe.</p>
           <p>With an even split of the expert channels, the original multi-token prediction (MTP) layer fit on the two Sparks. On 48 cold prompts, fixed three delivered 21.06 tokens/s, adaptive MTP 21.05 and plain decode 12.23. Including prompt processing, fixed three delivered 19.20 tokens/s. Eight prompts exceeded 25 tokens/s with fixed three. Both MTP runs reached the 64-token limit during reasoning on every prompt.</p>
           <p>Fixed three answered all six longer questions correctly in 27.87 seconds. The Tether draft trained for one proposal took 47.44 seconds. Both runs generated 622 tokens in total. All three balanced runs matched 92 of 92 cold replay choices. On a separate teacher check, balanced plain matched 142 of 144 choices, one fewer than the earlier split.</p>
           <p>With the earlier 55/45 split, the Tether draft trained for one proposal reached 14.06 generated tokens/s. Plain decode reached 12.15, the original draft 13.58 and the probability-distilled draft 13.77. The first-proposal draft beat plain decode on every prompt. All its samples reached 64 tokens while still reasoning. On the smaller four-prompt test the probability-distilled draft led the Tether variants at 14.35 tokens/s.</p>
