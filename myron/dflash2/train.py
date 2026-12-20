@@ -455,13 +455,15 @@ def main() -> None:
                     best = tau
                     d = out / "best"
                     d.mkdir(exist_ok=True)
-                    save_file(export_state_dict(model), str(d / "model.safetensors"))
+                    save_file(export_state_dict(model), str(d / "model.safetensors.tmp"))
+                    os.replace(d / "model.safetensors.tmp", d / "model.safetensors")
                     (d / "config.json").write_text((Path(args.init) / "config.json").read_text())
                     (d / "receipt.json").write_text(json.dumps({"step": step, "tau": tau, "alpha": alpha,
                                                                  "tau_base": tau0, "alpha_base": alpha0}))
     d = out / "last"
     d.mkdir(exist_ok=True)
-    save_file(export_state_dict(model), str(d / "model.safetensors"))
+    save_file(export_state_dict(model), str(d / "model.safetensors.tmp"))
+    os.replace(d / "model.safetensors.tmp", d / "model.safetensors")
     (d / "config.json").write_text((Path(args.init) / "config.json").read_text())
     print(f"[d2] done best tau {best:.3f} base {tau0:.3f}", flush=True)
 
