@@ -1,5 +1,5 @@
 {
-  "scope": "Plain decode on two GB10s, one request, 65,536 KV tokens. 144 teacher positions from 48 held-out prompts, 92 cold replay positions and four short answers. bf16_port, mx8_auto and mx8_a16 use the same recipe tree and reader; bf16_original uses the earlier engine build. NLL changes are candidate minus control; intervals use 10,000 paired prompt resamples within four domains, seed 1220.",
+  "scope": "Plain decode on two GB10s, one request, 65,536 KV tokens. 144 teacher positions from 48 held-out prompts, 92 cold replay positions and four short answers. bf16_port, mx8_auto and mx8_a16 share a reader binary but have different recipe source identities. Both MXFP8 controls are unbanded. bf16_original uses an earlier reader. The relative replay gate uses the newer BF16 result (90/92); the original promotion gate requires 92/92. NLL changes are candidate minus control; intervals use 10,000 paired prompt resamples within four domains, seed 1220.",
   "arms": {
     "bf16_port": {
       "core_metadata_sha256": "05461a87fc77c9ceadaa002d7f7a0f6842b2097a8fbfce1f79ad3c34b58facf8",

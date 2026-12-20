@@ -1677,15 +1677,22 @@
               <td><a href="#slice17-flash"><code>quant/flash/native-width5-8k.json</code></a></td>
               <td class="col-ours">2 × NVIDIA GB10</td>
               <td>2 × 128 GB</td>
-              <td>A fourth proposal raised accepted tokens per round to 2.92 but lowered 8K decode to 23.84 tokens/s.</td>
+              <td>Without banding, a fourth proposal raised delivered tokens per round to 2.91 but lowered 8K decode to 23.84 tokens/s.</td>
               <td><code>44b6ab14278f4fdb…</code></td>
             </tr>
             <tr>
               <td><a href="#slice17-flash"><code>quant/flash/native-precision-matched.json</code></a></td>
               <td class="col-ours">2 × NVIDIA GB10</td>
               <td>2 × 128 GB</td>
-              <td>Against a BF16 target from the same engine, MXFP8 weights with BF16 GDP inputs matched 143 of 144 teacher choices and 91 of 92 replay choices, with lower mean NLL.</td>
-              <td><code>58e26f6e5ab00d1c…</code></td>
+              <td>With the same reader, unbanded MXFP8 with BF16 GDP inputs matched 91/92 replay choices, versus 90/92 for BF16. The original promotion threshold is 92/92.</td>
+              <td><code>1b0eb21c9d2c30de…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-prefill-chunk.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>With tuned A16, 1,024-token chunks cut median time to first token from 17.46 to 12.58 seconds. Decode stayed near 26.8 tokens/s.</td>
+              <td><code>d4148faae84e958f…</code></td>
             </tr>
             <tr>
               <td><a href="#slice17-flash"><code>quant/flash/native-a16-bands.json</code></a></td>

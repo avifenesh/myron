@@ -1,0 +1,415 @@
+{
+  "scope": "Two SM121 Sparks, one request, high reasoning, normal EOS, 2,048 output tokens. Same 12 exact 8K requests, four per task, temperature 1, top-p 1, min-p 0.005. One launch per export. Timing includes reasoning; first visible text excludes responses without visible text. Paired intervals resample requests within task, not launches.",
+  "profiles": {
+    "lb8a16band": {
+      "prefill_chunk": 256,
+      "autotune": "off",
+      "core_metadata_sha256": "83211756c736953ac03fe2bdccb462f0804b1747d3e0cc966dfeb57410e627de",
+      "reader_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "source_sha256": "af45b1a379b141c756a1a32fb672800a61ec1cc41278d59775efdb17280abe96",
+      "observations_sha256": "e848768c633c35504f34f0502cbb7e71e841ebf12fbc0edfa5f30312b21f90c8",
+      "prompt_set_sha256": "d87282b1be2dfaa79e0af947002e3a603b2dc6a7168a5e03bd937c3b359a4615",
+      "script_sha256": {
+        "select": "2d557c5ce875614d0122e8ba378f64f4b921106bc46c45fbda3ce21cbf68ad88",
+        "run": "0ab16cbd663eee99ad099a66f0185920c9fa846066f41b71307a3663ed10b918",
+        "score": "fa1fb467850ce613a62706c91d6b94b370a45da299a3a11d63d6bcf37d075e73"
+      },
+      "total": {
+        "count": 12,
+        "prompt_tokens": 98304,
+        "generated": 9804,
+        "stopped": 11,
+        "visible": 12,
+        "visible_chars": 15280,
+        "reasoning_closed": 12,
+        "median_first_content_s": 31.471840861000004,
+        "median_ttft_s": 17.452935857,
+        "effective_input_tps": 468.30146904943496,
+        "decode_tps": 26.881380618073415,
+        "core_decode_tps": 26.8800512719058,
+        "inclusive_tps": 17.049899986965233,
+        "elapsed_s": 575.018035736,
+        "accepted": 6240,
+        "offered": 10675,
+        "rounds": 3571
+      },
+      "tasks": {
+        "2wikimqa": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 504,
+          "stopped": 4,
+          "visible": 4,
+          "visible_chars": 73,
+          "reasoning_closed": 4,
+          "median_first_content_s": 21.315454737,
+          "median_ttft_s": 17.366548386,
+          "effective_input_tps": 470.1748727143526,
+          "decode_tps": 28.197212211738172,
+          "core_decode_tps": 28.19300412958449,
+          "inclusive_tps": 5.744980881184256,
+          "elapsed_s": 87.728751483,
+          "accepted": 331,
+          "offered": 519,
+          "rounds": 177,
+          "metric": "qa_f1",
+          "percent": 51.66666666666666
+        },
+        "gov_report": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 7333,
+          "stopped": 3,
+          "visible": 4,
+          "visible_chars": 14347,
+          "reasoning_closed": 4,
+          "median_first_content_s": 63.809582349,
+          "median_ttft_s": 17.259347938,
+          "effective_input_tps": 474.01140761263724,
+          "decode_tps": 26.362079609676627,
+          "core_decode_tps": 26.361772723553184,
+          "inclusive_tps": 21.109907928643583,
+          "elapsed_s": 347.372429325,
+          "accepted": 4613,
+          "offered": 8149,
+          "rounds": 2721,
+          "metric": "rouge-l",
+          "percent": 33.855031154050295
+        },
+        "multifieldqa_en": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 1967,
+          "stopped": 4,
+          "visible": 4,
+          "visible_chars": 860,
+          "reasoning_closed": 4,
+          "median_first_content_s": 31.471840861000004,
+          "median_ttft_s": 17.70805429,
+          "effective_input_tps": 460.91281686823834,
+          "decode_tps": 28.647822590153513,
+          "core_decode_tps": 28.642751475611355,
+          "inclusive_tps": 14.058349160379578,
+          "elapsed_s": 139.916854928,
+          "accepted": 1296,
+          "offered": 2007,
+          "rounds": 673,
+          "metric": "qa_f1",
+          "percent": 35.61655206392048
+        }
+      }
+    },
+    "lb8a16tune": {
+      "prefill_chunk": 256,
+      "autotune": "default",
+      "core_metadata_sha256": "75ea7150f8bb1b672fe08fc2a19ea62777a2d330ef677aeaa5049702903f982d",
+      "reader_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "source_sha256": "af45b1a379b141c756a1a32fb672800a61ec1cc41278d59775efdb17280abe96",
+      "observations_sha256": "6d3e87e639d39bd0ce7c0f20906b0061be63dcdff20b6c5daf141e337f33ce5d",
+      "prompt_set_sha256": "d87282b1be2dfaa79e0af947002e3a603b2dc6a7168a5e03bd937c3b359a4615",
+      "script_sha256": {
+        "select": "2d557c5ce875614d0122e8ba378f64f4b921106bc46c45fbda3ce21cbf68ad88",
+        "run": "0ab16cbd663eee99ad099a66f0185920c9fa846066f41b71307a3663ed10b918",
+        "score": "fa1fb467850ce613a62706c91d6b94b370a45da299a3a11d63d6bcf37d075e73"
+      },
+      "total": {
+        "count": 12,
+        "prompt_tokens": 98304,
+        "generated": 9441,
+        "stopped": 10,
+        "visible": 11,
+        "visible_chars": 12795,
+        "reasoning_closed": 11,
+        "median_first_content_s": 28.39468626,
+        "median_ttft_s": 17.4568682905,
+        "effective_input_tps": 469.6823286563355,
+        "decode_tps": 26.751878659131542,
+        "core_decode_tps": 26.750441564174768,
+        "inclusive_tps": 16.783115022943463,
+        "elapsed_s": 562.529660739,
+        "accepted": 5964,
+        "offered": 10407,
+        "rounds": 3483
+      },
+      "tasks": {
+        "2wikimqa": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 613,
+          "stopped": 4,
+          "visible": 4,
+          "visible_chars": 57,
+          "reasoning_closed": 4,
+          "median_first_content_s": 21.102575529000003,
+          "median_ttft_s": 17.3782932935,
+          "effective_input_tps": 470.9456124790083,
+          "decode_tps": 29.790074342913524,
+          "core_decode_tps": 29.785055772338907,
+          "inclusive_tps": 6.786414499465484,
+          "elapsed_s": 90.327521263,
+          "accepted": 411,
+          "offered": 603,
+          "rounds": 205,
+          "metric": "qa_f1",
+          "percent": 58.33333333333333
+        },
+        "gov_report": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 7292,
+          "stopped": 2,
+          "visible": 3,
+          "visible_chars": 11943,
+          "reasoning_closed": 3,
+          "median_first_content_s": 55.106446297000005,
+          "median_ttft_s": 17.1638594395,
+          "effective_input_tps": 475.1175941684199,
+          "decode_tps": 26.064628434246217,
+          "core_decode_tps": 26.06438882414751,
+          "inclusive_tps": 20.90954518445477,
+          "elapsed_s": 348.740249282,
+          "accepted": 4533,
+          "offered": 8256,
+          "rounds": 2758,
+          "metric": "rouge-l",
+          "percent": 26.752215197937595
+        },
+        "multifieldqa_en": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 1536,
+          "stopped": 4,
+          "visible": 4,
+          "visible_chars": 795,
+          "reasoning_closed": 4,
+          "median_first_content_s": 28.4184448855,
+          "median_ttft_s": 17.6345452645,
+          "effective_input_tps": 463.14171486520326,
+          "decode_tps": 29.233561339603238,
+          "core_decode_tps": 29.226355886672447,
+          "inclusive_tps": 12.441086051626371,
+          "elapsed_s": 123.461890194,
+          "accepted": 1020,
+          "offered": 1548,
+          "rounds": 520,
+          "metric": "qa_f1",
+          "percent": 37.67951625094482
+        }
+      }
+    },
+    "lb8c1024": {
+      "prefill_chunk": 1024,
+      "autotune": "default",
+      "core_metadata_sha256": "b0e1d586eb7412c252816eaa8191a5ef49ac2400bfb44a7be930a26ca7cf105f",
+      "reader_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "source_sha256": "af45b1a379b141c756a1a32fb672800a61ec1cc41278d59775efdb17280abe96",
+      "observations_sha256": "0df51ec42106e0c098b2d8273364afed66c415dcb7c619ddda643c3f866c2622",
+      "prompt_set_sha256": "d87282b1be2dfaa79e0af947002e3a603b2dc6a7168a5e03bd937c3b359a4615",
+      "script_sha256": {
+        "select": "2d557c5ce875614d0122e8ba378f64f4b921106bc46c45fbda3ce21cbf68ad88",
+        "run": "0ab16cbd663eee99ad099a66f0185920c9fa846066f41b71307a3663ed10b918",
+        "score": "fa1fb467850ce613a62706c91d6b94b370a45da299a3a11d63d6bcf37d075e73"
+      },
+      "total": {
+        "count": 12,
+        "prompt_tokens": 98304,
+        "generated": 9896,
+        "stopped": 11,
+        "visible": 12,
+        "visible_chars": 16573,
+        "reasoning_closed": 12,
+        "median_first_content_s": 32.1788958385,
+        "median_ttft_s": 12.580020995,
+        "effective_input_tps": 585.1544557087567,
+        "decode_tps": 26.820009134370867,
+        "core_decode_tps": 26.81883759034185,
+        "inclusive_tps": 18.41565717997012,
+        "elapsed_s": 537.36882172,
+        "accepted": 6272,
+        "offered": 10857,
+        "rounds": 3632
+      },
+      "tasks": {
+        "2wikimqa": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 727,
+          "stopped": 4,
+          "visible": 4,
+          "visible_chars": 86,
+          "reasoning_closed": 4,
+          "median_first_content_s": 16.8718456645,
+          "median_ttft_s": 12.611896098,
+          "effective_input_tps": 576.0947473393575,
+          "decode_tps": 29.42883664074716,
+          "core_decode_tps": 29.426015463495016,
+          "inclusive_tps": 8.893039616223067,
+          "elapsed_s": 81.749326594,
+          "accepted": 486,
+          "offered": 723,
+          "rounds": 245,
+          "metric": "qa_f1",
+          "percent": 47.916666666666664
+        },
+        "gov_report": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 7191,
+          "stopped": 3,
+          "visible": 4,
+          "visible_chars": 15667,
+          "reasoning_closed": 4,
+          "median_first_content_s": 57.985711694500004,
+          "median_ttft_s": 12.3973195765,
+          "effective_input_tps": 660.9108309082521,
+          "decode_tps": 26.474665541092403,
+          "core_decode_tps": 26.474468514973804,
+          "inclusive_tps": 22.3824920746024,
+          "elapsed_s": 321.277897744,
+          "accepted": 4520,
+          "offered": 8001,
+          "rounds": 2672,
+          "metric": "rouge-l",
+          "percent": 35.215913671198045
+        },
+        "multifieldqa_en": {
+          "count": 4,
+          "prompt_tokens": 32768,
+          "generated": 1978,
+          "stopped": 4,
+          "visible": 4,
+          "visible_chars": 820,
+          "reasoning_closed": 4,
+          "median_first_content_s": 26.0950535985,
+          "median_ttft_s": 12.6937367655,
+          "effective_input_tps": 532.4919950970601,
+          "decode_tps": 27.22908572691933,
+          "core_decode_tps": 27.2246833188985,
+          "inclusive_tps": 14.723659972387866,
+          "elapsed_s": 134.341597382,
+          "accepted": 1266,
+          "offered": 2133,
+          "rounds": 715,
+          "metric": "qa_f1",
+          "percent": 23.514739229024944
+        }
+      }
+    }
+  },
+  "comparisons": {
+    "lb8a16tune_vs_lb8a16band": {
+      "shared_weight_files": [
+        106,
+        106
+      ],
+      "control": {
+        "decode_tps": 26.881380618073415,
+        "gpu_ms_per_round": 102.22433381209746,
+        "per_round": 2.7420890506860824,
+        "elapsed_s": 575.018035736
+      },
+      "candidate": {
+        "decode_tps": 26.751878659131542,
+        "gpu_ms_per_round": 101.39485511225955,
+        "per_round": 2.7071490094745907,
+        "elapsed_s": 562.529660739
+      },
+      "ratios": {
+        "decode_tps": 0.995182466228881,
+        "gpu_ms_per_round": 0.9918857020740032,
+        "per_round": 0.9872578750851474,
+        "elapsed_s": 0.9782817681866005
+      },
+      "paired_95": {
+        "decode_tps": [
+          0.9833661803740844,
+          1.0097967253479296
+        ],
+        "gpu_ms_per_round": [
+          0.9896677073038933,
+          0.9950647302809688
+        ],
+        "per_round": [
+          0.976707593900133,
+          0.999490453390838
+        ],
+        "elapsed_s": [
+          0.9067756487261885,
+          1.0489728038725312
+        ]
+      },
+      "faster_rounds": 12,
+      "tasks": {
+        "2wikimqa": [
+          51.66666666666666,
+          58.33333333333333
+        ],
+        "gov_report": [
+          33.855031154050295,
+          26.752215197937595
+        ],
+        "multifieldqa_en": [
+          35.61655206392048,
+          37.67951625094482
+        ]
+      }
+    },
+    "lb8c1024_vs_lb8a16tune": {
+      "shared_weight_files": [
+        106,
+        106
+      ],
+      "control": {
+        "decode_tps": 26.751878659131542,
+        "gpu_ms_per_round": 101.39485511225955,
+        "per_round": 2.7071490094745907,
+        "elapsed_s": 562.529660739
+      },
+      "candidate": {
+        "decode_tps": 26.820009134370867,
+        "gpu_ms_per_round": 101.68006358838105,
+        "per_round": 2.7213656387665197,
+        "elapsed_s": 537.36882172
+      },
+      "ratios": {
+        "decode_tps": 1.0025467547945859,
+        "gpu_ms_per_round": 1.0028128495849786,
+        "per_round": 1.0052515133973687,
+        "elapsed_s": 0.9552719780394408
+      },
+      "paired_95": {
+        "decode_tps": [
+          0.9847481290405513,
+          1.020153236705617
+        ],
+        "gpu_ms_per_round": [
+          0.9998979848368951,
+          1.0051428643464724
+        ],
+        "per_round": [
+          0.9893203272151955,
+          1.022548880571707
+        ],
+        "elapsed_s": [
+          0.8537762491178689,
+          1.0718431949917273
+        ]
+      },
+      "faster_rounds": 2,
+      "tasks": {
+        "2wikimqa": [
+          58.33333333333333,
+          47.916666666666664
+        ],
+        "gov_report": [
+          26.752215197937595,
+          35.215913671198045
+        ],
+        "multifieldqa_en": [
+          37.67951625094482,
+          23.514739229024944
+        ]
+      }
+    }
+  }
+}
