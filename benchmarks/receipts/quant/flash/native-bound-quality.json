@@ -1,0 +1,99 @@
+{
+  "scope": "Two SM121 Sparks, plain decode bound to the same signed cores as the 8K MTP throughput runs. All 144 teacher positions, 92 cold replay choices, four short answers. The original BF16 promotion gate and the more permissive same-reader BF16 comparison are evaluated separately. These short checks do not isolate the effect of a prefill chunk boundary at 8K.",
+  "controls_receipt": "native-precision-matched.json",
+  "performance_receipt": "native-prefill-chunk.json",
+  "profiles": {
+    "lb8a16band": {
+      "prefill_chunk": 256,
+      "autotune": "off",
+      "reader_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "metadata_sha256": "83211756c736953ac03fe2bdccb462f0804b1747d3e0cc966dfeb57410e627de",
+      "cold_matches": 91,
+      "short_answers": 4,
+      "teacher_matches": 143,
+      "mean_nll": 2.505335655477312,
+      "observations_sha256": {
+        "quality": "6ca5d3b068b69e943acca9b3169802330becd2e8ddcdf7a24da6bd19f7ad07b5",
+        "answers": "87b8f41e07b40f82d71982d6adad4afa6780406e7e25355353717ffcc6aadf9a",
+        "commits": "f029683bfbc1bb0e79dcfe2545ac5b7d74430ba14cc0d1284528204e0cc67656",
+        "cohort": "9894b397c69f434f82436f1372e24337c8e65cfa0ca1aeffdeec1804aaaa7d13"
+      },
+      "comparisons": {
+        "bf16_original": {
+          "nll_change": 0.0008571545282999674,
+          "paired_95": [
+            -0.0336879293123881,
+            0.03317172659767999
+          ],
+          "checks": {
+            "teacher": true,
+            "nll": false,
+            "replay": false,
+            "answers": true
+          },
+          "passed": false
+        },
+        "bf16_port": {
+          "nll_change": -0.006580856111314561,
+          "paired_95": [
+            -0.04749296771155464,
+            0.02971816062927246
+          ],
+          "checks": {
+            "teacher": true,
+            "nll": true,
+            "replay": true,
+            "answers": true
+          },
+          "passed": true
+        }
+      }
+    },
+    "lb8c1024": {
+      "prefill_chunk": 1024,
+      "autotune": "default",
+      "reader_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "metadata_sha256": "b0e1d586eb7412c252816eaa8191a5ef49ac2400bfb44a7be930a26ca7cf105f",
+      "cold_matches": 89,
+      "short_answers": 4,
+      "teacher_matches": 142,
+      "mean_nll": 2.512247231271532,
+      "observations_sha256": {
+        "quality": "60d1aad81e4e90666771294fa47b7ee36c64b6a01ade54dd2435a77adc106c23",
+        "answers": "4b6e6b0ad971036f270a1041c132668cd10a141135772d3b84eb7c40e181a124",
+        "commits": "b002a56bc04715bf18f850d6e52c99d94c9381c23de6e81a09323c21a8eca239",
+        "cohort": "89420bf2bf6a01500e1026b0c82ef808d30ea8417a0329f30d8dac9d7f139caa"
+      },
+      "comparisons": {
+        "bf16_original": {
+          "nll_change": 0.0077687303225199384,
+          "paired_95": [
+            -0.028745333353678387,
+            0.04546513160069784
+          ],
+          "checks": {
+            "teacher": true,
+            "nll": false,
+            "replay": false,
+            "answers": true
+          },
+          "passed": false
+        },
+        "bf16_port": {
+          "nll_change": 0.0003307196829054099,
+          "paired_95": [
+            -0.027774512767791748,
+            0.027571055624220107
+          ],
+          "checks": {
+            "teacher": true,
+            "nll": false,
+            "replay": false,
+            "answers": true
+          },
+          "passed": false
+        }
+      }
+    }
+  }
+}
