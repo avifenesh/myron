@@ -1,0 +1,247 @@
+{
+  "engine": "glimmer15-recipe-3",
+  "wheel": "omlx-0.8.7-cp312-cp312-macosx_15_0_arm64.whl",
+  "sha256": "01fa221de64cf61d05eaf47048750aec72867c7280dc1527c39caa8e1d535382",
+  "system": "M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5",
+  "target": "Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-MLX",
+  "kv": "affine8",
+  "sampling": "2 fps, at most 64 frames per clip, two samples per temporal patch",
+  "temperature": 0,
+  "fixture": "6 s, 384x384, 8 fps, MPEG-4, 2 s each of blue, red, green. Original, reversed color order, original again.",
+  "video_requests": [
+    {
+      "expected": [
+        "blue",
+        "red",
+        "green"
+      ],
+      "answer": "blue\nred\ngreen",
+      "usage": {
+        "prompt_tokens": 1380,
+        "completion_tokens": 59,
+        "total_tokens": 1439,
+        "input_tokens": 1380,
+        "output_tokens": 59,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 45
+        },
+        "model_load_duration": 3.02,
+        "time_to_first_token": 3.89,
+        "total_time": 9.9,
+        "prompt_eval_duration": 3.89,
+        "generation_duration": 6.01,
+        "prompt_tokens_per_second": 354.44,
+        "generation_tokens_per_second": 9.82
+      }
+    },
+    {
+      "expected": [
+        "green",
+        "red",
+        "blue"
+      ],
+      "answer": "green\nred\nblue",
+      "usage": {
+        "prompt_tokens": 1380,
+        "completion_tokens": 59,
+        "total_tokens": 1439,
+        "input_tokens": 1380,
+        "output_tokens": 59,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 45
+        },
+        "time_to_first_token": 4.39,
+        "total_time": 5.95,
+        "prompt_eval_duration": 4.39,
+        "generation_duration": 1.56,
+        "prompt_tokens_per_second": 314.44,
+        "generation_tokens_per_second": 37.82
+      }
+    },
+    {
+      "expected": [
+        "blue",
+        "red",
+        "green"
+      ],
+      "answer": "blue\nred\ngreen",
+      "usage": {
+        "prompt_tokens": 1380,
+        "completion_tokens": 59,
+        "total_tokens": 1439,
+        "input_tokens": 1380,
+        "output_tokens": 59,
+        "prompt_tokens_details": {
+          "cached_tokens": 1378
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 45
+        },
+        "time_to_first_token": 0.19,
+        "total_time": 1.45,
+        "prompt_eval_duration": 0.19,
+        "generation_duration": 1.26,
+        "prompt_tokens_per_second": 10.6,
+        "generation_tokens_per_second": 46.9
+      }
+    }
+  ],
+  "other_requests": [
+    {
+      "test": "invalid mp4",
+      "expected": null,
+      "question": "What is shown?",
+      "status": 400,
+      "error": {
+        "message": "Could not decode video input.",
+        "type": "invalid_request_error",
+        "param": "messages",
+        "code": null
+      },
+      "passed": true
+    },
+    {
+      "test": "wide 320x168, 40s at 8fps, 10s per color",
+      "expected": [
+        "yellow",
+        "blue",
+        "red",
+        "green"
+      ],
+      "question": "List each distinct color in order of appearance. Give only the names.",
+      "status": 200,
+      "answer": "yellow\nblue\nred\ngreen",
+      "finish": "stop",
+      "usage": {
+        "prompt_tokens": 2524,
+        "completion_tokens": 63,
+        "total_tokens": 2587,
+        "input_tokens": 2524,
+        "output_tokens": 63,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 47
+        },
+        "time_to_first_token": 8.44,
+        "total_time": 10.24,
+        "prompt_eval_duration": 8.44,
+        "generation_duration": 1.8,
+        "prompt_tokens_per_second": 298.92,
+        "generation_tokens_per_second": 35.03
+      },
+      "passed": true
+    },
+    {
+      "test": "two clips, 168x224 then 224x168, 2s each at 8fps",
+      "expected": [
+        "red",
+        "blue"
+      ],
+      "question": "Give the color of the first video, then the second video. Only the two color names.",
+      "status": 200,
+      "answer": "red\nblue",
+      "finish": "stop",
+      "usage": {
+        "prompt_tokens": 386,
+        "completion_tokens": 102,
+        "total_tokens": 488,
+        "input_tokens": 386,
+        "output_tokens": 102,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 90
+        },
+        "time_to_first_token": 1.27,
+        "total_time": 3.06,
+        "prompt_eval_duration": 1.27,
+        "generation_duration": 1.78,
+        "prompt_tokens_per_second": 302.98,
+        "generation_tokens_per_second": 57.23
+      },
+      "passed": true
+    }
+  ],
+  "image_regression": {
+    "card": {
+      "answer": "Text in the image:\n\nMYRON 4821\nleft to right\n\n- Bottom-left corner: blue square\n- Bottom-right corner: red circle\n- Shape above the bottom-right one: green triangle",
+      "usage": {
+        "prompt_tokens": 1206,
+        "completion_tokens": 136,
+        "total_tokens": 1342,
+        "input_tokens": 1206,
+        "output_tokens": 136,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 86
+        },
+        "time_to_first_token": 4.09,
+        "total_time": 7.5,
+        "prompt_eval_duration": 4.09,
+        "generation_duration": 3.41,
+        "prompt_tokens_per_second": 295.02,
+        "generation_tokens_per_second": 39.83
+      }
+    },
+    "wide": {
+      "answer": "From left to right:\n\n1. **ONE** – red border\n2. **TWO** – green border\n3. **THREE** – blue border\n4. **FOUR** – orange border",
+      "usage": {
+        "prompt_tokens": 940,
+        "completion_tokens": 162,
+        "total_tokens": 1102,
+        "input_tokens": 940,
+        "output_tokens": 162,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 110
+        },
+        "time_to_first_token": 3.28,
+        "total_time": 6.22,
+        "prompt_eval_duration": 3.28,
+        "generation_duration": 2.95,
+        "prompt_tokens_per_second": 286.9,
+        "generation_tokens_per_second": 54.98
+      }
+    },
+    "tall": {
+      "answer": "- ALPHA\n- BRAVO\n- CHARLIE\n- DELTA",
+      "usage": {
+        "prompt_tokens": 923,
+        "completion_tokens": 85,
+        "total_tokens": 1008,
+        "input_tokens": 923,
+        "output_tokens": 85,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 60
+        },
+        "time_to_first_token": 3.16,
+        "total_time": 4.64,
+        "prompt_eval_duration": 3.16,
+        "generation_duration": 1.48,
+        "prompt_tokens_per_second": 292.34,
+        "generation_tokens_per_second": 57.38
+      }
+    }
+  },
+  "text_regression": {
+    "prompt": "What is 37 + 24? Reply with the number only.",
+    "answer": "61",
+    "finish_reason": "stop"
+  }
+}

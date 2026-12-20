@@ -486,7 +486,7 @@
         One Apple M5 Pro with 64 GB runs three sessions of <code>Muse Glimmer 1.5 30B</code> at 988K tokens each. The process peaks at 45 GB, 59 to 60 before. Three sessions at once decode at up to 32.9 tok/s each on short prompts, 20.3 on a 64K-token document and 7.2 at 988K tokens. The model is my 16.55 GiB build with Meta's DFlash-2 drafter and 8-bit KV, on <code>oMLX 0.8.7</code> with my changes and <code>MLX 0.32.5</code>.
       </p>
       <p>
-        I measured those speeds on the development build. The <a href="https://github.com/avifenesh/glimmer15-mac-recipe">Mac recipe</a> pins a prebuilt engine with a 50 ms pause before each large layer releases memory. On that build, three sessions at 988K reached 6.8 tok/s each, with a median of 5.4 across <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/three-988k-engine2.json">nine answers</a>. I have only tested the 64 GB Mac.
+        I measured those speeds on the development build. On the second <a href="https://github.com/avifenesh/glimmer15-mac-recipe">Mac recipe</a> build, three sessions at 988K reached 6.8 tok/s each, with a median of 5.4 across <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/three-988k-engine2.json">nine answers</a>. The third build adds <a href="https://github.com/avifenesh/glimmer15-mac-recipe#video-input">video input</a>. I have only tested the 64 GB Mac.
       </p>
 
       <h3 id="glimmer-three">Three Sessions at Once</h3>
@@ -830,7 +830,7 @@
 
       <h3 id="glimmer-published">Published, and Open Upstream</h3>
       <p>
-        The <a href="https://github.com/avifenesh/glimmer15-mac-recipe/blob/main/CHANGES.md">recipe lists all twelve changes</a> to oMLX. Alongside the six below, I submitted <a href="https://github.com/jundot/omlx/pull/6662">shared verification</a>, <a href="https://github.com/jundot/omlx/pull/6664">snapshot cleanup</a>, <a href="https://github.com/jundot/omlx/pull/6665">cache eviction</a> and a <a href="https://github.com/jundot/omlx/pull/6666">draft for freeing memory when a session ends</a>. Session joins and buffer growth are still on branches.
+        The <a href="https://github.com/avifenesh/glimmer15-mac-recipe/blob/main/CHANGES.md">recipe lists the changes</a> to oMLX. Alongside the six below, I submitted <a href="https://github.com/jundot/omlx/pull/6662">shared verification</a>, <a href="https://github.com/jundot/omlx/pull/6664">snapshot cleanup</a>, <a href="https://github.com/jundot/omlx/pull/6665">cache eviction</a> and a <a href="https://github.com/jundot/omlx/pull/6666">draft for freeing memory when a session ends</a>. Session joins, buffer growth and Glimmer video support are on my fork.
       </p>
       <div class="table-wrap">
         <table class="matrix-table">
@@ -1267,7 +1267,7 @@
           </details>
           <details>
             <summary>What is still open?</summary>
-            <p>On the <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/recipe/">public engine</a> three sessions decoded at a median 24.7 tok/s each on short prompts and 17.6 on a warm 64K document. Time to first token fell from 163 s to 2.08 s on the next turn. Text and three image cards passed. The engine rejected an inline video with HTTP 400. I still need a 48 GB Mac to check its stock memory limit.</p>
+            <p>On <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/recipe/">engine 2</a> three sessions decoded at a median 24.7 tok/s each on short prompts and 17.6 on a warm 64K document. Time to first token fell from 163 s to 2.08 s on the next turn. That build rejected an inline MP4. On <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine3.json">engine 3</a> Glimmer read the colors in order, reversed its answer when I reversed the clip, then reused 1,378 of 1,380 prompt tokens when I replayed the original. I still need a 48 GB Mac to check its stock memory limit.</p>
           </details>
           <p><a href="#glimmer-three">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/all-fixes">Inspect the measurements</a></p>
         </article>
@@ -1362,7 +1362,7 @@
           </details>
           <details>
             <summary>What is still open?</summary>
-            <p>Closed since this entry: the build fitted to a memory budget, the vision path, the group-128 verify speed and publication. So are the quality of 8-bit KV and three sessions at full context. The later entries carry them. Still open: video input and the trained block of 16.</p>
+            <p>Closed since this entry: the build fitted to a memory budget, the vision path, the group-128 verify speed and publication. So are the quality of 8-bit KV, three sessions at full context and video input. The later entries carry them. Still open: the trained block of 16.</p>
           </details>
           <p><a href="#glimmer">See the charts</a> · <a href="https://github.com/avifenesh/myron/tree/main/tools/quant">Run the gate</a> · <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15">Inspect the measurements</a></p>
         </article>
