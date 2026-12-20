@@ -907,7 +907,7 @@
     <section id="blueprint" class="section-block">
       <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
       <p>
-        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in sixteen consecutive vertical slices. Slices 1 to 11 run from core contracts, data governance, and dual runners through three cross-family 8-arm campaigns (<code>Qwen3-1.7B</code> <code>152K</code>, <code>Gemma-3 12B / 27B</code> <code>262K</code> VLM, and <code>Inkling-2-Mini 26.4B / 594B</code> <code>200K</code> looped MoE) against <code>TRL 1.20.0</code>. Slices 12 to 14 bring quantization into the same package, export any Hugging Face model to the formats serving engines load, and train QLoRA on the base a GPU is serving. Slices 15 and 16 are in progress: the Qwen4 Tether trainer and Muse Glimmer 1.5 on Apple Silicon. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+        Slices 1 to 11 cover training, data governance and comparisons with <code>TRL 1.20.0</code> on Qwen3, Gemma 3 and Inkling 2 Mini. Slices 12 to 14 cover quantization, export and QLoRA training alongside inference. Slices 15 and 16 cover Qwen4 Tether and Muse Glimmer 1.5 on Apple Silicon. <a href="#slice17-flash">Slice 17</a> measures Mistral 5 Flash on two DGX Sparks. Select a module to inspect its interface or a slice to see its verification results.
       </p>
 
       <div class="explorer-shell">
@@ -938,12 +938,12 @@
       <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
       <figure class="plate" style="margin-top:14px;">
         <div class="plate-top">
-          <span class="plate-meta">Slices 1 to 16 · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <span class="plate-meta">Slices 1 to 17 · Select a slice to inspect its verification results</span>
           <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
         </div>
 
         <div class="svg-scroll">
-          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1002 176" role="img" aria-label="Sixteen sequential delivery slices in two rows of eight. Slices 1 to 11, shipped: core contracts and dual runners through Qwen3-1.7B, turnkey CLI/PEFT/2xDDP, Gemma-3 12B/27B VLM, and Inkling-2-Mini 26.4B / 594B looped sparse MoE verification. Slice 12, shipped: drinkme's quantization moves into Myron. Slice 13, shipped: myron quant export to ten engine formats. Slice 14, measured: co-serve, QLoRA on the served base. Slice 15, in progress: the Qwen4 Tether trainer. Slice 16, in progress: Muse Glimmer 1.5 on Apple Silicon."></svg>
+          <svg id="slices-svg" viewBox="0 0 1126 176" role="group" aria-label="Delivery slices 1 to 17, including Mistral 5 Flash on two DGX Sparks"></svg>
         </div>
 
         <div class="slice-detail" aria-live="polite">

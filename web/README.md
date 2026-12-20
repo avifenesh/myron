@@ -32,7 +32,7 @@ Every interactive control synchronizes its selection to the URL query string (`?
 | **Glimmer 1.5: 8-Bit KV & the Int8 Attention Kernel** | `#glimmer-kv-svg`, `#glimmer-rows-svg` | KL of 8-bit KV to native KV by position, and one decode forward at 250K and 1M tokens before and with the rows kernel (`quant/glimmer15/kv-quality/`, `quant/glimmer15/depth/attention-rows/`). |
 | **Glimmer 1.5: the Prefix Cache at 988K Tokens & the Lost Head** | `#glimmer-cache-svg`, `#glimmer-head-svg` | Time to first token cold, after a restart, on the next turn and on another task, disk cost per token, and the blocks a 398K-token session lost before the eviction fix (`quant/glimmer15/full-cache/`, `quant/glimmer15/cache/`, `quant/glimmer15/store-400k/`, `quant/glimmer15/store-398k-fixed/`). |
 | **Glimmer 1.5: Where Full-Context Time Goes** (folded) | `#glimmer-depth-svg` | Prefill chunk time and decode forward time by cache depth up to 1M tokens, before the engine changes, split into global attention and the rest (`quant/glimmer15/depth/profile-affine8.json`). |
-| **Codebase Blueprint & Continuous Delivery Gates** | `#repo-tree`, `#slices-svg` | Interactive module interface inspector and 16-slice verification gate explorer. |
+| **Codebase Blueprint & Continuous Delivery Gates** | `#repo-tree`, `#slices-svg` | Interactive module inspector and 17 delivery slices. Open `?slice=17#slices-svg` for Mistral 5 Flash on two DGX Sparks. |
 
 ---
 
