@@ -486,7 +486,7 @@
         One Apple M5 Pro with 64 GB runs three sessions of <code>Muse Glimmer 1.5 30B</code> at 988K tokens each. The process peaks at 45 GB, 59 to 60 before. Three sessions at once decode at up to 32.9 tok/s each on short prompts, 20.3 on a 64K-token document and 7.2 at 988K tokens. The model is my 16.55 GiB build with Meta's DFlash-2 drafter and 8-bit KV, on <code>oMLX 0.8.7</code> with my changes and <code>MLX 0.32.5</code>.
       </p>
       <p>
-        I measured those speeds on the development build. On the second <a href="https://github.com/avifenesh/glimmer15-mac-recipe">Mac recipe</a> build, three sessions at 988K reached 6.8 tok/s each, with a median of 5.4 across <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/three-988k-engine2.json">nine answers</a>. The third build adds <a href="https://github.com/avifenesh/glimmer15-mac-recipe#video-input">video input</a>. I have only tested the 64 GB Mac.
+        Those are peak rates on an earlier development build. I compared the third <a href="https://github.com/avifenesh/glimmer15-mac-recipe">Mac recipe</a> build with <a href="https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/ceiling/">the decode and cache changes</a>. At 988K the median rose from 5.12 to 6.27 tok/s per session and median time to first token fell from 27.49 to 13.37 seconds. All 18 responses hit the cap during reasoning. I checked first-line recall separately: all three requests passed at each of 64K and 988K. I have only tested the 64 GB Mac.
       </p>
 
       <h3 id="glimmer-three">Three Sessions at Once</h3>

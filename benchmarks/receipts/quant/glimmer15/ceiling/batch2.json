@@ -1,0 +1,1284 @@
+{
+ "measured_rounds": {
+  "base": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 27.25,
+      "n": 256,
+      "prompt": 183,
+      "ttft": 2.2,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1064
+     },
+     {
+      "task": "essay",
+      "tps": 19.72,
+      "n": 256,
+      "prompt": 167,
+      "ttft": 1.33,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1224
+     },
+     {
+      "task": "sql",
+      "tps": 26.9,
+      "n": 256,
+      "prompt": 201,
+      "ttft": 1.4,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1022
+     }
+    ],
+    "wall_s": 14.317,
+    "aggregate_tok_s": 53.642
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 23.98,
+      "n": 256,
+      "prompt": 186,
+      "ttft": 1.24,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1106
+     },
+     {
+      "task": "essay",
+      "tps": 25.17,
+      "n": 256,
+      "prompt": 170,
+      "ttft": 2.07,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1164
+     },
+     {
+      "task": "sql",
+      "tps": 28.81,
+      "n": 256,
+      "prompt": 204,
+      "ttft": 1.32,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1018
+     }
+    ],
+    "wall_s": 12.246,
+    "aggregate_tok_s": 62.713
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 24.85,
+      "n": 256,
+      "prompt": 183,
+      "ttft": 1.18,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1104
+     },
+     {
+      "task": "essay",
+      "tps": 21.62,
+      "n": 256,
+      "prompt": 167,
+      "ttft": 1.11,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1216
+     },
+     {
+      "task": "sql",
+      "tps": 30.27,
+      "n": 256,
+      "prompt": 201,
+      "ttft": 1.94,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1028
+     }
+    ],
+    "wall_s": 12.952,
+    "aggregate_tok_s": 59.294
+   }
+  ],
+  "b5d4": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 30.51,
+      "n": 256,
+      "prompt": 185,
+      "ttft": 1.26,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 992
+     },
+     {
+      "task": "essay",
+      "tps": 20.52,
+      "n": 256,
+      "prompt": 169,
+      "ttft": 1.33,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1199
+     },
+     {
+      "task": "sql",
+      "tps": 31.92,
+      "n": 256,
+      "prompt": 203,
+      "ttft": 2.18,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 940
+     }
+    ],
+    "wall_s": 13.814,
+    "aggregate_tok_s": 55.596
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 28.68,
+      "n": 256,
+      "prompt": 184,
+      "ttft": 1.16,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1021
+     },
+     {
+      "task": "essay",
+      "tps": 25.38,
+      "n": 256,
+      "prompt": 168,
+      "ttft": 1.23,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1203
+     },
+     {
+      "task": "sql",
+      "tps": 28.08,
+      "n": 256,
+      "prompt": 202,
+      "ttft": 2.0,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1102
+     }
+    ],
+    "wall_s": 11.326,
+    "aggregate_tok_s": 67.808
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 25.04,
+      "n": 256,
+      "prompt": 182,
+      "ttft": 1.25,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1173
+     },
+     {
+      "task": "essay",
+      "tps": 26.63,
+      "n": 256,
+      "prompt": 166,
+      "ttft": 1.15,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1163
+     },
+     {
+      "task": "sql",
+      "tps": 31.21,
+      "n": 256,
+      "prompt": 200,
+      "ttft": 2.0,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1020
+     }
+    ],
+    "wall_s": 11.476,
+    "aggregate_tok_s": 66.922
+   }
+  ],
+  "b5a10": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 26.48,
+      "n": 256,
+      "prompt": 183,
+      "ttft": 2.23,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1018
+     },
+     {
+      "task": "essay",
+      "tps": 23.42,
+      "n": 256,
+      "prompt": 167,
+      "ttft": 1.34,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1157
+     },
+     {
+      "task": "sql",
+      "tps": 31.09,
+      "n": 256,
+      "prompt": 201,
+      "ttft": 1.41,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 995
+     }
+    ],
+    "wall_s": 12.272,
+    "aggregate_tok_s": 62.581
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 24.49,
+      "n": 256,
+      "prompt": 182,
+      "ttft": 1.09,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1104
+     },
+     {
+      "task": "essay",
+      "tps": 23.25,
+      "n": 256,
+      "prompt": 166,
+      "ttft": 1.17,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1222
+     },
+     {
+      "task": "sql",
+      "tps": 31.04,
+      "n": 256,
+      "prompt": 200,
+      "ttft": 1.93,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1021
+     }
+    ],
+    "wall_s": 12.185,
+    "aggregate_tok_s": 63.029
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 26.72,
+      "n": 256,
+      "prompt": 184,
+      "ttft": 1.12,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1091
+     },
+     {
+      "task": "essay",
+      "tps": 21.66,
+      "n": 256,
+      "prompt": 168,
+      "ttft": 1.19,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1214
+     },
+     {
+      "task": "sql",
+      "tps": 31.23,
+      "n": 256,
+      "prompt": 202,
+      "ttft": 1.95,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1050
+     }
+    ],
+    "wall_s": 13.014,
+    "aggregate_tok_s": 59.013
+   }
+  ],
+  "b5a25": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 24.55,
+      "n": 256,
+      "prompt": 184,
+      "ttft": 1.2,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1113
+     },
+     {
+      "task": "essay",
+      "tps": 28.03,
+      "n": 256,
+      "prompt": 168,
+      "ttft": 1.27,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1131
+     },
+     {
+      "task": "sql",
+      "tps": 27.48,
+      "n": 256,
+      "prompt": 202,
+      "ttft": 2.1,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1054
+     }
+    ],
+    "wall_s": 11.627,
+    "aggregate_tok_s": 66.054
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 22.41,
+      "n": 256,
+      "prompt": 183,
+      "ttft": 1.11,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1083
+     },
+     {
+      "task": "essay",
+      "tps": 26.79,
+      "n": 256,
+      "prompt": 167,
+      "ttft": 1.18,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1127
+     },
+     {
+      "task": "sql",
+      "tps": 30.53,
+      "n": 256,
+      "prompt": 201,
+      "ttft": 1.93,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1017
+     }
+    ],
+    "wall_s": 12.541,
+    "aggregate_tok_s": 61.237
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 30.11,
+      "n": 256,
+      "prompt": 185,
+      "ttft": 1.16,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1026
+     },
+     {
+      "task": "essay",
+      "tps": 24.79,
+      "n": 256,
+      "prompt": 169,
+      "ttft": 1.09,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1146
+     },
+     {
+      "task": "sql",
+      "tps": 28.39,
+      "n": 256,
+      "prompt": 203,
+      "ttft": 1.91,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1003
+     }
+    ],
+    "wall_s": 11.426,
+    "aggregate_tok_s": 67.217
+   }
+  ],
+  "b5a40": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 27.91,
+      "n": 256,
+      "prompt": 183,
+      "ttft": 2.08,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1044
+     },
+     {
+      "task": "essay",
+      "tps": 25.13,
+      "n": 256,
+      "prompt": 167,
+      "ttft": 1.22,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1193
+     },
+     {
+      "task": "sql",
+      "tps": 28.08,
+      "n": 256,
+      "prompt": 201,
+      "ttft": 1.29,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 985
+     }
+    ],
+    "wall_s": 11.41,
+    "aggregate_tok_s": 67.311
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 26.06,
+      "n": 256,
+      "prompt": 181,
+      "ttft": 1.31,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1104
+     },
+     {
+      "task": "essay",
+      "tps": 22.15,
+      "n": 256,
+      "prompt": 165,
+      "ttft": 2.04,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1298
+     },
+     {
+      "task": "sql",
+      "tps": 26.31,
+      "n": 256,
+      "prompt": 199,
+      "ttft": 1.24,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1019
+     }
+    ],
+    "wall_s": 13.6,
+    "aggregate_tok_s": 56.471
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 23.53,
+      "n": 256,
+      "prompt": 185,
+      "ttft": 1.17,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1112
+     },
+     {
+      "task": "essay",
+      "tps": 21.89,
+      "n": 256,
+      "prompt": 169,
+      "ttft": 1.1,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1184
+     },
+     {
+      "task": "sql",
+      "tps": 27.51,
+      "n": 256,
+      "prompt": 203,
+      "ttft": 1.92,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1063
+     }
+    ],
+    "wall_s": 12.8,
+    "aggregate_tok_s": 59.999
+   }
+  ],
+  "g128_d8": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 32.5,
+      "n": 256,
+      "prompt": 186,
+      "ttft": 2.02,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1029
+     },
+     {
+      "task": "essay",
+      "tps": 21.31,
+      "n": 256,
+      "prompt": 170,
+      "ttft": 1.3,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1187
+     },
+     {
+      "task": "sql",
+      "tps": 24.74,
+      "n": 256,
+      "prompt": 204,
+      "ttft": 1.23,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1056
+     }
+    ],
+    "wall_s": 13.321,
+    "aggregate_tok_s": 57.654
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 26.42,
+      "n": 256,
+      "prompt": 184,
+      "ttft": 1.29,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1016
+     },
+     {
+      "task": "essay",
+      "tps": 24.31,
+      "n": 256,
+      "prompt": 168,
+      "ttft": 1.97,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1214
+     },
+     {
+      "task": "sql",
+      "tps": 22.92,
+      "n": 256,
+      "prompt": 202,
+      "ttft": 1.22,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1017
+     }
+    ],
+    "wall_s": 12.504,
+    "aggregate_tok_s": 61.419
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 25.23,
+      "n": 256,
+      "prompt": 185,
+      "ttft": 1.18,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1080
+     },
+     {
+      "task": "essay",
+      "tps": 29.37,
+      "n": 256,
+      "prompt": 169,
+      "ttft": 1.1,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1137
+     },
+     {
+      "task": "sql",
+      "tps": 32.46,
+      "n": 256,
+      "prompt": 203,
+      "ttft": 1.93,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1022
+     }
+    ],
+    "wall_s": 11.332,
+    "aggregate_tok_s": 67.771
+   }
+  ],
+  "d8": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 21.9,
+      "n": 256,
+      "prompt": 184,
+      "ttft": 1.22,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1099
+     },
+     {
+      "task": "essay",
+      "tps": 25.06,
+      "n": 256,
+      "prompt": 168,
+      "ttft": 1.98,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1206
+     },
+     {
+      "task": "sql",
+      "tps": 33.68,
+      "n": 256,
+      "prompt": 202,
+      "ttft": 1.3,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 962
+     }
+    ],
+    "wall_s": 12.916,
+    "aggregate_tok_s": 59.462
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 22.01,
+      "n": 256,
+      "prompt": 183,
+      "ttft": 1.99,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1163
+     },
+     {
+      "task": "essay",
+      "tps": 23.91,
+      "n": 256,
+      "prompt": 167,
+      "ttft": 1.21,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1224
+     },
+     {
+      "task": "sql",
+      "tps": 26.99,
+      "n": 256,
+      "prompt": 201,
+      "ttft": 1.29,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1028
+     }
+    ],
+    "wall_s": 13.629,
+    "aggregate_tok_s": 56.351
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 23.32,
+      "n": 256,
+      "prompt": 184,
+      "ttft": 1.96,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1169
+     },
+     {
+      "task": "essay",
+      "tps": 21.81,
+      "n": 256,
+      "prompt": 168,
+      "ttft": 1.2,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1133
+     },
+     {
+      "task": "sql",
+      "tps": 29.7,
+      "n": 256,
+      "prompt": 202,
+      "ttft": 1.28,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 975
+     }
+    ],
+    "wall_s": 12.947,
+    "aggregate_tok_s": 59.319
+   }
+  ],
+  "g128_base": [
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 23.95,
+      "n": 256,
+      "prompt": 181,
+      "ttft": 1.25,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1106
+     },
+     {
+      "task": "essay",
+      "tps": 20.85,
+      "n": 256,
+      "prompt": 165,
+      "ttft": 2.06,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1202
+     },
+     {
+      "task": "sql",
+      "tps": 33.68,
+      "n": 256,
+      "prompt": 199,
+      "ttft": 1.33,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 964
+     }
+    ],
+    "wall_s": 14.339,
+    "aggregate_tok_s": 53.561
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 24.04,
+      "n": 256,
+      "prompt": 185,
+      "ttft": 1.19,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1128
+     },
+     {
+      "task": "essay",
+      "tps": 27.26,
+      "n": 256,
+      "prompt": 169,
+      "ttft": 1.96,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1172
+     },
+     {
+      "task": "sql",
+      "tps": 27.64,
+      "n": 256,
+      "prompt": 203,
+      "ttft": 1.27,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 993
+     }
+    ],
+    "wall_s": 11.848,
+    "aggregate_tok_s": 64.819
+   },
+   {
+    "each": [
+     {
+      "task": "python",
+      "tps": 22.47,
+      "n": 256,
+      "prompt": 185,
+      "ttft": 1.22,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1134
+     },
+     {
+      "task": "essay",
+      "tps": 20.0,
+      "n": 256,
+      "prompt": 169,
+      "ttft": 1.13,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1253
+     },
+     {
+      "task": "sql",
+      "tps": 26.5,
+      "n": 256,
+      "prompt": 203,
+      "ttft": 1.99,
+      "cached": 0,
+      "finish": "length",
+      "answer_chars": 0,
+      "reasoning_chars": 1071
+     }
+    ],
+    "wall_s": 13.938,
+    "aggregate_tok_s": 55.101
+   }
+  ]
+ },
+ "three_row_verify_intervals": {
+  "base": {
+   "combined": {
+    "cycles": 198,
+    "median_ms": 109.193,
+    "mean_ms": 117.093,
+    "mean_tokens_per_cycle_per_session": 3.362,
+    "tokens_per_second_per_session": 28.712
+   },
+   "by_depth": {
+    "1": {
+     "cycles": 9,
+     "median_ms": 95.585,
+     "mean_ms": 96.187,
+     "mean_tokens_per_cycle_per_session": 1.8889,
+     "tokens_per_second_per_session": 19.638
+    },
+    "2": {
+     "cycles": 9,
+     "median_ms": 98.766,
+     "mean_ms": 100.539,
+     "mean_tokens_per_cycle_per_session": 2.2593,
+     "tokens_per_second_per_session": 22.472
+    },
+    "3": {
+     "cycles": 10,
+     "median_ms": 100.838,
+     "mean_ms": 105.146,
+     "mean_tokens_per_cycle_per_session": 2.6,
+     "tokens_per_second_per_session": 24.727
+    },
+    "4": {
+     "cycles": 95,
+     "median_ms": 103.109,
+     "mean_ms": 105.29,
+     "mean_tokens_per_cycle_per_session": 2.8632,
+     "tokens_per_second_per_session": 27.193
+    },
+    "5": {
+     "cycles": 11,
+     "median_ms": 128.823,
+     "mean_ms": 134.189,
+     "mean_tokens_per_cycle_per_session": 4.1515,
+     "tokens_per_second_per_session": 30.938
+    },
+    "6": {
+     "cycles": 12,
+     "median_ms": 128.977,
+     "mean_ms": 133.51,
+     "mean_tokens_per_cycle_per_session": 4.6389,
+     "tokens_per_second_per_session": 34.746
+    },
+    "7": {
+     "cycles": 12,
+     "median_ms": 147.444,
+     "mean_ms": 144.005,
+     "mean_tokens_per_cycle_per_session": 6.0833,
+     "tokens_per_second_per_session": 42.244
+    },
+    "8": {
+     "cycles": 40,
+     "median_ms": 139.382,
+     "mean_ms": 138.842,
+     "mean_tokens_per_cycle_per_session": 3.9,
+     "tokens_per_second_per_session": 28.09
+    }
+   }
+  },
+  "b5d4": {
+   "combined": {
+    "cycles": 223,
+    "median_ms": 95.24,
+    "mean_ms": 97.986,
+    "mean_tokens_per_cycle_per_session": 3.1091,
+    "tokens_per_second_per_session": 31.73
+   },
+   "by_depth": {
+    "4": {
+     "cycles": 220,
+     "median_ms": 95.16,
+     "mean_ms": 97.168,
+     "mean_tokens_per_cycle_per_session": 3.0652,
+     "tokens_per_second_per_session": 31.545
+    },
+    "8": {
+     "cycles": 3,
+     "median_ms": 157.479,
+     "mean_ms": 158.022,
+     "mean_tokens_per_cycle_per_session": 6.3333,
+     "tokens_per_second_per_session": 40.079
+    }
+   }
+  },
+  "b5a10": {
+   "combined": {
+    "cycles": 210,
+    "median_ms": 101.631,
+    "mean_ms": 103.435,
+    "mean_tokens_per_cycle_per_session": 3.2238,
+    "tokens_per_second_per_session": 31.167
+   },
+   "by_depth": {
+    "2": {
+     "cycles": 1,
+     "median_ms": 96.798,
+     "mean_ms": 96.798,
+     "mean_tokens_per_cycle_per_session": 1.6667,
+     "tokens_per_second_per_session": 17.218
+    },
+    "3": {
+     "cycles": 5,
+     "median_ms": 100.541,
+     "mean_ms": 101.213,
+     "mean_tokens_per_cycle_per_session": 1.7333,
+     "tokens_per_second_per_session": 17.126
+    },
+    "4": {
+     "cycles": 201,
+     "median_ms": 101.603,
+     "mean_ms": 103.097,
+     "mean_tokens_per_cycle_per_session": 3.2189,
+     "tokens_per_second_per_session": 31.222
+    },
+    "8": {
+     "cycles": 3,
+     "median_ms": 129.725,
+     "mean_ms": 132.035,
+     "mean_tokens_per_cycle_per_session": 6.5556,
+     "tokens_per_second_per_session": 49.65
+    }
+   }
+  },
+  "b5a25": {
+   "combined": {
+    "cycles": 216,
+    "median_ms": 100.866,
+    "mean_ms": 103.667,
+    "mean_tokens_per_cycle_per_session": 3.1852,
+    "tokens_per_second_per_session": 30.725
+   },
+   "by_depth": {
+    "1": {
+     "cycles": 1,
+     "median_ms": 96.033,
+     "mean_ms": 96.033,
+     "mean_tokens_per_cycle_per_session": 1.3333,
+     "tokens_per_second_per_session": 13.884
+    },
+    "2": {
+     "cycles": 14,
+     "median_ms": 98.684,
+     "mean_ms": 99.746,
+     "mean_tokens_per_cycle_per_session": 1.9286,
+     "tokens_per_second_per_session": 19.335
+    },
+    "3": {
+     "cycles": 36,
+     "median_ms": 99.808,
+     "mean_ms": 102.242,
+     "mean_tokens_per_cycle_per_session": 2.6852,
+     "tokens_per_second_per_session": 26.263
+    },
+    "4": {
+     "cycles": 162,
+     "median_ms": 101.456,
+     "mean_ms": 103.925,
+     "mean_tokens_per_cycle_per_session": 3.3333,
+     "tokens_per_second_per_session": 32.074
+    },
+    "8": {
+     "cycles": 3,
+     "median_ms": 127.233,
+     "mean_ms": 127.642,
+     "mean_tokens_per_cycle_per_session": 7.6667,
+     "tokens_per_second_per_session": 60.064
+    }
+   }
+  },
+  "b5a40": {
+   "combined": {
+    "cycles": 235,
+    "median_ms": 101.832,
+    "mean_ms": 103.313,
+    "mean_tokens_per_cycle_per_session": 2.9447,
+    "tokens_per_second_per_session": 28.502
+   },
+   "by_depth": {
+    "1": {
+     "cycles": 20,
+     "median_ms": 95.521,
+     "mean_ms": 96.264,
+     "mean_tokens_per_cycle_per_session": 1.6833,
+     "tokens_per_second_per_session": 17.487
+    },
+    "2": {
+     "cycles": 51,
+     "median_ms": 100.032,
+     "mean_ms": 100.608,
+     "mean_tokens_per_cycle_per_session": 2.2484,
+     "tokens_per_second_per_session": 22.348
+    },
+    "3": {
+     "cycles": 51,
+     "median_ms": 101.743,
+     "mean_ms": 104.287,
+     "mean_tokens_per_cycle_per_session": 2.7124,
+     "tokens_per_second_per_session": 26.009
+    },
+    "4": {
+     "cycles": 111,
+     "median_ms": 103.192,
+     "mean_ms": 104.936,
+     "mean_tokens_per_cycle_per_session": 3.5255,
+     "tokens_per_second_per_session": 33.597
+    },
+    "8": {
+     "cycles": 2,
+     "median_ms": 127.922,
+     "mean_ms": 127.922,
+     "mean_tokens_per_cycle_per_session": 7,
+     "tokens_per_second_per_session": 54.721
+    }
+   }
+  },
+  "g128_d8": {
+   "combined": {
+    "cycles": 161,
+    "median_ms": 137.117,
+    "mean_ms": 141.239,
+    "mean_tokens_per_cycle_per_session": 4.0932,
+    "tokens_per_second_per_session": 28.98
+   },
+   "by_depth": {
+    "8": {
+     "cycles": 161,
+     "median_ms": 137.117,
+     "mean_ms": 141.239,
+     "mean_tokens_per_cycle_per_session": 4.0932,
+     "tokens_per_second_per_session": 28.98
+    }
+   }
+  },
+  "d8": {
+   "combined": {
+    "cycles": 160,
+    "median_ms": 129.463,
+    "mean_ms": 131.953,
+    "mean_tokens_per_cycle_per_session": 3.8167,
+    "tokens_per_second_per_session": 28.924
+   },
+   "by_depth": {
+    "8": {
+     "cycles": 160,
+     "median_ms": 129.463,
+     "mean_ms": 131.953,
+     "mean_tokens_per_cycle_per_session": 3.8167,
+     "tokens_per_second_per_session": 28.924
+    }
+   }
+  },
+  "g128_base": {
+   "combined": {
+    "cycles": 201,
+    "median_ms": 104.042,
+    "mean_ms": 113.22,
+    "mean_tokens_per_cycle_per_session": 3.2604,
+    "tokens_per_second_per_session": 28.797
+   },
+   "by_depth": {
+    "1": {
+     "cycles": 9,
+     "median_ms": 94.216,
+     "mean_ms": 94.36,
+     "mean_tokens_per_cycle_per_session": 1.8148,
+     "tokens_per_second_per_session": 19.233
+    },
+    "2": {
+     "cycles": 10,
+     "median_ms": 97.605,
+     "mean_ms": 97.865,
+     "mean_tokens_per_cycle_per_session": 2.4333,
+     "tokens_per_second_per_session": 24.864
+    },
+    "3": {
+     "cycles": 10,
+     "median_ms": 99.684,
+     "mean_ms": 102.65,
+     "mean_tokens_per_cycle_per_session": 2.7,
+     "tokens_per_second_per_session": 26.303
+    },
+    "4": {
+     "cycles": 114,
+     "median_ms": 103.251,
+     "mean_ms": 104.153,
+     "mean_tokens_per_cycle_per_session": 2.8275,
+     "tokens_per_second_per_session": 27.147
+    },
+    "5": {
+     "cycles": 11,
+     "median_ms": 129.145,
+     "mean_ms": 129.656,
+     "mean_tokens_per_cycle_per_session": 3.2121,
+     "tokens_per_second_per_session": 24.774
+    },
+    "6": {
+     "cycles": 12,
+     "median_ms": 130.701,
+     "mean_ms": 134.474,
+     "mean_tokens_per_cycle_per_session": 4.6389,
+     "tokens_per_second_per_session": 34.497
+    },
+    "7": {
+     "cycles": 12,
+     "median_ms": 143.936,
+     "mean_ms": 143.271,
+     "mean_tokens_per_cycle_per_session": 4.5556,
+     "tokens_per_second_per_session": 31.797
+    },
+    "8": {
+     "cycles": 23,
+     "median_ms": 137.946,
+     "mean_ms": 142.185,
+     "mean_tokens_per_cycle_per_session": 5.2029,
+     "tokens_per_second_per_session": 36.593
+    }
+   }
+  }
+ }
+}

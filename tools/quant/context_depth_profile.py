@@ -8,7 +8,7 @@ usage: context_depth_profile.py MODEL_DIR --format native|affine8 [--depths 0,50
 For each depth it times one prefill chunk, one multi-row verify forward and one one-row step, as oMLX runs them:
 the same runtime patches, the same cache classes (a sliding-window RotatingKVCache on 39 layers, and on the 13
 global layers a KVCache for native BF16 or an Affine8KVCache for the 8-bit format), the server's prefill chunk
-size and its evaluation points. No prefill of that length is paid: two real chunks build the caches, then the
+size and its evaluation points. At least two real chunks build the caches and fill the sliding windows, then the
 global layers' keys and values are replaced by random ones of the wanted length in the same class, dtype and
 layout, with the spare capacity the server reserves.
 
@@ -210,7 +210,6 @@ class Profile:
         self.split = Split()
         self.split.layers = len(self.lm.model.layers)
         install_split(self.split, language, {type(c) for c in self.fresh_cache()})
-        self.layout = {}
         mx.random.seed(7)
 
     def fresh_cache(self):
@@ -274,8 +273,6 @@ class Profile:
                 spread = mx.std(values[:, :, : c.offset].astype(mx.float32))
                 c.keys = tile_tokens(mx.random.normal(shape).astype(keys.dtype), capacity)
                 c.values = tile_tokens((mx.random.normal(shape) * spread).astype(values.dtype), capacity)
-                self.layout = {"class": f"{type(c).__module__}.{type(c).__name__}", "keys": [list(c.keys.shape), str(c.keys.dtype)],
-                               "values": [list(c.values.shape), str(c.values.dtype)]}
             else:
                 real_keys, real_values = c.keys, c.values
                 shape = (*real_keys.norms.shape[:2], BLOCK, c.key_codec.dim)
@@ -287,14 +284,23 @@ class Profile:
                         raise SystemExit("the fabricated packed state differs from the layout a real chunk wrote")
                     packed.append(type(real)(tile_tokens(state.norms, capacity), tile_tokens(state.indices, capacity)))
                 c.keys, c.values = packed
-                self.layout = {"class": f"{type(c).__module__}.{type(c).__name__}",
-                               "keys": {"scales": [list(c.keys.norms.shape), str(c.keys.norms.dtype)],
-                                        "codes": [list(c.keys.indices.shape), str(c.keys.indices.dtype)]}}
             self.rewind([c], depth)
         mx.eval([c.state for c in cache])
 
+    def layout(self, cache):
+        c = next(c for c in cache if not is_sliding(c))
+
+        def describe(state):
+            if self.fmt == "native":
+                return [list(state.shape), str(state.dtype)]
+            return {"scales": [list(state.norms.shape), str(state.norms.dtype)],
+                    "codes": [list(state.indices.shape), str(state.indices.dtype)]}
+
+        return {"class": f"{type(c).__module__}.{type(c).__name__}", "offset": int(c.offset),
+                "keys": describe(c.keys), "values": describe(c.values)}
+
     def rewind(self, cache, depth):
-        """Drop what a timed prefill chunk appended to the global layers, so every run starts at the same depth."""
+        """Reset global write cursors. No timed append overwrites the prefix."""
         for c in cache:
             if is_sliding(c):
                 continue
@@ -302,31 +308,51 @@ class Profile:
             if hasattr(c, "_cached_state"):
                 c._cached_state, c._cached_state_offset = None, -1
 
+    def fixed_depth(self, cache):
+        """Restore the overwritten sliding banks and global cursors between timed calls."""
+        depth = next(c.offset for c in cache if not is_sliding(c))
+        windows = [(c, c.meta_state, c.keys, c.values) for c in cache if is_sliding(c)]
+
+        def trial():
+            self.rewind(cache, depth)
+            for c, metadata, keys, values in windows:
+                c.keys, c.values = keys + 0, values + 0
+                c.meta_state = metadata
+                c._mtp_undo = None
+            mx.eval([c.state for c, *_ in windows])
+            return cache, lambda: None
+
+        return trial
+
     def cache_bytes(self, depth):
         tokens = depth + 4 * self.chunk
         per_token = 2 * 128 * 2 * 2 if self.fmt == "native" else 2 * (128 + 4) * 2
         return 13 * tokens * per_token
 
     def time_case(self, mode, tokens, runs, step):
-        """Median of runs, after one warm-up, without and with the split. step(i) returns the cache to use."""
+        """Median of runs after one warm-up, without and with the split."""
         mx.reset_peak_memory()
         report = {}
         for instrument in (False, True):
-            totals, parts = [], collections.defaultdict(list)
+            totals, samples = [], []
             for i in range(runs + 1):
                 cache, after = step()
                 total, split = self.forward(mode, cache, self.ids(tokens), instrument)
                 after()
                 if i:
                     totals.append(total)
-                    for name in PARTS:
-                        parts[name].append(split.get(name, 0.0))
+                    if instrument:
+                        sample = {name: split.get(name, 0.0) for name in PARTS}
+                        sample["rest"] = total - sum(sample.values())
+                        samples.append(sample)
             if instrument:
-                total = statistics.median(totals)
-                split = {name: statistics.median(values) for name, values in parts.items()}
-                split["rest"] = total - sum(split.values())
-                report["split_total_ms"] = round(1e3 * total, 2)
-                report["split_ms"] = {name: round(1e3 * value, 2) for name, value in split.items()}
+                report["split_total_ms"] = round(1e3 * statistics.median(totals), 2)
+                report["split_ms"] = {
+                    name: round(1e3 * statistics.median(s[name] for s in samples), 2) for name in (*PARTS, "rest")
+                }
+                report["split_runs_ms"] = [
+                    {k: round(1e3 * v, 4) for k, v in dict(total=t, **s).items()} for t, s in zip(totals, samples)
+                ]
             else:
                 report["total_ms"] = round(1e3 * statistics.median(totals), 2)
                 report["runs_ms"] = [round(1e3 * t, 1) for t in totals]
@@ -549,26 +575,34 @@ class Profile:
         if depth == 0:
             report["prefill"] = self.time_case("prefill", self.chunk, args.runs, lambda: (self.fresh_cache(), nothing))
         cache = self.fresh_cache()
-        for _ in range(2):
+        # Setting a fabricated offset assumes every rotating window is already full.
+        warm_chunks = 2
+        if depth and depth not in self.real_depths:
+            window = max((c.max_size for c in cache if is_sliding(c)), default=0)
+            warm_chunks = max(warm_chunks, -(-window // self.chunk))
+        for _ in range(warm_chunks):
             self.forward("prefill", cache, self.ids(self.chunk), False)
         if depth in self.real_depths:
-            for _ in range(2, -(-depth // self.chunk)):
+            for _ in range(warm_chunks, -(-depth // self.chunk)):
                 self.forward("prefill", cache, self.ids(self.chunk), False)
             depth = next(c for c in cache if not is_sliding(c)).offset
             report["cache"] = f"real prefill of {depth} tokens"
         elif depth:
             self.inflate(cache, depth)
             report["cache"] = "fabricated"
+        report["global_layer_cache"] = self.layout(cache)
+        trial = self.fixed_depth(cache)
         if depth:
-            report["prefill"] = self.time_case(
-                "prefill", self.chunk, args.runs, lambda: (cache, lambda: self.rewind(cache, depth)))
+            report["prefill"] = self.time_case("prefill", self.chunk, args.runs, trial)
+            trial()
             report["floors"] = self.floors(cache)
         report["prefill"]["tok_s"] = round(self.chunk / report["prefill"]["total_ms"] * 1e3, 1)
         report["decode_cache_tokens"] = depth or 2 * self.chunk
         for rows in [int(r) for r in args.rows.split(",")] + [1]:
             name = "step1" if rows == 1 else f"verify{rows}"
-            report[name] = self.time_case("decode", rows, args.step_runs, lambda: (cache, nothing))
+            report[name] = self.time_case("decode", rows, args.step_runs, trial)
         if depth and args.experiments:
+            trial()
             report["experiments"] = self.experiments(cache, depth)
             if self.fmt == "affine8":
                 report["experiments"]["prefill_chunk_without_dead_attention"] = self.skip_dead_attention(cache, depth)
@@ -609,8 +643,6 @@ def main():
     for depth in (int(d) for d in args.depths.split(",")):
         mx.clear_cache()
         report["depths"][str(depth)] = profile.run_depth(depth)
-        if profile.layout:
-            report["global_layer_cache"] = profile.layout
         print(f"depth {depth}: {json.dumps(report['depths'][str(depth)])}", flush=True)
         if args.out:
             with open(args.out, "w", encoding="utf-8") as fh:

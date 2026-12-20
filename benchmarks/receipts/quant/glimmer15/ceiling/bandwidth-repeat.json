@@ -1,0 +1,103 @@
+{
+  "device": "Apple M5 Pro",
+  "mlx": "0.32.5",
+  "target_bytes": {
+    "attention": 2550898688,
+    "vision": 1705579520,
+    "head": 1092675584,
+    "embedding": 924571648,
+    "other": 2782208,
+    "mlp": 11492302848
+  },
+  "draft_checkpoint_bytes": {
+    "other": 550187008,
+    "attention": 181045760,
+    "mlp": 1059102720
+  },
+  "reads": [
+    {
+      "bytes": 1073741824,
+      "stripes": 1,
+      "GB_s": [
+        225.68,
+        232.62,
+        229.92,
+        225.09,
+        220.18,
+        227.56,
+        203.71,
+        237.83,
+        227.62
+      ],
+      "median_GB_s": 227.56
+    },
+    {
+      "bytes": 1073741824,
+      "stripes": 2,
+      "GB_s": [
+        233.9,
+        219.94,
+        277.46,
+        227.43,
+        217.14,
+        236.63,
+        176.62,
+        233.59,
+        219.3
+      ],
+      "median_GB_s": 227.43
+    },
+    {
+      "bytes": 1073741824,
+      "stripes": 4,
+      "GB_s": [
+        247.95,
+        240.25,
+        209.65,
+        254.75,
+        274.27,
+        198.77,
+        279.75,
+        275.24,
+        227.18
+      ],
+      "median_GB_s": 247.95
+    },
+    {
+      "bytes": 1073741824,
+      "stripes": 8,
+      "GB_s": [
+        274.59,
+        261.51,
+        265.68,
+        225.78,
+        260.19,
+        265.89,
+        259.03,
+        205.85,
+        202.73
+      ],
+      "median_GB_s": 260.19
+    },
+    {
+      "bytes": 1073741824,
+      "stripes": 16,
+      "GB_s": [
+        172.0,
+        239.66,
+        213.19,
+        207.67,
+        207.99,
+        214.46,
+        211.33,
+        252.95,
+        174.08
+      ],
+      "median_GB_s": 211.33
+    }
+  ],
+  "fastest_median_GB_s": 260.19,
+  "target_projection_bytes": 15135877120,
+  "target_projection_stream_ms": 58.172,
+  "interpretation": "One read of stored projection bytes at the best synthetic median. Not measured inference time."
+}
