@@ -1,0 +1,142 @@
+{
+  "held_out": true,
+  "never_train": true,
+  "source": "THUDM/LongBench",
+  "revision": "5e628be450b7e67fb7ae6e201bd6d8f7056f7672",
+  "templates_revision": "2e00731f8d0bff23dc4325161044d0ed8af94c1e",
+  "selection": "Four shortest distinct source documents per task at or above 8192 rendered tokens, before scoring. Remove only a middle span of context, using zero-based half-open Unicode character offsets. Preserve the question and both ends of each source document.",
+  "cases": [
+    {
+      "task": "multifieldqa_en",
+      "id": "032ee1448dec7751d00cd9f752fc61c5843a47e49dd7fcb6",
+      "remove_chars": [
+        18132,
+        18723
+      ],
+      "original_tokens": 8313,
+      "text_sha256": "d030a72348c185d95856c5a5c80966232daf822b81efe694a17b2809c94c7600",
+      "token_sha256": "46482afc134c71e08b4b9a294cfb1645ebf5948d147a9107ab264fba5695e007"
+    },
+    {
+      "task": "2wikimqa",
+      "id": "b126cad8f81aed3c5cc29c20c25b1adc7d1f33e1c4e264c3",
+      "remove_chars": [
+        17174,
+        17303
+      ],
+      "original_tokens": 8224,
+      "text_sha256": "32de1b0bc867ffdd47cfb44f9b56065f91d3f3d34f7953aa1ff88a2e3c6d5651",
+      "token_sha256": "6746766365c7ffa0f69323718adf76f0f9710a8ec8144332ea33fdf4007df230"
+    },
+    {
+      "task": "gov_report",
+      "id": "e621311fc19bbb808ee0e1898b3cfffdffd5dc88a6f88878",
+      "remove_chars": [
+        22496,
+        22709
+      ],
+      "original_tokens": 8230,
+      "text_sha256": "8b675f62c178005aaf4ee656d331400f0efda334d964d3cbaf0cedef4da3f4d6",
+      "token_sha256": "a9b461830b12e32630e377ee5e97ca7ca67b2cfb3b66692085ddffedc7db1e42"
+    },
+    {
+      "task": "multifieldqa_en",
+      "id": "3a63a9ca3248cecdeef9f43282a5162ff154b0bcdcf4ba81",
+      "remove_chars": [
+        17774,
+        18706
+      ],
+      "original_tokens": 8422,
+      "text_sha256": "b6b6a905c81a9af7dd0e04b27bb0160a8ec3b9d6925a606b844dea7dbaffedcb",
+      "token_sha256": "53ecdeb35b4f541952bdf27b1e37ad4f21ea9f9d9c40a7943bfde29d6c299ddb"
+    },
+    {
+      "task": "2wikimqa",
+      "id": "d267c5682ee42c1a570524a4b129fa908997a0ecfe07f8f6",
+      "remove_chars": [
+        16698,
+        17005
+      ],
+      "original_tokens": 8254,
+      "text_sha256": "13d4ab0dae1622561b665efe37413c298fb6052af6264f9605d1cc1b86c71d4b",
+      "token_sha256": "3fca24bffefc6a56dfc8ac4dac7c86337b570dced6d38fd8cedc9df50bf0bbb9"
+    },
+    {
+      "task": "gov_report",
+      "id": "b21cef508a0fd9406275823c8b44fc80175adadf8c8ac88e",
+      "remove_chars": [
+        22726,
+        23130
+      ],
+      "original_tokens": 8269,
+      "text_sha256": "dd52bb1ee88c8aacc0bb76ca8d605580fc7f1dd47b9c7d5dcba83207528ddab7",
+      "token_sha256": "57fc5b874f9d29e4dd85b22d366b1c8265f3e20a3001b86bbfd28a0b86a55a64"
+    },
+    {
+      "task": "multifieldqa_en",
+      "id": "a40877e222497d3ff2efbeb1926e20600f8aac947820063c",
+      "remove_chars": [
+        14945,
+        15912
+      ],
+      "original_tokens": 8486,
+      "text_sha256": "44bdcaab3d4b64b0a9205eddb60cb861f9f06f44557ce9c41a96ceac34bccf77",
+      "token_sha256": "868f26dacb4f4599c9ef424aff7905cc00220b0c229f2482f94863618eb96f0a"
+    },
+    {
+      "task": "2wikimqa",
+      "id": "35ffcf04ff64965decfcd3d34ff37b35da2a92f0b64346cd",
+      "remove_chars": [
+        14800,
+        15246
+      ],
+      "original_tokens": 8290,
+      "text_sha256": "3ba7a9a27321c0feeb6a44290f59f3a63a57274d02ad4cc8532a0bdd8c97f8fa",
+      "token_sha256": "74026fab480487cc564ca5d974abe8872c9b31be0e33ba70e125a94d4133204a"
+    },
+    {
+      "task": "gov_report",
+      "id": "00cee8bad9ec18d013af6d0e731f1bc7af22da0d06bf6d00",
+      "remove_chars": [
+        21832,
+        22455
+      ],
+      "original_tokens": 8301,
+      "text_sha256": "0981b590aff0706fa2fde886512236cf123f73aa99e261f099a7e4c29d26c814",
+      "token_sha256": "8d5afa412a613ddea4e2e88c352b66cd13387cace19fa9872494928413ec7366"
+    },
+    {
+      "task": "multifieldqa_en",
+      "id": "e84f6371f23c95f766248ac4e52b781f325f52f09c6eb9ae",
+      "remove_chars": [
+        17943,
+        19232
+      ],
+      "original_tokens": 8488,
+      "text_sha256": "aaef6c287c1c3e130ffe83215c8d2a401e4a0e38fae4187cf44f10491dc999ef",
+      "token_sha256": "bc6202ec12ebf879e3ac4d38a2f32cfcd362413af45e33664f6f98521cdd52c4"
+    },
+    {
+      "task": "2wikimqa",
+      "id": "98ead8987446388d37301c03d7d9f24e2f511a9e0c10bcdf",
+      "remove_chars": [
+        16928,
+        17422
+      ],
+      "original_tokens": 8313,
+      "text_sha256": "0b4accf0d41cacc1c2aeb36061aae471f968c474074baa4ec7cd8cb5d1ed9bc4",
+      "token_sha256": "721f4a681bd12bcf96318475de8a937687e034d56483460a30bbc9af4b9f6bac"
+    },
+    {
+      "task": "gov_report",
+      "id": "ad1e97265c4148aa84685bcfffe30b9009fb9f1788a0b7ff",
+      "remove_chars": [
+        20855,
+        22677
+      ],
+      "original_tokens": 8516,
+      "text_sha256": "1039ed91947d0ca6d53adeafb735433dfe75d26005927f2a694505b107a95c0d",
+      "token_sha256": "9b5ec921fb59558c0f0ad9ff7f649b79601c0e9dba4b4d5d349b1ce28758adfc"
+    }
+  ]
+}

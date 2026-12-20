@@ -1631,6 +1631,41 @@
               <td>48 cold prompts: 12.23 tokens/s plain, 21.05 with adaptive MTP and 21.06 with three fixed proposals. Fixed three finished six separate tasks correctly in 27.87 seconds.</td>
               <td><code>9c41c38492353ce6…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/public-models.json</code></a></td>
+              <td class="col-ours">Hugging Face</td>
+              <td>214.73 GB</td>
+              <td>Verified public access, sizes and SHA-256 for 45 MXFP4 files and eight Tether files at the published revisions.</td>
+              <td><code>219b7b8e7476af2a…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-mxfp8.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>MXFP8 projections reached 25.63 tokens/s on 26–131 input tokens with fixed three. Plain decode missed four cold replay choices and increased mean negative log likelihood.</td>
+              <td><code>4ba0be0beef37e78…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/expert-tiles.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>At five input rows, the larger down-projection tile saved 7.2% on layer 12 and 5.2% on layer 86. Layer 5 took 1.1% longer. All 63 configurations matched the reference output.</td>
+              <td><code>16ad07df2ad080d9…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-longbench-8k.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>On 12 cold requests per configuration, BF16 delivered 20.83 decode tokens/s. MXFP8 delivered 25.22 with automatic inputs and 25.32 with BF16 inputs.</td>
+              <td><code>b8c5b3c75eb64a0c…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/expert-bands.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Grouping weight reads across four rows saved 10.62% on layer 86 with two shared experts. With distinct experts, layer 12 slowed by 1.30%. These tests use synthetic routes.</td>
+              <td><code>d70d4fbb7f20d688…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -1642,6 +1677,10 @@
             <span>Receipt <code>quant/flash/pilot.json</code></span>
           </div>
           <h3>How many channels can each expert spare?</h3>
+          <p>Download the <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-MXFP4">MXFP4 checkpoint</a> for native MTP or add the optional <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Tether">Tether heads</a>. The packed format requires Myron’s reader and a compatible Flare recipe.</p>
+          <p>I tested three configurations on the same 12 LongBench requests, each with exactly 8,192 input tokens and an empty cache. A single client used Mistral’s recommended sampling, high reasoning effort and three fixed proposals. Decode speeds include reasoning. With prompt processing included, BF16 delivered 14.49 tokens/s, automatic MXFP8 delivered 17.68 and MXFP8 with BF16 inputs delivered 16.42.</p>
+          <p>The first visible answer text arrived after a median of 33.42 seconds for BF16, 26.21 for automatic MXFP8 and 29.86 for MXFP8 with BF16 inputs. Four GovReport summaries reached the output cap across the three runs. I kept them in the scores. With just four examples per task, one longer answer changed the 2Wiki F1 score by 9.52 points.</p>
+          <p>On 48 short prompts of 26 to 131 input tokens, the experimental MXFP8 configuration delivered 25.63 tokens/s with three proposals, or 23.00 including prompt processing. Every sample ended during reasoning after 64 tokens. Plain MXFP8 matched 88 of 92 cold replay choices and increased mean negative log likelihood by 0.0074. I kept BF16 as the reference.</p>
           <p>With an even split of the expert channels, the original multi-token prediction (MTP) layer fit on the two Sparks. On 48 cold prompts, fixed three delivered 21.06 tokens/s, adaptive MTP 21.05 and plain decode 12.23. Including prompt processing, fixed three delivered 19.20 tokens/s. Eight prompts exceeded 25 tokens/s with fixed three. Both MTP runs reached the 64-token limit during reasoning on every prompt.</p>
           <p>Fixed three answered all six longer questions correctly in 27.87 seconds. The Tether draft trained for one proposal took 47.44 seconds. Both runs generated 622 tokens in total. All three balanced runs matched 92 of 92 cold replay choices. On a separate teacher check, balanced plain matched 142 of 144 choices, one fewer than the earlier split.</p>
           <p>With the earlier 55/45 split, the Tether draft trained for one proposal reached 14.06 generated tokens/s. Plain decode reached 12.15, the original draft 13.58 and the probability-distilled draft 13.77. The first-proposal draft beat plain decode on every prompt. All its samples reached 64 tokens while still reasoning. On the smaller four-prompt test the probability-distilled draft led the Tether variants at 14.35 tokens/s.</p>
