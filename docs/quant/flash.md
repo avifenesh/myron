@@ -156,3 +156,33 @@ python -m myron.quant.flash_flare "$RESIDENT" "$FOCUSED" --from-flare --draft "$
 The native measurements used a modified Flare engine and a modified Flash recipe based on [the Flash preview change](https://github.com/local-inference-lab/hyperflare-recipes/pull/532). That change closed without merging. Stock Flare cannot read these variable-width checkpoints. The [export inventory](../../benchmarks/receipts/quant/flash/native-export.json) gives the source bases, graph capacities and memory limits. The tests used text only, two GB10s with two RoCE links, one active request, 256-token prefill chunks and 65,536 allocated KV tokens.
 
 With `--mtp-draft-tokens 1 --no-mtp-adaptive-verification`, the focused head reached 14.06 generated tokens/s on [48 cold prompts](../../benchmarks/receipts/quant/flash/native-cohort.json), versus 12.15 for plain decode. Each 64-token speculative sample ended inside reasoning. [Fixed three and adaptive verification](../../benchmarks/receipts/quant/flash/native-depths.json) reached 12.42 and 13.79. On [six tasks with natural stopping](../../benchmarks/receipts/quant/flash/native-answers.json), all three tested methods returned the correct JSON. Total time was 56.32 seconds plain, 47.44 with the focused head and 47.20 with the probability-distilled head. Output lengths varied. [Prefill boundaries](../../benchmarks/receipts/quant/flash/native-prefix.json) can change the most likely token for the same history.
+
+## Group expert rows into bands
+
+Verification runs the routed expert projections for four rows: the pending token and three proposals. Each row selects ten experts, and nearby tokens often share some of them. In banded launches, every route covers 16 output tiles before moving to the next band of tiles. A shared expert's weights can therefore still be in L2 when another row reads them. Each program keeps its arithmetic and reduction order, so the outputs are bit-identical. The recipe applies banding only to four or five rows on banks that average at least 3,200 channels per expert, because narrower banks were slower. On synthetic routes, banding sped up layer 86 by 2.15% with distinct experts and 22.85% when five of ten were shared. Five layers on both ranks matched the original kernels bit for bit, including both scratch buffers. The recipe suites passed 165 CPU tests with 103 skipped and 57 GPU tests with 3 skipped.
+
+On the [matched 8K comparison](../../benchmarks/receipts/quant/flash/native-expert-bands.json) the banded core shares all 106 weight files with the MXFP8 automatic control. Decode reached 26.65 generated tokens/s against 25.22, a ratio of 1.057 with a paired 95% interval of 1.049 to 1.066. GPU time per round fell from 107.47 to 101.84 ms; all 12 requests had faster rounds. Both runs delivered about 2.71 tokens per round after the first token. The task scores come from four sampled responses per task at temperature 1.
+
+Banding also helped the other precision settings. With MXFP8 weights and BF16 GDP inputs, [decode reached 26.88 tokens/s](../../benchmarks/receipts/quant/flash/native-a16-bands.json) against 25.32 for the same weights without banding: a ratio of 1.062 (paired 95% interval 1.044 to 1.081). GPU time per round fell from 107.01 to 102.22 ms, end-to-end delivery rose from 16.42 to 17.05 tokens/s, and total request time fell from 597.5 to 575.0 seconds. With the BF16 target and an MXFP8 draft head, [decode reached 22.83 tokens/s](../../benchmarks/receipts/quant/flash/native-bf16-bands.json) against 20.83 for the BF16 export, at 118.57 against 130.38 ms per round. That comparison also changes the draft head and vocabulary sampling path, and three GovReport answers reached the 2,048-token cap, one before any visible text.
+
+## Choosing the projection precision
+
+The [plain-decode comparison](../../benchmarks/receipts/quant/flash/native-precision-matched.json) uses the same reader binary for the three exports below. The BF16 export includes banding and the MXFP8 exports do not. Their recipe source identities differ.
+
+| Plain decode, same engine | Teacher top-1 | NLL change vs BF16 | Cold replay | Short answers |
+|---|---:|---:|---:|---:|
+| BF16 target | 142/144 | — | 90/92 | 4/4 |
+| MXFP8 weights, BF16 GDP inputs | 143/144 | −0.0066 (−0.047 to +0.030) | 91/92 | 4/4 |
+| MXFP8 weights, automatic inputs | 143/144 | −0.00001 (−0.030 to +0.028) | 88/92 | 4/4 |
+
+Unbanded MXFP8 weights with BF16 GDP inputs meet all four thresholds relative to the BF16 export in the table. Against the original BF16 export, the same candidate misses two thresholds: mean NLL rises by 0.00086 and cold replay matches 91 of the required 92 choices. Replay drift also occurs with a BF16 target; the comparison does not isolate its cause. The 26.88 tokens/s result measures a different, banded core.
+
+### Prefill chunk size at 8K
+
+On the [same 12 requests with autotuning enabled](../../benchmarks/receipts/quant/flash/native-prefill-chunk.json), increasing prefill chunks from 256 to 1,024 tokens reduced median time to first token from 17.46 to 12.58 seconds. Decode was essentially unchanged: 26.75 versus 26.82 tokens/s (paired 95% ratio 0.985–1.020). End-to-end delivery rose from 16.78 to 18.42 tokens/s, but median time to first visible text rose from 28.39 to 32.18 seconds among responses with visible text (11/12 and 12/12). Output lengths differ: 9,441 versus 9,896 tokens, including reasoning.
+
+MultiFieldQA F1 fell from 37.68 to 23.51, 2Wiki F1 fell from 58.33 to 47.92, and GovReport ROUGE-L rose from 26.75 to 35.22. Each task has four examples and each core was launched once. The first-token timing establishes a prefill benefit on this workload; the task scores do not establish quality equivalence.
+
+## A fourth proposal does not pay
+
+On the **unbanded** automatic MXFP8 core, four MTP proposals accepted the fourth token on 829 of 3,350 offers (24.7%), against 37.4% at the third. Delivered tokens per round after the first token rose from 2.71 to 2.91. The wider verification cost more per round than the extra acceptances returned: [the matched 8K comparison](../../benchmarks/receipts/quant/flash/native-width5-8k.json) measured 23.84 generated tokens/s against 25.22 for three proposals, a ratio of 0.945 with a paired 95% interval of 0.918 to 0.983. Only 5 of 12 requests decoded faster. The depth-four client differs from the depth-three client only in proposal count and the hash-pinned public counter checks; both build the identical frozen requests, and the receipt discloses both client hashes. No depth-four banded run is reported.

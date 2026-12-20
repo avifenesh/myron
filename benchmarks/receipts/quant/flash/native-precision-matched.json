@@ -1,0 +1,103 @@
+{
+  "scope": "Plain decode on two GB10s, one request, 65,536 KV tokens. 144 teacher positions from 48 held-out prompts, 92 cold replay positions and four short answers. bf16_port, mx8_auto and mx8_a16 share a reader binary but have different recipe source identities. Both MXFP8 controls are unbanded. bf16_original uses an earlier reader. The relative replay gate uses the newer BF16 result (90/92); the original promotion gate requires 92/92. NLL changes are candidate minus control; intervals use 10,000 paired prompt resamples within four domains, seed 1220.",
+  "arms": {
+    "bf16_port": {
+      "core_metadata_sha256": "05461a87fc77c9ceadaa002d7f7a0f6842b2097a8fbfce1f79ad3c34b58facf8",
+      "binary_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "teacher_top1": 142,
+      "native_nll": 2.5119165115886264,
+      "cold_replay_matches": 90,
+      "short_answers": 4,
+      "plain_tps": 12.27656269053472,
+      "quality_sha256": "2810533187bcbb1c28bfdb83725745eb418f7ddc1e48eed4cc14e0d3aea49010"
+    },
+    "mx8_auto": {
+      "core_metadata_sha256": "0dde19de86ab6aaed9ac6a8462b22847f7da518ed69f0c50ea47c7ecc40378e6",
+      "binary_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "teacher_top1": 143,
+      "native_nll": 2.51190718015035,
+      "cold_replay_matches": 88,
+      "short_answers": 4,
+      "plain_tps": 15.029748705169231,
+      "quality_sha256": "f160cafe30724217eccb36d191d7bf0a99bf0681eef857bb92719f79ffcd3b0c"
+    },
+    "mx8_a16": {
+      "core_metadata_sha256": "367afb2e9876ec5405dad78128b74c6b5bce49f323cce06d6c049c7f6eee1d61",
+      "binary_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+      "teacher_top1": 143,
+      "native_nll": 2.505335655477312,
+      "cold_replay_matches": 91,
+      "short_answers": 4,
+      "plain_tps": 15.429607024748577,
+      "quality_sha256": "6ca5d3b068b69e943acca9b3169802330becd2e8ddcdf7a24da6bd19f7ad07b5"
+    },
+    "bf16_original": {
+      "core_metadata_sha256": "66e2c43fc1eb97cb64e0bf7f06aca3aec1c74ba38056f89a02e49c5b646b1dc8",
+      "binary_sha256": "effbd5165edd5d8be23cfc1e6c613cc8691fce29f95841a0931c84ed960288d1",
+      "teacher_top1": 142,
+      "native_nll": 2.504478500949012,
+      "cold_replay_matches": 92,
+      "short_answers": 4,
+      "plain_tps": 12.285463205576244,
+      "quality_sha256": "3373fba631c19135efb6b292350f9a28a6353f110a11cab881d91afd48631e8d"
+    }
+  },
+  "against_bf16_port": {
+    "mx8_auto": {
+      "positions": 144,
+      "control_matches": 142,
+      "candidate_matches": 143,
+      "lost": 0,
+      "recovered": 1,
+      "nll_change": -9.331438276505302e-06,
+      "paired_95": [
+        -0.030117240216996934,
+        0.028000533580780026
+      ],
+      "worst_nll_increase": 0.9985103607177734,
+      "mean_mode_error": 0.015527190995164593
+    },
+    "mx8_a16": {
+      "positions": 144,
+      "control_matches": 142,
+      "candidate_matches": 143,
+      "lost": 0,
+      "recovered": 1,
+      "nll_change": -0.006580856111314561,
+      "paired_95": [
+        -0.04749296771155464,
+        0.02971816062927246
+      ],
+      "worst_nll_increase": 0.9500579833984375,
+      "mean_mode_error": 0.01846095564581369
+    },
+    "bf16_original": {
+      "positions": 144,
+      "control_matches": 142,
+      "candidate_matches": 142,
+      "lost": 0,
+      "recovered": 0,
+      "nll_change": -0.007438010639614527,
+      "paired_95": [
+        -0.03600469562742445,
+        0.01729448636372884
+      ],
+      "worst_nll_increase": 0.5912513732910156,
+      "mean_mode_error": 0.01847023313715774
+    }
+  },
+  "gates_against_bf16_port": {
+    "mx8_auto": {
+      "teacher": true,
+      "nll": true,
+      "replay": false,
+      "answers": true
+    },
+    "mx8_a16": {
+      "teacher": true,
+      "nll": true,
+      "replay": true,
+      "answers": true
+    }
+  }
+}
