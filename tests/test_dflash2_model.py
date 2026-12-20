@@ -48,3 +48,12 @@ def test_serve_dist_is_topk_topp():
     assert abs(float(p.sum()) - 1.0) < 1e-6 and float(p[0, 2]) == 0.0
     q = nucleus(torch.tensor([[0.5, 0.3, 0.2]]), 0.7)
     assert torch.allclose(q, torch.tensor([[0.625, 0.375, 0.0]]))
+
+
+def test_cropped_context_matches_full():
+    cfg, m = tiny()
+    ctx = m.context(torch.randn(30, 5 * 64, dtype=torch.double))
+    emb = torch.randn(2, cfg.block, 64, dtype=torch.double)
+    a = torch.tensor([20, 26])
+    c0 = 20 - cfg.window
+    assert torch.allclose(m(ctx, emb, a), m(ctx[c0:], emb, a, c0), atol=1e-10)

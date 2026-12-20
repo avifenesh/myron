@@ -217,13 +217,13 @@ class DFlash2(nn.Module):
     def context(self, taps: torch.Tensor) -> torch.Tensor:
         return self.hidden_norm(self.fc(taps))
 
-    def forward(self, ctx, block_emb, anchors):
-        """ctx [L, H] fused context of one sequence; block_emb [M, B, H]; anchors [M].
-        Returns the normed block rows [M, B, H]."""
+    def forward(self, ctx, block_emb, anchors, ctx_start: int = 0):
+        """ctx [L, H] fused context rows for positions ctx_start..ctx_start+L-1 of one sequence;
+        block_emb [M, B, H]; anchors [M] absolute positions. Returns normed block rows [M, B, H]."""
         c = self.cfg
         m, b, _ = block_emb.shape
         L = ctx.shape[0]
-        ctx_pos = torch.arange(L, device=ctx.device)
+        ctx_pos = torch.arange(L, device=ctx.device) + ctx_start
         qpos = (anchors[:, None] + torch.arange(b, device=ctx.device)[None, :]).reshape(-1)
         qa = anchors.repeat_interleave(b)
         ctx_mask = (ctx_pos[None, :] < qa[:, None]) & ((qpos[:, None] - ctx_pos[None, :]) < c.window)

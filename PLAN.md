@@ -305,7 +305,13 @@
   - `myron dflash2 {regen,train}`.
 - **Files:** `myron/dflash2/`, `myron/cli.py`, `tests/test_dflash2_model.py`.
 - **Gate:** tokens per round and tok/s on memra's 24-prompt Qwen4 4090 benchmark under provider sampling (seeds 1, 2, 3) must beat the published checkpoint (255.1 / 254.0 tok/s at 2.44 / 2.43 tokens per round, q4 drafter, cutoff 0.3).
-- **Measured so far:** parity against the reference: final hidden rel 1.9e-6, selector path exact. Published checkpoint on 48 held-out regenerated rows: acceptance by slot 0.772, 0.664, 0.588, 0.530, 0.483, 0.442, 0.405; expected 2.87 tokens per round with all 7 drafts. 20 steps at a 1.5e-4 peak with a 5-step warmup lowered it to 2.77: the converged checkpoint needs a lower peak and a longer warmup.
+- **Measured so far:**
+  - Parity against the z-lab reference: final hidden rel 1.9e-6, selector path exact.
+  - Teacher choice: the served EXL3 checkpoint through memra (`qwen4exp_teacher`, taps and top-20 per position) and the FP8 checkpoint through vLLM give the same baseline acceptance (expected tokens per round 2.873 against 2.872 on 160 held-out rows, every slot within 0.001). vLLM prefills the batch together and is four times faster, so it trains; memra stays available for checks.
+  - Objective: cross-entropy (hard labels, SpecForge's default, or soft serving targets) lowers held-out loss and lowers acceptance (2.872 to 2.830 in 150 steps). The unary head is a candidate generator, 3.5 nats from the target, and its loss dominates. Training the selector's proposal directly on acceptance, `--sel-loss tv --unary-coef 0` (loss -sum_c min(p, q)), raises it: 2.872 to 2.901 in 150 steps on 3.8K rows.
+  - 4090 benchmark of that 150-step checkpoint (provider sampling, 24 prompts, three seeds): tokens per round 2.457 against 2.437, tok/s 251.6 against 254.2. Inside the seed spread: no gain yet.
+  - Per-domain baseline on the 4090 (published drafter, three seeds): math 390 to 399 tok/s, code 282 to 291, chat 242 to 244, prose 230 to 235, Claude Code agent turns 208 to 226; plain 133 to 142.
+  - Full run (in progress): 10,948 rows (multidomain 3,844, math and science 5,379 regenerated with the provider sampling, 1,966 Claude Code agent turns at 12K to 64K context recorded through vLLM), TV objective, peak 1e-5: held-out expected tokens per round 3.167 at step 0, 3.260 at 250, 3.285 at 500.
 
 ### Slice 16 — Muse Glimmer 1.5 on Apple Silicon: Meta's trained INT4 grid as MLX affine weights, gated against BF16
 - **Status:** `in_progress` (2026-12-20). The [import](benchmarks/receipts/quant/glimmer15/run.json), 8-bit KV quality at 64K and three sessions at 988K are measured on an M5 Pro with 64 GB. I published the [Mac recipe](https://github.com/avifenesh/glimmer15-mac-recipe). The 48 GB capacity figure remains an estimate.

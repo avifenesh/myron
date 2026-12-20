@@ -135,6 +135,79 @@ class Teacher:
         return out
 
 
+class MemraTeacher:
+    """The served checkpoint as teacher: memra's qwen4exp_teacher prefills each sequence and
+    writes the DFlash2 tap columns and the top-K logits per position (the reads and head a
+    served round sees). Embedding and head for the drafter come from the BF16 tensors of the
+    reference checkpoint (--target)."""
+
+    def __init__(self, bin_path: str, ckpt: str, d2dir: str, ref: str, workdir: str, env: dict,
+                 chunk: int = 1024, k: int = 20):
+        import subprocess
+
+        from safetensors import safe_open
+
+        idx = json.loads((Path(ref) / "model.safetensors.index.json").read_text())["weight_map"]
+        names = {"embed": "model.language_model.embed_tokens.weight", "head": "lm_head.weight"}
+        for key, name in names.items():
+            with safe_open(str(Path(ref) / idx[name]), "pt", device="cuda") as f:
+                setattr(self, key, f.get_tensor(name).to(torch.bfloat16))
+        self.dir = Path(workdir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.k = k
+        self.proc = subprocess.Popen([bin_path, ckpt, d2dir, str(self.dir), str(chunk), str(k)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     env={**os.environ, **env}, bufsize=1)
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("memra teacher exited during load")
+            if line.startswith("{") and json.loads(line).get("kind") == "ready":
+                break
+        self.n = 0
+
+    @torch.no_grad()
+    def run(self, seqs: list[list[int]]):
+        import numpy as np
+
+        out = []
+        for s in seqs:
+            self.n += 1
+            sid = f"s{self.n}"
+            self.proc.stdin.write(json.dumps({"id": sid, "ids": s}) + "\n")
+            self.proc.stdin.flush()
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("memra teacher exited")
+                if line.startswith("{"):
+                    r = json.loads(line)
+                    if r.get("id") == sid:
+                        break
+            t, w = r["rows"], r["width"]
+            tp = self.dir / f"{sid}.taps"
+            kp = self.dir / f"{sid}.topk"
+            taps = torch.from_numpy(np.fromfile(tp, dtype=np.uint16).reshape(t, w).view(np.int16)).cuda().view(torch.bfloat16)
+            kb = np.fromfile(kp, dtype=np.uint8)
+            ids = torch.from_numpy(kb[: t * self.k * 4].view(np.uint32).astype(np.int64).reshape(t, self.k)).cuda()
+            vals = torch.from_numpy(kb[t * self.k * 4:].view(np.float32).reshape(t, self.k).copy()).cuda()
+            tp.unlink()
+            kp.unlink()
+            out.append((taps, (ids, vals)))
+        return out
+
+
+@torch.no_grad()
+def serve_dist_topk(ids: torch.Tensor, vals: torch.Tensor, temp: float, top_p: float, top_k: int):
+    """Serving sampler from the target's top-K logits (value-descending)."""
+    v, i = vals[:, :top_k].float() / temp, ids[:, :top_k]
+    p = v.softmax(-1)
+    c = p.cumsum(-1)
+    keep = (c - p) < top_p
+    p = torch.where(keep, p, torch.zeros_like(p))
+    return i, p / p.sum(-1, keepdim=True)
+
+
 @torch.no_grad()
 def serve_dist(logits: torch.Tensor, temp: float, top_p: float, top_k: int):
     """Serving sampler distribution: temperature, top-k, top-p. Returns (ids [N,k], probs [N,k])."""
@@ -154,11 +227,16 @@ def nucleus(q: torch.Tensor, top_p: float) -> torch.Tensor:
     return out / out.sum(-1, keepdim=True)
 
 
-def slot_terms(model, head, h, prev, t_ids, t_p, temp, k, q_top_p):
-    """Unary + selector losses and acceptance for rows h [N,H] (one temperature)."""
+def slot_terms(model, head, h, prev, t_ids, t_p, gold, temp, k, q_top_p, hard, sel_loss="ce"):
+    """Unary + selector losses and acceptance for rows h [N,H] (one temperature).
+    hard: SpecForge's objective (cross-entropy on the sampled token, selector CE on its
+    index among the candidates); else soft targets from the serving distribution."""
     logits = (h.to(head.dtype) @ head.T).float() / temp
     logp = logits.log_softmax(-1)
-    unary = -(t_p * logp.gather(-1, t_ids)).sum(-1)
+    if hard:
+        unary = -logp.gather(-1, gold[:, None])[:, 0]
+    else:
+        unary = -(t_p * logp.gather(-1, t_ids)).sum(-1)
     with torch.no_grad():
         cand = logits.topk(k, -1).indices
     sc = model.candidate_selector.scores(h.float(), prev, cand, logits.gather(-1, cand) * temp) / temp
@@ -166,15 +244,28 @@ def slot_terms(model, head, h, prev, t_ids, t_p, temp, k, q_top_p):
     # p_serve restricted to the candidates (mass outside the set is a constant in the loss).
     match = (cand[:, :, None] == t_ids[:, None, :]).float()
     p_c = (match * t_p[:, None, :]).sum(-1)
-    sel = -(p_c * lq).sum(-1)
+    if hard:
+        hit = cand == gold[:, None]
+        sel = -(hit.float() * lq).sum(-1)
+    elif sel_loss == "tv":
+        # acceptance itself: the rejection test keeps sum_c min(p, q) of the proposal
+        sel = -torch.minimum(p_c, lq.exp()).sum(-1)
+    elif sel_loss == "tvce":
+        sel = -torch.minimum(p_c, lq.exp()).sum(-1) - 0.1 * (p_c * lq).sum(-1)
+    else:
+        sel = -(p_c * lq).sum(-1)
     with torch.no_grad():
         q = nucleus(lq.exp(), q_top_p)
         alpha = torch.minimum(p_c, q).sum(-1)
-    return unary, sel, alpha
+        # unary-only proposal over the full vocabulary (no selector), for diagnosis
+        qu = logp.gather(-1, t_ids).exp()
+        alpha_u = torch.minimum(t_p, qu).sum(-1)
+    return unary, sel, torch.stack((alpha, alpha_u, unary.detach(), sel.detach()), -1)
 
 
 def seq_loss(model, cfg, teacher, taps, final, ids, p0, thinking, anchors_n, gamma, rng, sel_coef,
-             q_top_p, train: bool, chunk: int = 2048):
+             q_top_p, train: bool, hard: bool = False, unary_coef: float = 1.0, sel_loss: str = "ce",
+             chunk: int = 2048):
     dev = taps.device
     L = len(ids)
     b = cfg.block
@@ -188,31 +279,39 @@ def seq_loss(model, cfg, teacher, taps, final, ids, p0, thinking, anchors_n, gam
     ids_t = torch.tensor(ids, device=dev)
     blk = torch.full((len(anchors), b), cfg.mask_token, device=dev, dtype=torch.long)
     blk[:, 0] = ids_t[a]
+    # The drafter sees at most the last `window` context rows before each block query.
+    c0 = max(0, int(a.min()) - cfg.window)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        ctx = model.context(taps[:int(a.max())])
-        out = model(ctx, teacher.embed[blk].to(torch.bfloat16), a)  # [M, b, H]
+        ctx = model.context(taps[c0:int(a.max())])
+        out = model(ctx, teacher.embed[blk].to(torch.bfloat16), a, c0)  # [M, b, H]
     slot = torch.arange(1, b, device=dev)
     tgt = a[:, None] + slot[None, :]  # token positions predicted by slots 1..b-1
     valid = tgt < L
     tgt_c = tgt.clamp(max=L - 1)
     h = out[:, 1:].reshape(-1, out.shape[-1])
     prev = ids_t[(tgt_c - 1).reshape(-1)]
+    gold = ids_t[tgt_c.reshape(-1)]
     with torch.no_grad():
-        t_ids, t_p = serve_dist(final[(tgt_c - 1).reshape(-1)] @ teacher.head.T, temp, top_p, top_k)
+        rows = (tgt_c - 1).reshape(-1)
+        if isinstance(final, tuple):
+            t_ids, t_p = serve_dist_topk(final[0][rows], final[1][rows], temp, top_p, top_k)
+        else:
+            t_ids, t_p = serve_dist(final[rows] @ teacher.head.T, temp, top_p, top_k)
     w = torch.exp(-(slot.float() - 1) / gamma)[None, :].expand_as(tgt).reshape(-1)
     vm = valid.reshape(-1).float()
     us, ss, al = [], [], []
     for s in range(0, h.shape[0], chunk):
         sl = slice(s, s + chunk)
-        args = (h[sl], prev[sl], t_ids[sl], t_p[sl])
-        f = lambda hh, pp, ti, tp: slot_terms(model, teacher.head, hh, pp, ti, tp, temp, cfg.top_k, q_top_p)
+        args = (h[sl], prev[sl], t_ids[sl], t_p[sl], gold[sl])
+        f = lambda hh, pp, ti, tp, gg: slot_terms(model, teacher.head, hh, pp, ti, tp, gg, temp, cfg.top_k, q_top_p, hard, sel_loss)
         u, se, alp = checkpoint(f, *args, use_reentrant=False) if train else f(*args)
         us.append(u); ss.append(se); al.append(alp)
     u, se, alp = torch.cat(us), torch.cat(ss), torch.cat(al)
     denom = (w * vm).sum()
-    loss = ((u + sel_coef * se) * w * vm).sum() / denom
-    alpha = (alp * vm).reshape(len(anchors), b - 1)
-    return loss, alpha.detach(), valid
+    loss = ((unary_coef * u + sel_coef * se) * w * vm).sum() / denom
+    alpha = (alp[:, 0] * vm).reshape(len(anchors), b - 1)
+    extra = (alp[:, 1:] * vm[:, None]).sum(0)  # alpha_unary, unary loss, selector loss (sums)
+    return loss, alpha.detach(), valid, extra.detach(), vm.sum()
 
 
 def tau_from(alpha_sum: torch.Tensor, n: torch.Tensor) -> tuple[list[float], float]:
@@ -229,19 +328,29 @@ def evaluate(model, cfg, teacher, batches, args):
     rng = random.Random(7)
     asum = torch.zeros(cfg.block - 1, device="cuda")
     n = torch.zeros(cfg.block - 1, device="cuda")
+    lsum, lcount = 0.0, 0
+    ex = torch.zeros(3, device="cuda")
+    en = torch.zeros((), device="cuda")
     with torch.no_grad():
         for batch in batches:
             feats = teacher.run([r["ids"] for r in batch])
             for r, (taps, final) in zip(batch, feats):
                 res = seq_loss(model, cfg, teacher, taps, final, r["ids"], r["p0"], r["thinking"],
-                               args.anchors, args.gamma, rng, args.sel_coef, args.q_top_p, False)
+                               args.anchors, args.gamma, rng, args.sel_coef, args.q_top_p, False, args.hard, args.unary_coef, args.sel_loss)
                 if res is None:
                     continue
-                _, alpha, valid = res
+                loss, alpha, valid, extra, nv = res
+                ex += extra
+                en += nv
+                lsum += float(loss)
+                lcount += 1
                 asum += alpha.sum(0)
                 n += valid.float().sum(0)
     model.train()
-    return tau_from(asum, n)
+    a, tau = tau_from(asum, n)
+    e = (ex / en.clamp(min=1)).tolist()
+    print(f"[d2]   diag alpha_unary {e[0]:.4f} unary_ce {e[1]:.4f} sel_ce {e[2]:.4f}", flush=True)
+    return a, tau, lsum / max(lcount, 1)
 
 
 def main() -> None:
@@ -258,12 +367,21 @@ def main() -> None:
     ap.add_argument("--anchors", type=int, default=512)
     ap.add_argument("--gamma", type=float, default=7.0)
     ap.add_argument("--sel-coef", type=float, default=1.0)
+    ap.add_argument("--sel-loss", choices=["ce", "tv", "tvce"], default="ce")
+    ap.add_argument("--unary-coef", type=float, default=1.0,
+                    help="weight of the full-vocabulary unary loss; the proposal is the selector softmax")
     ap.add_argument("--q-top-p", type=float, default=0.9)
     ap.add_argument("--eval-rows", type=int, default=160)
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--gpu-mem", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--hard", action="store_true", help="SpecForge hard-label objective instead of soft serving targets")
+    ap.add_argument("--beta2", type=float, default=0.95)
+    ap.add_argument("--memra-bin", default="", help="memra qwen4exp_teacher: use the served checkpoint as teacher")
+    ap.add_argument("--memra-ckpt", default="")
+    ap.add_argument("--memra-env", default="", help="space-separated KEY=VALUE serving env for the teacher")
+    ap.add_argument("--memra-dir", default="/dev/shm/d2teacher")
     args = ap.parse_args()
 
     from safetensors.torch import load_file, save_file
@@ -276,13 +394,17 @@ def main() -> None:
     rng.shuffle(rows)
     held, rows = rows[: args.eval_rows], rows[args.eval_rows:]
     eval_batches = pack(held, args.budget)
-    teacher = Teacher(args.target, cfg.taps, args.gpu_mem, args.budget, args.max_len)
+    if args.memra_bin:
+        env = dict(kv.split("=", 1) for kv in args.memra_env.split())
+        teacher = MemraTeacher(args.memra_bin, args.memra_ckpt, args.init, args.target, args.memra_dir, env)
+    else:
+        teacher = Teacher(args.target, cfg.taps, args.gpu_mem, args.budget, args.max_len)
     torch.manual_seed(args.seed)
     model = DFlash2(cfg).cuda().float()
     load_export(model, load_file(str(Path(args.init) / "model.safetensors")))
     print(f"[d2] rows {len(rows)} held {len(held)} params {param_count(model)/1e6:.1f}M", flush=True)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, args.beta2), weight_decay=0.0)
     batches = pack(rows, args.budget)
     total = int(len(batches) * args.epochs)
     if args.max_steps:
@@ -291,22 +413,25 @@ def main() -> None:
         opt, lambda s: min(1.0, (s + 1) / args.warmup) * 0.5 * (1 + math.cos(math.pi * min(s, total) / total)))
 
     log = open(out / "train.jsonl", "a")
-    alpha0, tau0 = evaluate(model, cfg, teacher, eval_batches, args)
-    print(f"[d2] baseline tau {tau0:.3f} alpha {[round(x, 3) for x in alpha0]}", flush=True)
+    alpha0, tau0, l0 = evaluate(model, cfg, teacher, eval_batches, args)
+    print(f"[d2] baseline tau {tau0:.3f} loss {l0:.4f} alpha {[round(x, 3) for x in alpha0]}", flush=True)
     log.write(json.dumps({"step": 0, "tau": tau0, "alpha": alpha0}) + "\n"); log.flush()
     best = tau0
     step, t0 = 0, time.time()
+    t_teacher = 0.0
     while step < total:
         rng.shuffle(batches)
         for batch in batches:
             if step >= total:
                 break
+            tt0 = time.time()
             feats = teacher.run([r["ids"] for r in batch])
+            t_teacher += time.time() - tt0
             opt.zero_grad(set_to_none=True)
             lsum, nseq = 0.0, 0
             for r, (taps, final) in zip(batch, feats):
                 res = seq_loss(model, cfg, teacher, taps, final, r["ids"], r["p0"], r["thinking"],
-                               args.anchors, args.gamma, rng, args.sel_coef, args.q_top_p, True)
+                               args.anchors, args.gamma, rng, args.sel_coef, args.q_top_p, True, args.hard, args.unary_coef, args.sel_loss)
                 if res is None:
                     continue
                 loss = res[0] / len(batch)
@@ -319,11 +444,12 @@ def main() -> None:
             step += 1
             if step % 10 == 0:
                 print(f"[d2] step {step}/{total} loss {lsum/max(nseq,1):.4f} gn {float(gn):.3f} "
-                      f"lr {sched.get_last_lr()[0]:.2e} {(time.time()-t0)/step:.2f}s/step", flush=True)
+                      f"lr {sched.get_last_lr()[0]:.2e} {(time.time()-t0)/step:.2f}s/step (teacher {t_teacher/step:.2f})", flush=True)
                 log.write(json.dumps({"step": step, "loss": lsum / max(nseq, 1), "gn": float(gn)}) + "\n"); log.flush()
             if step % args.eval_every == 0 or step == total:
-                alpha, tau = evaluate(model, cfg, teacher, eval_batches, args)
-                print(f"[d2] eval step {step} tau {tau:.3f} (base {tau0:.3f}) alpha {[round(x, 3) for x in alpha]}", flush=True)
+                alpha, tau, lv = evaluate(model, cfg, teacher, eval_batches, args)
+                print(f"[d2] eval step {step} tau {tau:.3f} (base {tau0:.3f}) loss {lv:.4f} (base {l0:.4f}) "
+                      f"alpha {[round(x, 3) for x in alpha]}", flush=True)
                 log.write(json.dumps({"step": step, "tau": tau, "alpha": alpha}) + "\n"); log.flush()
                 if tau > best:
                     best = tau
@@ -333,6 +459,10 @@ def main() -> None:
                     (d / "config.json").write_text((Path(args.init) / "config.json").read_text())
                     (d / "receipt.json").write_text(json.dumps({"step": step, "tau": tau, "alpha": alpha,
                                                                  "tau_base": tau0, "alpha_base": alpha0}))
+    d = out / "last"
+    d.mkdir(exist_ok=True)
+    save_file(export_state_dict(model), str(d / "model.safetensors"))
+    (d / "config.json").write_text((Path(args.init) / "config.json").read_text())
     print(f"[d2] done best tau {best:.3f} base {tau0:.3f}", flush=True)
 
 
