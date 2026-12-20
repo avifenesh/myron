@@ -1101,3 +1101,7 @@ The BF16 target with banding and an MXFP8 draft head [delivered 22.83 tokens/s](
 ## 2026-12-20 22:02 Jerusalem · Slice 17 · Prefill at 8K
 
 On two GB10s, [changing tuned prefill from 256 to 1,024 tokens](benchmarks/receipts/quant/flash/native-prefill-chunk.json) reduced median time to first token from 17.46 to 12.58 seconds. The same 106 weight files, reader, recipe source and 12 request identities were verified. Decode stayed near 26.8 tokens/s. First visible text took longer among responses with visible text (28.39 versus 32.18 seconds), and MultiFieldQA F1 fell by 14.16 points. One of the twelve responses hit the output cap. This is a first-token latency result on one launch per core.
+
+## 2026-12-20 22:24 Jerusalem · Slice 17 · Quality on the measured banded cores
+
+I ran plain decode on [the same two signed cores used for 8K timing](benchmarks/receipts/quant/flash/native-bound-quality.json). The 26.88 decode tokens/s core matched 143/144 teacher choices and 91/92 replay choices. Its 144 likelihood observations had the same digest as the unbanded A16 core. The 1,024-token core matched 142/144 and 89/92. Both answered all four short questions correctly. Mean NLL increased by 0.00086 and 0.00777 respectively against original BF16. Neither core earns promotion; only the 256-token core meets all four thresholds against the same-reader BF16 control.

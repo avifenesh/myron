@@ -175,7 +175,16 @@ The [plain-decode comparison](../../benchmarks/receipts/quant/flash/native-preci
 | MXFP8 weights, BF16 GDP inputs | 143/144 | −0.0066 (−0.047 to +0.030) | 91/92 | 4/4 |
 | MXFP8 weights, automatic inputs | 143/144 | −0.00001 (−0.030 to +0.028) | 88/92 | 4/4 |
 
-Unbanded MXFP8 weights with BF16 GDP inputs meet all four thresholds relative to the BF16 export in the table. Against the original BF16 export, the same candidate misses two thresholds: mean NLL rises by 0.00086 and cold replay matches 91 of the required 92 choices. Replay drift also occurs with a BF16 target; the comparison does not isolate its cause. The 26.88 tokens/s result measures a different, banded core.
+Unbanded MXFP8 weights with BF16 GDP inputs meet all four thresholds relative to the BF16 export in the table. Against the original BF16 export, the same candidate misses two thresholds: mean NLL rises by 0.00086 and cold replay matches 91 of the required 92 choices. Replay drift also occurs with a BF16 target; the comparison does not isolate its cause.
+
+The [plain-decode checks on the exact banded cores](../../benchmarks/receipts/quant/flash/native-bound-quality.json) give the following results. The 256-token core produced the same 144 likelihood observations as its unbanded counterpart. It is the fastest measured core for decode, but it misses the original quality gate. The 1,024-token core misses both gates.
+
+| Banded core | 8K decode tokens/s | Teacher top-1 | Mean NLL change vs original BF16 | Cold replay | Short answers |
+|---|---:|---:|---:|---:|---:|
+| 256-token chunks, tuning off | 26.88 | 143/144 | +0.00086 | 91/92 | 4/4 |
+| 1,024-token chunks, tuning enabled | 26.82 | 142/144 | +0.00777 | 89/92 | 4/4 |
+
+The promotion gate uses the observed mean NLL, with no increase allowed. Both paired 95% intervals include zero. The teacher and replay checks use short prompts; they do not measure quality across an 8K prefill boundary.
 
 ### Prefill chunk size at 8K
 
