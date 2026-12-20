@@ -805,6 +805,8 @@ I measured the real batched cycle with extra synchronizations. At 988K, two posi
 
 ## 2026-12-20 04:32 Jerusalem · Slice 16 · The cost of reading Glimmer's weights
 
+The installed build here is oMLX `glimmer15-recipe-4` (`f6dc5aa9`), including selective SSD prefetch and packed join views. The 03:21 entry measures the decode changes alone at `4ff42dd0`.
+
 I replayed all 417 target projections on the installed fourth engine, same M5 Pro with 64 GB, macOS 27.2, MLX 0.32.5. The 15.14 GB of projection weights took 54.35 ms for one row and 58.72 ms for six rows. That works out to 278.51 and 257.79 GB/s against the best streaming median of 279.72. At 15 rows it took 66.45 ms, at 18 it took 82.44. MLX's own route beat the verify route on some shapes. In five rounds of three short responses I measured 69.29 versus 69.00 aggregate tok/s when bypassing verify routing for 6 to 16 target rows. At 988K the stable cycle was slightly slower. I kept the existing route.
 
 On the installed wheel, three rounds of 512 generated tokens on the cached 988K document gave 14.44 tok/s for a single session and 8.00 each for three. I repeated both tests with a two-position draft block and one verified proposal: 14.67 and 7.75. All 24 requests stopped at the cap during reasoning. Median three-request wall time was within a second between the modes.

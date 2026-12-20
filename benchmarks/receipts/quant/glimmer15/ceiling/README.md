@@ -4,6 +4,8 @@ I used the [public Mac recipe](https://github.com/avifenesh/glimmer15-mac-recipe
 
 ## Installed engine 4: longer responses
 
+The installed engine is [oMLX `glimmer15-recipe-4`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-4) at `f6dc5aa9`. It includes both the decode changes and the selective SSD prefetch and packed join changes. The earlier decode-only experiment used `4ff42dd0` and read all snapshots.
+
 I ran the [released wheels](https://github.com/avifenesh/omlx/releases/tag/glimmer15-recipe-4) on the same cached 988K document, this time allowing 512 generated tokens per request. I ran three rounds with one request, followed by three rounds with three requests. The three-request test reused the loaded model. I repeated the sequence on a fresh process with `dflash_block_size=2` and `dflash_verify_mode="dflash"`, which verifies the anchor and one proposal each cycle.
 
 | Mode | Sessions | Median decode tok/s each | Median first token, s | Median wall tok/s total | Peak so far |
@@ -54,7 +56,7 @@ I replayed [all 417 quantized target projections](projections.json) with synthet
 | 3 × 6 | 83.89 | 82.44 | 183.60 |
 | 3 × 9 | 88.01 | 87.84 | 172.31 |
 
-Stock MLX won several isolated shapes. On the server I also tested leaving target verification to MLX for 6 to 16 total positions, with drafting unchanged (`stock_` in `batch3` and `million5`). Across five rounds of three short responses of 384 tokens, mean wall throughput was 69.00 tok/s on the recipe and 69.29 on the alternative. At 988K with one verified proposal the median stable three-request cycle took 183.02 ms on the recipe and 185.15 ms on the alternative. I kept the current routing.
+Stock MLX won several isolated shapes. On the server I also tested leaving target verification to MLX for 6 to 16 total positions, with drafting unchanged (`stock_` in `batch3` and `million5`). Across five rounds of three short responses of 384 tokens, mean wall throughput was 69.00 tok/s on the recipe and 69.29 on the alternative. At 988K with one verified proposal the [median stable three-request cycle](million5-stable.json) took 183.02 ms on the recipe and 185.15 ms on the alternative. I pooled 295 and 307 intervals respectively where the requested and actual depths both equaled one. I kept the current routing.
 
 I synchronized after the target, sampling and draft operations in [a separate run](stage-medians.json). At 988K the most common verify used the anchor and one proposal per session. Over 128 cycles, the median was 189.33 ms: 167.59 ms on the target, 19.59 ms drafting, 0.64 ms sampling. A second proposal brought the cycle to 240.11 ms. On short prompts the most common verify was five positions per session. Its median was 106.28 ms: 83.22 ms target, 20.06 ms draft, 0.73 ms sampling. Medians of components need not sum to the median total.
 
