@@ -903,3 +903,52 @@ def test_stage_profile_separates_actual_widths_and_decomposes_each_cycle():
     ]))
     assert [(row["width"], row["cycles"]) for row in result] == [(2, 3), (4, 1)]
     assert result[0]["other_ms"] == 3
+
+
+def test_profile_remainders_use_paired_samples_and_layout_follows_each_cache():
+    pytest.importorskip("mlx.core")
+    from tools.quant.context_depth_profile import Profile
+
+    profile = object.__new__(Profile)
+    profile.fmt = "native"
+    profile.ids = lambda n: n
+    times = iter([(1, 0, 0), (10, 2, 2), (10, 7, 1), (10, 1, 5)] * 2)
+
+    def forward(*args):
+        total, attention, head = next(times)
+        return total, {"attn_global": attention, "head": head}
+
+    profile.forward = forward
+    results = profile.time_case("decode", 1, 3, lambda: ([], lambda: None))
+    assert [run["rest"] for run in results["split_runs_ms"]] == [6000, 2000, 4000]
+    assert results["split_ms"]["rest"] == 4000
+    for offset in (128, 256):
+        array = np.zeros((1, 2, offset + 64, 128), dtype=np.float16)
+        cache = types.SimpleNamespace(keys=array, values=array, offset=offset)
+        layout = profile.layout([cache])
+        assert layout["offset"] == offset
+        assert layout["keys"] == layout["values"] == [[1, 2, offset + 64, 128], "float16"]
+
+
+@pytest.mark.parametrize("case", ["timeout", "http", "response"])
+def test_depth_receipt_classifies_failures_without_saving_private_details(monkeypatch, case):
+    import io
+    import urllib.error
+
+    from tools.quant import conc_depth
+
+    def fail(*args, **kwargs):
+        if case == "timeout":
+            raise urllib.error.URLError(TimeoutError("private"))
+        if case == "http":
+            raise urllib.error.HTTPError("private", 503, "unavailable", {}, io.BytesIO(b"private"))
+        return io.BytesIO(b"private")
+
+    monkeypatch.setattr(conc_depth.urllib.request, "urlopen", fail)
+    out = [None]
+    conc_depth.ask(8017, "test", "private", "prompt", 256, out, 0, 1, None)
+    assert out[0]["error"] == case
+    assert out[0]["wall_s"] >= 0
+    if case == "http":
+        assert out[0]["status"] == 503
+    assert "private" not in json.dumps(out)

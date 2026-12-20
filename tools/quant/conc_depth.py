@@ -7,9 +7,11 @@ Pass --plain with a UTF-8 text file in place of the panel to run the same worklo
 The size is in groups of four characters. Read prompt_tokens for the actual token count.
 """
 import argparse
+import http.client
 import json
 import threading
 import time
+import urllib.error
 import urllib.request
 
 TASKS = ["List the ten most important named people, places or works in the text above, one line each.",
@@ -51,19 +53,29 @@ def ask(port, model, doc, task, max_tokens, out, index, timeout, reference):
                "temperature": 1.0, "top_p": 0.95, "top_k": 64, "chat_template_kwargs": {"reasoning_effort": "high"}}
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
-    start = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        response = json.load(resp)
-    usage = response["usage"]
-    out[index] = {**response_stats(response), "prompt_tokens": usage["prompt_tokens"],
+    start = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            response = json.load(resp)
+        usage = response["usage"]
+        result = {**response_stats(response), "prompt_tokens": usage["prompt_tokens"],
                   "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
                   "ttft_s": round(usage["time_to_first_token"], 2),
                   "decode_tok_s": round(usage["generation_tokens_per_second"], 2),
-                  "completion_tokens": usage["completion_tokens"], "wall_s": round(time.time() - start, 2)}
-    if reference is not None:
-        answer = response["choices"][0]["message"].get("content") or ""
-        expected = f"Session {reference}." if index == 1 else reference
-        out[index]["matched"] = answer.strip() == expected
+                  "completion_tokens": usage["completion_tokens"]}
+        if reference is not None:
+            answer = response["choices"][0]["message"].get("content") or ""
+            expected = f"Session {reference}." if index == 1 else reference
+            result["matched"] = answer.strip() == expected
+    except urllib.error.HTTPError as exc:
+        result = {"error": "http", "status": exc.code}
+        exc.close()
+    except (OSError, http.client.HTTPException) as exc:
+        cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        result = {"error": "timeout" if isinstance(cause, TimeoutError) else "transport"}
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        result = {"error": "response"}
+    out[index] = {**result, "wall_s": round(time.monotonic() - start, 2)}
 
 
 def main():
@@ -95,19 +107,19 @@ def main():
         threads = [threading.Thread(target=ask, args=(args.port, args.model, doc, tasks[i], args.max_tokens,
                                                      out, i, args.timeout, args.session if args.recall else None))
                    for i in range(args.sessions)]
-        start = time.time()
+        start = time.monotonic()
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        row = {"wall_s": round(time.time() - start, 2), "each": out}
+        row = {"wall_s": round(time.monotonic() - start, 2), "each": out}
         report["rounds"].append(row)
-        failed = failed or None in out
+        failed = failed or any(entry is None or "error" in entry for entry in out)
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=1)
         print(json.dumps(row), flush=True)
     if failed:
-        raise SystemExit("a session failed: its entry is null")
+        raise SystemExit("a session failed; inspect the affected round in the output file")
     if args.recall and any(not row["matched"] or row["finish_reason"] != "stop"
                            for run in report["rounds"] for row in run["each"]):
         raise SystemExit("incomplete answer or first-line recall mismatch")

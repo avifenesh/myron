@@ -39,6 +39,8 @@ For an independent check, the short target forward with two positions per reques
 
 I repeated the 1 GiB read test later and saw 260.19 GB/s. At that rate the same single pass takes 136.38 ms. For a single session the target-only step at 988K took 89.03 ms against a one-read estimate of 78.36 to 84.24 ms. The short step took 64.50 ms against 54.12 to 58.19 ms. The profiler restores each sliding window and resets the write cursors between measurements. The old version let the short prefix grow between samples.
 
+Those target-only times are from `wheel3-profile.json`. Its old split breakdown subtracted medians across different samples. Use [the paired rerun](profile-paired.json) for the breakdown: it subtracts components within each timed call and records the layout separately at every depth. I measured 87.91 ms at 988K and 69.08 ms at 512 tokens on that rerun. I added a real 2,048-token prefill to check the packed dtype and shape alongside the fabricated cases.
+
 ## Reproduce the server comparison
 
 Install the recipe and start `./serve.sh` in its directory. The examples below run from the Myron checkout. All three requests use temperature 1, top-p 0.95, top-k 64 and high reasoning effort. The short test replaces the session ID on every request and discards one warm-up round.
@@ -105,7 +107,7 @@ P="$HOME/glimmer15/venv/bin/python"
 T="$HOME/glimmer15/models/glimmer15"
 D="$HOME/glimmer15/drafter"
 "$P" tools/quant/glimmer_bandwidth.py "$T" "$D" --out bandwidth.json
-"$P" tools/quant/context_depth_profile.py "$T" --format affine8 --depths 0,64000,988000 \
+"$P" tools/quant/context_depth_profile.py "$T" --format affine8 --depths 0,2048,64000,988000 --real-depths 2048 \
     --chunk 256 --rows 2,3,4,5,6,8,9,12,16 --runs 2 --step-runs 8 --final-layer --out profile.json
 "$P" tools/quant/affine_batch_mask.py --out masks.json
 "$P" tools/quant/affine_batch_mask.py --model-mask --out model-mask.json
@@ -126,3 +128,5 @@ For a breakdown of real batched decode, replace the `omlx` executable in the lau
 `batch1` and `million1` use the third engine. `million2` tests the implicit mask against it. `batch2` and `million3` use the implicit mask throughout. Each file covers one instrumented server process. `base` is adaptive verification, `dN` requests N proposals after the first cycle, `bN` sets the draft block width including the anchor, `wide` uses the trained width, `mask` keeps the mask implicit and `g128` tries another projection kernel. `aN` stops when the mean cumulative draft probability falls below N percent. `ax` estimates the threshold from measured cycle times. These are experiments, not installer settings.
 
 The three-row intervals count one plus the mean accepted proposals per row, divided by the measured cycle time. This nominal rate excludes restores, joins, ordinary decoding and any tail after a request leaves. Only the HTTP measurements cover the entire round.
+
+`million4` uses `f6dc5aa9` with the same document and one verified proposal. I ran draft blocks of five, two and three positions, then the adaptive default, then the reverse order (`r`). The first five-position run includes compilation. On the return pass the three fixed widths reached 8.45, 8.38 and 8.46 nominal tok/s per session during shared intervals. Shrinking the block below five did little. The adaptive run reached 7.50. Fixed depth one still has an advantage on this document, but it sacrifices the extra accepted positions that pay off on short inputs. I kept the adaptive default.
