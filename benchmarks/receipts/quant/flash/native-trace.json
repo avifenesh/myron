@@ -1,0 +1,66 @@
+{
+  "core_metadata_sha256": "de5fbfdeb989a356771473b372d28e514b1b7c2f6debfc0ffd20b1355b745659",
+  "binary_sha256": "84054e3e647e221802146672dee3b74a3f694fab96422005c7ac65d5fc466a81",
+  "scope": "Instrumented CUDA graph node timings for seven functional requests, not serving throughput.",
+  "hardware": "Two NVIDIA GB10s, two RoCE rails",
+  "nsys": "2025.3.2",
+  "width": 2,
+  "rounds": 76,
+  "attribution": "CUPTI graph node upper bits grouped by CUDA launch correlation and process. Matched the number of speculative launches to Flare counters on rank zero. Projection dimensions and call counts distinguish the 40 GDP projections and output head.",
+  "limitations": "Kernel sums can overlap. The driver does not expose unified memory trace data. Inventory bytes are stored weights, not measured DRAM traffic.",
+  "uninstrumented_round_ms": 91.28751747068965,
+  "ranks": [
+    {
+      "rank": 0,
+      "database_sha256": "10e325b763ae656710e1d0e06d7aee018f86322244bdfbd92d3ab1bde6976129",
+      "host_graph_launches": 107,
+      "kernels_per_round": 1467,
+      "timed_kernels": 111492,
+      "median_kernel_span_ms": 91.715776,
+      "mean_kernel_union_ms": 91.06259788157895,
+      "mean_kernel_sum_ms": 97.4516632631579,
+      "mean_sums_ms": {
+        "bf16_gemv": 71.05480736842105,
+        "gdp_qkv_gate_subset": 30.08097263157895,
+        "vocabulary_subset": 6.245670736842105,
+        "routed_up": 8.58057297368421,
+        "routed_down": 11.071886644736841,
+        "roce_oneshot": 2.128326236842105
+      },
+      "stored_bytes": {
+        "weights.embedding": 1476395008,
+        "other": 7327591340,
+        "weights.lm_head": 1476395008,
+        "draft": 37032448,
+        "mixer.wqkv_gate": 6920601600,
+        "routed": 97051285904
+      }
+    },
+    {
+      "rank": 1,
+      "database_sha256": "2c49202e25b062e6ece641f05cbe17f416c94ae8684c326cd313ff6fce296db2",
+      "host_graph_launches": 107,
+      "kernels_per_round": 1467,
+      "timed_kernels": 111492,
+      "median_kernel_span_ms": 91.719552,
+      "mean_kernel_union_ms": 90.9974504868421,
+      "mean_kernel_sum_ms": 97.09824893421053,
+      "mean_sums_ms": {
+        "bf16_gemv": 72.24368518421052,
+        "gdp_qkv_gate_subset": 30.58643494736842,
+        "vocabulary_subset": 6.404077052631579,
+        "routed_up": 6.886804947368421,
+        "routed_down": 8.840414671052631,
+        "roce_oneshot": 4.70246272368421
+      },
+      "stored_bytes": {
+        "weights.embedding": 1476395008,
+        "other": 7327591340,
+        "weights.lm_head": 1476395008,
+        "draft": 37032448,
+        "mixer.wqkv_gate": 6920601600,
+        "routed": 79550389136
+      }
+    }
+  ]
+}

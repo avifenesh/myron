@@ -1,0 +1,648 @@
+{
+  "gpu": "NVIDIA GB10",
+  "torch": "2.14.0+cu130",
+  "cuda": "13.0",
+  "arch": "aarch64",
+  "python": "3.12.13",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+  "revision": "5941d164b2d55751022d52304750b9878eafac29",
+  "seed": 1220,
+  "tolerance": 1e-12,
+  "workload": "128 Gaussian latent rows per expert, 64 at std 1 and 64 at std 4; no routing",
+  "comparator": "TTGAI widths only; original w2 scales for every arm; no trunk",
+  "elapsed_seconds": 3.2982264990132535,
+  "peak_allocated_bytes": 468918272,
+  "rows": [
+    {
+      "layer": 12,
+      "expert": 0,
+      "sha256": "0a44162e14c90fc76f7d068e9fbf56fdc095ffaaf30cacb3229eddd751002e7a",
+      "published_width": {
+        "width": 1920,
+        "discarded_energy": 0.0,
+        "relative_l2": 4.2592697013787983e-07,
+        "bf16_relative_l2": 6.477000056293036e-07,
+        "payload_bytes": 3172608,
+        "tp2_bytes": 3346176
+      },
+      "adaptive": {
+        "width": 1792,
+        "discarded_energy": 0.0,
+        "relative_l2": 4.2310929870836844e-07,
+        "bf16_relative_l2": 6.477000056293036e-07,
+        "payload_bytes": 2972672,
+        "tp2_bytes": 3146240,
+        "tp2_relative_l2": 5.905494404601086e-08
+      },
+      "matched_budget": {
+        "width": 1792,
+        "discarded_energy": 0.0,
+        "relative_l2": 4.2310929870836844e-07,
+        "bf16_relative_l2": 6.477000056293036e-07,
+        "payload_bytes": 2972672,
+        "tp2_bytes": 3146240
+      }
+    },
+    {
+      "layer": 14,
+      "expert": 0,
+      "sha256": "bfd2781ee389810af86c52de455476712586d28487867a97d3664a0ef1dbddd5",
+      "published_width": {
+        "width": 5760,
+        "discarded_energy": 0.0,
+        "relative_l2": 3.142879165807244e-07,
+        "bf16_relative_l2": 3.598029798013158e-05,
+        "payload_bytes": 9170688,
+        "tp2_bytes": 9344256
+      },
+      "adaptive": {
+        "width": 5632,
+        "discarded_energy": 0.0,
+        "relative_l2": 3.1246125331563235e-07,
+        "bf16_relative_l2": 3.598029798013158e-05,
+        "payload_bytes": 8970752,
+        "tp2_bytes": 9144320,
+        "tp2_relative_l2": 2.9047919269942213e-07
+      },
+      "matched_budget": {
+        "width": 5376,
+        "discarded_energy": 1.405634478644968e-07,
+        "relative_l2": 0.0002442343975417316,
+        "bf16_relative_l2": 0.0008752655703574419,
+        "payload_bytes": 8570880,
+        "tp2_bytes": 8744448
+      }
+    },
+    {
+      "layer": 16,
+      "expert": 0,
+      "sha256": "19263bf29defd886279db677dcaee30a7215db7177eaf503e0f4caef38c0ed7c",
+      "published_width": {
+        "width": 1792,
+        "discarded_energy": 2.450212642896675e-16,
+        "relative_l2": 4.223605571951339e-07,
+        "bf16_relative_l2": 3.051929161301814e-05,
+        "payload_bytes": 2972672,
+        "tp2_bytes": 3146240
+      },
+      "adaptive": {
+        "width": 1792,
+        "discarded_energy": 2.450212642896675e-16,
+        "relative_l2": 4.223605571951339e-07,
+        "bf16_relative_l2": 3.051929161301814e-05,
+        "payload_bytes": 2972672,
+        "tp2_bytes": 3146240,
+        "tp2_relative_l2": 5.8823999893320433e-08
+      },
+      "matched_budget": {
+        "width": 1792,
+        "discarded_energy": 2.450212642896675e-16,
+        "relative_l2": 4.223605571951339e-07,
+        "bf16_relative_l2": 3.051929161301814e-05,
+        "payload_bytes": 2972672,
+        "tp2_bytes": 3146240
+      }
+    },
+    {
+      "layer": 19,
+      "expert": 0,
+      "sha256": "eaf2c922cd2c5751f60f8d2917aff25fafb3d5159fd0c4a22f258925562a70dc",
+      "published_width": {
+        "width": 4224,
+        "discarded_energy": 6.820345388379338e-05,
+        "relative_l2": 0.006613316014409065,
+        "bf16_relative_l2": 0.0069907112047076225,
+        "payload_bytes": 6771456,
+        "tp2_bytes": 6945024
+      },
+      "adaptive": {
+        "width": 4608,
+        "discarded_energy": 0.0,
+        "relative_l2": 3.9983211763683357e-07,
+        "bf16_relative_l2": 3.624193413998e-05,
+        "payload_bytes": 7371264,
+        "tp2_bytes": 7544832,
+        "tp2_relative_l2": 3.8967135651546414e-07
+      },
+      "matched_budget": {
+        "width": 4352,
+        "discarded_energy": 1.5379362387655546e-06,
+        "relative_l2": 0.000990215572528541,
+        "bf16_relative_l2": 0.0018195563461631536,
+        "payload_bytes": 6971392,
+        "tp2_bytes": 7144960
+      }
+    },
+    {
+      "layer": 21,
+      "expert": 0,
+      "sha256": "8d83befee96aaff56ba32c7ce278991b9ffb475f146bc22fb03576ab269fe1ae",
+      "published_width": {
+        "width": 2304,
+        "discarded_energy": 0.0026302125960576328,
+        "relative_l2": 0.05307282507419586,
+        "bf16_relative_l2": 0.0531533844769001,
+        "payload_bytes": 3772416,
+        "tp2_bytes": 3945984
+      },
+      "adaptive": {
+        "width": 3584,
+        "discarded_energy": 0.0,
+        "relative_l2": 4.239692543706042e-07,
+        "bf16_relative_l2": 0.00012023535236949101,
+        "payload_bytes": 5771776,
+        "tp2_bytes": 5945344,
+        "tp2_relative_l2": 4.1260437910750625e-07
+      },
+      "matched_budget": {
+        "width": 2816,
+        "discarded_energy": 7.038788065544242e-06,
+        "relative_l2": 0.002690576948225498,
+        "bf16_relative_l2": 0.0034201836679130793,
+        "payload_bytes": 4572160,
+        "tp2_bytes": 4745728
+      }
+    },
+    {
+      "layer": 23,
+      "expert": 0,
+      "sha256": "866809ed09003a77c6e1649ecf5e98d6642e5d88ae347cf3dd01e69a0186dadd",
+      "published_width": {
+        "width": 3712,
+        "discarded_energy": 0.006759581551474768,
+        "relative_l2": 0.08287177234888077,
+        "bf16_relative_l2": 0.08288294076919556,
+        "payload_bytes": 5971712,
+        "tp2_bytes": 6145280
+      },
+      "adaptive": {
+        "width": 5376,
+        "discarded_energy": 0.0,
+        "relative_l2": 3.923606470834784e-07,
+        "bf16_relative_l2": 1.8374990759184584e-05,
+        "payload_bytes": 8570880,
+        "tp2_bytes": 8744448,
+        "tp2_relative_l2": 3.8521284295711666e-07
+      },
+      "matched_budget": {
+        "width": 4864,
+        "discarded_energy": 3.11866852738084e-07,
+        "relative_l2": 0.0004977087373845279,
+        "bf16_relative_l2": 0.0012932081008329988,
+        "payload_bytes": 7771136,
+        "tp2_bytes": 7944704
+      }
+    },
+    {
+      "layer": 26,
+      "expert": 0,
+      "sha256": "23526826821894be2e3510a3124392aee93bdd826fc1bb46a868c2ee8dc4c6e4",
+      "published_width": {
+        "width": 3328,
+        "discarded_energy": 0.0,
+        "relative_l2": 2.2635370555690315e-07,
+        "bf16_relative_l2": 6.400678103091195e-06,
+        "payload_bytes": 5371904,
+        "tp2_bytes": 5545472
+      },
+      "adaptive": {
+        "width": 2560,
+        "discarded_energy": 0.0,
+        "relative_l2": 2.1368229852214427e-07,
+        "bf16_relative_l2": 6.40146026853472e-06,
+        "payload_bytes": 4172288,
+        "tp2_bytes": 4345856,
+        "tp2_relative_l2": 4.625834719718114e-07
+      },
+      "matched_budget": {
+        "width": 2304,
+        "discarded_energy": 2.872789961755257e-10,
+        "relative_l2": 1.5149403225223068e-05,
+        "bf16_relative_l2": 0.00020445275004021823,
+        "payload_bytes": 3772416,
+        "tp2_bytes": 3945984
+      }
+    },
+    {
+      "layer": 28,
+      "expert": 0,
+      "sha256": "566c385b1affcea6f02c4404068306f64c746592d3d5acb9e90432e36b8d1dc0",
+      "published_width": {
+        "width": 3072,
+        "discarded_energy": 1.9487150381091785e-09,
+        "relative_l2": 4.4048778363503516e-05,
+        "bf16_relative_l2": 0.0003723811241798103,
+        "payload_bytes": 4972032,
+        "tp2_bytes": 5145600
+      },
+      "adaptive": {
+        "width": 3328,
+        "discarded_energy": 1.677310132260126e-15,
+        "relative_l2": 2.487227277470083e-07,
+        "bf16_relative_l2": 6.3137094912235625e-06,
+        "payload_bytes": 5371904,
+        "tp2_bytes": 5545472,
+        "tp2_relative_l2": 4.580255676955858e-07
+      },
+      "matched_budget": {
+        "width": 2816,
+        "discarded_energy": 8.792531166933418e-06,
+        "relative_l2": 0.00299206655472517,
+        "bf16_relative_l2": 0.003742615459486842,
+        "payload_bytes": 4572160,
+        "tp2_bytes": 4745728
+      }
+    },
+    {
+      "layer": 30,
+      "expert": 0,
+      "sha256": "ae2cb17b5b8b3939e1d55111b9329abe60534c36c5c430a64e3bd24cdf6ce490",
+      "published_width": {
+        "width": 4224,
+        "discarded_energy": 0.002612309234842105,
+        "relative_l2": 0.05531759560108185,
+        "bf16_relative_l2": 0.0554187186062336,
+        "payload_bytes": 6771456,
+        "tp2_bytes": 6945024
+      },
+      "adaptive": {
+        "width": 5376,
+        "discarded_energy": 0.0,
+        "relative_l2": 4.2576181158437976e-07,
+        "bf16_relative_l2": 4.8622059694025666e-05,
+        "payload_bytes": 8570880,
+        "tp2_bytes": 8744448,
+        "tp2_relative_l2": 4.19065287360354e-07
+      },
+      "matched_budget": {
+        "width": 4864,
+        "discarded_energy": 1.911965255145371e-07,
+        "relative_l2": 0.0005023838602937758,
+        "bf16_relative_l2": 0.0013460178161039948,
+        "payload_bytes": 7771136,
+        "tp2_bytes": 7944704
+      }
+    },
+    {
+      "layer": 33,
+      "expert": 0,
+      "sha256": "3d5e8e5a115f465619f6c005a3ce7129dc5155b4f46ccf27244bd7dc3d181877",
+      "published_width": {
+        "width": 6656,
+        "discarded_energy": 0.0,
+        "relative_l2": 1.8553896552475635e-07,
+        "bf16_relative_l2": 2.0179430066491477e-05,
+        "payload_bytes": 10570240,
+        "tp2_bytes": 10743808
+      },
+      "adaptive": {
+        "width": 6656,
+        "discarded_energy": 0.0,
+        "relative_l2": 1.8553896552475635e-07,
+        "bf16_relative_l2": 2.0179430066491477e-05,
+        "payload_bytes": 10570240,
+        "tp2_bytes": 10743808,
+        "tp2_relative_l2": 7.170545757162472e-08
+      },
+      "matched_budget": {
+        "width": 6400,
+        "discarded_energy": 4.750486636669619e-07,
+        "relative_l2": 0.0003902064054273069,
+        "bf16_relative_l2": 0.0010790027445182204,
+        "payload_bytes": 10170368,
+        "tp2_bytes": 10343936
+      }
+    },
+    {
+      "layer": 35,
+      "expert": 0,
+      "sha256": "67095d9bd6736cf3b99a77f6cd4c4024eb74a2ab740b3dc74627e74c3635b58d",
+      "published_width": {
+        "width": 6656,
+        "discarded_energy": 0.005244173501642601,
+        "relative_l2": 0.041555676609277725,
+        "bf16_relative_l2": 0.04161158204078674,
+        "payload_bytes": 10570240,
+        "tp2_bytes": 10743808
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 2.705968711325113e-07
+      },
+      "matched_budget": {
+        "width": 6912,
+        "discarded_energy": 2.5941798983629834e-12,
+        "relative_l2": 8.277815481960715e-07,
+        "bf16_relative_l2": 3.645344986580312e-05,
+        "payload_bytes": 10970112,
+        "tp2_bytes": 11143680
+      }
+    },
+    {
+      "layer": 37,
+      "expert": 0,
+      "sha256": "1c69bba4a3a8d77350e1bdf101ca6e891f6dce572a2b7ddb11ba2b4e7b623e8c",
+      "published_width": {
+        "width": 6272,
+        "discarded_energy": 0.0005391233559455346,
+        "relative_l2": 0.0185223575681448,
+        "bf16_relative_l2": 0.018676111474633217,
+        "payload_bytes": 9970432,
+        "tp2_bytes": 10144000
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.386424509699282e-07
+      },
+      "matched_budget": {
+        "width": 6656,
+        "discarded_energy": 2.1414542696294125e-05,
+        "relative_l2": 0.0038740758318454027,
+        "bf16_relative_l2": 0.004472600761801004,
+        "payload_bytes": 10570240,
+        "tp2_bytes": 10743808
+      }
+    },
+    {
+      "layer": 40,
+      "expert": 0,
+      "sha256": "5919237d5f7a93566539592cca38a4688bcfb02ab04649be71ce8a293219c785",
+      "published_width": {
+        "width": 7040,
+        "discarded_energy": 0.0,
+        "relative_l2": 1.7853730582828575e-07,
+        "bf16_relative_l2": 2.0226454466865107e-07,
+        "payload_bytes": 11170048,
+        "tp2_bytes": 11343616
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.606170366765582e-07
+      },
+      "matched_budget": {
+        "width": 6912,
+        "discarded_energy": 3.253305000050826e-08,
+        "relative_l2": 0.00013583237887360156,
+        "bf16_relative_l2": 0.000636360899079591,
+        "payload_bytes": 10970112,
+        "tp2_bytes": 11143680
+      }
+    },
+    {
+      "layer": 42,
+      "expert": 0,
+      "sha256": "34c7bbef24bcc8d537d00483841be61c5f20da838132b09a58793831190f8714",
+      "published_width": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.341502861076151e-07
+      },
+      "matched_budget": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      }
+    },
+    {
+      "layer": 44,
+      "expert": 0,
+      "sha256": "7453f35e1125170f1416257022520d1d8c05458d1618f3afea953c9e67833f3d",
+      "published_width": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 4.139219242915715e-07
+      },
+      "matched_budget": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      }
+    },
+    {
+      "layer": 47,
+      "expert": 0,
+      "sha256": "bec45296a4e078ad0bd4ee59160608241b7ee9dea399c7c7de4b7268e8595e32",
+      "published_width": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.830451760222786e-07
+      },
+      "matched_budget": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      }
+    },
+    {
+      "layer": 49,
+      "expert": 0,
+      "sha256": "abbf56acf2874c7150b3a91c509189e64c204060de7da2eef4934b9ea7e4af93",
+      "published_width": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.2411142569799267e-07
+      },
+      "matched_budget": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      }
+    },
+    {
+      "layer": 5,
+      "expert": 0,
+      "sha256": "f703565b4e1de34114bd119b034b5ea67cae7498fb61dd600ff55ef41e4de86c",
+      "published_width": {
+        "width": 2560,
+        "discarded_energy": 0.0,
+        "relative_l2": 2.304560240418141e-07,
+        "bf16_relative_l2": 3.766817826544866e-06,
+        "payload_bytes": 4172288,
+        "tp2_bytes": 4345856
+      },
+      "adaptive": {
+        "width": 2304,
+        "discarded_energy": 4.818537954104218e-16,
+        "relative_l2": 2.3131626392114413e-07,
+        "bf16_relative_l2": 1.7227682747034123e-06,
+        "payload_bytes": 3772416,
+        "tp2_bytes": 3945984,
+        "tp2_relative_l2": 2.0614312745692587e-07
+      },
+      "matched_budget": {
+        "width": 2048,
+        "discarded_energy": 1.6865060748025064e-06,
+        "relative_l2": 0.0014872936299070716,
+        "bf16_relative_l2": 0.0023321795742958784,
+        "payload_bytes": 3372544,
+        "tp2_bytes": 3546112
+      }
+    },
+    {
+      "layer": 84,
+      "expert": 0,
+      "sha256": "5befdf0241cd0da59f9602bcaee84bde24ac2cc47c1780643510367cd7d871ad",
+      "published_width": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.456850947713974e-07
+      },
+      "matched_budget": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      }
+    },
+    {
+      "layer": 86,
+      "expert": 0,
+      "sha256": "f07886e27f5dc1857434a05eff7fdb6a02ca6c4eba9d5c4429f38f0f88dec135",
+      "published_width": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      },
+      "adaptive": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816,
+        "tp2_relative_l2": 3.9107243310354534e-07
+      },
+      "matched_budget": {
+        "width": 7168,
+        "discarded_energy": 0.0,
+        "relative_l2": 0.0,
+        "bf16_relative_l2": 0.0,
+        "payload_bytes": 11362816,
+        "tp2_bytes": 11362816
+      }
+    },
+    {
+      "layer": 9,
+      "expert": 0,
+      "sha256": "4ba17a8851c8a8d8396c9629ded0f7c944fbaf2359af80690f06b0e6301f0c51",
+      "published_width": {
+        "width": 6144,
+        "discarded_energy": 9.017184966816477e-12,
+        "relative_l2": 1.5655501556466334e-05,
+        "bf16_relative_l2": 8.204891491914168e-05,
+        "payload_bytes": 9770496,
+        "tp2_bytes": 9944064
+      },
+      "adaptive": {
+        "width": 6400,
+        "discarded_energy": 0.0,
+        "relative_l2": 2.1790938831145468e-07,
+        "bf16_relative_l2": 1.062293813447468e-05,
+        "payload_bytes": 10170368,
+        "tp2_bytes": 10343936,
+        "tp2_relative_l2": 1.758303511678605e-07
+      },
+      "matched_budget": {
+        "width": 5632,
+        "discarded_energy": 1.95877516106827e-05,
+        "relative_l2": 0.004569817800074816,
+        "bf16_relative_l2": 0.005084536969661713,
+        "payload_bytes": 8970752,
+        "tp2_bytes": 9144320
+      }
+    }
+  ]
+}

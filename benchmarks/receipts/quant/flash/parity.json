@@ -1,0 +1,26 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "numpy": "2.5.5",
+  "safetensors": "0.8.0",
+  "junit_sha256": "7c31ab8c7c071835484f990004ac651ecc23b5a18c85baf3719edcce41ed2026",
+  "test_file_sha256": "42451ed77a913096f56c83af3482cc2a3f8b93291d96bc8551efb646b6a815a3",
+  "elapsed_seconds": 2.107,
+  "tests": [
+    "test_e2m1_low_first_and_scale_boundary",
+    "test_scale_outliers",
+    "test_relu2_gradient_and_bf16_rounding",
+    "test_remap_tp_and_energy[cpu]",
+    "test_remap_tp_and_energy[cuda]",
+    "test_bad_ids_and_budget",
+    "test_dense_bits",
+    "test_allocation_minimax_and_no_silent_overflow",
+    "test_ledger_and_readback",
+    "test_gdp_decay_only_once_and_read_last",
+    "test_router_bias_changes_selection_only"
+  ],
+  "failures": 0,
+  "errors": 0,
+  "skipped": 0
+}

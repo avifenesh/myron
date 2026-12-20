@@ -1,0 +1,56 @@
+{
+  "gpu": "NVIDIA GB10",
+  "torch": "2.14.0+cu130",
+  "cuda": "13.0",
+  "arch": "aarch64",
+  "python": "3.12.13",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "seed": 77,
+  "source_sha256": "f2a02702364a9a1c965a7aa59d2a8a312fb5365decd0db884067c5a95b32f30e",
+  "rank": 0,
+  "workload": "one TP2 half, 10 distinct routes per row from 21 real experts, synthetic BF16 activations, CUDA graph, no collectives",
+  "results": [
+    {
+      "rows": 1,
+      "median_ms": 0.3112320005893707,
+      "p10_ms": 0.3085119962692261,
+      "p90_ms": 0.31566081047058103,
+      "relative_l2": 0.001680239918641746
+    },
+    {
+      "rows": 2,
+      "median_ms": 0.5775519907474518,
+      "p10_ms": 0.5753920078277588,
+      "p90_ms": 0.5808864057064056,
+      "relative_l2": 0.0016103207599371672
+    },
+    {
+      "rows": 3,
+      "median_ms": 0.7338080108165741,
+      "p10_ms": 0.7300576031208038,
+      "p90_ms": 0.7400608122348786,
+      "relative_l2": 0.0016102653462439775
+    },
+    {
+      "rows": 4,
+      "median_ms": 1.005952000617981,
+      "p10_ms": 1.003059184551239,
+      "p90_ms": 1.0106464147567749,
+      "relative_l2": 0.0016672194469720125
+    },
+    {
+      "rows": 16,
+      "median_ms": 3.709872007369995,
+      "p10_ms": 3.7041439533233644,
+      "p90_ms": 3.725785565376282,
+      "relative_l2": 0.0016550681320950389
+    },
+    {
+      "rows": 64,
+      "median_ms": 14.373567581176758,
+      "p10_ms": 14.344653129577637,
+      "p90_ms": 14.917785453796387,
+      "relative_l2": 0.0031650057062506676
+    }
+  ]
+}

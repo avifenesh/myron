@@ -1,0 +1,20 @@
+{
+  "sha256": "e80b88667b309337acb081d02d2c8c753c13e5944cf650417db41549468b216b",
+  "params": "4be4057a8295bf49e029b735947a20326494d3a4fd6d7840314efd30c1521f16",
+  "index": "7fbbd1e8740f38e10dc0bd1e5a26f294b463d5ada4ee03d7baea4e00ed7a4aba",
+  "anchors": 12502,
+  "scores_per_policy": 307249152,
+  "unequal_logits": 0,
+  "fp32_reduction_yield": 1.8022716045379639,
+  "default_yield": 1.8022716045379639,
+  "changed_modes": 0,
+  "cross_build": {
+    "mismatches": 83715743,
+    "relative_l2": 0.0019068452529609203,
+    "changed_modes": 49,
+    "max_abs": 0.25,
+    "training_build_yield": 1.8021116256713867
+  },
+  "torch": "2.14.1+cu132",
+  "cuda": "13.2"
+}

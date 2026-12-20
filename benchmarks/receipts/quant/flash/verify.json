@@ -1,0 +1,31 @@
+{
+  "anchors": 12502,
+  "by_domain": {
+    "agentic": {
+      "anchors": 3009,
+      "frequency_yield": 1.0338982343673706,
+      "replay_yield": 1.8524426221847534
+    },
+    "prose": {
+      "anchors": 3191,
+      "frequency_yield": 1.0451269149780273,
+      "replay_yield": 1.6411782503128052
+    },
+    "software": {
+      "anchors": 3003,
+      "frequency_yield": 1.040626049041748,
+      "replay_yield": 1.7189476490020752
+    },
+    "structured": {
+      "anchors": 3299,
+      "frequency_yield": 1.0421339273452759,
+      "replay_yield": 1.880266785621643
+    }
+  },
+  "first": 0.468485027551651,
+  "frequency_yield": 1.0405534505844116,
+  "passed": true,
+  "replay_yield": 1.7737960815429688,
+  "sha256": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "split": "verification"
+}

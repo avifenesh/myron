@@ -1,0 +1,85 @@
+# Mistral 5 Flash: preserving the native MXFP4 grid
+
+I want the highest fidelity I can get under a 195 GiB text-weight budget across two 128 GB Sparks. The source is [Mistral's Flash preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/tree/5941d164b2d55751022d52304750b9878eafac29). I use the original 512 experts in each of 36 layers. The only approximation in the stored weights is removing intermediate channels. The format needs Myron’s reader. A stock vLLM or llama.cpp loader cannot read it.
+
+## Evidence behind the choice, 20 December 2026
+
+* [Mistral’s reference](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia) uses two projections, a 1,536-channel latent space and a tanh clamp before squared ReLU. The routed branch reads the residual before the mixer. I left the SwiGLU encoder alone.
+* [TTGAI](https://huggingface.co/TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300) found that many early input rows have very small norms. For isotropic inputs without saturation, a squared-ReLU channel's expected squared contribution scales with `||w1_row||⁴ × ||w2_col||²`. This supplies a ranking without a corpus. A single width per layer makes serving simpler, but the fraction of low-energy channels varies between experts. I compared widths at the same aggregate storage limit in the [pilot](../../benchmarks/receipts/quant/flash/pilot.json). The sample uses synthetic inputs and one expert per sampled layer.
+* [GEMQ](https://proceedings.mlr.press/v306/deng26t.html) allocates a global precision budget. [NatScale](https://arxiv.org/abs/2610.20353) shows the importance of sensitivity contrast, and [What to Measure When Allocating Precision](https://arxiv.org/abs/2612.20436) separates fixed-route distortion from route changes. Myron minimizes the worst discarded energy fraction, with no dependence on sample routing frequency. That protects seldom-selected experts from an undersampled calibration set. It cannot capture channel correlations or the actual distribution of routed inputs. The replay recomputes routes independently and reports next-token KL.
+* [Mia’s EXL3 build](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) reports 0.00274 mean KL on its own assistant positions at 155 GiB for text. [Magnitude](https://huggingface.co/magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF) and [ds4](https://github.com/antirez/ds4/blob/main/docs/MISTRAL5.md) give other compact baselines. Comparing systems requires the same positions, reference, precision and tokenizer. None of their scores are Myron measurements.
+
+## Convert and check
+
+If you already have a Myron pack, start at [Memory at inference](#memory-at-inference). The measured pack has manifest SHA-256 `455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd`. Its 191.71 GiB text payload excludes separate MTP and vision files. The full download is about 200 GiB.
+
+Use a CUDA PyTorch environment with `numpy`, `safetensors` and `tiktoken`. Keep the source and output in separate directories. The source alone occupies about 241 GiB. Allow room for the packed shards, cached profiles, optional MTP and vision, and one temporary shard.
+
+```bash
+hf download mistralai/NemoChonk-Flash-422B-A24B-Preview \
+  --revision 5941d164b2d55751022d52304750b9878eafac29 --local-dir "$SOURCE"
+myron quant flash --source "$SOURCE" --out "$PACK" --text-gib 195
+python -m myron.quant.flash_eval "$SOURCE" "$PACK" "$RUN/eval.json"
+```
+
+The converter checks all source hashes. Each layer has a rate curve in `curves/` and a committed shard with a JSON digest. Restart with the same command. A changed plan or a bad digest stops the run. `frontier.json` gives the minimum bytes at several discarded energy limits. I reject a budget that requires more than 1e-8 relative energy loss for any expert. Each pair of retained matrices must decode exactly, and a 64-row synthetic two-way split must stay below 0.002 relative L2 error. `myron-flash.json` appears only after readback. The MTP and vision shards remain independently loadable.
+
+The replay uses five short, fixed passages and the native Tekken vocabulary. With at most 2,048 causal keys the sparse selector keeps all keys. The two arms use BF16 KV, the same PyTorch recurrence and separate routing decisions. Each passage must have native mean negative log likelihood below 8 nats and paired mean KL below 0.005. This is a smoke test. It does not establish parity with Mistral's production kernels, accuracy on long documents or task performance.
+
+## Memory at inference
+
+`read_dense` restores BF16 sign, mantissa and exponent, including outlier exponents. `read_expert` restores packed E2M1 weights, E8M0 scales and the optional source group map. On a two-way split the two ranks both need the original down scale table for a narrowed expert. The allocation includes those duplicate tables. The reference reader expands scale deltas and BF16 exponents on use. A serving engine that expands them permanently must budget those extra bytes, plus scratch, KV and any optional drafter. The packed byte count alone cannot establish a serving fit.
+
+For Flare, I measured 204.08 GiB of expanded text weights in the equal split. I needed an unequal split because the second GPU had less free memory. The [55/45 layout](../../benchmarks/receipts/quant/flash/resident-inventory.json) uses 194.95 GiB across the two ranks before replicated tensors, graphs, KV and the drafter. The percentage applies to channels in the routed experts. The other layers keep their normal tensor-parallel partitions.
+
+```bash
+python -m myron.quant.flash_flare "$PACK" "$BASE"
+python -m myron.quant.flash_resident "$PACK" "$BASE" "$RESIDENT" --percent 55
+```
+
+Use separate output directories on the same filesystem. The resident layout shares the baseline dense weights, MTP, vision and tokenizer by hard link. Complete all links before opening either checkpoint in Ignition. The checkpoint reader checks file identity, including changes to link counts.
+
+I removed another 2,312,448 channels by checking each down-projection column for all-zero magnitudes, including negative zero. The split rounds to 128 channels. Each up-projection row uses 24 bytes of exponent deltas and one base byte. For the down projection, each group of 128 exponents uses 64 bytes of deltas and one base byte. The kernel reads four adjacent rows together, so each packed byte pairs rows 64 apart. When any delta exceeds 15, Myron keeps the original bytes for that layer, rank and projection. Nine of 72 down-projection banks needed this fallback. Keeping the same codes and scales preserves individual weights. The BF16 outputs can still change with the summation order.
+
+## Train and verify Tether
+
+`DATA` points to the registered `nemotron-tether-30b-replay` archive's `domains.jsonl.gz` beside `pilot.jsonl.gz` and `turns.jsonl.gz`. Myron uses the latter two to reconstruct prior held-out prompt hashes. Keep the run private: `features.safetensors` contains replay token IDs, embeddings and hidden states. Inspect each receipt before starting the next process.
+
+```bash
+python -m myron.tether.flash_train harvest --pack "$PACK" --data "$DATA" --run "$RUN/tether"
+python -m myron.tether.flash_train train --run "$RUN/tether"
+python -m myron.tether.flash_train verify --run "$RUN/tether"
+python -m myron.quant.flash_flare "$RESIDENT" "$TETHER" --from-flare --draft "$RUN/tether"
+```
+
+I used 416 conversations for training, 48 for selecting an epoch and 48 for verification. On [independent replay](../../benchmarks/receipts/quant/flash/verify.json), the first proposed token matched the teacher's mode at 46.85% of 12,502 positions. The pending token and matching prefix averaged 1.774 tokens against 1.041 for the frequency control. A later draft position counts only if the earlier tokens matched the teacher and the replay. Native sampling can accept or reject a different prefix. Compare delivered tokens per second in the exported core before choosing a draft depth.
+
+## Match the sampling distribution
+
+With sampling, the probability of accepting a draft token is the sum of `min(p, q)` over token IDs, where `p` is the target distribution and `q` is the proposal distribution. The [Speculators loss guide](https://docs.vllm.ai/projects/speculators/en/latest/user_guide/loss_functions) describes this overlap. [Window total variation](https://arxiv.org/abs/2609.24150) and [SpecOPD](https://arxiv.org/abs/2611.02846) account for the fact that verification stops at the first rejection.
+
+Myron reuses saved target readouts and the output head. Each stage runs in a separate process. Check the target digest, exact teacher modes and retained probability before continuing. The `complete` step reprojects every position that filled all 128 candidate slots and saves its exact probabilities for the draft vocabulary. The denominator includes every target token that survived min-p filtering. Keep both probability archives private.
+
+```bash
+python -m myron.tether.flash_distill project --base "$RUN/tether" --pack "$PACK" --out "$RUN/overlap"
+python -m myron.tether.flash_distill complete --base "$RUN/tether" --pack "$PACK" --out "$RUN/overlap"
+python -m myron.tether.flash_distill train --base "$RUN/tether" --out "$RUN/overlap"
+python -m myron.tether.flash_distill verify --base "$RUN/tether" --out "$RUN/overlap"
+```
+
+For each slot, `prefix_mass` adds its overlap weighted by the probability of accepting the *recorded* tokens at every earlier slot. That probability is the product of `min(p[y], q[y])` for the observed IDs `y`. The score starts at one for the pending token. It gives no later credit to other possible continuations because replay has no target distributions for them. Training uses soft cross-entropy and this overlap term. Epoch selection uses BF16 weights, the 64-token proposal limit, token-ID tie ordering and min-p 0.005. An improved replay score still needs an independent native measurement.
+
+## Fit the first proposal and compare complete answers
+
+I used the development split to choose a head temperature, then trained for 12 more epochs with extra weight on the first proposal. The saved BF16 head includes the selected temperature. Use an empty directory for the continuation.
+
+```bash
+python -m myron.tether.flash_distill calibrate --base "$RUN/tether" --out "$RUN/overlap"
+python -m myron.tether.flash_distill train --base "$RUN/tether" --single-from "$RUN/overlap" --epochs 12 --out "$RUN/focused"
+python -m myron.tether.flash_distill verify --base "$RUN/tether" --single-from "$RUN/overlap" --epochs 12 --out "$RUN/focused"
+python -m myron.quant.flash_flare "$RESIDENT" "$FOCUSED" --from-flare --draft "$RUN/focused"
+```
+
+The native measurements used a modified Flare engine and a modified Flash recipe based on [the Flash preview change](https://github.com/local-inference-lab/hyperflare-recipes/pull/532). That change closed without merging. Stock Flare cannot read these variable-width checkpoints. The [export inventory](../../benchmarks/receipts/quant/flash/native-export.json) gives the source bases, graph capacities and memory limits. The tests used text only, two GB10s with two RoCE links, one active request, 256-token prefill chunks and 65,536 allocated KV tokens.
+
+With `--mtp-draft-tokens 1 --no-mtp-adaptive-verification`, the focused head reached 14.06 generated tokens/s on [48 cold prompts](../../benchmarks/receipts/quant/flash/native-cohort.json), versus 12.15 for plain decode. Each 64-token speculative sample ended inside reasoning. [Fixed three and adaptive verification](../../benchmarks/receipts/quant/flash/native-depths.json) reached 12.42 and 13.79. On [six tasks with natural stopping](../../benchmarks/receipts/quant/flash/native-answers.json), all three tested methods returned the correct JSON. Total time was 56.32 seconds plain, 47.44 with the focused head and 47.20 with the probability-distilled head. Output lengths varied. [Prefill boundaries](../../benchmarks/receipts/quant/flash/native-prefix.json) can change the most likely token for the same history.

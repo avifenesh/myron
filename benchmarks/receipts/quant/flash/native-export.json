@@ -1,0 +1,72 @@
+{
+  "scope": "Signed text export only. Excludes native serving speed, held-out quality and acceptance.",
+  "snapshot": "7fbbd1e8740f38e10dc0bd1e5a26f294b463d5ada4ee03d7baea4e00ed7a4aba",
+  "pack": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+  "draft": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "core_metadata_sha256": "d07df340d7405f0cfa4d0edcae26b55133596dd7a287dbf80d5ccb9dfd75800c",
+  "engine_base": "651d2b7649897f4ef70189920a0543776d79b63e",
+  "recipe_base": "fb7d995491faaeeba725da2273ed972bd8aff211",
+  "source_identity": "ecd2daeb0c34d9344f8571c8e2ddda0313c8ebe664deb5120bf2f53df02b5fd1",
+  "binary_sha256": "84054e3e647e221802146672dee3b74a3f694fab96422005c7ac65d5fc466a81",
+  "gpu": "NVIDIA GB10",
+  "torch": "2.14.1+cu132",
+  "cuda": "13.2",
+  "blocks": 52,
+  "routed_layers": 36,
+  "compile_forwards": false,
+  "plain": true,
+  "tether_widths": [
+    1,
+    2,
+    4
+  ],
+  "embedding_bytes_per_rank": 1476395008,
+  "plan": {
+    "max_concurrency": 1,
+    "prefill_chunk": 256,
+    "tensor_parallel": 2,
+    "language_model_only": true,
+    "stream_overlap": true,
+    "autotune_effort": "off",
+    "graph_bytes": 7113539584,
+    "rank_weights_bytes": [
+      113448660923,
+      95947764155
+    ],
+    "limiting_rank": 1
+  },
+  "ranks": [
+    {
+      "rank": 0,
+      "initial_available_bytes": 124667469824,
+      "minimum_available_bytes": 4670607360,
+      "verified_data_bytes": 114295124441,
+      "retained_mib": 109294.5,
+      "numeric_mib": 108994.76,
+      "preparation_only_mib": 428.13,
+      "graphs": 14,
+      "kernels": 304,
+      "modules": 232
+    },
+    {
+      "rank": 1,
+      "initial_available_bytes": 106929881088,
+      "minimum_available_bytes": 3286155264,
+      "verified_data_bytes": 96794227673,
+      "retained_mib": 92602.5,
+      "numeric_mib": 92304.6,
+      "preparation_only_mib": 428.13,
+      "graphs": 14,
+      "kernels": 306,
+      "modules": 234
+    }
+  ],
+  "core_files": {
+    "metadata": 18359460,
+    "weights": 211078140024,
+    "deployments": 36934696
+  },
+  "export_seconds": 518.5,
+  "peer_transfer_seconds": 162.51,
+  "peer_received_bytes": 91783685413
+}

@@ -1,0 +1,39 @@
+{
+  "gpu": "NVIDIA GB10",
+  "torch": "2.14.0+cu130",
+  "cuda": "13.0",
+  "arch": "aarch64",
+  "python": "3.12.13",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "seed": 1220,
+  "description": "Layer 5, 21 real experts with router restricted to IDs 0-20, synthetic BF16 streams, four batches of 32 x 16. Shared GPU with conversion; warm resident packed banks; excludes disk and other layers.",
+  "relative_l2": 7.008909597061574e-05,
+  "identical_router_ids": true,
+  "compression_limit": 1e-12,
+  "training_sha256": "345e240d512de8e56ab2809f845d3c47f6e382d78eda3fd2c8d50c7fbd171567",
+  "reference_sha256": "572d737489319956dc02062b747d5ee527d191a8e29f3a8390e4a2d1eca6f05e",
+  "per_batch": {
+    "median_ms": 191.83596699440386,
+    "ms": [
+      234.13668600551318,
+      191.83596699440386,
+      190.38263800030109,
+      191.58623200200964,
+      264.37445600458886
+    ],
+    "reads": 82,
+    "peak_cuda_bytes": 362351616
+  },
+  "grouped": {
+    "median_ms": 52.00798000441864,
+    "ms": [
+      57.38657900656108,
+      50.51046000153292,
+      96.97044600034133,
+      52.00798000441864,
+      51.92964099114761
+    ],
+    "reads": 21,
+    "peak_cuda_bytes": 415224832
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "arch": "aarch64",
+  "cuda": "13.0",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "gpu": "NVIDIA GB10",
+  "parent": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "peak_cuda_bytes": 9902903296,
+  "positions": 135079,
+  "python": "3.12.13",
+  "recomputed": 206,
+  "seconds": 28.276740268003778,
+  "sha256": "e6b8f8b1d38564abc5396f9dc26aa3409618aa3c56d39033280122b654576bbd",
+  "targets": "719a23afcc80c6dd84c8f2524edf20bf6c49578b294c6fddbc1106502d41683d",
+  "torch": "2.14.0+cu130"
+}

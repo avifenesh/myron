@@ -1,0 +1,77 @@
+{
+  "anchors": 12690,
+  "arch": "aarch64",
+  "cuda": "13.0",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "gpu": "NVIDIA GB10",
+  "passed": false,
+  "peak_cuda_bytes": 11633100800,
+  "python": "3.12.13",
+  "seconds": 12.594658128989977,
+  "selected": 0.7,
+  "sha256": "9b3f3c4044ce0a7f9d55a9ea7b25ec6cae1a70c8c3f3199f71cbab880bd9828c",
+  "split": "development",
+  "torch": "2.14.0+cu130",
+  "trials": [
+    {
+      "first_overlap": 0.46034494042396545,
+      "prefix_mass": 1.7245186567306519,
+      "replay_yield": 1.7665090560913086,
+      "temperature": 1.0
+    },
+    {
+      "first_overlap": 0.46520012617111206,
+      "prefix_mass": 1.7344833612442017,
+      "replay_yield": 1.7664302587509155,
+      "temperature": 0.9
+    },
+    {
+      "first_overlap": 0.4682556390762329,
+      "prefix_mass": 1.7413287162780762,
+      "replay_yield": 1.7664302587509155,
+      "temperature": 0.8
+    },
+    {
+      "first_overlap": 0.4695133566856384,
+      "prefix_mass": 1.7451903820037842,
+      "replay_yield": 1.7669031620025635,
+      "temperature": 0.7
+    },
+    {
+      "first_overlap": 0.46897971630096436,
+      "prefix_mass": 1.745849370956421,
+      "replay_yield": 1.7671395540237427,
+      "temperature": 0.6
+    },
+    {
+      "first_overlap": 0.4669230878353119,
+      "prefix_mass": 1.7440431118011475,
+      "replay_yield": 1.7665090560913086,
+      "temperature": 0.5
+    },
+    {
+      "first_overlap": 0.46344539523124695,
+      "prefix_mass": 1.7397233247756958,
+      "replay_yield": 1.7664302587509155,
+      "temperature": 0.4
+    },
+    {
+      "first_overlap": 0.4536406993865967,
+      "prefix_mass": 1.7115079164505005,
+      "replay_yield": 1.7661938667297363,
+      "temperature": 1.1
+    },
+    {
+      "first_overlap": 0.4452831447124481,
+      "prefix_mass": 1.695655107498169,
+      "replay_yield": 1.7671395540237427,
+      "temperature": 1.2
+    },
+    {
+      "first_overlap": 0.42435407638549805,
+      "prefix_mass": 1.656861424446106,
+      "replay_yield": 1.7669031620025635,
+      "temperature": 1.4
+    }
+  ]
+}

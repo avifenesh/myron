@@ -1,0 +1,43 @@
+{
+  "arch": "aarch64",
+  "below_99": 195,
+  "by_domain": {
+    "agentic": {
+      "below_99": 51,
+      "mean_retained": 0.9992551207542419,
+      "positions": 33447
+    },
+    "prose": {
+      "below_99": 60,
+      "mean_retained": 0.9991023540496826,
+      "positions": 33694
+    },
+    "software": {
+      "below_99": 27,
+      "mean_retained": 0.9995165467262268,
+      "positions": 33718
+    },
+    "structured": {
+      "below_99": 57,
+      "mean_retained": 0.9990420341491699,
+      "positions": 34220
+    }
+  },
+  "cuda": "13.0",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "features": "af0f01d2f0d70dc90f3796a675777560dfa5c297cf828454461f63bb3e340cdb",
+  "gpu": "NVIDIA GB10",
+  "mean_retained": 0.9992282390594482,
+  "min_p": 0.005,
+  "min_retained": 0.01604078710079193,
+  "modes_checked": 196096,
+  "peak_cuda_bytes": 11037503488,
+  "positions": 135079,
+  "python": "3.12.13",
+  "seconds": 66.33855016400048,
+  "sha256": "719a23afcc80c6dd84c8f2524edf20bf6c49578b294c6fddbc1106502d41683d",
+  "source": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+  "support": 128,
+  "torch": "2.14.0+cu130",
+  "truncated_replies": 379
+}

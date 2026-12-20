@@ -812,3 +812,210 @@ I replayed all 417 target projections on the installed fourth engine, same M5 Pr
 On the installed wheel, three rounds of 512 generated tokens on the cached 988K document gave 14.44 tok/s for a single session and 8.00 each for three. I repeated both tests with a two-position draft block and one verified proposal: 14.67 and 7.75. All 24 requests stopped at the cap during reasoning. Median three-request wall time was within a second between the modes.
 
 The projection stream is close to this Mac's read limit. Three independent packed KV banks still cost about 86 ms for the 13 global attention calls at two positions each. A trained assistant that gets more accepted tokens per target pass could move the limit. The [receipt](benchmarks/receipts/quant/glimmer15/ceiling/) records this operating point and the separate tests that returned completed answers.
+
+## 2026-12-20 02:23 Jerusalem · Slice 17 · Flash expert widths on GB10
+
+I sampled expert zero from 21 Mistral 5 Flash layers at revision `5941d164b2d55751022d52304750b9878eafac29`. On NVIDIA GB10, driver 580.196.07, PyTorch 2.14.0+cu130, CUDA 13.0, I compared the [TTGAI layer widths](https://huggingface.co/TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300) with an allocation that minimizes the largest fraction of discarded ReLU² energy in any one expert. Each expert received the same 128 Gaussian latent inputs. In the [pilot](benchmarks/receipts/quant/flash/pilot.json), the largest FP32 relative L2 error fell from 0.082872 to 0.004570 at 175,951,104 versus 175,751,168 packed bytes, including a second copy of remapped down scales. The BF16 figures were 0.082883 and 0.005085. I used TTGAI's widths in my own encoder. No TTGAI weights, router, language task or serving kernel ran in this comparison.
+
+With a separate 1e-12 energy limit on each expert, I measured 4.26e-7 maximum FP32 error at 183,606,272 bytes. The three comparisons took 3.30 s together and peaked at 468,918,272 bytes of CUDA allocation. Reassigning down-projection columns to new scale groups would add rounding error. I kept each column’s original group and tested both halves of a channel split on one device. [Research, format and replay commands](docs/quant/flash.md). The 195 GiB limit applies to the packed text payload. Full-model replay and two-device serving are separate gates.
+
+The [RTX 4090 parity run](benchmarks/receipts/quant/flash/parity.json) passed 11 tests in 2.107 s on PyTorch 2.15.0+cu132, CUDA 13.2, safetensors 0.8.0 and NumPy 2.5.5. The first remote test run lacked NumPy for safetensors readback. All 11 also passed on the GB10. These tests exercise synthetic fixtures. They include the gradient of the clamped activation and exact reconstruction across all finite BF16 bit patterns.
+
+## 2026-12-20 02:56 Jerusalem · Slice 17 · Variable-width expert graphs and Tether
+
+I split each input projection by channels and tiled its matching output columns in groups of 128 for Flare. The two partitions recovered the same FP32 outputs as the Myron reader on 21 sampled experts. One rank of the [CUDA graph test](benchmarks/receipts/quant/flash/graph-compact.json) ran 10 routes per row on a GB10 with PyTorch 2.14.0+cu130 and driver 580.196.07. Median times for one, four and 64 rows were 0.311, 1.006 and 14.374 ms. Relative L2 errors against the BF16 matrix reference ranged from 0.00161 to 0.00317. This isolates the two projections, clamped activation and weighted sum with synthetic inputs. It excludes routing, communication, attention and the rest of the decoder.
+
+Flash Tether consumes the previous committed readout and the pending token embedding. It predicts three positions together. During training a disagreement between the teacher and the observed continuation masks subsequent positions. I reconstructed the two original test splits of the registered Nemotron replay archive and excluded all 265 distinct prompt hashes before choosing training or development rows. The training and reload test used a synthetic sequence. Actual acceptance and service speed require the trained checkpoint and exported cores.
+
+## 2026-12-20 03:19 Jerusalem · Slice 17 · Flash conversion memory
+
+Linux stopped the first conversion after five expert layers. The process held 87,168,676 KiB of anonymous memory when the host ran out. The log does not isolate the allocation responsible. I switched the source reader to `pread`, bounded the BF16 exponent lookup to 8,388,608 entries at a time, capped the CUDA allocator at 16 GiB and added a 20 GiB host reserve. I track reserved bytes alongside live tensors because [PyTorch caches CUDA allocations](https://docs.pytorch.org/docs/stable/notes/cuda.html#memory-management).
+
+On a GB10 with PyTorch 2.14.0+cu130, CUDA 13.0 and driver 580.196.07, the [bounded conversion check](benchmarks/receipts/quant/flash/bounded-probe.json) reproduced all five encoded fields of the 262,144 × 5,632 input embedding and every decoded BF16 bit. The check took 28.06 s and peaked at 8.97 GiB of reserved CUDA memory. The first 64 experts in layer 5 reproduced the original loss and size curves exactly. This check covers one matrix and a subset of one layer.
+
+## 2026-12-20 03:23 Jerusalem · Slice 17 · Down-projection scales per rank
+
+Each half of an expert needs the scales for its own columns. A boundary can split a group of 32 between the two halves, so I kept shared groups on both ranks and renumbered the rest in source order. On the GB10 host CPU with PyTorch 2.14.0+cu130, I checked [both halves of 21 experts](benchmarks/receipts/quant/flash/scale-groups.json) at a discarded energy limit of 1e-12. Each half used 103 to 122 of the 224 groups. Padding the sample to 122 groups took 7,870,464 bytes for both ranks, down from 14,450,688. Every code and scale lookup matched. The full export pads each layer to its own maximum across 512 experts, so the sample cannot establish total savings.
+
+## 2026-12-20 03:31 Jerusalem · Slice 17 · Flash teacher replay
+
+The shortcut reads the residual streams before the mixer, so it can group tokens across batches without changing the attention inputs. I used the same dispatch and restore pattern as [Megatron Core](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/token_dispatcher.py) and kept each token’s ten outputs in router order for the FP32 sum. Myron reads each active expert once per layer and limits each projection to 4,096 rows.
+
+The [GB10 check](benchmarks/receipts/quant/flash/shortcut.json) used layer 5 with the router restricted to the first 21 real experts, synthetic BF16 streams and four batches of 32 × 16 tokens. With PyTorch 2.14.0+cu130, CUDA 13.0 and driver 580.196.07, the median of five measurements fell from 191.84 to 52.01 ms. Expert reads fell from 82 to 21. The router chose the same IDs, and the relative L2 difference was 0.0000701. Peak allocated CUDA memory rose from 346 to 396 MiB. Conversion shared the GPU, and the test excluded disk access, attention and the rest of the model.
+
+## 2026-12-20 03:52 Jerusalem · Slice 17 · Flash replay inputs
+
+The original replay joined a question and a reply with two newlines. Flare’s Mistral 5 template adds settings and instruction tokens, and the archive contains many incomplete reasoning traces. I used the template’s single-turn text segments, skipped questions over 128 tokens and kept partial replies without adding an end marker. The 384-token limit cuts 379 of 512 replies. Each domain contributes 96 reasoning prefixes and 32 direct replies. This sample covers early generation more often than endings.
+
+On the GB10 host, [all 512 input sequences](benchmarks/receipts/quant/flash/replay-inputs.json) matched the Flare tokenizer on the same segments. None overlapped the 265 archived validation prompt hashes. The 416 training prompts contain 109,599 labeled positions. Another 48 prompts select the epoch and 48 are reserved for a separate reload check. Each split has equal counts from software, prose, structured output and agentic tasks.
+
+## 2026-12-20 03:56 Jerusalem · Slice 17 · Full Flash conversion
+
+The [conversion manifest](benchmarks/receipts/quant/flash/myron-flash.json) covers all 36 routed layers and 18,432 experts. Myron narrowed 6,600 experts, retaining 112,848,128 of 132,120,576 channels. The discarded fraction under the energy proxy was zero at the precision used. The largest relative L2 difference across experts was 6.64e-7 on 64 synthetic inputs per expert. The two-rank text budget includes duplicate scale tables and totals 191.71 GiB. The projected Flare layout expands BF16 and scale values to 204.08 GiB before graphs, cache or draft weights. The single-GB10 conversion took 2,152 s with PyTorch 2.14.0+cu130, CUDA 13.0 and driver 580.196.07. It reserved up to 10.10 GiB through the CUDA allocator.
+
+I also compared [two rank-local CUDA graphs](benchmarks/receipts/quant/flash/compact-width-bench.json) on one GB10 with PyTorch 2.14.1+cu132. The optimized graph converts two E2M1 values per instruction and uses the fixed 32-column scale boundaries for full-width experts. At four rows, the median fell from 1.403 to 1.070 ms on synthetic full-width weights and from 0.665 to 0.568 ms on the actual layer 5 bank. Both graphs produced identical BF16 outputs at 1, 4 and 64 rows with synthetic inputs. A separate two-host layer 5 check exercised every expert and returned identical rank outputs after the reduction. These measurements cover expert execution only.
+
+## 2026-12-20 04:14 Jerusalem · Slice 17 · Paired language replay
+
+I compared the full vocabulary after every input token in [five short passages](benchmarks/receipts/quant/flash/eval-bounded.json). On one GB10, with PyTorch 2.14.0+cu130, CUDA 13.0 and driver 580.196.07, each arm chose its own expert routes and used BF16 keys and values. The packed and native models agreed on 259 of 262 next-token choices. They disagreed once each on Hebrew, math and JSON. Token-weighted mean KL was 0.001219 nats. Mean NLL was 1.31128 for native and 1.30920 for packed. The run took 966.90 seconds including checkpoint checks and peaked at 7.75 GiB of allocated CUDA memory.
+
+JSON had the largest mean KL, 0.002770, and the largest single-position KL, 0.06104. Route overlap fell as low as 87.97% including padding. The energy proxy alone missed this effect. Changing matrix width can change BF16 reduction order even when every removed output column is zero. This comparison leaves long-context retrieval, served precision and task quality open.
+
+## 2026-12-20 04:32 Jerusalem · Slice 17 · Flash teacher and two-host diagnostics
+
+I streamed the packed teacher through [512 single-turn conversations](benchmarks/receipts/quant/flash/harvest.json) on one GB10 with PyTorch 2.14.0+cu130 and driver 580.196.07. The 384-token cap kept every question intact and cut 379 replies short. I scored 135,079 reply positions in 940.16 seconds, or 143.68 scored positions per second including file checks and feature writes. Peak CUDA allocation was 22.72 GiB. Mean NLL was 1.024 nats, lowest for software at 0.921 and highest for prose at 1.187. I checked the stored token IDs and masks against the archive. The split provided 108,351 training anchors, 12,690 for epoch selection and 12,502 for verification.
+
+Flare's equal split needed more RAM than the second Spark had available. I split the expert channels 55/45, dropped additional columns only when all down-projection codes had zero magnitude and packed the exponents relative to a local minimum. I kept the original exponent bytes whenever a delta exceeded 15. Layer 5 occupied 1,219,142,148 and 1,001,818,884 bytes on the two ranks. The two ranks produced identical reduced outputs at 1, 4, 52, 128, 256 and 512 rows. The largest relative L2 against unsharded PyTorch was 0.003064.
+
+With PyTorch 2.14.1+cu132 on the second GB10, [grouping 256 synthetic input rows by expert](benchmarks/receipts/quant/flash/grouped-prefill.json) took 6.04 ms versus 30.45 ms for separate matrix-vector products on the same layer 5 weights. The router selected ten of 512 experts per row. [Three indexed draft draws](benchmarks/receipts/quant/flash/shortlist-bench.json) took 0.102 ms versus 0.185 ms for dense staging with the same synthetic scores at batch one. I measured individual CUDA graphs during other qualification work. Both measurements exclude inter-rank communication and target verification.
+
+I served a [four-block diagnostic](benchmarks/receipts/quant/flash/diagnostic-native.json) with two RoCE links and native Flare. The export timed out during assembly after transfer. I verified both staged inputs and resumed the native assembly and signing step. Each mode returned 101 tokens across seven requests, and each restored the 13-token preamble six times. All seven first tokens matched across plain decode and MTP. The repeated 216-token prompt produced different continuations at the same seed in both modes. This truncated model tests the serving path only.
+
+## 2026-12-20 04:35 Jerusalem · Slice 17 · Trained Flash Tether
+
+I [trained Tether](benchmarks/receipts/quant/flash/train.json) for 24 epochs on one GB10 with PyTorch 2.14.0+cu130. The run took 67.23 seconds and peaked at 4.64 GiB allocated. I selected [epoch 22, counting from zero](benchmarks/receipts/quant/flash/draft.json), by mean development yield across four domains. Training loss fell to 0.0056 while development yield leveled off near 1.75. That gap makes the independent check important.
+
+I reloaded the BF16 weights in a fresh process. On [12,502 anchors from 48 separate conversations](benchmarks/receipts/quant/flash/verify.json), the first proposal matched the teacher’s most likely token 46.85% of the time. Counting the pending token, Tether scored 1.774 tokens per anchor versus 1.041 for always proposing the most frequent training token. Prose was lowest at 1.641 and structured output highest at 1.880. Later positions count only while the proposals match the teacher and the replay follows the same prefix. Sampling and target verification can produce different acceptance rates in service.
+
+Flare loaded the same draft with PyTorch 2.14.1+cu132. All [307,249,152 scores](benchmarks/receipts/quant/flash/flare-score-parity.json) matched after aligning columns by token ID. Sorting the vocabulary for indexed sampling changed the winner of 143 tied maxima out of 37,506 proposals. With ascending token IDs the replay score was 1.775. The stored drafter adds 37,032,448 bytes including its vocabulary.
+
+## 2026-12-20 04:42 Jerusalem · Slice 17 · Unequal expert partitions
+
+I checked every routed layer in the [resident layout](benchmarks/receipts/quant/flash/resident-inventory.json). Rank zero stores 97,051,272,080 bytes of expert weights and rank one stores 79,550,375,312 bytes. The total text payload fell from 204.08 GiB in the equal split to 194.95 GiB. Flare validated 4,143 tensors including Tether, archived MTP and vision. Ignition estimated 114.87 and 98.57 GiB for the one-request Tether export on two GB10s, with 116.09 and 99.82 GiB available. Native MTP would need 117.89 and 101.59 GiB. The estimates include a reserve and still require an actual load check.
+
+## 2026-12-20 04:53 Jerusalem · Slice 17 · Flash decode projections
+
+Myron preserves the MXFP4 scale group for every remaining column. I checked when Flare can calculate that group from the column number. A single missing column can invalidate the shortcut, so the loader compares the entire map with `column // 32` separately for each expert. On layer 86, 507 of 512 experts per rank passed. On layers 5 and 16, none did. I kept the original up-projection reduction after a different tile size changed BF16 results on synthetic inputs.
+
+I ran the [routed projections](benchmarks/receipts/quant/flash/decode-grid.json) on one NVIDIA GB10 with PyTorch 2.14.1+cu132 and CUDA 13.2. I timed the two rank slices separately, alternating the original and revised CUDA graphs. All 18 combinations of layer, rank and width gave identical outputs on 52 input rows with synthetic routes. At width four on rank zero, median time fell from 1.562 to 1.175 ms on layer 86 and from 0.461 to 0.433 ms on layer 16. Layer 5 took 0.632 ms, up from 0.613 ms. These timings exclude communication and the rest of the decoder.
+
+On the two Sparks, I repeated the layer 5 reduction at capacities 1, 2, 4, 52, 128, 256 and 512. Both ranks returned identical values. The largest relative L2 error against the unsharded calculation was 0.003064. In a separate four-block native test, Tether restored a 21-token prompt and resumed generation for a second choice. Repeating a 216-token prompt at the same seed matched the first five likelihoods but diverged at the second sampled token.
+
+## 2026-12-20 05:04 Jerusalem · Slice 17 · Signed Flash export
+
+I [exported all 52 blocks](benchmarks/receipts/quant/flash/native-export.json) across two NVIDIA GB10s with PyTorch 2.14.1+cu132 and CUDA 13.2. Ignition captured 14 CUDA graphs on each host. The text core includes plain decode and Tether with one, two or four target rows. It handles one request at a time with 256-token prefill. Native MTP and vision stayed in the source checkpoint.
+
+The first full load left too little free memory for the 8 GiB compiler reserve. I disabled ahead-of-time compilation of the maintenance functions. The second run stopped at the last expert bank because loading it would have left less than 4 GiB free. Splitting the BF16 embedding table by column saved 1.375 GiB on each Spark. I reassembled the two halves exactly and used a row gather for both the target and Tether. The final export retained 106.73 and 90.43 GiB on the two hosts, including numeric weights and fixed storage. The lowest observed system memory available during export was 4.35 and 3.06 GiB. Serving allocates cache separately.
+
+## 2026-12-20 05:13 Jerusalem · Slice 17 · Plain decode through native Flare
+
+I served the [signed text core](benchmarks/receipts/quant/flash/native-export.json) with `flare run`, two GB10s, driver 580.196.07, two RoCE rails, one request at a time, a 65,536-token cache and a 3 GiB reserve on each host. I used the model defaults, low reasoning effort and seed 1220. Startup took 337.3 seconds. The second Spark read its files over SSHFS, spending 129.2 seconds on verification and 184.5 seconds on weight loading.
+
+The [plain baseline](benchmarks/receipts/quant/flash/native-plain.json) delivered 12.19 generated tokens/s over 756 intervals. Counting the prompt and first token gave 11.75 tokens/s. I measured three cold repetitions each of code, prose, Hebrew and JSON prompts, after a separate warmup. All 12 stopped during reasoning at the 64-token cap. Median first generated token latency was 279 ms. The 216-token prompt took 383 ms to the first token with a 13-token prefix hit and 13 ms on full restore. The two continuations agreed for four tokens before sampling different fifth tokens at the same seed. All five comparable modes agreed.
+
+The served model matched the packed teacher's first choice on 143 of 144 positions. The mismatch was in software at reply offset 16. Mean NLL was 2.491 served and 2.499 for the teacher. Twelve archived replies began with answer text where the teacher expected the reasoning opener. Those positions alone averaged 20.39 NLL in Flare. I kept them in the aggregate and recorded scores by segment and offset. In a separate check, I replayed 92 generated prefixes from scratch. The top choice agreed at 91 positions. The one disagreement had a 0.011 log-probability margin.
+
+## 2026-12-20 05:21 Jerusalem · Slice 17 · Adaptive Tether on both Sparks
+
+I enabled [adaptive Tether](benchmarks/receipts/quant/flash/native-adaptive.json) on the same 52-block core and both GB10s. The 12 cold requests went from 12.19 to 13.33 generated tokens/s, a 9.3% gain. All 12 were faster. Including prompt processing, throughput rose from 11.75 to 12.78 tokens/s. Median first generated token latency was 280 ms, compared with 279 ms for plain decode. Both modes reached 64 tokens during reasoning on every timed request.
+
+The target accepted 140 of 589 first proposals. The 27 second and 26 third proposals all failed to extend the accepted prefix. Flare used one proposal in 562 of 616 rounds. Average GPU time was 82.68 ms with zero proposals, 91.57 ms with one and 109.94 ms with three. These widths ran on different positions chosen by the scheduler. At 91 of 92 generated prefixes, a fresh prefill agreed with the committed target's top choice.
+
+I also let four short requests finish naturally. The model gave the expected answers for arithmetic, Hebrew, JSON and a Python expression. The first visible text arrived after 2.26 seconds at the median. These are four functional checks; broader task accuracy is still open.
+
+## 2026-12-20 05:24 Jerusalem · Slice 17 · Recover the Flash sampling probabilities
+
+The first Tether learned the teacher's most likely token. Flare samples at temperature 1 with min-p 0.005. Following the [overlap objective](docs/quant/flash.md#match-the-sampling-distribution), I projected the frozen readouts again on a GB10 with PyTorch 2.14.0+cu130 and CUDA 13.0. All 196,096 modes matched the first harvest. The [128 saved probabilities](benchmarks/receipts/quant/flash/overlap-targets.json) retained 99.923% of target mass on average across 135,079 reply positions but only 1.60% at the worst position. This took 66.34 seconds with 10.28 GiB peak CUDA allocation.
+
+I [recomputed all 206 rows](benchmarks/receipts/quant/flash/overlap-complete.json) that filled the 128 slots. One had 7,599 nonzero probabilities among Tether's 8,192 token IDs. Every probability shared with the original slice matched exactly. This pass took 28.28 seconds with 9.22 GiB peak CUDA allocation. The new labels keep the original split and continuation limits, including the 379 shortened replies.
+
+## 2026-12-20 05:26 Jerusalem · Slice 17 · Tether with soft labels
+
+I [trained for eight more epochs](benchmarks/receipts/quant/flash/overlap-train.json) on the same 108,351 training positions. The GB10 took 50.84 seconds under PyTorch 2.14.0+cu130 with 10.83 GiB peak CUDA allocation. I kept FP32 master weights and evaluated BF16 after each epoch. All eight epochs improved both development metrics. The last [checkpoint](benchmarks/receipts/quant/flash/overlap-draft.json) had the best recorded prefix mass.
+
+In a fresh process on the [12,502 verification positions](benchmarks/receipts/quant/flash/overlap-verify.json), first-proposal overlap rose from 44.38% to 46.70%. The prefix score rose from 1.717 to 1.749 with gains in all four domains. Both scores use the recorded histories. The target can visit other histories in a live request.
+
+I compared the [Flare loader and trained module](benchmarks/receipts/quant/flash/overlap-flare-parity.json) under PyTorch 2.14.1+cu132. All 307,249,152 logits matched within that environment. Comparing the training and serving environments at batch 256, the relative L2 difference was 0.00189 and 57 of 37,506 top choices changed. Toggling reduced-precision BF16 reductions in the serving environment left all winners unchanged. The greedy replay yield was 1.79691 on the training build and 1.79651 on the serving build.
+
+## 2026-12-20 05:40 Jerusalem · Slice 17 · One proposal per round
+
+I fixed the original Tether at [one proposed token](benchmarks/receipts/quant/flash/native-one.json) per round with `--mtp-draft-tokens 1 --no-mtp-adaptive-verification` on the same two GB10s. Flare delivered 13.90 generated tokens/s across the 12 cold requests. That was 14.0% above plain decode and 4.3% above adaptive verification. The target accepted 162 of 576 proposals. Each of 594 rounds took 91.50 ms on average. The 64-token samples all stopped inside reasoning. The four separate short answers were correct and took 1.93 seconds to first visible text at the median.
+
+Replaying 92 prefixes from scratch matched 90 top choices. Both disagreements had log-probability margins below 0.020. All 16 sampled tokens matched after restoring the repeated 216-token prompt, though the alternative scores differed. I kept the same seed across widths. The number of sampling draws and the visited histories can change with the width, so this comparison measures the complete serving policy.
+
+## 2026-12-20 05:45 Jerusalem · Slice 17 · Replace the draft without loading the target again
+
+The second GB10 fell 451 MiB short of the 4 GiB reserve at the last expert bank during another full export. I released unused buffers and avoided a copy on each network read. The next attempt still fell 294 MiB short. I kept the reserve and added a [CPU refit path](benchmarks/receipts/quant/flash/native-refit.json) to Flare for replicated BF16 tensors in local development cores.
+
+The converter checked the existing signatures and every payload. It matched each named tensor against its expected bytes, wrote a separate signed directory and verified the result. The two verification passes covered 211,131,707,079 bytes each and took 52 and 50 seconds. I checked all 104 target layer files, eight execution files, two frontend assets and the shortlist. They were identical. Every changed weight byte belonged to one of the six BF16 draft tensors. Both rank descriptions matched after substituting the two updated payload IDs, including all 14 CUDA graphs per rank.
+
+## 2026-12-20 05:54 Jerusalem · Slice 17 · Distilled Tether on two GB10s
+
+I ran the [distilled draft](benchmarks/receipts/quant/flash/native-soft-one.json) with one proposal per round. Native Flare used the same target graphs prepared with PyTorch 2.14.1+cu132 and CUDA 13.2. The driver was 580.196.07. Across four cold prompts repeated three times, delivery rose from 13.90 to 14.27 generated tokens/s, up 2.6% over the original Tether and 17.0% over plain decode. Ten of twelve pairs improved over the original draft. The target accepted 176 of 562 proposals, up from 162 of 576. Mean round time changed from 91.50 to 91.29 ms. Recomputing 92 prefixes from scratch matched all 92 top choices.
+
+The 64-token budget ended during reasoning on all twelve requests. Including prompt processing, I measured 13.63 tokens/s. On four separate questions, all answers finished correctly but median time to first visible text rose from 1.93 to 2.02 seconds.
+
+I tested the [draft calibration](https://arxiv.org/abs/2611.33111) idea with the [single-proposal objective](https://arxiv.org/abs/2612.04869). Each trial divided the original BF16 head in FP32 and rounded back to BF16. The [ten temperatures](benchmarks/receipts/quant/flash/overlap-calibrate.json) took 12.59 seconds on one GB10 under PyTorch 2.14.0+cu130, with 10.83 GiB peak CUDA allocation. Among 12,690 development anchors, temperature 0.7 raised first-proposal overlap from 46.03% to 46.95%. That fell short of my one-percentage-point gate. I kept the unscaled draft for serving.
+
+## 2026-12-20 06:02 Jerusalem · Slice 17 · Where Flare spends a verification round
+
+I profiled the signed distilled core on both GB10s with [Nsight Systems 2025.3.2](benchmarks/receipts/quant/flash/native-trace.json). I tied kernel events to CUDA graph launches and checked the launch count against Flare’s counters. Both ranks ran 76 rounds at width two, with the same 1,467 kernel nodes per round within each rank. The median span from first kernel to last was 91.72 ms on each host. The separate uninstrumented run averaged 91.29 ms per round.
+
+BF16 matrix-vector projections took 71.05 and 72.24 ms of summed kernel time per round. That includes 30.08 and 30.59 ms for the 40 fused GDP input projections. Each host stores 6.92 GB of weights for those projections alone. Reading them once per round would require about 230 and 226 GB/s during those kernels, against [273 GB/s peak per Spark](https://docs.nvidia.com/dgx/dgx-spark/hardware.html). The driver did not expose unified memory traffic. Routed expert projections took 19.65 and 15.73 ms on a side stream. Some kernels overlap, so their times cannot be added to predict serving speed.
+
+## 2026-12-20 06:04 Jerusalem · Slice 17 · Train for one proposal
+
+The first 63 proposal opportunities matter most in a 64-token test. I doubled their weight in the first-position overlap loss and kept a smaller loss on the full three-position block. I [trained for 12 more epochs](benchmarks/receipts/quant/flash/single-train.json) on the same 108,351 training positions. On one GB10 with PyTorch 2.14.0+cu130, training and development scoring took 83.56 seconds with 10.83 GiB peak CUDA allocation. I tested the unscaled head and the temperature selected on development prompts. Six of the 24 combinations gained a full percentage point of overlap both early and overall without reducing prefix mass. I froze [epoch 11 with temperature 0.7](benchmarks/receipts/quant/flash/single-draft.json) before verification.
+
+On the [48 verification prompts](benchmarks/receipts/quant/flash/single-verify.json), first-proposal overlap rose from 46.70% to 48.34% across 12,502 recorded positions. On the first 3,015 eligible positions across those prompts it rose from 54.24% to 55.82%. Each domain improved. The [loaded Flare head](benchmarks/receipts/quant/flash/single-flare-parity.json) matched all 307,249,152 Myron logits under PyTorch 2.14.1+cu132. Switching from the training build to the serving build changed 49 of 37,506 top choices. These are replay results. Live acceptance requires a separate run.
+
+## 2026-12-20 06:18 Jerusalem · Slice 17 · Loading the second Spark
+
+The second Spark had 42 GiB of free disk for a 90.1 GiB weight shard. I used a read-only SSHFS mount with four connections. A single file can occupy just one connection. I changed Flare to start larger verification jobs first and interleave GPU upload reads across files on FUSE. Both ranks still verify the full signed payloads. The [matched plain launches](benchmarks/receipts/quant/flash/native-reader.json) took 337.3 and 278.3 seconds to start. Loading the peer’s weights took 184.5 and 130.1 seconds. That is one launch per build, with no control over filesystem cache state.
+
+On [twelve short requests](benchmarks/receipts/quant/flash/native-reader-plain.json), plain decode stayed close to the original rate at 12.22 versus 12.19 generated tokens/s. All four short answers were correct, with median time to visible text of 3.28 seconds. The 48 separate verification prompts reached 12.15 tokens/s. Only one request closed its reasoning segment within 64 tokens.
+
+I added `myron.quant.flash_reference` to rebuild the private likelihood probes from the training build’s readouts on one GB10 under PyTorch 2.14.0+cu130. All 144 positions matched exactly. `myron.quant.flash_native` checks each nested prefix and marks the 12 archived answers that omit the expected reasoning opener. Their first tokens averaged 20.39 nats of negative log likelihood. The other 132 positions averaged 0.863 nats on Flare and 0.872 on the teacher. The two native builds produced identical recorded likelihoods at all 144 positions.
+
+I also [refitted the one-proposal draft](benchmarks/receipts/quant/flash/single-refit.json) into a separate signed core. The converter verified 211,131,707,079 bytes twice. All 104 target layer files, eight execution files, two frontend assets and 14 graph descriptions per rank matched the original target. I checked every differing weight byte against the six replacement tensors.
+
+## 2026-12-20 06:31 Jerusalem · Slice 17 · Exact repeats and changed questions
+
+The [draft trained for one proposal](benchmarks/receipts/quant/flash/native-focused-one.json) reached 13.96 generated tokens/s versus 12.22 plain on the 12 short requests. I used native Flare on two GB10s with the same reader build and target graphs prepared under PyTorch 2.14.1+cu132. The short test ended inside reasoning every time. Four separate answers finished correctly, with a median 1.97 seconds to visible text. Fresh prefills matched 89 of 92 top choices, including all 20 positions identified from token bursts. The largest disagreement margin was 0.193 nats. The repeated 216-token prompt diverged after eight tokens.
+
+I put a question after a list of facts in the same user message. I asked for nine values in order, repeated the message, then changed which nine values I requested. All six answers across the two list lengths were correct. A 3,136-token prompt took 5.82 seconds to the first token and 11.58 ms on repeat. A 9,285-token prompt took 16.33 seconds and 10.93 ms on repeat. Changing the question left 3,099 or 9,248 shared tokens but only 13 reusable tokens. Flare had a checkpoint at the end of the instruction. The facts ended inside that instruction.
+
+## 2026-12-20 06:54 Jerusalem · Slice 17 · Four matched serving runs
+
+I compared the [same 48 verification questions](benchmarks/receipts/quant/flash/native-cohort.json) on the same two GB10s, with the same native Flare binary, signed target weights, CUDA graphs prepared with PyTorch 2.14.1+cu132 and one active request. Each domain contributed 12 questions. The tokenizer reproduced all 3,722 input tokens exactly. Each request started cold, used a fixed seed per prompt and generated 64 tokens with EOS ignored. No speculative response closed its reasoning segment within that budget. These rates measure delivery between the first and last generated tokens.
+
+| Policy | Generated tokens/s | Including prefill | Accepted / offered | Wins vs plain |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 12.15 | 11.55 | — | — |
+| Original Tether | 13.58 | 12.81 | 587 / 2,355 | 47 / 48 |
+| Probability-distilled Tether | 13.77 | 12.98 | 618 / 2,331 | 47 / 48 |
+| Tether trained for the first proposal | 14.06 | 13.23 | 675 / 2,268 | 48 / 48 |
+
+The last draft beat plain decode by 15.66%. The 95% interval was 13.55% to 17.83% across 10,000 paired resamples within domains. The interval excludes variation between server launches. It beat the original draft by 3.52% and the probability-distilled draft by 2.04%. The ranking changed on the four shorter prompts repeated three times: [original](benchmarks/receipts/quant/flash/native-reader-one.json) 13.92, [probability-distilled](benchmarks/receipts/quant/flash/native-reader-soft-one.json) 14.35 and [first-proposal](benchmarks/receipts/quant/flash/native-focused-one.json) 13.96 tokens/s. All three answered the four separate short questions correctly.
+
+With the probability-distilled draft I repeated the nine-value retrieval test in two formats. Changing the question inside a 9,285-token message took 16.15 seconds to the first token. Placing the facts in a completed user turn with an assistant acknowledgement produced a 9,300-token prompt. Flare restored 9,255 tokens for the changed question and took 276 ms. All 12 answers were correct. The two formats use different token sequences. A cold request still took 16.72 seconds in the second format.
+
+## 2026-12-20 07:05 Jerusalem · Slice 17 · Smaller peer reads
+
+I tested [smaller staging buffers](benchmarks/receipts/quant/flash/native-staging-plain.json) against [interleaved reads](benchmarks/receipts/quant/flash/native-reader-plain.json) with plain decode on the same signed Flare core on two GB10s. The graphs came from PyTorch 2.14.1+cu132. The second host loaded 90.1 GiB over SSHFS in 119.0 seconds versus 130.1. Verification took 125.5 seconds versus 122.0. Startup took 273.8 seconds versus 278.3. I kept the interleaved reader. Its four launches ranged from 267.2 to 281.4 seconds, so one 4.5-second difference gives little evidence of an additional gain.
+
+The 144 recorded likelihoods were byte-identical. The smaller buffers gave 12.28 tokens/s on the short test and all four natural answers passed. The repeated 216-token prompt diverged after 11 generated tokens. Fresh prefills matched 90 of 92 target modes, with a maximum disagreement margin of 0.143 nats. Plain decode shows variation too.
+
+## 2026-12-20 07:26 Jerusalem · Slice 17 · Verification width and cache boundaries
+
+I compared [one proposal, three proposals and adaptive verification](benchmarks/receipts/quant/flash/native-depths.json) on the same signed core and native Flare binary on two GB10s. PyTorch 2.14.1+cu132 prepared the graphs. On the 48 cold prompts, fixed one reached 14.06 generated tokens/s, [adaptive](benchmarks/receipts/quant/flash/native-focused-adaptive.json) 13.79 and [fixed three](benchmarks/receipts/quant/flash/native-focused-three.json) 12.42. Plain decode reached 12.15. Adaptive beat fixed one on 16 prompts, fixed three on five. The adaptive run closed reasoning once within the 64-token budget. Each policy answered the four separate short questions correctly.
+
+Three proposals saved 78 verification rounds across the 48 prompts but each round took longer. On the separate short workload, fixed one and fixed three both accepted 163 tokens over 593 rounds. Their mean GPU times per round were 91.30 and 106.38 ms. Fixed three accepted 18 proposals at position two and none at position three. I kept fixed one for this draft and workload. I measured no general hardware ceiling.
+
+I [replayed the same tokens](benchmarks/receipts/quant/flash/native-prefix.json) at every fixed-one disagreement and the position before it. The three disagreements cover two distinct histories because an original request and its repeat still shared the same tokens. All 32 paths hit the intended prefix lengths. An exact restore reproduced all five cold log probabilities at every position. Priming only the first 13 tokens changed the most likely token at both disputed histories, matching the original generated modes. The previous positions kept the same top choice throughout. These selected cases show sensitivity to prefill boundaries. They do not isolate a kernel or establish same-seed repeatability. The largest disagreement margin in the separate adaptive run was 0.309 nats.
+
+## 2026-12-20 07:28 Jerusalem · Slice 17 · Refit source identity
+
+The diagnostic and full checkpoints contain identical original Tether weights. I added a [check against the signed preparation path](benchmarks/receipts/quant/flash/refit-binding.json) and tested the rebuilt binding on the CPU of one GB10 host with a 12 GiB memory limit. Supplying the full checkpoint as the base for a four-block core failed before creating any output. With the correct base, both ranks kept all four layer files and received the six replacement BF16 tensors. Flare verified 10,861,451,753 bytes before and after the update. The two full serving refits used the earlier binding and have separate file comparisons.
+
+## 2026-12-20 07:46 Jerusalem · Slice 17 · Time to a complete answer
+
+I let [six cold requests](benchmarks/receipts/quant/flash/native-answers.json) finish naturally on each of three native Flare launches. All 18 responses stopped within 768 tokens, closed reasoning and returned the exact JSON values and types requested. The tasks covered inventory arithmetic, a Hebrew sorting instruction, Python evaluation, a midnight train connection, a 12-row table and filtering records. I used one active request on two GB10s, the same binary and target weights, PyTorch 2.14.1+cu132 for graph preparation, low reasoning effort and matched per-task seeds. I checked the rendered prompt IDs and sampling defaults on every pair.
+
+| Method | Generated tokens | Median first visible text | Median finish | Total response time |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 670 | 4.91 s | 7.47 s | 56.32 s |
+| First-proposal Tether | 622 | 4.58 s | 6.19 s | 47.44 s |
+| Probability-distilled Tether | 667 | 4.06 s | 5.93 s | 47.20 s |
+
+The probability-distilled draft finished all six requests faster than plain decode and cut total response time by 16.2%. The two drafts finished within 0.25 seconds of each other in total and generated different token counts. Six single runs give little evidence for choosing between them. The first-proposal draft remains the default based on the larger fixed-length comparison. The launcher checked authentication and one arithmetic answer before each run. Startup took 265.5 to 267.2 seconds, excluded from the response timings.

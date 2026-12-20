@@ -1,0 +1,14 @@
+{
+  "source": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+  "draft": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "rank_expert_bytes": [
+    97051272080,
+    79550375312
+  ],
+  "channels": 110535680,
+  "groups": 36,
+  "text_payload_bytes": 209322360182,
+  "scale_slots": 63,
+  "tensors": 4143,
+  "index_sha256": "7fbbd1e8740f38e10dc0bd1e5a26f294b463d5ada4ee03d7baea4e00ed7a4aba"
+}

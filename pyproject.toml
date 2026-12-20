@@ -48,7 +48,7 @@ include = ["myron*", "drinkme*"]
 
 [tool.setuptools.package-data]
 "myron.recipes.qwen_style" = ["sm80/*.json"]
-"myron.quant" = ["trellis_k4.cu", "EXLLAMAV3-LICENSE.txt"]
+"myron.quant" = ["trellis_k4.cu", "EXLLAMAV3-LICENSE.txt", "flash_source.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,261 @@
+{
+  "arch": "aarch64",
+  "baseline": {
+    "early_count": 3020,
+    "early_overlap": 0.5597112774848938,
+    "first_overlap": 0.46034494042396545,
+    "prefix_mass": 1.7245186567306519,
+    "replay_yield": 1.7665090560913086
+  },
+  "cuda": "13.0",
+  "dev_anchors": 12690,
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "gpu": "NVIDIA GB10",
+  "history": [
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5555803775787354,
+      "epoch": 0,
+      "first_overlap": 0.457777738571167,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7183867692947388,
+      "replay_yield": 1.7557132244110107,
+      "train_loss": -0.8712185025215149
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5605919361114502,
+      "epoch": 0,
+      "first_overlap": 0.46630698442459106,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7378170490264893,
+      "replay_yield": 1.7561860084533691,
+      "train_loss": -0.8712185025215149
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.555423378944397,
+      "epoch": 1,
+      "first_overlap": 0.4587419033050537,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7215667963027954,
+      "replay_yield": 1.7643814086914062,
+      "train_loss": -0.8558160066604614
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5625537037849426,
+      "epoch": 1,
+      "first_overlap": 0.4679526090621948,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7416919469833374,
+      "replay_yield": 1.7647753953933716,
+      "train_loss": -0.8558160066604614
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5583611726760864,
+      "epoch": 2,
+      "first_overlap": 0.46153488755226135,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7246389389038086,
+      "replay_yield": 1.76241135597229,
+      "train_loss": -0.8803915977478027
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.562644898891449,
+      "epoch": 2,
+      "first_overlap": 0.46974292397499084,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7430438995361328,
+      "replay_yield": 1.7628841400146484,
+      "train_loss": -0.8803915977478027
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5594416856765747,
+      "epoch": 3,
+      "first_overlap": 0.4627334177494049,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7257274389266968,
+      "replay_yield": 1.7628841400146484,
+      "train_loss": -0.899716317653656
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5633041858673096,
+      "epoch": 3,
+      "first_overlap": 0.47117605805397034,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7451798915863037,
+      "replay_yield": 1.7620961666107178,
+      "train_loss": -0.899716317653656
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5613785982131958,
+      "epoch": 4,
+      "first_overlap": 0.46396324038505554,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.727254033088684,
+      "replay_yield": 1.7642238140106201,
+      "train_loss": -0.9151667952537537
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5652481913566589,
+      "epoch": 4,
+      "first_overlap": 0.47204622626304626,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7461180686950684,
+      "replay_yield": 1.7631206512451172,
+      "train_loss": -0.9151667952537537
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5631701350212097,
+      "epoch": 5,
+      "first_overlap": 0.4664054811000824,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7301042079925537,
+      "replay_yield": 1.769345998764038,
+      "train_loss": -0.9301642775535583
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5687436461448669,
+      "epoch": 5,
+      "first_overlap": 0.47462135553359985,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7493877410888672,
+      "replay_yield": 1.7690308094024658,
+      "train_loss": -0.9301642775535583
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5663758516311646,
+      "epoch": 6,
+      "first_overlap": 0.46840712428092957,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.734459400177002,
+      "replay_yield": 1.7745469808578491,
+      "train_loss": -0.9449079036712646
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5703235268592834,
+      "epoch": 6,
+      "first_overlap": 0.4759898781776428,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7529457807540894,
+      "replay_yield": 1.7730497121810913,
+      "train_loss": -0.9449079036712646
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5670608282089233,
+      "epoch": 7,
+      "first_overlap": 0.4687577784061432,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7344588041305542,
+      "replay_yield": 1.7732861042022705,
+      "train_loss": -0.96007239818573
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5720251202583313,
+      "epoch": 7,
+      "first_overlap": 0.4764650762081146,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.75319242477417,
+      "replay_yield": 1.7729709148406982,
+      "train_loss": -0.96007239818573
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5677087903022766,
+      "epoch": 8,
+      "first_overlap": 0.4692032039165497,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7352656126022339,
+      "replay_yield": 1.7741528749465942,
+      "train_loss": -0.9730581641197205
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5727014541625977,
+      "epoch": 8,
+      "first_overlap": 0.47674134373664856,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7537087202072144,
+      "replay_yield": 1.7736012935638428,
+      "train_loss": -0.9730581641197205
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5675750374794006,
+      "epoch": 9,
+      "first_overlap": 0.46911731362342834,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7351109981536865,
+      "replay_yield": 1.772261619567871,
+      "train_loss": -0.9849691987037659
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5727340579032898,
+      "epoch": 9,
+      "first_overlap": 0.47688573598861694,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7537367343902588,
+      "replay_yield": 1.7714736461639404,
+      "train_loss": -0.9849691987037659
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5684546828269958,
+      "epoch": 10,
+      "first_overlap": 0.4695725739002228,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7356454133987427,
+      "replay_yield": 1.772734522819519,
+      "train_loss": -0.9943528771400452
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5735450387001038,
+      "epoch": 10,
+      "first_overlap": 0.47727587819099426,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.7543318271636963,
+      "replay_yield": 1.7728921175003052,
+      "train_loss": -0.9943528771400452
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5690634846687317,
+      "epoch": 11,
+      "first_overlap": 0.46996191143989563,
+      "head_temperature": 1.0,
+      "prefix_mass": 1.7363250255584717,
+      "replay_yield": 1.7743892669677734,
+      "train_loss": -1.000821828842163
+    },
+    {
+      "early_count": 3020,
+      "early_overlap": 0.5738633275032043,
+      "epoch": 11,
+      "first_overlap": 0.4774063229560852,
+      "head_temperature": 0.7,
+      "prefix_mass": 1.754685640335083,
+      "replay_yield": 1.773916482925415,
+      "train_loss": -1.000821828842163
+    }
+  ],
+  "peak_cuda_bytes": 11633100800,
+  "python": "3.12.13",
+  "seconds": 83.56397070699313,
+  "torch": "2.14.0+cu130",
+  "train_anchors": 108351
+}
