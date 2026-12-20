@@ -1,0 +1,56 @@
+{
+  "scope": "Plain decode on the identical signed BF16 core, old and new readers, one launch per reader. Replay matches refer to agreement with each run's own cold replay. Stream equality compares the two readers' generated token sequences for matching inputs and sampling settings.",
+  "original": {
+    "reader_sha256": "effbd5165edd5d8be23cfc1e6c613cc8691fce29f95841a0931c84ed960288d1",
+    "metadata_sha256": "66e2c43fc1eb97cb64e0bf7f06aca3aec1c74ba38056f89a02e49c5b646b1dc8",
+    "cold_matches": 92,
+    "short_answers": 4,
+    "teacher_matches": 142,
+    "mean_nll": 2.504478500949012,
+    "observations_sha256": {
+      "quality": "3373fba631c19135efb6b292350f9a28a6353f110a11cab881d91afd48631e8d",
+      "answers": "9b12e77022cb5476103a9b729fdab8556e52bc1f27512cd9fe2fc689028f2624",
+      "commits": "81a742c6bf26e35c1fce82cbf35e657b5e3debe15d685c7e46cb366541292a1a",
+      "cohort": "81a09e8bb5e735f62414797476a887d480d78bef5f457af2140efa9dd1c70722"
+    }
+  },
+  "current": {
+    "reader_sha256": "c2af1aeed441ed369ea23465bcfedde02d228571433e9a21660506fe0e1a5262",
+    "metadata_sha256": "66e2c43fc1eb97cb64e0bf7f06aca3aec1c74ba38056f89a02e49c5b646b1dc8",
+    "cold_matches": 92,
+    "short_answers": 4,
+    "teacher_matches": 142,
+    "mean_nll": 2.504478500949012,
+    "observations_sha256": {
+      "quality": "3373fba631c19135efb6b292350f9a28a6353f110a11cab881d91afd48631e8d",
+      "answers": "aed1d3085eada2069312ed5899c421c707dcdd4ab606a8ea2c95b04684ea1ddf",
+      "commits": "f018de551f71f2dc4a3d3b7f7428ad6fe3096cbf60d9caee080087f6232fd913",
+      "cohort": "0006fe5fa611bfa8ab146b6daf80e88044b1dee6f254e79c9202032eaf5d8b65"
+    }
+  },
+  "likelihood_change": {
+    "positions": 144,
+    "control_matches": 142,
+    "candidate_matches": 142,
+    "lost": 0,
+    "recovered": 0,
+    "nll_change": 0.0,
+    "paired_95": [
+      0.0,
+      0.0
+    ],
+    "worst_nll_increase": 0.0,
+    "mean_mode_error": 0.01847023313715774
+  },
+  "identical_quality_rows": 144,
+  "quality_rows": 144,
+  "identical_replay_observations": 62,
+  "replay_positions": 92,
+  "identical_answer_texts": 4,
+  "answers": 4,
+  "identical_output_streams": 7,
+  "streams": 13,
+  "identical_nonwarmup_streams": 6,
+  "nonwarmup_streams": 12,
+  "matched_cohort_inputs": 48
+}

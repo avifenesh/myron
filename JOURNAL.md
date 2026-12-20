@@ -1105,3 +1105,7 @@ On two GB10s, [changing tuned prefill from 256 to 1,024 tokens](benchmarks/recei
 ## 2026-12-20 22:24 Jerusalem · Slice 17 · Quality on the measured banded cores
 
 I ran plain decode on [the same two signed cores used for 8K timing](benchmarks/receipts/quant/flash/native-bound-quality.json). The 26.88 decode tokens/s core matched 143/144 teacher choices and 91/92 replay choices. Its 144 likelihood observations had the same digest as the unbanded A16 core. The 1,024-token core matched 142/144 and 89/92. Both answered all four short questions correctly. Mean NLL increased by 0.00086 and 0.00777 respectively against original BF16. Neither core earns promotion; only the 256-token core meets all four thresholds against the same-reader BF16 control.
+
+## 2026-12-20 22:40 Jerusalem · Slice 17 · BF16 reader control
+
+On the two GB10s, [both readers ran the original signed BF16 core](benchmarks/receipts/quant/flash/native-reader-control.json). All 144 teacher observations matched byte for byte. Each reader matched 92/92 cold replay choices, and the four short answer texts were identical. Six of 12 non-warmup sampled streams differed. Changing the reader alone did not reproduce the replay failures on this core; one launch per reader cannot separate reader effects on sampled continuations from launch-to-launch variation.
