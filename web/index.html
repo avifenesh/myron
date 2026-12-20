@@ -1645,6 +1645,13 @@
               <td>MXFP8 projections reached 25.63 tokens/s on 26–131 input tokens with fixed three. Plain decode missed four cold replay choices and increased mean negative log likelihood.</td>
               <td><code>4ba0be0beef37e78…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/expert-tiles.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>At five input rows, the larger down-projection tile saved 7.2% on layer 12 and 5.2% on layer 86. Layer 5 took 1.1% longer. All 63 configurations matched the reference output.</td>
+              <td><code>16ad07df2ad080d9…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>

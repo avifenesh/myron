@@ -71,3 +71,57 @@ def test_official_english_normalization_and_incomplete_frame():
     assert bench.score("gov_report", "", ["a nonempty report"]) == 0.
     with pytest.raises(ValueError, match="incomplete"):
         list(bench.read_stream(io.BytesIO(b"data: {}\n"), 0))
+
+
+def test_bursts_cannot_borrow_each_others_timestamps():
+    batch = events()
+    batch[1][1]["choices"][0]["token_timestamps_ns"] = [1]
+    batch[2][1]["choices"][0]["token_timestamps_ns"] = [1, 22]
+    with pytest.raises(ValueError, match="burst"):
+        bench.measure(batch, bench.digest(json.dumps([100] * 8192).encode()))
+
+
+def metrics(finished):
+    lines = [
+        f"flare_requests_completed_total {int(finished)}",
+        "flare_requests_failed_total 0",
+        f"flare_prefill_tokens_total {8192 * finished}",
+        "flare_cache_reused_tokens_total 0",
+        "flare_speculative_draft_tokens 4",
+    ]
+    for name in ("temperature", "top_p", "min_p"):
+        lines.append(f'flare_sampling_parameter_clamped_total{{parameter="{name}"}} 0')
+    for outcome, values in (("offered", [5, 5, 4, 3]), ("accepted", [4, 3, 2, 0])):
+        for i, count in enumerate(values, 1):
+            lines.append(f'flare_speculative_drafts_total{{depth="{i}",source="mtp",outcome="{outcome}"}} '
+                         f'{count * finished}')
+    if finished:
+        for key, value in (("rounds", 5), ("gpu_nanoseconds", 100), ("offered_drafts", 17), ("accepted_drafts", 9)):
+            lines.append(f'flare_speculative_{key}_total{{batch="1",width="5"}} {value}')
+    return "\n".join(lines)
+
+
+def test_five_row_counters_include_the_first_graph():
+    start, end = (bench.counters(metrics(done), 4) for done in (False, True))
+    stats = bench.check_request(start, end, 4, 15)
+    assert stats["rounds"] == 5 and stats["speculative_gpu_ns"] == 100
+    assert stats["accepted_by_depth"] == [4, 3, 2, 0] and stats["offered"] == 17
+    with pytest.raises(ValueError, match="missing"):
+        bench.counters(metrics(False).replace('parameter="min_p"', 'parameter="unknown"'), 4)
+    with pytest.raises(ValueError, match="reset"):
+        bench.check_request(end, start, 4, 15)
+
+
+@pytest.mark.parametrize(("original", "replacement"), [
+    ('width="5"', 'width="4"'),
+    ('batch="1"', 'batch="2"'),
+    ('parameter="min_p"} 0', 'parameter="min_p"} 1'),
+    ('outcome="accepted"} 4', 'outcome="accepted"} 1'),
+    ('flare_cache_reused_tokens_total 0', 'flare_cache_reused_tokens_total 16'),
+    ('flare_requests_completed_total 1', 'flare_requests_completed_total 2'),
+])
+def test_reject_unmatched_8k_work(original, replacement):
+    start = bench.counters(metrics(False), 4)
+    end = bench.counters(metrics(True).replace(original, replacement), 4)
+    with pytest.raises(ValueError):
+        bench.check_request(start, end, 4, 15)

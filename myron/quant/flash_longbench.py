@@ -130,9 +130,12 @@ def measure(events, prompt_sha):
             if choice["index"] != 0:
                 raise ValueError("unexpected simultaneous completion")
             ids = choice.get("token_ids") or []
+            times = choice.get("token_timestamps_ns") or []
+            if len(ids) != len(times):
+                raise ValueError("missing timestamp in a Flash token burst")
             tokens.extend(ids)
             stamps.extend([stamp] * len(ids))
-            core.extend(choice.get("token_timestamps_ns") or [])
+            core.extend(times)
             text = (choice.get("delta") or {}).get("content")
             if text:
                 content.append((stamp, text))
@@ -155,13 +158,67 @@ def measure(events, prompt_sha):
         reasoning_end_tokens=tokens.index(35) + 1 if 35 in tokens else None)
 
 
+def counters(raw, depth):
+    """Read Flare's cumulative counters. Width series first appear on graph execution."""
+    required = {"flare_requests_completed_total", "flare_requests_failed_total",
+                "flare_cache_reused_tokens_total", "flare_prefill_tokens_total",
+                "flare_speculative_draft_tokens"}
+    required.update(f'flare_sampling_parameter_clamped_total{{parameter="{key}"}}' for key in SAMPLING)
+    required.update(f'flare_speculative_drafts_total{{depth="{i}",source="mtp",outcome="{name}"}}'
+                    for i in range(1, depth + 1) for name in ("offered", "accepted"))
+    values = {}
+    for line in raw.splitlines():
+        key, _, value = line.rpartition(" ")
+        if key in required or key.startswith(("flare_sampling_parameter_clamped_total{", "flare_speculative_")):
+            if key in values or not value.isdigit():
+                raise ValueError("malformed Flare counter")
+            values[key] = int(value)
+    if not required <= values.keys() or values["flare_speculative_draft_tokens"] != depth:
+        raise ValueError("missing request counters or unexpected draft depth")
+    return values
+
+
+def check_request(before, after, depth, tokens):
+    """Reconcile the fixed-width graph with outcomes at each proposal position."""
+    delta = {k: after.get(k, 0) - before.get(k, 0) for k in before.keys() | after.keys()}
+    if any(v < 0 for v in delta.values()):
+        raise ValueError("Flare counters reset during request")
+    ordinary = {k: v for k, v in delta.items() if v and not k.startswith("flare_speculative_")}
+    if ordinary != {"flare_requests_completed_total": 1, "flare_prefill_tokens_total": 8192}:
+        raise ValueError("expected one isolated cold request with no sampling overrides")
+    widths = {k: v for k, v in delta.items() if v and k.startswith("flare_speculative_rounds_total{")}
+    suffix = f'{{batch="1",width="{depth + 1}"}}'
+    rounds = widths.get("flare_speculative_rounds_total" + suffix, 0)
+    if (widths and (not depth or not rounds or len(widths) > 1)) or (depth and tokens > 1 and not rounds):
+        raise ValueError("unexpected batch or verification width")
+    gpu = delta.get("flare_speculative_gpu_nanoseconds_total" + suffix, 0)
+    if rounds and not gpu:
+        raise ValueError("missing GPU duration")
+    result = dict(rounds=rounds, speculative_gpu_ns=gpu)
+    for outcome in ("offered", "accepted"):
+        counts = [delta[f'flare_speculative_drafts_total{{depth="{i}",source="mtp",outcome="{outcome}"}}']
+                  for i in range(1, depth + 1)]
+        total = delta.get(f"flare_speculative_{outcome}_drafts_total" + suffix, 0)
+        if sum(counts) != total or any(a < b for a, b in zip([rounds, *counts], counts)):
+            raise ValueError("inconsistent proposal counts")
+        result[outcome] = total
+        result[outcome + "_by_depth"] = counts
+    if any(a > b for a, b in zip(result["accepted_by_depth"], result["offered_by_depth"])):
+        raise ValueError("accepted more proposals than offered")
+    return result
+
+
 def summary(rows):
-    if not rows or sum(r["decode_ns"] for r in rows) <= 0:
+    if not rows or any(sum(r[key] for r in rows) <= 0 for key in ("decode_ns", "core_decode_ns")):
         raise ValueError("no measured decode intervals")
     count = len(rows)
     generated = sum(r["tokens"] for r in rows)
     elapsed = sum(r["elapsed_ns"] for r in rows)
+    visible = [r["first_content_ms"] for r in rows if r["first_content_ms"] is not None]
     return dict(count=count, generated=generated, stopped=sum(r["finish"] == "stop" for r in rows),
+                visible=len(visible), median_first_content_s=statistics.median(visible) / 1000 if visible else None,
+                effective_input_tps=8192 * count * 1e9 / sum(r["ttft_ns"] for r in rows),
+                core_decode_tps=(generated - count) * 1e9 / sum(r["core_decode_ns"] for r in rows),
                 median_ttft_s=statistics.median(r["ttft_ns"] for r in rows) / 1e9,
                 decode_tps=(generated - count) * 1e9 / sum(r["decode_ns"] for r in rows),
                 inclusive_tps=generated * 1e9 / elapsed, elapsed_s=elapsed / 1e9)
@@ -189,14 +246,6 @@ def run(args):
         finally:
             conn.close()
 
-    def counters():
-        raw = request("/metrics")
-        if not re.search(rf"^flare_speculative_draft_tokens {args.depth}$", raw, re.M):
-            raise ValueError("unexpected draft depth")
-        prefixes = ("flare_requests_completed_total ", "flare_requests_failed_total ", "flare_prefill_tokens_total ",
-                    "flare_cache_reused_tokens_total ", "flare_sampling_parameter_clamped_total{")
-        return {k: int(v) for line in raw.splitlines() if line.startswith(prefixes) for k, v in [line.rsplit(" ", 1)]}
-
     model, = json.loads(request("/v1/models"))["data"]
     defaults = model["flare"]["sampling_defaults"]
     if (model["id"] != MODEL or not all(math.isclose(defaults[k], v, rel_tol=1e-6) for k, v in SAMPLING.items())
@@ -206,14 +255,15 @@ def run(args):
     rows = []
     with args.output.open("x") as output:
         for index, (item, text, refs) in enumerate(inputs):
-            before = counters()
+            before = counters(request("/metrics"), args.depth)
             body = request_body(text, index)
             prediction, result = request("/v1/chat/completions", body, item["token_sha256"])
-            after = counters()
-            changes = {k: v - before.get(k, 0) for k, v in after.items() if v != before.get(k, 0)}
-            if changes != {"flare_requests_completed_total": 1, "flare_prefill_tokens_total": 8192}:
-                raise ValueError("expected one isolated cold request with no sampling overrides")
+            after = counters(request("/metrics"), args.depth)
+            result.update(check_request(before, after, args.depth, result["tokens"]))
             result.update(task=item["task"], id=item["id"], score=score(item["task"], prediction, refs),
+                          token_hash=item["token_sha256"], seed=body["seed"], raw_tokens=item["original_tokens"],
+                          settings=SAMPLING, effort=body["reasoning_effort"], budget=LIMIT, cache_hits=0,
+                          prefill_tokens=8192, visible_chars=len(prediction.strip()),
                           request_sha256=digest(json.dumps(body, sort_keys=True).encode()), depth=args.depth)
             rows.append(result)
             print(json.dumps(result, allow_nan=False), file=output, flush=True)
@@ -229,5 +279,5 @@ if __name__ == "__main__":
         p.add_argument(key, type=Path)
     p.add_argument("--key-file", type=Path, required=True)
     p.add_argument("--port", type=int, required=True)
-    p.add_argument("--depth", type=int, choices=(0, 1, 3), required=True)
+    p.add_argument("--depth", type=int, choices=range(5), required=True)
     run(p.parse_args())

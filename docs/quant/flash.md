@@ -82,6 +82,8 @@ Run from the repository root with `EVAL`, `RUN` and `KEY_FILE` set. The output p
 
 Decode speed divides the sum of generated tokens after each first token by the sum of first-to-last token delivery times. End-to-end speed divides all generated tokens by the sum of request-to-stream-end times. Both include reasoning. Time to first token includes prompt processing and request overhead. Server startup and offline scoring are excluded.
 
+To test four proposals, export a core with `--mtp-draft-tokens 4`, serve it at fixed depth four, and pass `--depth 4` to the client. Use a separate output file. The client checks that all speculative rounds ran with batch one and the requested verification width. It reconciles the number of proposals offered and accepted at each position with the aggregate graph counters. A fourth proposal can help only when the first three are accepted. Compare delivered tokens per round with time per round on the same inputs. A round can end at EOS or at the output cap, so use the streamed token counts for throughput.
+
 ## Train and verify Tether
 
 `DATA` points to the registered `nemotron-tether-30b-replay` archive's `domains.jsonl.gz` beside `pilot.jsonl.gz` and `turns.jsonl.gz`. Myron uses the latter two to reconstruct prior held-out prompt hashes. Keep the run private: `features.safetensors` contains replay token IDs, embeddings and hidden states. Inspect each receipt before starting the next process.
