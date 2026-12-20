@@ -1,0 +1,68 @@
+{
+  "anchors": 12502,
+  "baseline": {
+    "by_domain": {
+      "agentic": {
+        "anchors": 3009,
+        "first_overlap": 0.4606662094593048,
+        "prefix_mass": 1.7914860248565674,
+        "replay_yield": 1.8531073331832886
+      },
+      "prose": {
+        "anchors": 3191,
+        "first_overlap": 0.3920360803604126,
+        "prefix_mass": 1.597402811050415,
+        "replay_yield": 1.6436853408813477
+      },
+      "software": {
+        "anchors": 3003,
+        "first_overlap": 0.440431147813797,
+        "prefix_mass": 1.6704068183898926,
+        "replay_yield": 1.7196136713027954
+      },
+      "structured": {
+        "anchors": 3299,
+        "first_overlap": 0.4813675582408905,
+        "prefix_mass": 1.8086987733840942,
+        "replay_yield": 1.8808729648590088
+      }
+    },
+    "first_overlap": 0.4437512457370758,
+    "prefix_mass": 1.717406988143921,
+    "replay_yield": 1.7749159336090088
+  },
+  "distilled": {
+    "by_domain": {
+      "agentic": {
+        "anchors": 3009,
+        "first_overlap": 0.4845902621746063,
+        "prefix_mass": 1.827661156654358,
+        "replay_yield": 1.8909937143325806
+      },
+      "prose": {
+        "anchors": 3191,
+        "first_overlap": 0.40916427969932556,
+        "prefix_mass": 1.6163076162338257,
+        "replay_yield": 1.657160758972168
+      },
+      "software": {
+        "anchors": 3003,
+        "first_overlap": 0.46107617020606995,
+        "prefix_mass": 1.6960768699645996,
+        "replay_yield": 1.7415916919708252
+      },
+      "structured": {
+        "anchors": 3299,
+        "first_overlap": 0.5123587250709534,
+        "prefix_mass": 1.8552826642990112,
+        "replay_yield": 1.8966352939605713
+      }
+    },
+    "first_overlap": 0.4670179486274719,
+    "prefix_mass": 1.7493975162506104,
+    "replay_yield": 1.796912431716919
+  },
+  "passed": true,
+  "sha256": "9b3f3c4044ce0a7f9d55a9ea7b25ec6cae1a70c8c3f3199f71cbab880bd9828c",
+  "split": "verification"
+}

@@ -1,0 +1,102 @@
+{
+  "scope": "Two builds of native Flare, original signed Tether core, speculation disabled. Read-only four-connection SSHFS on rank one. One startup per build; client cache state and network load can vary.",
+  "core_metadata_sha256": "d07df340d7405f0cfa4d0edcae26b55133596dd7a287dbf80d5ccb9dfd75800c",
+  "old_binary_sha256": "84054e3e647e221802146672dee3b74a3f694fab96422005c7ac65d5fc466a81",
+  "new_binary_sha256": "effbd5165edd5d8be23cfc1e6c613cc8691fce29f95841a0931c84ed960288d1",
+  "startup_seconds": [
+    337.3,
+    278.3
+  ],
+  "peer_verify_seconds": [
+    129.2,
+    122.0
+  ],
+  "peer_load_seconds": [
+    184.5,
+    130.1
+  ],
+  "plain_delivery_tps": [
+    12.190368982160999,
+    12.217954622872014
+  ],
+  "equal_native_probe_records": 144,
+  "reprojected_positions": 144,
+  "max_reprojected_logprob_error": 0.0,
+  "reprojection_cutoff_tie_rows": 0,
+  "reference_sha256": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+  "builder_sha256": "e37d6875fac5381d05dcdf089d5dcd43fd304bea4d80fe83f59d2264b15cdd73",
+  "cohort_sha256": "489f93dc8202449933fc9d9873aedb1e9d21f17b40ab98d8325257da2a7f7b28",
+  "plain_held_out": {
+    "cases": 48,
+    "depth": 0,
+    "accepted": 0,
+    "offered": 0,
+    "acceptance": null,
+    "aggregate_tps": 12.152636586940506,
+    "core_tps": 12.152544038953826,
+    "inclusive_tps": 11.551509384224365,
+    "median_ttft_ms": 357.5038555,
+    "reasoning_closed": 1
+  },
+  "io_scope": "Isolated direct reads with SHA-256 equality across passes, no GPU upload. Not equivalent to server startup.",
+  "read_order": {
+    "readers": 8,
+    "chunk": 8388608,
+    "chunks_per_file": 24,
+    "files": 8,
+    "identical": true,
+    "trials_gib_s": {
+      "1": [
+        0.3994792431186119,
+        1.1338888723744929
+      ],
+      "8": [
+        1.802640368437902,
+        1.8773234506039413
+      ],
+      "4": [
+        1.8785439035716147,
+        1.9438550413063145
+      ]
+    },
+    "median_gib_s": {
+      "1": 0.7666840577465523,
+      "8": 1.8399819095209216,
+      "4": 1.9111994724389647
+    }
+  },
+  "read_concurrency": {
+    "files": 48,
+    "bytes_per_pass": 805306368,
+    "identical": true,
+    "trials_gib_s": {
+      "files48-threads4-mib8": [
+        0.8283452627462179,
+        1.2741116974413265
+      ],
+      "files48-threads8-mib4": [
+        1.6715915802759809,
+        1.490053816256163
+      ],
+      "files8-threads8-mib4": [
+        1.538168526021625,
+        1.5821495258674958
+      ],
+      "files48-threads8-mib2": [
+        1.2341314514363924,
+        1.284062600413124
+      ],
+      "files4-threads8-mib4": [
+        1.6473153530447155,
+        1.5766730457642957
+      ]
+    },
+    "median_gib_s": {
+      "files48-threads4-mib8": 1.0512284800937721,
+      "files48-threads8-mib4": 1.580822698266072,
+      "files8-threads8-mib4": 1.5601590259445604,
+      "files48-threads8-mib2": 1.259097025924758,
+      "files4-threads8-mib4": 1.6119941994045055
+    }
+  }
+}

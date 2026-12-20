@@ -1,0 +1,11 @@
+{
+  "epoch": 11,
+  "head_temperature": 0.7,
+  "model_type": "mistral5_flash_tether",
+  "parent": "9b3f3c4044ce0a7f9d55a9ea7b25ec6cae1a70c8c3f3199f71cbab880bd9828c",
+  "sha256": "e80b88667b309337acb081d02d2c8c753c13e5944cf650417db41549468b216b",
+  "shortlist": 8192,
+  "slots": 3,
+  "source": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+  "width": 768
+}

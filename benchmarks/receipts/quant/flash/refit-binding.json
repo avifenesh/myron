@@ -1,0 +1,22 @@
+{
+  "scope": "CPU-only checkpoint provenance test on one NVIDIA GB10 host. The test uses a development-signed four-block diagnostic core with both tensor-parallel ranks. The full serving cores were refitted with the earlier binding and verified separately.",
+  "core_metadata_sha256": "26ee12d3a298ff80e41dd8b1b2ca3d8eea8bcf1951ec490ac124604135202be6",
+  "baseline_draft_sha256": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "replacement_draft_sha256": "9b3f3c4044ce0a7f9d55a9ea7b25ec6cae1a70c8c3f3199f71cbab880bd9828c",
+  "binding_sha256": "e5e929e7d901896b87878539d83bd1ef2368e713640b9a5337e9b4372a628c59",
+  "source_sha256": {
+    "helios/src/core/conversion/refit.rs": "76f57429314bd0464fd52635196a13db9ae622e55f97f5dd8da514e5f8c46464",
+    "heliopause/src/export/conversion.rs": "eca1a32ba11606b4197373cd104eb8198b50808f8652bbb4879de78ffd378af9",
+    "qualify/mistral5_refit.py": "d21dd0c9dfa106b2ec2447629c4b7dba6fa2c8ea126faf0c771089808e8f26fb"
+  },
+  "harness_sha256": "efd93a0588bcc8edb5193347be12f264477e627d727512000da1726c339651f5",
+  "wrong_checkpoint_same_draft_rejected": true,
+  "output_created_on_rejection": false,
+  "correct_checkpoint_accepted": true,
+  "verified_bytes_per_pass": 10861451753,
+  "verification_seconds": [5.3, 2.8],
+  "ranks": 2,
+  "same_layer_files_per_rank": 4,
+  "replaced_bf16_tensors_per_rank": 6,
+  "memory_limit_gib": 12
+}

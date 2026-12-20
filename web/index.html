@@ -907,7 +907,7 @@
     <section id="blueprint" class="section-block">
       <h2>Clean-Sheet Codebase Blueprint and Continuous Delivery Gates</h2>
       <p>
-        Instead of deferring capabilities across arbitrary <code>v1 / v2 / v3</code> rewrites, the repository lands in sixteen consecutive vertical slices. Slices 1 to 11 run from core contracts, data governance, and dual runners through three cross-family 8-arm campaigns (<code>Qwen3-1.7B</code> <code>152K</code>, <code>Gemma-3 12B / 27B</code> <code>262K</code> VLM, and <code>Inkling-2-Mini 26.4B / 594B</code> <code>200K</code> looped MoE) against <code>TRL 1.20.0</code>. Slices 12 to 14 bring quantization into the same package, export any Hugging Face model to the formats serving engines load, and train QLoRA on the base a GPU is serving. Slices 15 and 16 are in progress: the Qwen4 Tether trainer and Muse Glimmer 1.5 on Apple Silicon. Select any module below to inspect its typed interface and provenance, or click any delivery slice to inspect its hard verification gate.
+        Slices 1 to 11 cover training, data governance and comparisons with <code>TRL 1.20.0</code> on Qwen3, Gemma 3 and Inkling 2 Mini. Slices 12 to 14 cover quantization, export and QLoRA training alongside inference. Slices 15 and 16 cover Qwen4 Tether and Muse Glimmer 1.5 on Apple Silicon. <a href="#slice17-flash">Slice 17</a> measures Mistral 5 Flash on two DGX Sparks. Select a module to inspect its interface or a slice to see its verification results.
       </p>
 
       <div class="explorer-shell">
@@ -938,12 +938,12 @@
       <h3>Continuous "Deliver and Measure" Verification Pipeline</h3>
       <figure class="plate" style="margin-top:14px;">
         <div class="plate-top">
-          <span class="plate-meta">Slices 1 to 16 · Click Any Slice to Inspect Its Pass/Kill Gate</span>
+          <span class="plate-meta">Slices 1 to 17 · Select a slice to inspect its verification results</span>
           <button type="button" class="svg-export-btn" data-export-svg="slices-svg">Export SVG</button>
         </div>
 
         <div class="svg-scroll">
-          <svg id="slices-svg" class="wide-diagram" viewBox="0 0 1002 176" role="img" aria-label="Sixteen sequential delivery slices in two rows of eight. Slices 1 to 11, shipped: core contracts and dual runners through Qwen3-1.7B, turnkey CLI/PEFT/2xDDP, Gemma-3 12B/27B VLM, and Inkling-2-Mini 26.4B / 594B looped sparse MoE verification. Slice 12, shipped: drinkme's quantization moves into Myron. Slice 13, shipped: myron quant export to ten engine formats. Slice 14, measured: co-serve, QLoRA on the served base. Slice 15, in progress: the Qwen4 Tether trainer. Slice 16, in progress: Muse Glimmer 1.5 on Apple Silicon."></svg>
+          <svg id="slices-svg" viewBox="0 0 1126 176" role="group" aria-label="Delivery slices 1 to 17, including Mistral 5 Flash on two DGX Sparks"></svg>
         </div>
 
         <div class="slice-detail" aria-live="polite">
@@ -1246,11 +1246,410 @@
               <td>A 398K-token session keeps all 195 blocks with 30 GB of free disk. The next turn starts after 11 s.</td>
               <td><code>1cd60584f4f1d447…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/pilot.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>21 Mistral 5 Flash experts on synthetic inputs. At the same byte limit, choosing widths per expert cut the largest relative L2 error from 8.29% to 0.46%. Full-model quality remains open.</td>
+              <td><code>3371b1b9d507de0a…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/parity.json</code></a></td>
+              <td class="col-ours">GeForce RTX 4090</td>
+              <td>24 GB</td>
+              <td>11 checks passed with synthetic data on PyTorch 2.15.0 and CUDA 13.2. They cover the scale map, tensor split, lossless BF16 packing, gradient, routing and shard readback.</td>
+              <td><code>185658b5aa2295fd…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/graph-compact.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>One half of a two-way split: 0.311 ms per row at one row and 1.006 ms total at four rows. The graph covers ten expert routes per row, with synthetic activations and no communication.</td>
+              <td><code>505263befef7272b…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/bounded-probe.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>The full input embedding round trip reproduced every BF16 bit in 28.06 s. The CUDA allocator reserved up to 8.97 GiB during this check.</td>
+              <td><code>bb70f87e52408fbd…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/scale-groups.json</code></a></td>
+              <td class="col-ours">GB10 host CPU</td>
+              <td>128 GB</td>
+              <td>Down-projection scales for 21 experts took 7.87 MB across two ranks, down from 14.45 MB. All retained weights used the same scales.</td>
+              <td><code>fa301e4c056048e5…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/shortcut.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>Grouping four batches by expert cut median teacher replay time for the layer 5 shortcut from 191.84 to 52.01 ms. The test used 21 experts and synthetic inputs.</td>
+              <td><code>8542100080fdafdd…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/replay-inputs.json</code></a></td>
+              <td class="col-ours">GB10 host CPU</td>
+              <td>128 GB</td>
+              <td>All 512 sequences matched the Flare tokenizer. Training uses 416 prompts, epoch selection uses 48, and a separate 48 check the saved draft.</td>
+              <td><code>e5565b1617f35011…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/myron-flash.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>All 18,432 experts passed readback. The packed text weights use 191.71 GiB across two ranks, including duplicated scale tables.</td>
+              <td><code>455d4400be33980e…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/compact-width-bench.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>One rank of layer 5, four synthetic rows: 0.665 to 0.568 ms with identical BF16 outputs.</td>
+              <td><code>29327030137e441b…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/eval-bounded.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>Five short passages: 259 of 262 next-token choices matched. Token-weighted mean KL was 0.001219 nats, with a peak of 0.06104 on one JSON token.</td>
+              <td><code>c054ee1bdb98a0f0…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/harvest.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>512 conversations, 135,079 scored reply tokens. Mean NLL was 1.024 nats. Peak CUDA allocation was 22.72 GiB.</td>
+              <td><code>8f6a76c3cee45c2b…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/grouped-prefill.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>One rank of layer 5, 256 synthetic rows across 512 experts: 30.45 ms per graph fell to 6.04 ms with grouped execution.</td>
+              <td><code>bc58404720193478…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/shortlist-bench.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>Three draws from synthetic draft scores at batch one: 0.185 ms with dense staging and 0.102 ms with indexed scores.</td>
+              <td><code>c6c5c88bf4da24a3…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/diagnostic-native.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Four-block diagnostic: plain decode and native MTP each returned 101 tokens. Both restored a 13-token prefix six times.</td>
+              <td><code>90b576655ac230ab…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/train.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>24 epochs on 108,351 training anchors took 67.23 seconds. I chose the saved weights on a separate set of 48 prompts.</td>
+              <td><code>8ff6294c528d9f8e…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/draft.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>Flash Tether: 768 hidden units, three proposals and 8,192 token IDs. BF16 weights and vocabulary take 37.03 MB.</td>
+              <td><code>ff9c18dac3760208…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/verify.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>12,502 independent replay positions: 1.774 tokens per step versus 1.041 for the most frequent token, including the pending token.</td>
+              <td><code>0ed8d31cd5d68d6f…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/flare-score-parity.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10 (SM121)</td>
+              <td>128 GB</td>
+              <td>All 307,249,152 draft scores matched by token ID. Sorting the vocabulary changed 143 tie breaks.</td>
+              <td><code>8685c66b106843f3…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/resident-inventory.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>The 55/45 split uses 194.95 GiB for text weights, down from 204.08 GiB for the expanded equal split. Runtime allocations are separate.</td>
+              <td><code>0d6f62099b71e98f…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/decode-grid.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Four rows on rank zero, synthetic routes: layer 86 fell from 1.562 to 1.175 ms. Layer 5 rose from 0.613 to 0.632 ms. All 18 comparisons matched exactly.</td>
+              <td><code>d556fdf2a3d7e1c1…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-export.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>All 52 blocks exported with plain decode and Tether. Fixed storage took 106.73 and 90.43 GiB on the two Sparks, before the serving cache.</td>
+              <td><code>275a871e61ccbd70…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-plain.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Plain Flare delivered 12.19 generated tokens/s across 12 cold requests. All reached the 64-token cap during reasoning. Top choice matched the packed teacher at 143 of 144 positions.</td>
+              <td><code>655e58ccd78a9b05…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-adaptive.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Adaptive Tether delivered 13.33 generated tokens/s on the same 12 requests, up 9.3%. Flare accepted 140 of 642 proposed tokens.</td>
+              <td><code>0094796335a89758…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-one.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>One proposed token per round reached 13.90 generated tokens/s, up 14.0% over plain decode. The target accepted 162 of 576 proposals.</td>
+              <td><code>583598309aeef182…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-targets.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>All 196,096 teacher modes matched. Keeping 128 probabilities covered 99.923% of reply probability on average and only 1.60% in the worst case.</td>
+              <td><code>6d45a1e4a24996ff…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-complete.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>I recomputed all 206 rows that filled the 128 slots. The probabilities shared with the first pass matched exactly.</td>
+              <td><code>715447beb93dbb12…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-train.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Eight epochs on 108,351 positions took 50.84 seconds. Peak CUDA allocation was 10.83 GiB.</td>
+              <td><code>d74658f46ed30e06…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-draft.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>The last epoch had the best development prefix score. The updated draft kept the same 8,192 vocabulary IDs.</td>
+              <td><code>dc14f295971f1f1e…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-verify.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>On held-out replay the first proposal’s probability overlap rose from 44.38% to 46.70%. All four domains improved.</td>
+              <td><code>9710172fdf1021b7…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-flare-parity.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Myron and Flare agreed within the serving build. Between training and serving builds, 57 top choices changed out of 37,506.</td>
+              <td><code>6165a30bf07549aa…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-refit.json</code></a></td>
+              <td class="col-ours">GB10 host CPU</td>
+              <td>128 GB</td>
+              <td>Only six draft tensors changed on each rank. The two cores shared all 104 target layer files, with the same vocabulary and CUDA graphs.</td>
+              <td><code>cc9a312e0577b676…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-soft-one.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>With one proposal, the distilled draft reached 14.27 generated tokens/s. All 92 top choices matched a fresh replay.</td>
+              <td><code>ea05a8dd988152fd…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/overlap-calibrate.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Temperature 0.7 improved development overlap by 0.92 percentage points. I kept the unscaled head.</td>
+              <td><code>cef92f80c9cd6e83…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-trace.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>In 76 verification rounds, BF16 matrix-vector projections accounted for 71.05 and 72.24 ms of summed kernel time per round. Streams overlap.</td>
+              <td><code>354de9aa9198fa19…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/single-train.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Training for the first proposal took 83.56 seconds over 12 more epochs. Six of 24 development trials passed.</td>
+              <td><code>708927f2e0605e2b…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/single-draft.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Development prompts selected epoch 11 with temperature 0.7 folded into the saved draft head.</td>
+              <td><code>d0b1e61985feba7a…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/single-verify.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>First-proposal overlap rose from 46.70% to 48.34% on verification replay. All four domains improved.</td>
+              <td><code>ed54873358afe5c3…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/single-flare-parity.json</code></a></td>
+              <td class="col-ours">NVIDIA GB10</td>
+              <td>128 GB</td>
+              <td>Myron and Flare matched on 307,249,152 logits in the serving environment. Across PyTorch builds, 49 of 37,506 top choices changed.</td>
+              <td><code>c1c3cda5c3caff08…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/single-refit.json</code></a></td>
+              <td class="col-ours">GB10 host CPU</td>
+              <td>128 GB</td>
+              <td>The one-proposal draft changed six BF16 tensors per rank. All 104 target layer files and eight execution files matched.</td>
+              <td><code>9a83e180d60cb80f…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-reader.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Startup took 278.3 seconds versus 337.3 with the original reader in one matched pair. Both builds verified all weights.</td>
+              <td><code>221562b04d46dfc4…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-reader-plain.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Plain decode reached 12.22 tokens/s on the short workload. Both builds returned the same 144 likelihood measurements.</td>
+              <td><code>5033cdabde7399d2…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-focused-one.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>All six long answers retrieved nine values in order. Repeating 9,285 tokens took 10.93 ms to the first token. Changing the question reused only 13 tokens.</td>
+              <td><code>8d2547b34f6824e4…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-reader-one.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Original Tether reached 13.92 tokens/s on the short workload. All four short answers finished correctly.</td>
+              <td><code>71ef8a9a55a1045e…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-reader-soft-one.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>The distilled draft reached 14.35 tokens/s on the short workload. It answered all 12 long retrieval questions correctly.</td>
+              <td><code>603756d6d119225f…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-cohort.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>On 48 held-out prompts the draft trained for one proposal reached 14.06 generated tokens/s versus 12.15 plain. It won every pair.</td>
+              <td><code>2bedb3bb3654aebc…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-staging-plain.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Smaller read buffers gave 273.8 seconds to startup, within the interleaved reader’s range. All 144 likelihoods matched.</td>
+              <td><code>57e169f555e08a9a…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-focused-three.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Three proposals reached 11.97 tokens/s on the short test. The target accepted 18 second proposals and no third proposals.</td>
+              <td><code>c821cac564e0338c…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-focused-adaptive.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Adaptive verification reached 13.89 tokens/s on the short test. All four separate answers finished correctly.</td>
+              <td><code>93930bef0b2f7f91…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-depths.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>On 48 prompts the same draft reached 14.06 tokens/s with one proposal, 13.79 adaptive and 12.42 with three.</td>
+              <td><code>c74964ed252c54c0…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-prefix.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Restoring a complete prefix reproduced the five highest scores. Splitting at 13 tokens changed the top choice in two selected histories.</td>
+              <td><code>5d784aa6b476c29f…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/refit-binding.json</code></a></td>
+              <td class="col-ours">GB10 host CPU</td>
+              <td>12 GiB limit</td>
+              <td>Flare rejected an incorrect base checkpoint with identical draft weights. The correct base preserved all eight diagnostic layer files.</td>
+              <td><code>9e775617cfc50fe2…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash"><code>quant/flash/native-answers.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>All 18 answers passed. Six tasks took 56.32 seconds plain, 47.44 with the first-proposal draft and 47.20 with the probability-distilled draft.</td>
+              <td><code>ed8db2d2a89de56a…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="slice17-flash">
+          <div class="journal-meta">
+            <span>20 December 2026 · Slice 17 · Mistral 5 Flash</span>
+            <span>Receipt <code>quant/flash/pilot.json</code></span>
+          </div>
+          <h3>How many channels can each expert spare?</h3>
+          <p>On 48 held-out prompts, the draft trained for one proposal reached 14.06 generated tokens/s on two Sparks. Plain decode reached 12.15, the original draft 13.58 and the probability-distilled draft 13.77. The winning draft beat plain decode on every prompt. All its samples reached 64 tokens while still reasoning. On the smaller four-prompt test the probability-distilled draft led at 14.35 tokens/s.</p>
+          <p>I kept one proposal per round. The same draft reached 13.79 tokens/s with adaptive verification and 12.42 with three proposals on the 48 prompts. On the shorter test, the target accepted 163 tokens in both fixed runs. Checking three proposals took 106 ms per round versus 91 ms for one.</p>
+          <p>I also let six tasks finish naturally. All three methods returned six correct answers. The probability-distilled draft took 47.20 seconds in total, the first-proposal draft 47.44 and plain decode 56.32. Each method generated a different number of tokens. The two drafts finished within a quarter of a second of each other across the six tasks.</p>
+          <p>Replaying the same tokens can still change the top choice. At two selected histories I reproduced the change by splitting the prompt after 13 tokens. Restoring the complete prefix gave the same five highest scores as a fresh prefill.</p>
+          <p>The packed model matched the original model’s top choice on 259 of 262 next tokens. They disagreed once each in Hebrew, math and JSON. Each model chose its own routes. The five short passages test local predictions with BF16 keys and values. They leave long-context retrieval and serving accuracy open.</p>
+          <p>Myron narrowed 6,600 of 18,432 experts and kept 85.4% of all intermediate channels. Across two ranks, the packed text weights take 191.71 GiB. Flare’s equal split expanded them to 204.08 GiB. The second Spark had less free memory, so I gave it 45% of the routed channels. Packing the scales and removing more zero columns brought the text payload to 194.95 GiB before runtime allocations. On layer 5, the two ranks produced identical outputs after reduction at seven batch sizes.</p>
+          <p>When every group still has 32 consecutive columns, Flare can calculate the scale address directly. I checked every column before enabling that shortcut. It worked for 507 of 512 experts per rank on layer 86 and none on layer 5. I timed the routed projections on one Spark with synthetic routes. These timings exclude communication and the rest of the model.</p>
+          <p>The second Spark ran out of room at the last expert bank. I split the embedding table by column and checked that the two halves reproduced the original bytes. That saved 1.375 GiB on each Spark. Flare then captured 14 CUDA graphs per host for the 52-block text model. The core includes plain decode and Tether, with room for one active request.</p>
+          <p>Plain Flare delivered 12.19 generated tokens/s between the first and last token, or 11.75 including prompt processing. I repeated each of four prompts three times with an empty cache for each request. All 12 reached 64 tokens before the answer started. In a separate test I restored a 216-token prompt. With the same seed, the fifth sampled token changed.</p>
+          <p>Adaptive Tether raised that rate to 13.33 generated tokens/s. Every accepted proposal came from the first draft position. I also asked four shorter questions and let the model finish. It answered all four correctly. Median time to the first visible answer text was 2.26 seconds on those questions.</p>
+          <p>I then limited Tether to one proposal per round. The same 12 requests reached 13.90 generated tokens/s. All four shorter answers were correct, with a median 1.93 seconds to first visible text. In a separate check, I replayed 92 generated prefixes from scratch. Two top choices changed, each with a log-probability margin below 0.020.</p>
+          <p>To train against the probabilities Flare samples from, I ran the output head on saved teacher states. I kept 128 probabilities per position and revisited the 206 positions that filled every slot. At one of those positions the teacher gave 7,599 tokens in the draft vocabulary a chance of being sampled.</p>
+          <p>After eight more epochs, first-proposal overlap rose from 44.38% to 46.70% on replay. That number measures how much probability the teacher and draft assign to the same tokens at recorded positions. I measure live acceptance separately because generation follows different paths.</p>
+          <p>Another full export hit the second Spark’s memory limit. I added a CPU path to Flare to replace just the six draft tensors. I verified the two signed cores and checked every changed weight byte against the trained draft. Both versions use the same target and CUDA graphs.</p>
+          <p>With the distilled draft, Flare accepted 176 of 562 proposals and delivered 14.27 generated tokens/s. That beat the original draft on ten of twelve requests. The four short answers were correct, though median time to visible text rose to 2.02 seconds. I also tested ten draft temperatures on development prompts. The best improved first-token overlap by 0.92 percentage points, below the one point I required to change the weights.</p>
+          <p>I traced 76 verification rounds on each Spark. The 40 Gated DeltaProduct input projections alone took about 30 ms of each 92 ms round. The two Sparks run in parallel, and some expert work overlaps those projections. I measured delivery speed with tracing off.</p>
+          <p>I gave the first proposal more weight during another 12 epochs of training. This time the head at temperature 0.7 passed the development threshold. On 48 verification prompts, first-proposal overlap rose from 46.70% to 48.34%. These scores use recorded histories.</p>
+          <p>The second Spark had 42 GiB of free disk for a 90.1 GiB shard. I changed Flare to read several files at once over the shared mount. Startup took 278.3 seconds, down from 337.3 in one matched pair. Plain generation stayed near 12.2 tokens/s. Both builds gave the same likelihoods on all 144 probes.</p>
+          <p>The draft trained for one proposal reached 13.96 generated tokens/s on the short test. I also asked six questions about long lists of facts. All six answers were correct. Repeating a 9,285-token prompt brought time to the first token down from 16.33 seconds to 10.93 ms. When I changed the question at the end of the same message, Flare reused only 13 tokens. The shared facts ended before the message checkpoint.</p>
+          <p>I tested both arrangements with the probability-distilled draft. Changing the question inside the same long message took 16.15 seconds to the first token. When I put the facts in a completed turn, Flare reused 9,255 tokens and took 276 ms. All 12 retrieval answers were correct. The first request still had to process the full prompt.</p>
+          <p>I tested expert zero from 21 layers on a GB10, with 128 synthetic inputs per expert. I kept the original MXFP4 values and tracked which scale each column used before moving it. Both runs used the same code for choosing channels within an expert.</p>
+          <p>With TTGAI’s published layer widths, the largest relative output error was 8.29%. Letting Myron choose a width for each expert brought that to 0.46% in FP32, using 175.75 MB against 175.95 MB including duplicated scale tables. With BF16 arithmetic the two errors were 8.29% and 0.51%. This comparison isolates the width schedules.</p>
+          <p>Linux stopped the first full conversion after five expert layers when the Spark ran out of memory. I split the exponent lookup into smaller pieces and checked the entire input embedding against the first run. All five encoded fields matched. The first 64 experts in layer 5 also gave exactly the same size and loss estimates.</p>
+          <p>Each half of the 21 sampled experts used at most 122 of 224 scale groups. Keeping only the groups each half reads cut their combined scale tables from 14.45 MB to 7.87 MB. Full layers have 512 experts each, so they can need more groups.</p>
+          <p>For the Tether teacher, I grouped four batches by expert before decoding the weights. The layer 5 shortcut read 21 experts once each, down from 82 reads. The router chose the same IDs. With synthetic inputs, median time fell from 191.84 to 52.01 ms and peak allocated memory rose from 346 to 396 MiB.</p>
+          <p>The 512 replay prompts include the Flash settings and instruction tokens. I kept each question intact. The 384-token limit cut 379 replies short, so the replay mostly tests early generation. The 48 prompts for checking the saved draft stay separate from training and epoch selection.</p>
+          <p>On those 48 prompts, Tether’s first proposal matched the teacher’s top token 46.85% of the time. I counted the pending token plus each matching proposal while the reply followed the teacher. That gave 1.774 tokens per step against 1.041 for always proposing the most frequent training token. This offline test leaves live acceptance open.</p>
+          <p>I scored 135,079 reply tokens in 940 seconds with the packed teacher. I also ran the first four blocks as a two-host Flare diagnostic. Plain decode and MTP returned the same first token on seven requests. Repeating the longest prompt with the same seed changed the continuation in both modes. The four blocks test delivery and cache restore. Full-model speed and quality need separate measurements.</p>
+        </article>
         <article class="journal-entry" id="slice16-glimmer-all">
           <div class="journal-meta">
             <span>19 December 2026, 18:45 to 21:20 · Slice 16 · Glimmer 1.5 on Apple Silicon</span>

@@ -1,0 +1,24 @@
+{
+  "rows": 512,
+  "excluded_prior_prompt_hashes": 265,
+  "overlap": 0,
+  "unique_prompts": 512,
+  "tokenizer_matches": 512,
+  "train": 416,
+  "dev": 48,
+  "test": 48,
+  "truncated_questions": 0,
+  "truncated_replies": 379,
+  "reasoning_rows": 384,
+  "label_positions": 135079,
+  "by_domain": {
+    "agentic": 128,
+    "software": 128,
+    "structured": 128,
+    "prose": 128
+  },
+  "source_sha256": "565216c71c8b0272245268da4e423cd25228bab006f3a320d8976706c170f428",
+  "tekken_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+  "template_sha256": "b26a34e4b23977118b6459397e124d234487cef786306237643d3685cc82cc1f",
+  "training_sha256": "ef40dda7338a91552ef8df0d2905b26c6acfaa8cf9c2a0d2bfeb0ef679fbcb7c"
+}

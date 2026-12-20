@@ -1,0 +1,19 @@
+{
+  "params.json": "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65",
+  "consolidated.safetensors.index.json": "54cc5c5388dfa8d5158bfc20f8a57fdb749169324e895fe85351d5fa1107130f",
+  "LICENSE.md": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b",
+  "consolidated-00001-of-00013.safetensors": "fa8c9c0a6b449f620124dd01286dab9bac6fa60cfb39b351e529c3bb2686db84",
+  "consolidated-00002-of-00013.safetensors": "d572ce4404b6b8f483ff6dbb5086baa975ba455c5c3d396fdc5b30153dd14c03",
+  "consolidated-00003-of-00013.safetensors": "55e6dd20913bd090a9ca89611538aab7835b568786b13f6634aebb3223158ffc",
+  "consolidated-00004-of-00013.safetensors": "82bb28084b716142204bcea8345834e0f32d2513c264dc0b8463209bf299d4e3",
+  "consolidated-00005-of-00013.safetensors": "b060a2def6d09351e86be4cc6f5d825e10496bbb4bf1e7ca4e0235f1c5ac0ff5",
+  "consolidated-00006-of-00013.safetensors": "199e3d71231aed76c3dab089927ace85f574696a0fa648f836f8a67e4622a1b8",
+  "consolidated-00007-of-00013.safetensors": "1c51b1da42807a8ec62915c210636e09b2a0a392913455f57cc1cf8aee24f060",
+  "consolidated-00008-of-00013.safetensors": "2775c751a9aaeea0150cb5a7033ddd75ebddad097caa0c70fc5d2a9e1c61cbbe",
+  "consolidated-00009-of-00013.safetensors": "b18aa5d06a24a7df365d9b957cd93660c840e4cdabeddf1eade75278c38fa99e",
+  "consolidated-00010-of-00013.safetensors": "48306818eb55eaaa8b45973f49a178cede8ea132bc85f7820865c8240a89bd33",
+  "consolidated-00011-of-00013.safetensors": "b4aa6d438a0a2204f9e8879abab0c584c92dbfe43bbcbf3884378539e1e88788",
+  "consolidated-00012-of-00013.safetensors": "7d5a8025d713aa7ebeab3a70b39e5c6c8631a15ec3c766af33daf6e4dee620ce",
+  "consolidated-00013-of-00013.safetensors": "97b9152b6ad1a3af80d43fbc2bc3923c4afa15f07c0d80a2ba64942b3b213f37",
+  "tekken.json": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+}

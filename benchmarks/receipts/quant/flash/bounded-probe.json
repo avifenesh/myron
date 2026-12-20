@@ -1,0 +1,27 @@
+{
+  "gpu": "NVIDIA GB10",
+  "torch": "2.14.0+cu130",
+  "cuda": "13.0",
+  "arch": "aarch64",
+  "python": "3.12.13",
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "matrix": "tok_embeddings.weight",
+  "shape": [
+    262144,
+    5632
+  ],
+  "bit_exact": true,
+  "original_payload_fields": [
+    "exceptions",
+    "exponents",
+    "offsets",
+    "significand",
+    "table"
+  ],
+  "peak_cuda_allocated": 9598589440,
+  "peak_cuda_reserved": 9630121984,
+  "seconds": 28.061143547005486,
+  "curves_exact": 64,
+  "curve_seconds": 2.4457646509981714,
+  "process_peak_rss_kib": 3941784
+}

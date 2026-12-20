@@ -1,0 +1,991 @@
+{
+  "scope": "Two GB10s, single request, two RoCE rails, 65,536 KV tokens. Independent launches.",
+  "workload": "48 frozen verification prompts, 12 per domain, 64 generated tokens each, EOS ignored. Includes reasoning.",
+  "timing": "63 delivery intervals per prompt. Inclusive rate also includes the first token and prompt processing.",
+  "harness_sha256": "632f72e5feed0b8fa0d9dce8b61ebc7aef7b908153d94b41623cd4c57556ae38",
+  "comparison_sha256": "4581e2151780d5717ac31f3bb4ef6b2d51e4dcc5d01eb9f72aa133a17a746919",
+  "sources": {
+    "plain": {
+      "metadata_sha256": "d07df340d7405f0cfa4d0edcae26b55133596dd7a287dbf80d5ccb9dfd75800c",
+      "cohort_sha256": "489f93dc8202449933fc9d9873aedb1e9d21f17b40ab98d8325257da2a7f7b28",
+      "stream_sha256": "b63c60ca60fccda246e9ab1c8b244934ba1151aa99435832afc16da723f0e5b1",
+      "startup_seconds": 278.3,
+      "graphs": [
+        6,
+        6
+      ]
+    },
+    "original": {
+      "metadata_sha256": "d07df340d7405f0cfa4d0edcae26b55133596dd7a287dbf80d5ccb9dfd75800c",
+      "cohort_sha256": "b5e046ec25316ef7be5e581f2fad11d0b1741686f99bafac74628d3f7523d5d6",
+      "stream_sha256": "8c42bb8cfbb5fdb71b489adc25464c3ce4523bbb4c2f21b01bdfec2f261ec32b",
+      "startup_seconds": 267.2,
+      "graphs": [
+        7,
+        7
+      ]
+    },
+    "distilled": {
+      "metadata_sha256": "de5fbfdeb989a356771473b372d28e514b1b7c2f6debfc0ffd20b1355b745659",
+      "cohort_sha256": "4b52184be34ef98ed7e3bad6d8daae1f5cf0689f8b3ac97dd0f5a54e93310a4c",
+      "stream_sha256": "10c7acf7e712c36f43c614e5e73cb9052f9a5fd06082b36f270746a98c30ad48",
+      "startup_seconds": 281.4,
+      "graphs": [
+        7,
+        7
+      ]
+    },
+    "focused": {
+      "metadata_sha256": "7a9a7a983fd3c1cefc569a158512f8d7603e44ead51c1ea76acc298ef85fa564",
+      "cohort_sha256": "dcfe2bd0c4a52a765fbc0ccc2800190a2183ab1b0807893e8d3dea4a6017b9fd",
+      "stream_sha256": "e8348467c6a4b99277223cb3dd544b4ea37ad7efeebbc8006a154a2ee8c0294c",
+      "startup_seconds": 267.5,
+      "graphs": [
+        7,
+        7
+      ]
+    }
+  },
+  "binary_sha256": "effbd5165edd5d8be23cfc1e6c613cc8691fce29f95841a0931c84ed960288d1",
+  "high_effort": 36,
+  "prompt_token_range": [
+    26,
+    131
+  ],
+  "plain_to_original": {
+    "left": {
+      "cases": 48,
+      "depth": 0,
+      "accepted": 0,
+      "offered": 0,
+      "acceptance": null,
+      "aggregate_tps": 12.152636586940506,
+      "core_tps": 12.152544038953826,
+      "inclusive_tps": 11.551509384224365,
+      "median_ttft_ms": 357.5038555,
+      "reasoning_closed": 1
+    },
+    "right": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 587,
+      "offered": 2355,
+      "acceptance": 0.24925690021231423,
+      "aggregate_tps": 13.57785651024534,
+      "core_tps": 13.577816513537384,
+      "inclusive_tps": 12.81076178313553,
+      "median_ttft_ms": 356.995576,
+      "reasoning_closed": 0
+    },
+    "ratio": 1.117276601921628,
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "prompt_tokens": 3722,
+    "paired_prompt_wins": 47,
+    "bootstrap_ratio_95": [
+      1.098272592486782,
+      1.138090017263072
+    ],
+    "by_domain": {
+      "agentic": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.156601086858924,
+          "core_tps": 12.156476114788289,
+          "inclusive_tps": 11.530232438074774,
+          "median_ttft_ms": 370.8447405,
+          "reasoning_closed": 1
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 154,
+          "offered": 580,
+          "acceptance": 0.2655172413793103,
+          "aggregate_tps": 13.745995365896803,
+          "core_tps": 13.745872807871443,
+          "inclusive_tps": 12.929146164982653,
+          "median_ttft_ms": 370.208806,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1307433112003642
+      },
+      "prose": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.134716875055352,
+          "core_tps": 12.134631190370392,
+          "inclusive_tps": 11.574930573268382,
+          "median_ttft_ms": 341.166324,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 127,
+          "offered": 606,
+          "acceptance": 0.20957095709570958,
+          "aggregate_tps": 13.13680826163166,
+          "core_tps": 13.136777687035758,
+          "inclusive_tps": 12.469730043280933,
+          "median_ttft_ms": 336.0088645,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0825805329365574
+      },
+      "software": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.168687501614654,
+          "core_tps": 12.168658980414572,
+          "inclusive_tps": 11.555818154755478,
+          "median_ttft_ms": 363.1344605,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 135,
+          "offered": 601,
+          "acceptance": 0.22462562396006655,
+          "aggregate_tps": 13.326522559435702,
+          "core_tps": 13.326430471037463,
+          "inclusive_tps": 12.57716451346962,
+          "median_ttft_ms": 364.226051,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0951487214761177
+      },
+      "structured": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.150590156094957,
+          "core_tps": 12.150459283303523,
+          "inclusive_tps": 11.545148136495964,
+          "median_ttft_ms": 350.8185465,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 171,
+          "offered": 568,
+          "acceptance": 0.301056338028169,
+          "aggregate_tps": 14.146567006218104,
+          "core_tps": 14.146662369505947,
+          "inclusive_tps": 13.299733087618566,
+          "median_ttft_ms": 349.539211,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1642699510461167
+      }
+    },
+    "reference": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+    "sampling": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "uncertainty": "10,000 paired prompt resamples within domain, seed 1220. Excludes run-to-run variation."
+  },
+  "plain_to_distilled": {
+    "left": {
+      "cases": 48,
+      "depth": 0,
+      "accepted": 0,
+      "offered": 0,
+      "acceptance": null,
+      "aggregate_tps": 12.152636586940506,
+      "core_tps": 12.152544038953826,
+      "inclusive_tps": 11.551509384224365,
+      "median_ttft_ms": 357.5038555,
+      "reasoning_closed": 1
+    },
+    "right": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 618,
+      "offered": 2331,
+      "acceptance": 0.2651222651222651,
+      "aggregate_tps": 13.774555932125116,
+      "core_tps": 13.77435309172123,
+      "inclusive_tps": 12.982424766743407,
+      "median_ttft_ms": 356.581375,
+      "reasoning_closed": 0
+    },
+    "ratio": 1.1334623423963455,
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "prompt_tokens": 3722,
+    "paired_prompt_wins": 47,
+    "bootstrap_ratio_95": [
+      1.1142941406219216,
+      1.1534545357156476
+    ],
+    "by_domain": {
+      "agentic": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.156601086858924,
+          "core_tps": 12.156476114788289,
+          "inclusive_tps": 11.530232438074774,
+          "median_ttft_ms": 370.8447405,
+          "reasoning_closed": 1
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 180,
+          "offered": 557,
+          "acceptance": 0.3231597845601436,
+          "aggregate_tps": 14.385433383316258,
+          "core_tps": 14.385025333574005,
+          "inclusive_tps": 13.482479832189709,
+          "median_ttft_ms": 370.232329,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1833433770288526
+      },
+      "prose": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.134716875055352,
+          "core_tps": 12.134631190370392,
+          "inclusive_tps": 11.574930573268382,
+          "median_ttft_ms": 341.166324,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 142,
+          "offered": 594,
+          "acceptance": 0.23905723905723905,
+          "aggregate_tps": 13.478833860087091,
+          "core_tps": 13.478729646139243,
+          "inclusive_tps": 12.771678373227529,
+          "median_ttft_ms": 339.267076,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.110766241921537
+      },
+      "software": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.168687501614654,
+          "core_tps": 12.168658980414572,
+          "inclusive_tps": 11.555818154755478,
+          "median_ttft_ms": 363.1344605,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 143,
+          "offered": 594,
+          "acceptance": 0.24074074074074073,
+          "aggregate_tps": 13.524269100693711,
+          "core_tps": 13.524147805925288,
+          "inclusive_tps": 12.750707911707622,
+          "median_ttft_ms": 364.220241,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1113991627198239
+      },
+      "structured": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.150590156094957,
+          "core_tps": 12.150459283303523,
+          "inclusive_tps": 11.545148136495964,
+          "median_ttft_ms": 350.8185465,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 153,
+          "offered": 586,
+          "acceptance": 0.26109215017064846,
+          "aggregate_tps": 13.746804317176725,
+          "core_tps": 13.74660256722431,
+          "inclusive_tps": 12.951143670896233,
+          "median_ttft_ms": 348.9713455,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1313692701815867
+      }
+    },
+    "reference": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+    "sampling": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "uncertainty": "10,000 paired prompt resamples within domain, seed 1220. Excludes run-to-run variation."
+  },
+  "original_to_distilled": {
+    "left": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 587,
+      "offered": 2355,
+      "acceptance": 0.24925690021231423,
+      "aggregate_tps": 13.57785651024534,
+      "core_tps": 13.577816513537384,
+      "inclusive_tps": 12.81076178313553,
+      "median_ttft_ms": 356.995576,
+      "reasoning_closed": 0
+    },
+    "right": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 618,
+      "offered": 2331,
+      "acceptance": 0.2651222651222651,
+      "aggregate_tps": 13.774555932125116,
+      "core_tps": 13.77435309172123,
+      "inclusive_tps": 12.982424766743407,
+      "median_ttft_ms": 356.581375,
+      "reasoning_closed": 0
+    },
+    "ratio": 1.0144867801284654,
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "prompt_tokens": 3722,
+    "paired_prompt_wins": 33,
+    "bootstrap_ratio_95": [
+      0.9945318695579168,
+      1.0334393613637498
+    ],
+    "by_domain": {
+      "agentic": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 154,
+          "offered": 580,
+          "acceptance": 0.2655172413793103,
+          "aggregate_tps": 13.745995365896803,
+          "core_tps": 13.745872807871443,
+          "inclusive_tps": 12.929146164982653,
+          "median_ttft_ms": 370.208806,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 180,
+          "offered": 557,
+          "acceptance": 0.3231597845601436,
+          "aggregate_tps": 14.385433383316258,
+          "core_tps": 14.385025333574005,
+          "inclusive_tps": 13.482479832189709,
+          "median_ttft_ms": 370.232329,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0465181313101466
+      },
+      "prose": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 127,
+          "offered": 606,
+          "acceptance": 0.20957095709570958,
+          "aggregate_tps": 13.13680826163166,
+          "core_tps": 13.136777687035758,
+          "inclusive_tps": 12.469730043280933,
+          "median_ttft_ms": 336.0088645,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 142,
+          "offered": 594,
+          "acceptance": 0.23905723905723905,
+          "aggregate_tps": 13.478833860087091,
+          "core_tps": 13.478729646139243,
+          "inclusive_tps": 12.771678373227529,
+          "median_ttft_ms": 339.267076,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0260356695206077
+      },
+      "software": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 135,
+          "offered": 601,
+          "acceptance": 0.22462562396006655,
+          "aggregate_tps": 13.326522559435702,
+          "core_tps": 13.326430471037463,
+          "inclusive_tps": 12.57716451346962,
+          "median_ttft_ms": 364.226051,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 143,
+          "offered": 594,
+          "acceptance": 0.24074074074074073,
+          "aggregate_tps": 13.524269100693711,
+          "core_tps": 13.524147805925288,
+          "inclusive_tps": 12.750707911707622,
+          "median_ttft_ms": 364.220241,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0148385702553737
+      },
+      "structured": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 171,
+          "offered": 568,
+          "acceptance": 0.301056338028169,
+          "aggregate_tps": 14.146567006218104,
+          "core_tps": 14.146662369505947,
+          "inclusive_tps": 13.299733087618566,
+          "median_ttft_ms": 349.539211,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 153,
+          "offered": 586,
+          "acceptance": 0.26109215017064846,
+          "aggregate_tps": 13.746804317176725,
+          "core_tps": 13.74660256722431,
+          "inclusive_tps": 12.951143670896233,
+          "median_ttft_ms": 348.9713455,
+          "reasoning_closed": 0
+        },
+        "ratio": 0.9717413639036477
+      }
+    },
+    "reference": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+    "sampling": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "uncertainty": "10,000 paired prompt resamples within domain, seed 1220. Excludes run-to-run variation."
+  },
+  "plain_to_focused": {
+    "left": {
+      "cases": 48,
+      "depth": 0,
+      "accepted": 0,
+      "offered": 0,
+      "acceptance": null,
+      "aggregate_tps": 12.152636586940506,
+      "core_tps": 12.152544038953826,
+      "inclusive_tps": 11.551509384224365,
+      "median_ttft_ms": 357.5038555,
+      "reasoning_closed": 1
+    },
+    "right": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 675,
+      "offered": 2268,
+      "acceptance": 0.2976190476190476,
+      "aggregate_tps": 14.055675285101616,
+      "core_tps": 14.055694223967365,
+      "inclusive_tps": 13.228863792162985,
+      "median_ttft_ms": 355.983744,
+      "reasoning_closed": 0
+    },
+    "ratio": 1.1565947179072364,
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "prompt_tokens": 3722,
+    "paired_prompt_wins": 48,
+    "bootstrap_ratio_95": [
+      1.1354664444486655,
+      1.1783417005138896
+    ],
+    "by_domain": {
+      "agentic": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.156601086858924,
+          "core_tps": 12.156476114788289,
+          "inclusive_tps": 11.530232438074774,
+          "median_ttft_ms": 370.8447405,
+          "reasoning_closed": 1
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 184,
+          "offered": 554,
+          "acceptance": 0.33212996389891697,
+          "aggregate_tps": 14.418257393607396,
+          "core_tps": 14.418199283889098,
+          "inclusive_tps": 13.513295318448485,
+          "median_ttft_ms": 371.0711895,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1860434747006123
+      },
+      "prose": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.134716875055352,
+          "core_tps": 12.134631190370392,
+          "inclusive_tps": 11.574930573268382,
+          "median_ttft_ms": 341.166324,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 151,
+          "offered": 585,
+          "acceptance": 0.25811965811965815,
+          "aggregate_tps": 13.632523923379837,
+          "core_tps": 13.632404337386161,
+          "inclusive_tps": 12.907643778249719,
+          "median_ttft_ms": 338.478465,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1234315611766306
+      },
+      "software": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.168687501614654,
+          "core_tps": 12.168658980414572,
+          "inclusive_tps": 11.555818154755478,
+          "median_ttft_ms": 363.1344605,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 154,
+          "offered": 581,
+          "acceptance": 0.26506024096385544,
+          "aggregate_tps": 13.71783560147381,
+          "core_tps": 13.718017735787932,
+          "inclusive_tps": 12.919665417564115,
+          "median_ttft_ms": 364.9572595,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1273060960480414
+      },
+      "structured": {
+        "left": {
+          "cases": 12,
+          "depth": 0,
+          "accepted": 0,
+          "offered": 0,
+          "acceptance": null,
+          "aggregate_tps": 12.150590156094957,
+          "core_tps": 12.150459283303523,
+          "inclusive_tps": 11.545148136495964,
+          "median_ttft_ms": 350.8185465,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 186,
+          "offered": 548,
+          "acceptance": 0.33941605839416056,
+          "aggregate_tps": 14.49816178550807,
+          "core_tps": 14.498232956067296,
+          "inclusive_tps": 13.606724434441999,
+          "median_ttft_ms": 350.7965105,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.1932063874474055
+      }
+    },
+    "reference": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+    "sampling": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "uncertainty": "10,000 paired prompt resamples within domain, seed 1220. Excludes run-to-run variation."
+  },
+  "original_to_focused": {
+    "left": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 587,
+      "offered": 2355,
+      "acceptance": 0.24925690021231423,
+      "aggregate_tps": 13.57785651024534,
+      "core_tps": 13.577816513537384,
+      "inclusive_tps": 12.81076178313553,
+      "median_ttft_ms": 356.995576,
+      "reasoning_closed": 0
+    },
+    "right": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 675,
+      "offered": 2268,
+      "acceptance": 0.2976190476190476,
+      "aggregate_tps": 14.055675285101616,
+      "core_tps": 14.055694223967365,
+      "inclusive_tps": 13.228863792162985,
+      "median_ttft_ms": 355.983744,
+      "reasoning_closed": 0
+    },
+    "ratio": 1.0351910314043848,
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "prompt_tokens": 3722,
+    "paired_prompt_wins": 35,
+    "bootstrap_ratio_95": [
+      1.0155314521644128,
+      1.05433001369698
+    ],
+    "by_domain": {
+      "agentic": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 154,
+          "offered": 580,
+          "acceptance": 0.2655172413793103,
+          "aggregate_tps": 13.745995365896803,
+          "core_tps": 13.745872807871443,
+          "inclusive_tps": 12.929146164982653,
+          "median_ttft_ms": 370.208806,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 184,
+          "offered": 554,
+          "acceptance": 0.33212996389891697,
+          "aggregate_tps": 14.418257393607396,
+          "core_tps": 14.418199283889098,
+          "inclusive_tps": 13.513295318448485,
+          "median_ttft_ms": 371.0711895,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0489060275240922
+      },
+      "prose": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 127,
+          "offered": 606,
+          "acceptance": 0.20957095709570958,
+          "aggregate_tps": 13.13680826163166,
+          "core_tps": 13.136777687035758,
+          "inclusive_tps": 12.469730043280933,
+          "median_ttft_ms": 336.0088645,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 151,
+          "offered": 585,
+          "acceptance": 0.25811965811965815,
+          "aggregate_tps": 13.632523923379837,
+          "core_tps": 13.632404337386161,
+          "inclusive_tps": 12.907643778249719,
+          "median_ttft_ms": 338.478465,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0377348631323182
+      },
+      "software": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 135,
+          "offered": 601,
+          "acceptance": 0.22462562396006655,
+          "aggregate_tps": 13.326522559435702,
+          "core_tps": 13.326430471037463,
+          "inclusive_tps": 12.57716451346962,
+          "median_ttft_ms": 364.226051,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 154,
+          "offered": 581,
+          "acceptance": 0.26506024096385544,
+          "aggregate_tps": 13.71783560147381,
+          "core_tps": 13.718017735787932,
+          "inclusive_tps": 12.919665417564115,
+          "median_ttft_ms": 364.9572595,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0293634772531897
+      },
+      "structured": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 171,
+          "offered": 568,
+          "acceptance": 0.301056338028169,
+          "aggregate_tps": 14.146567006218104,
+          "core_tps": 14.146662369505947,
+          "inclusive_tps": 13.299733087618566,
+          "median_ttft_ms": 349.539211,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 186,
+          "offered": 548,
+          "acceptance": 0.33941605839416056,
+          "aggregate_tps": 14.49816178550807,
+          "core_tps": 14.498232956067296,
+          "inclusive_tps": 13.606724434441999,
+          "median_ttft_ms": 350.7965105,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0248537174521157
+      }
+    },
+    "reference": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+    "sampling": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "uncertainty": "10,000 paired prompt resamples within domain, seed 1220. Excludes run-to-run variation."
+  },
+  "distilled_to_focused": {
+    "left": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 618,
+      "offered": 2331,
+      "acceptance": 0.2651222651222651,
+      "aggregate_tps": 13.774555932125116,
+      "core_tps": 13.77435309172123,
+      "inclusive_tps": 12.982424766743407,
+      "median_ttft_ms": 356.581375,
+      "reasoning_closed": 0
+    },
+    "right": {
+      "cases": 48,
+      "depth": 1,
+      "accepted": 675,
+      "offered": 2268,
+      "acceptance": 0.2976190476190476,
+      "aggregate_tps": 14.055675285101616,
+      "core_tps": 14.055694223967365,
+      "inclusive_tps": 13.228863792162985,
+      "median_ttft_ms": 355.983744,
+      "reasoning_closed": 0
+    },
+    "ratio": 1.0204085964267546,
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "prompt_tokens": 3722,
+    "paired_prompt_wins": 30,
+    "bootstrap_ratio_95": [
+      1.001652185532788,
+      1.039330315421494
+    ],
+    "by_domain": {
+      "agentic": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 180,
+          "offered": 557,
+          "acceptance": 0.3231597845601436,
+          "aggregate_tps": 14.385433383316258,
+          "core_tps": 14.385025333574005,
+          "inclusive_tps": 13.482479832189709,
+          "median_ttft_ms": 370.232329,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 184,
+          "offered": 554,
+          "acceptance": 0.33212996389891697,
+          "aggregate_tps": 14.418257393607396,
+          "core_tps": 14.418199283889098,
+          "inclusive_tps": 13.513295318448485,
+          "median_ttft_ms": 371.0711895,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0022817533136823
+      },
+      "prose": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 142,
+          "offered": 594,
+          "acceptance": 0.23905723905723905,
+          "aggregate_tps": 13.478833860087091,
+          "core_tps": 13.478729646139243,
+          "inclusive_tps": 12.771678373227529,
+          "median_ttft_ms": 339.267076,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 151,
+          "offered": 585,
+          "acceptance": 0.25811965811965815,
+          "aggregate_tps": 13.632523923379837,
+          "core_tps": 13.632404337386161,
+          "inclusive_tps": 12.907643778249719,
+          "median_ttft_ms": 338.478465,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0114023264095455
+      },
+      "software": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 143,
+          "offered": 594,
+          "acceptance": 0.24074074074074073,
+          "aggregate_tps": 13.524269100693711,
+          "core_tps": 13.524147805925288,
+          "inclusive_tps": 12.750707911707622,
+          "median_ttft_ms": 364.220241,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 154,
+          "offered": 581,
+          "acceptance": 0.26506024096385544,
+          "aggregate_tps": 13.71783560147381,
+          "core_tps": 13.718017735787932,
+          "inclusive_tps": 12.919665417564115,
+          "median_ttft_ms": 364.9572595,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0143125295229574
+      },
+      "structured": {
+        "left": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 153,
+          "offered": 586,
+          "acceptance": 0.26109215017064846,
+          "aggregate_tps": 13.746804317176725,
+          "core_tps": 13.74660256722431,
+          "inclusive_tps": 12.951143670896233,
+          "median_ttft_ms": 348.9713455,
+          "reasoning_closed": 0
+        },
+        "right": {
+          "cases": 12,
+          "depth": 1,
+          "accepted": 186,
+          "offered": 548,
+          "acceptance": 0.33941605839416056,
+          "aggregate_tps": 14.49816178550807,
+          "core_tps": 14.498232956067296,
+          "inclusive_tps": 13.606724434441999,
+          "median_ttft_ms": 350.7965105,
+          "reasoning_closed": 0
+        },
+        "ratio": 1.0546568825012312
+      }
+    },
+    "reference": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+    "sampling": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "uncertainty": "10,000 paired prompt resamples within domain, seed 1220. Excludes run-to-run variation."
+  }
+}

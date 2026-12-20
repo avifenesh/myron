@@ -1,0 +1,884 @@
+{
+  "scope": "All three mode disagreements from fixed one-proposal decoding and their previous positions. Both pages and repeat share a history at each position. The adaptive server scores one token per raw completion. Each priming request uses the original token IDs, ignoring sampled continuations. Only exact paths achieved every requested prefix hit. These are selected diagnostics.",
+  "binary_sha256": "effbd5165edd5d8be23cfc1e6c613cc8691fce29f95841a0931c84ed960288d1",
+  "core_metadata_sha256": "7a9a7a983fd3c1cefc569a158512f8d7603e44ead51c1ea76acc298ef85fa564",
+  "source_sha256": "28cef04e8bcb9256d36b6f44fec48a8ea07ec083394ce657e5e85846b7507920",
+  "commits_sha256": "d4648819c455388c43d1540dff487dd8dd8cd6824c5876f6bdaf607f7ecab66f",
+  "harness_sha256": "71c6633f79bd7441fbd74f2780f03e0aeabe716384b040ede059fb297bde8cfc",
+  "observations_sha256": "4e1d46b6e94472c9d7186e6c20124d90d509e8fd83b97a017775e7e1c967ea5c",
+  "unique_histories": 4,
+  "records": [
+    {
+      "case": "code",
+      "position": 8,
+      "prefix_tokens": 34,
+      "prefix_sha256": "9a9aa53b85bd1b94c47715a8dba239d0fcf6f289d97a9de716a5e2a094892481",
+      "paths": {
+        "cold": {
+          "cuts": [
+            34
+          ],
+          "reused": [
+            0
+          ],
+          "exact": true,
+          "margin": 0.012704849243164062,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 5,
+            "max_shift": 0.17795372009277344
+          }
+        },
+        "restore": {
+          "cuts": [
+            34,
+            34
+          ],
+          "reused": [
+            0,
+            34
+          ],
+          "exact": true,
+          "margin": 0.012704849243164062,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 5,
+            "max_shift": 0.17795372009277344
+          }
+        },
+        "prompt": {
+          "cuts": [
+            26,
+            34
+          ],
+          "reused": [
+            0,
+            26
+          ],
+          "exact": true,
+          "margin": 0.003253936767578125,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.06480026245117188
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 5,
+            "max_shift": 0.2427539825439453
+          }
+        },
+        "incremental": {
+          "cuts": [
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34
+          ],
+          "reused": [
+            0,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33
+          ],
+          "exact": true,
+          "margin": 0.0075321197509765625,
+          "cold": {
+            "same_mode": false,
+            "common": 5,
+            "max_shift": 0.025949478149414062
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.2039031982421875
+          }
+        },
+        "shared": {
+          "cuts": [
+            13,
+            34
+          ],
+          "reused": [
+            0,
+            13
+          ],
+          "exact": true,
+          "margin": 0.002735137939453125,
+          "cold": {
+            "same_mode": false,
+            "common": 5,
+            "max_shift": 0.17795181274414062
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.04944610595703125
+          }
+        },
+        "shared_incremental": {
+          "cuts": [
+            13,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34
+          ],
+          "reused": [
+            0,
+            13,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33
+          ],
+          "exact": true,
+          "margin": 0.0028247833251953125,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.16829872131347656
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 5,
+            "max_shift": 0.026319503784179688
+          }
+        }
+      },
+      "burst_in_original": false,
+      "original_margin": 0.010526657104492188,
+      "original_cold_agreed": false
+    },
+    {
+      "case": "pages",
+      "position": 6,
+      "prefix_tokens": 222,
+      "prefix_sha256": "173f22a3aff3e4f414234169ac18916b99468ea05000018c3ad4298327ee498a",
+      "paths": {
+        "cold": {
+          "cuts": [
+            222
+          ],
+          "reused": [
+            0
+          ],
+          "exact": true,
+          "margin": 0.041881561279296875,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.09390449523925781
+          }
+        },
+        "restore": {
+          "cuts": [
+            222,
+            222
+          ],
+          "reused": [
+            0,
+            222
+          ],
+          "exact": true,
+          "margin": 0.041881561279296875,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.09390449523925781
+          }
+        },
+        "prompt": {
+          "cuts": [
+            216,
+            222
+          ],
+          "reused": [
+            0,
+            216
+          ],
+          "exact": true,
+          "margin": 0.07030105590820312,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.07876396179199219
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.10868263244628906
+          }
+        },
+        "incremental": {
+          "cuts": [
+            216,
+            217,
+            218,
+            219,
+            220,
+            221,
+            222
+          ],
+          "reused": [
+            0,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221
+          ],
+          "exact": true,
+          "margin": 0.0347747802734375,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.07120513916015625
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.10100936889648438
+          }
+        },
+        "shared": {
+          "cuts": [
+            13,
+            222
+          ],
+          "reused": [
+            0,
+            13
+          ],
+          "exact": true,
+          "margin": 0.2173290252685547,
+          "cold": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.16134071350097656
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.128082275390625
+          }
+        },
+        "shared_incremental": {
+          "cuts": [
+            13,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221,
+            222
+          ],
+          "reused": [
+            0,
+            13,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221
+          ],
+          "exact": true,
+          "margin": 0.049053192138671875,
+          "cold": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.09757423400878906
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.05794525146484375
+          }
+        }
+      },
+      "burst_in_original": false,
+      "original_margin": 0.12051963806152344,
+      "original_cold_agreed": false
+    },
+    {
+      "case": "repeat",
+      "position": 6,
+      "prefix_tokens": 222,
+      "prefix_sha256": "173f22a3aff3e4f414234169ac18916b99468ea05000018c3ad4298327ee498a",
+      "paths": {
+        "cold": {
+          "cuts": [
+            222
+          ],
+          "reused": [
+            0
+          ],
+          "exact": true,
+          "margin": 0.041881561279296875,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.13922119140625
+          }
+        },
+        "restore": {
+          "cuts": [
+            222,
+            222
+          ],
+          "reused": [
+            0,
+            222
+          ],
+          "exact": true,
+          "margin": 0.041881561279296875,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.13922119140625
+          }
+        },
+        "prompt": {
+          "cuts": [
+            216,
+            222
+          ],
+          "reused": [
+            0,
+            216
+          ],
+          "exact": true,
+          "margin": 0.07030105590820312,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.07876396179199219
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.13618850708007812
+          }
+        },
+        "incremental": {
+          "cuts": [
+            216,
+            217,
+            218,
+            219,
+            220,
+            221,
+            222
+          ],
+          "reused": [
+            0,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221
+          ],
+          "exact": true,
+          "margin": 0.0347747802734375,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.07120513916015625
+          },
+          "recorded": {
+            "same_mode": false,
+            "common": 4,
+            "max_shift": 0.12851524353027344
+          }
+        }
+      },
+      "burst_in_original": false,
+      "original_margin": 0.1933422088623047,
+      "original_cold_agreed": false
+    },
+    {
+      "case": "code",
+      "position": 7,
+      "prefix_tokens": 33,
+      "prefix_sha256": "e9379cad7e418c91ee1834e054a2ef408cf1f0f38731a6c6e3228ba1b63d7827",
+      "paths": {
+        "cold": {
+          "cuts": [
+            33
+          ],
+          "reused": [
+            0
+          ],
+          "exact": true,
+          "margin": 0.7947769165039062,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.10508155822753906
+          }
+        },
+        "restore": {
+          "cuts": [
+            33,
+            33
+          ],
+          "reused": [
+            0,
+            33
+          ],
+          "exact": true,
+          "margin": 0.7947769165039062,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.10508155822753906
+          }
+        },
+        "prompt": {
+          "cuts": [
+            26,
+            33
+          ],
+          "reused": [
+            0,
+            26
+          ],
+          "exact": true,
+          "margin": 0.7711524963378906,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.15909194946289062
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.09038352966308594
+          }
+        },
+        "incremental": {
+          "cuts": [
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33
+          ],
+          "reused": [
+            0,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ],
+          "exact": true,
+          "margin": 0.7541065216064453,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.034393310546875
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.09015464782714844
+          }
+        },
+        "shared": {
+          "cuts": [
+            13,
+            33
+          ],
+          "reused": [
+            0,
+            13
+          ],
+          "exact": true,
+          "margin": 0.8979244232177734,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.07754325866699219
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.04041862487792969
+          }
+        },
+        "shared_incremental": {
+          "cuts": [
+            13,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33
+          ],
+          "reused": [
+            0,
+            13,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ],
+          "exact": true,
+          "margin": 0.8289337158203125,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.11765670776367188
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.04304313659667969
+          }
+        }
+      },
+      "burst_in_original": true,
+      "original_margin": 0.8755207061767578,
+      "original_cold_agreed": true
+    },
+    {
+      "case": "pages",
+      "position": 5,
+      "prefix_tokens": 221,
+      "prefix_sha256": "c7ebc744e044a9bec2cf908418bdd7558295781e1a08c478d98cc74b78066eb6",
+      "paths": {
+        "cold": {
+          "cuts": [
+            221
+          ],
+          "reused": [
+            0
+          ],
+          "exact": true,
+          "margin": 0.4340629577636719,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.14655113220214844
+          }
+        },
+        "restore": {
+          "cuts": [
+            221,
+            221
+          ],
+          "reused": [
+            0,
+            221
+          ],
+          "exact": true,
+          "margin": 0.4340629577636719,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.14655113220214844
+          }
+        },
+        "prompt": {
+          "cuts": [
+            216,
+            221
+          ],
+          "reused": [
+            0,
+            216
+          ],
+          "exact": true,
+          "margin": 0.4622211456298828,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.09390830993652344
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.08545684814453125
+          }
+        },
+        "incremental": {
+          "cuts": [
+            216,
+            217,
+            218,
+            219,
+            220,
+            221
+          ],
+          "reused": [
+            0,
+            216,
+            217,
+            218,
+            219,
+            220
+          ],
+          "exact": true,
+          "margin": 0.45995330810546875,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.04172325134277344
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.1795024871826172
+          }
+        },
+        "shared": {
+          "cuts": [
+            13,
+            221
+          ],
+          "reused": [
+            0,
+            13
+          ],
+          "exact": true,
+          "margin": 0.4624805450439453,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.4537830352783203
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.3072319030761719
+          }
+        },
+        "shared_incremental": {
+          "cuts": [
+            13,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221
+          ],
+          "reused": [
+            0,
+            13,
+            216,
+            217,
+            218,
+            219,
+            220
+          ],
+          "exact": true,
+          "margin": 0.4659461975097656,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.10727119445800781
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.05832099914550781
+          }
+        }
+      },
+      "burst_in_original": true,
+      "original_margin": 0.48950958251953125,
+      "original_cold_agreed": true
+    },
+    {
+      "case": "repeat",
+      "position": 5,
+      "prefix_tokens": 221,
+      "prefix_sha256": "c7ebc744e044a9bec2cf908418bdd7558295781e1a08c478d98cc74b78066eb6",
+      "paths": {
+        "cold": {
+          "cuts": [
+            221
+          ],
+          "reused": [
+            0
+          ],
+          "exact": true,
+          "margin": 0.4340629577636719,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.3309135437011719
+          }
+        },
+        "restore": {
+          "cuts": [
+            221,
+            221
+          ],
+          "reused": [
+            0,
+            221
+          ],
+          "exact": true,
+          "margin": 0.4340629577636719,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.0
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.3309135437011719
+          }
+        },
+        "prompt": {
+          "cuts": [
+            216,
+            221
+          ],
+          "reused": [
+            0,
+            216
+          ],
+          "exact": true,
+          "margin": 0.4622211456298828,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.09390830993652344
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.23700523376464844
+          }
+        },
+        "incremental": {
+          "cuts": [
+            216,
+            217,
+            218,
+            219,
+            220,
+            221
+          ],
+          "reused": [
+            0,
+            216,
+            217,
+            218,
+            219,
+            220
+          ],
+          "exact": true,
+          "margin": 0.45995330810546875,
+          "cold": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.04172325134277344
+          },
+          "recorded": {
+            "same_mode": true,
+            "common": 5,
+            "max_shift": 0.3638648986816406
+          }
+        }
+      },
+      "burst_in_original": true,
+      "original_margin": 0.5011539459228516,
+      "original_cold_agreed": true
+    }
+  ]
+}

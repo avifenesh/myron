@@ -1,0 +1,319 @@
+{
+  "model": "NemoChonk-Flash-422B-A24B-Preview",
+  "depth": 0,
+  "cases": 12,
+  "tokens": 768,
+  "median_ttft_ms": 278.918569,
+  "median_core_tps": 12.193739191147376,
+  "median_delivery_tps": 12.193579775691934,
+  "aggregate_delivery_tps": 12.190368982160999,
+  "widths": {},
+  "rounds": 0,
+  "accepted_drafts": 0,
+  "offered_drafts": 0,
+  "emitted_tokens": 0,
+  "ranks": [
+    {
+      "rank": 0,
+      "verified_gib": 106.5,
+      "verify_seconds": 28.9,
+      "weight_gib": 106.4,
+      "load_seconds": 9.5,
+      "loaded_gib": 108.59,
+      "kv_tokens": 65536,
+      "snapshot_slots": 12,
+      "graphs": 6
+    },
+    {
+      "rank": 1,
+      "verified_gib": 90.2,
+      "verify_seconds": 129.2,
+      "weight_gib": 90.1,
+      "load_seconds": 184.5,
+      "loaded_gib": 92.46,
+      "kv_tokens": 65536,
+      "snapshot_slots": 12,
+      "graphs": 6
+    }
+  ],
+  "startup_seconds": 337.3,
+  "sampling": {
+    "defaults": {
+      "seed": 0,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.004999999888241291,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "top_k": -1
+    },
+    "seed": 1220,
+    "ignore_eos": true
+  },
+  "short_repeat_ms": 12.547316,
+  "reasoning_closed": 0,
+  "long_prompt_ms": [
+    382.81464,
+    12.612523
+  ],
+  "replay_gpu_ms": 65292.389779,
+  "delivery_span_ms": 65370.974765,
+  "including_prompt_tps": 11.748333304816983,
+  "reused_tokens": [
+    0,
+    23,
+    13,
+    13,
+    13,
+    13,
+    216
+  ],
+  "restored_endpoint": 21,
+  "long_repeat": {
+    "common_tokens": 4,
+    "scored_positions": 5,
+    "matching_modes": 5,
+    "common_alternatives": 24,
+    "max_logprob_shift": 0.2619495391845703
+  },
+  "cold_commit_comparison": {
+    "all": {
+      "positions": 92,
+      "matching_modes": 91,
+      "missing_modes": 0,
+      "mean_top5_overlap": 0.9782608695652174,
+      "max_disagreement_margin": 0.011148452758789062,
+      "mean_peak_error": 0.018557693647301716,
+      "max_peak_error": 0.12348365783691406
+    },
+    "between_rounds": {
+      "positions": 92,
+      "matching_modes": 91,
+      "missing_modes": 0,
+      "mean_top5_overlap": 0.9782608695652174,
+      "max_disagreement_margin": 0.011148452758789062,
+      "mean_peak_error": 0.018557693647301716,
+      "max_peak_error": 0.12348365783691406
+    }
+  },
+  "by_prompt": {
+    "code": {
+      "prompt_tokens": 34,
+      "delivery_tps": [
+        12.197958023684015,
+        12.206878500817588,
+        12.200726434970255
+      ],
+      "core_tps": [
+        12.198712157831157,
+        12.206606392472276,
+        12.200610646024058
+      ],
+      "ttft_ms": [
+        281.066834,
+        281.209171,
+        281.235648
+      ],
+      "unique_completions": 2
+    },
+    "hebrew": {
+      "prompt_tokens": 38,
+      "delivery_tps": [
+        12.194187091868107,
+        12.181604499143287,
+        12.176525389352912
+      ],
+      "core_tps": [
+        12.194484776407045,
+        12.182129394230373,
+        12.177056246415999
+      ],
+      "ttft_ms": [
+        278.551986,
+        283.27723,
+        278.764784
+      ],
+      "unique_completions": 2
+    },
+    "structured": {
+      "prompt_tokens": 36,
+      "delivery_tps": [
+        12.205293172983465,
+        12.197075615327117,
+        12.191155969480485
+      ],
+      "core_tps": [
+        12.205047125783121,
+        12.1969542283981,
+        12.191048588201665
+      ],
+      "ttft_ms": [
+        281.910125,
+        279.072354,
+        278.05775
+      ],
+      "unique_completions": 2
+    },
+    "prose": {
+      "prompt_tokens": 30,
+      "delivery_tps": [
+        12.192972459515762,
+        12.15981741837273,
+        12.180399757147113
+      ],
+      "core_tps": [
+        12.192993605887706,
+        12.159079159569188,
+        12.180965014865153
+      ],
+      "ttft_ms": [
+        277.94942,
+        277.302498,
+        276.406568
+      ],
+      "unique_completions": 2
+    }
+  },
+  "depth_counts": {},
+  "teacher_reference": {
+    "model": "NemoChonk-Flash-422B-A24B-Preview",
+    "source": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+    "overall": {
+      "count": 144,
+      "top1": 0.9930555555555556,
+      "native_nll": 2.4906728068987527,
+      "teacher_nll": 2.4985502999099687,
+      "top_logprob_error": 0.010319612057890955
+    },
+    "by_offset": {
+      "0": {
+        "count": 48,
+        "top1": 1,
+        "native_nll": 5.098459641138713,
+        "teacher_nll": 5.098960027089886,
+        "top_logprob_error": 6.407436533943193e-07
+      },
+      "16": {
+        "count": 48,
+        "top1": 0.9791666666666666,
+        "native_nll": 2.0581710934638977,
+        "teacher_nll": 2.0814095372573242,
+        "top_logprob_error": 0.02559480544213481
+      },
+      "32": {
+        "count": 48,
+        "top1": 1,
+        "native_nll": 0.31538768609364826,
+        "teacher_nll": 0.31528133538269526,
+        "top_logprob_error": 0.005363389987884659
+      }
+    },
+    "by_domain": {
+      "agentic": {
+        "count": 36,
+        "top1": 1,
+        "native_nll": 2.590763886769613,
+        "teacher_nll": 2.5780613981295923,
+        "top_logprob_error": 0.009474750835648749
+      },
+      "prose": {
+        "count": 36,
+        "top1": 1,
+        "native_nll": 2.2332119146982827,
+        "teacher_nll": 2.2531073178705268,
+        "top_logprob_error": 0.011217068720349764
+      },
+      "software": {
+        "count": 36,
+        "top1": 0.9722222222222222,
+        "native_nll": 2.7572998470730252,
+        "teacher_nll": 2.7918344135116056,
+        "top_logprob_error": 0.01499159605441728
+      },
+      "structured": {
+        "count": 36,
+        "top1": 1,
+        "native_nll": 2.3814155790540905,
+        "teacher_nll": 2.37119807012815,
+        "top_logprob_error": 0.005595032621148022
+      }
+    },
+    "paired_nll_delta": {
+      "mean": -0.007877493011215788,
+      "median": -1.1920928244535389e-07,
+      "max_abs": 1.2644062042236328
+    },
+    "mismatches": [
+      {
+        "domain": "software",
+        "offset": 16,
+        "near_tie": false,
+        "top_logprob_error": 0.35021674633026123
+      }
+    ],
+    "post_boundary": {
+      "top1": 0.9895833333333334,
+      "teacher_nll": 1.19834543632001,
+      "native_nll": 1.186779389778773,
+      "top_logprob_error": 0.015479097715009734
+    },
+    "by_replay_segment": {
+      "direct_answer": {
+        "0": {
+          "top1": 1,
+          "teacher_nll": 20.39583436648051,
+          "native_nll": 20.393833955128986,
+          "top_logprob_error": 8.344636999169097e-07
+        },
+        "16": {
+          "top1": 0.9166666666666666,
+          "teacher_nll": 0.458868323736624,
+          "native_nll": 0.46678662300109863,
+          "top_logprob_error": 0.059547485646514055
+        },
+        "32": {
+          "top1": 1,
+          "teacher_nll": 0.5738812874248254,
+          "native_nll": 0.5806109110514323,
+          "top_logprob_error": 0.01053877181280427
+        }
+      },
+      "reasoning": {
+        "0": {
+          "top1": 1,
+          "teacher_nll": 1.9139596785480408e-06,
+          "native_nll": 1.5364752875434028e-06,
+          "top_logprob_error": 5.761703045534558e-07
+        },
+        "16": {
+          "top1": 1,
+          "teacher_nll": 2.622256608430891,
+          "native_nll": 2.588632583618164,
+          "top_logprob_error": 0.014277245374008393
+        },
+        "32": {
+          "top1": 1,
+          "teacher_nll": 0.22908135136865188,
+          "native_nll": 0.2269799444410536,
+          "top_logprob_error": 0.0036382627129114553
+        }
+      }
+    }
+  },
+  "evidence_sha256": {
+    "functional": "952b31ce781b592a7d9679a3c5b3d9f281e7a9caa87b555e06e5f4855efd7fb7",
+    "stream": "898ae38b78792edcf051835ad8166ba2f41826f8e66019112a7fe71c53ae3878",
+    "commits": "cea79bf463e20b0cb4b9c96d144bb6eab9e23e9b6369835b64d496454de5485a"
+  },
+  "scope": "Single-stream plain decode with no drafter. Generated-token delivery includes reasoning and controls. All 12 timed requests hit 64 tokens before the reasoning close marker.",
+  "timing": "First to last generated token, 63 intervals per case; 4 cases and 3 cold repetitions after a separate warmup. The inclusive rate uses request start through last token.",
+  "quality_scope": "Packed teacher vs served target. Twelve of 48 archived continuations start with answer text; all 48 teacher modes at offset zero are the reasoning opener.",
+  "core_metadata_sha256": "d07df340d7405f0cfa4d0edcae26b55133596dd7a287dbf80d5ccb9dfd75800c",
+  "reference_sha256": "b1f96dcb32b972da6514a54ce723fe2005ae7fe14b339f38f350fe7553307ca3",
+  "harness_sha256": "8f5e9d073dd842af0f686ca7436c9faba4bb667315f6bc83b36965df81c60913",
+  "termination": [
+    0,
+    0
+  ]
+}

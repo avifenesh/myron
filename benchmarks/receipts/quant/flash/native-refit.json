@@ -1,0 +1,125 @@
+{
+  "baseline": "d07df340d7405f0cfa4d0edcae26b55133596dd7a287dbf80d5ccb9dfd75800c",
+  "candidate": "de5fbfdeb989a356771473b372d28e514b1b7c2f6debfc0ffd20b1355b745659",
+  "ranks": [
+    {
+      "rank": 0,
+      "identical_layers": 52,
+      "hardlinked": 52,
+      "misc": {
+        "bytes": 2989833740,
+        "different": 22717571,
+        "first": 2952801292,
+        "end": 2989768203,
+        "draft_spans": [
+          [
+            2952801292,
+            2970102796,
+            "anchor.weight"
+          ],
+          [
+            2970102796,
+            2972462092,
+            "gate.weight"
+          ],
+          [
+            2972462092,
+            2985045004,
+            "head.weight"
+          ],
+          [
+            2985045004,
+            2988583948,
+            "mix.weight"
+          ],
+          [
+            2988583948,
+            2989763596,
+            "refine.weight"
+          ],
+          [
+            2989763596,
+            2989768204,
+            "slot"
+          ],
+          [
+            2989768204,
+            2989833740,
+            "vocabulary"
+          ]
+        ]
+      }
+    },
+    {
+      "rank": 1,
+      "identical_layers": 52,
+      "hardlinked": 52,
+      "misc": {
+        "bytes": 2989833740,
+        "different": 22717571,
+        "first": 2952801292,
+        "end": 2989768203,
+        "draft_spans": [
+          [
+            2952801292,
+            2970102796,
+            "anchor.weight"
+          ],
+          [
+            2970102796,
+            2972462092,
+            "gate.weight"
+          ],
+          [
+            2972462092,
+            2985045004,
+            "head.weight"
+          ],
+          [
+            2985045004,
+            2988583948,
+            "mix.weight"
+          ],
+          [
+            2988583948,
+            2989763596,
+            "refine.weight"
+          ],
+          [
+            2989763596,
+            2989768204,
+            "slot"
+          ],
+          [
+            2989768204,
+            2989833740,
+            "vocabulary"
+          ]
+        ]
+      }
+    }
+  ],
+  "identical_execution_files": 8,
+  "identical_frontend_files": 2,
+  "rank_initializer_references_updated": [
+    10,
+    10
+  ],
+  "graphs_unchanged_per_rank": 14,
+  "all_other_rank_fields_equal": true,
+  "contract_equal": true,
+  "source_identity": "ecd2daeb0c34d9344f8571c8e2ddda0313c8ebe664deb5120bf2f53df02b5fd1",
+  "metadata_key_unchanged": true,
+  "distinct_core_ids": true,
+  "verified_bytes_per_pass": 211131707079,
+  "verification_seconds": [
+    52,
+    50
+  ],
+  "draft": "9b3f3c4044ce0a7f9d55a9ea7b25ec6cae1a70c8c3f3199f71cbab880bd9828c",
+  "parent_draft": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "updated_bf16_bytes_per_rank": 36966912,
+  "vocabulary_bytes_unchanged": 65536,
+  "refit_binary_sha256": "0b095ce32465513eca1d5c63fcfe21e1deab2b111ad4bc30717f5d681b3ad96b",
+  "scope": "CPU refit on one GB10 host. Both signed rank bodies match after mapping the new weight companion IDs. Changed bytes confined to six BF16 owners per rank. No launch timings."
+}

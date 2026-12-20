@@ -247,15 +247,15 @@ def cmd_solve(args: argparse.Namespace) -> int:
             "ledger": led.__dict__,
             "exl3_moe_plan": moe_plan,
             "layers": {
-                str(l): {
+                str(layer): {
                     "k": ks,
-                    "k_down": kd_map.get(l, ks),
+                    "k_down": kd_map.get(layer, ks),
                     "pairs_hist": {
                         f"{gu}/{kd}": n
-                        for (gu, kd), n in sorted(Counter(zip(ks, kd_map.get(l, ks), strict=True)).items())
+                        for (gu, kd), n in sorted(Counter(zip(ks, kd_map.get(layer, ks), strict=True)).items())
                     },
                 }
-                for l, ks in (rec.per_layer_k or {}).items()
+                for layer, ks in (rec.per_layer_k or {}).items()
             },
         }
         if door.executor == "memra":
@@ -347,12 +347,25 @@ def cmd_graft_glimmer_vision(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_flash(args):
+    from .flash_pack import convert
+
+    convert(args.source, args.out, args.text_gib)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="drinkme", description="Constraint-driven recursive LLM quantization optimizer")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_doors = sub.add_parser("doors", help="List built-in hardware deployment doors")
     p_doors.set_defaults(func=cmd_doors)
+
+    flash = sub.add_parser("flash", help="Compact Mistral 5 Flash MXFP4 expert pairs on one CUDA GPU")
+    flash.add_argument("--source", type=Path, required=True)
+    flash.add_argument("--out", type=Path, required=True)
+    flash.add_argument("--text-gib", type=float, default=195, help="Aggregate TP2 text weight limit")
+    flash.set_defaults(func=cmd_flash)
 
     p_solve = sub.add_parser("solve", help="Run recursive constraint-driven quantization search")
     p_solve.add_argument("--door", default="2x-spark-1m", choices=sorted(DOORS.keys()))
@@ -403,9 +416,9 @@ def main(argv=None) -> int:
     p_probe.add_argument("-o", "--out", default="")
     p_probe.set_defaults(func=cmd_probe_layer)
 
-    p_p2d = sub.add_parser("probe-2d", help="Measure empirical 2D SwiGLU (K_gu, K_down) convex hull on an ExLlamaV3 MoE layer")
+    p_p2d = sub.add_parser("probe-2d", help="Measure the empirical SwiGLU rate frontier on an ExLlamaV3 MoE layer")
     p_p2d.add_argument("ckpt")
-    p_p2d.add_argument("--tokenizer-dir", default="", help="Fallback directory containing tokenizer.json if absent in ckpt")
+    p_p2d.add_argument("--tokenizer-dir", default="", help="Fallback directory for tokenizer.json")
     p_p2d.add_argument("--gpu", type=int, default=0)
     p_p2d.add_argument("--layer", type=int, default=12)
     p_p2d.add_argument("--top-experts", type=int, default=10)

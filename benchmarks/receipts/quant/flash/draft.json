@@ -1,0 +1,9 @@
+{
+  "epoch": 22,
+  "model_type": "mistral5_flash_tether",
+  "sha256": "d98e7f0760d24b1d8e8eca39d3d5bb41a2d04aa24405d25fa72b6ad38effad5d",
+  "shortlist": 8192,
+  "slots": 3,
+  "source": "455d4400be33980e75c04abed48ad69b9fb21a11a4837c1df6689f5468e178fd",
+  "width": 768
+}

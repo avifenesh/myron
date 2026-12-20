@@ -1,0 +1,72 @@
+{
+  "anchors": 12502,
+  "baseline": {
+    "by_domain": {
+      "agentic": {
+        "anchors": 3009,
+        "first_overlap": 0.4845902621746063,
+        "prefix_mass": 1.827661156654358,
+        "replay_yield": 1.8909937143325806
+      },
+      "prose": {
+        "anchors": 3191,
+        "first_overlap": 0.40916427969932556,
+        "prefix_mass": 1.6163076162338257,
+        "replay_yield": 1.657160758972168
+      },
+      "software": {
+        "anchors": 3003,
+        "first_overlap": 0.46107617020606995,
+        "prefix_mass": 1.6960768699645996,
+        "replay_yield": 1.7415916919708252
+      },
+      "structured": {
+        "anchors": 3299,
+        "first_overlap": 0.5123587250709534,
+        "prefix_mass": 1.8552826642990112,
+        "replay_yield": 1.8966352939605713
+      }
+    },
+    "early_count": 3015,
+    "early_overlap": 0.5423725843429565,
+    "first_overlap": 0.4670179486274719,
+    "prefix_mass": 1.7493975162506104,
+    "replay_yield": 1.796912431716919
+  },
+  "distilled": {
+    "by_domain": {
+      "agentic": {
+        "anchors": 3009,
+        "first_overlap": 0.5014933943748474,
+        "prefix_mass": 1.8536701202392578,
+        "replay_yield": 1.893652319908142
+      },
+      "prose": {
+        "anchors": 3191,
+        "first_overlap": 0.42571061849594116,
+        "prefix_mass": 1.6427851915359497,
+        "replay_yield": 1.6584142446517944
+      },
+      "software": {
+        "anchors": 3003,
+        "first_overlap": 0.47826480865478516,
+        "prefix_mass": 1.724981665611267,
+        "replay_yield": 1.7442556619644165
+      },
+      "structured": {
+        "anchors": 3299,
+        "first_overlap": 0.5272713899612427,
+        "prefix_mass": 1.881921648979187,
+        "replay_yield": 1.9102758169174194
+      }
+    },
+    "early_count": 3015,
+    "early_overlap": 0.5582232475280762,
+    "first_overlap": 0.48337334394454956,
+    "prefix_mass": 1.7763878107070923,
+    "replay_yield": 1.8021116256713867
+  },
+  "passed": true,
+  "sha256": "e80b88667b309337acb081d02d2c8c753c13e5944cf650417db41549468b216b",
+  "split": "verification"
+}

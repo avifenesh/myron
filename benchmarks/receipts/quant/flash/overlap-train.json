@@ -1,0 +1,75 @@
+{
+  "arch": "aarch64",
+  "baseline": {
+    "first_overlap": 0.43849989771842957,
+    "prefix_mass": 1.6974358558654785,
+    "replay_yield": 1.7530338764190674
+  },
+  "cuda": "13.0",
+  "dev_anchors": 12690,
+  "driver": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.196.07  Release Build  (dvs-builder@U22-I3-AF03-28-5)  Wed Oct  7 19:18:49 UTC 2026",
+  "gpu": "NVIDIA GB10",
+  "history": [
+    {
+      "epoch": 0,
+      "first_overlap": 0.44552889466285706,
+      "prefix_mass": 1.700676679611206,
+      "replay_yield": 1.7504334449768066,
+      "train_loss": -0.4531669616699219
+    },
+    {
+      "epoch": 1,
+      "first_overlap": 0.45072588324546814,
+      "prefix_mass": 1.709213376045227,
+      "replay_yield": 1.7541371583938599,
+      "train_loss": -0.7231464385986328
+    },
+    {
+      "epoch": 2,
+      "first_overlap": 0.4542199373245239,
+      "prefix_mass": 1.7149509191513062,
+      "replay_yield": 1.7609140872955322,
+      "train_loss": -0.8436374068260193
+    },
+    {
+      "epoch": 3,
+      "first_overlap": 0.45698216557502747,
+      "prefix_mass": 1.7195758819580078,
+      "replay_yield": 1.76059889793396,
+      "train_loss": -0.9218536615371704
+    },
+    {
+      "epoch": 4,
+      "first_overlap": 0.4584593176841736,
+      "prefix_mass": 1.7209690809249878,
+      "replay_yield": 1.7665878534317017,
+      "train_loss": -0.9815003275871277
+    },
+    {
+      "epoch": 5,
+      "first_overlap": 0.4597037732601166,
+      "prefix_mass": 1.7235714197158813,
+      "replay_yield": 1.7673759460449219,
+      "train_loss": -1.0274653434753418
+    },
+    {
+      "epoch": 6,
+      "first_overlap": 0.4602626860141754,
+      "prefix_mass": 1.7243295907974243,
+      "replay_yield": 1.767612338066101,
+      "train_loss": -1.0612623691558838
+    },
+    {
+      "epoch": 7,
+      "first_overlap": 0.46034494042396545,
+      "prefix_mass": 1.7245186567306519,
+      "replay_yield": 1.7665090560913086,
+      "train_loss": -1.083478569984436
+    }
+  ],
+  "peak_cuda_bytes": 11633100800,
+  "python": "3.12.13",
+  "seconds": 50.84116134898795,
+  "torch": "2.14.0+cu130",
+  "train_anchors": 108351
+}

@@ -21,7 +21,7 @@
       ? params.get("distill")
       : "offline_topk",
     module: params.get("mod") || "protocol.py",
-    slice: clampInt(parseInt(params.get("slice"), 10), 1, 16, 16),
+    slice: parseInt(params.get("slice"), 10),
     gview: params.get("gview") === "cycle" ? "cycle" : "decode",
     gdepth: params.get("gdepth") === "decode" ? "decode" : "prefill",
     dfmodel: ["inkling2_mini", "gemma3_12b", "qwen3_1_7b"].includes(params.get("dfmodel"))
@@ -51,7 +51,7 @@
     if (Math.abs(state.alphaLm - 0.90) > 0.001) p.set("alm", state.alphaLm.toFixed(2));
     if (state.distill !== "offline_topk") p.set("distill", state.distill);
     if (state.module !== "protocol.py") p.set("mod", state.module);
-    if (state.slice !== 16) p.set("slice", String(state.slice));
+    if (state.slice !== DELIVERY_SLICES.at(-1).id) p.set("slice", String(state.slice));
     if (state.gview !== "decode") p.set("gview", state.gview);
     if (state.gdepth !== "prefill") p.set("gdepth", state.gdepth);
     if (state.dfmodel !== "inkling2_mini") p.set("dfmodel", state.dfmodel);
@@ -2812,7 +2812,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
   }
 
   // ---------------------------------------------------------------------------
-  // 5B. 16-Slice Continuous "Deliver & Measure" Pipeline (#slices-svg)
+  // 5B. Delivery and verification gates (#slices-svg)
   // ---------------------------------------------------------------------------
   const DELIVERY_SLICES = [
     {
@@ -2959,14 +2959,28 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "myron quant import-glimmer (every code byte copied, each trained scale and bias repeated over groups of 64 or 128, a second pass refuses any changed code), myron quant graft-glimmer-vision (a build's language weights with another build's vision tower), glimmer_gate.py (the 59.6 GB BF16 reference scored one layer at a time), glimmer_panel.py (--exclude drops rows shared with calibration text), bench_chat.py, verify_route_profile.py, context_depth_profile.py, cache_probe.py, kv_quality.py, affine_attention_bench.py, conc_bench.py, conc_depth.py, depth_decode.py and glimmer_projections.py. The Mac recipe pins glimmer15-recipe-4 with native video, packed causal attention, shorter batched draft blocks and selective SSD reads. The 417 projections reached 278.51 GB/s for one row and 257.79 GB/s for six.",
       gate: "IN PROGRESS on Apple M5 Pro, 64 GB (oMLX 0.8.7, MLX 0.32.5): 718 modules, all codes identical; KL(trained‖import) 0.00043 at a noise floor of 0.00029. Clean panel against BF16: Meta INT4 KL 0.056 / 92.3% top-1 / perplexity 4.137; oQ5e 0.0082 / 97.0% / 4.015; the 48 GB build (oQ4e, 16.55 GiB) 0.0343 / 94.1% / 4.082. Three sessions with 8-bit KV, engine 3 versus implicit masks and shorter draft blocks, median tok/s each: 24.93 to 26.75 on short prompts, 15.59 to 16.76 at 64K and 5.12 to 6.45 at 988K. These are capped throughput runs. 8-bit KV against native: KL 0.00076, 99.1% same top token. A 9-row verify at 1M tokens: 349 to 196 ms. Prefix cache at 988K tokens: 2 h 04 min cold, 7.4 s for the next turn. Engine 3 passed the video order and replay test. Open: upstream review and measurement on a 48 GB Mac.",
     },
+    {
+      id: 17,
+      status: "MEASURED",
+      label: ["Mistral 5 Flash", "Two DGX Sparks"],
+      short: "17 · Mistral 5 Flash",
+      title: "Slice 17 [MEASURED] · Mistral 5 Flash on two DGX Sparks",
+      ships: "Myron keeps the original MXFP4 values and scale groups while choosing a width for each of 18,432 experts. The packed text weights occupy 191.71 GiB. I trained Tether drafts and tested them in a modified Flare engine.",
+      gate: "The pack fit the 195 GiB budget and matched 259 of 262 top choices on five short passages. On 48 cold prompts, one fixed proposal reached 14.06 generated tokens/s versus 12.15 plain. The 64-token Tether samples ended during reasoning. All 18 separate complete answers passed.",
+    },
   ];
+  state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
+  const compactSlices = window.matchMedia("(max-width: 760px)");
+  compactSlices.addEventListener("change", renderSlicesSvg);
 
   function renderSlicesSvg() {
     const svg = document.getElementById("slices-svg");
     if (!svg) return;
 
-    // Two rows of eight. Each box is 114 wide on a 124 pitch; rows sit 84 apart.
-    const perRow = 8;
+    const perRow = compactSlices.matches ? 3 : Math.ceil(DELIVERY_SLICES.length / 2);
+    const rows = Math.ceil(DELIVERY_SLICES.length / perRow);
+    svg.setAttribute("viewBox", `0 0 ${perRow * 124 + 10} ${rows * 84 + 8}`);
+    const restoreFocus = svg.contains(document.activeElement);
     const xOf = (idx) => 10 + (idx % perRow) * 124;
     const yOf = (idx) => 12 + Math.floor(idx / perRow) * 84;
 
@@ -2984,7 +2998,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       const headLabel = shipped ? `S${s.id} · SHIPPED` : measured ? `S${s.id} · MEASURED` : isActive ? `S${s.id} · IN PROGRESS` : isNext ? `S${s.id} · NEXT UP` : `SLICE ${s.id}`;
       const strokeCol = active ? "#7df1bf" : done ? "#48a992" : isNext ? "#ffba83" : "#2f505a";
       out += `
-        <g class="svg-interactive-node" data-slice-id="${s.id}" tabindex="0" role="button" aria-label="Inspect ${esc(s.title)}">
+        <g class="svg-interactive-node" data-slice-id="${s.id}" tabindex="0" role="button" aria-pressed="${active}" aria-label="Inspect ${esc(s.title)}">
           <rect x="${x}" y="${y}" width="114" height="68" rx="6" fill="${active ? "#194856" : done ? "#133741" : "#0e262f"}" stroke="${strokeCol}" stroke-width="${active ? "2" : "1.2"}" shape-rendering="crispEdges"/>
           <text x="${x + 10}" y="${y + 19}" fill="${done ? "#7df1bf" : isNext ? "#ffba83" : "#9bb7bf"}" font-family="JetBrains Mono, monospace" font-size="${isActive ? "9.2" : "9.8"}" font-weight="600">${esc(headLabel)}</text>
           <text x="${x + 10}" y="${y + 37}" fill="${active ? "#ffffff" : "#dce9ec"}" font-family="Public Sans, sans-serif" font-size="10.8" font-weight="600">${esc(lines[0])}</text>
@@ -3026,6 +3040,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     });
 
     const cur = DELIVERY_SLICES.find((s) => s.id === state.slice) || DELIVERY_SLICES[0];
+    if (restoreFocus) svg.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
     document.getElementById("slice-ships-title").textContent = cur.title;
     document.getElementById("slice-ships-body").textContent = cur.ships;
     document.getElementById("slice-gate-body").textContent = cur.gate;
