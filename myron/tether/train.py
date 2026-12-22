@@ -1141,6 +1141,7 @@ def main() -> None:
     ap.add_argument("--val-size", type=int, default=360)
     ap.add_argument("--cpu-offload-gb", type=float, default=0.0, help="vLLM teacher weights kept in host RAM (GiB), for GPUs that cannot hold the FP8 teacher")
     ap.add_argument("--resume-from", default="")
+    ap.add_argument("--eager-norms", action="store_true", help="keep vLLM's uncompiled native RMSNorm in the teacher")
     ap.add_argument("--teacher-quantization", default="",
                     help="online quantization of the teacher, e.g. fp8: about 2x faster teacher forward, which is most of each step")
     ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
@@ -1292,6 +1293,15 @@ def main() -> None:
     # is spent on n-gram storage — matching real user deployments!
     print(f"[train] Initializing in-process vLLM FP8 teacher (vram={total_vram_gib:.1f}GiB, ple_cpu_offload=True)...", flush=True)
     extra_llm: dict[str, Any] = {"limit_mm_per_prompt": {"image": 0, "video": 0}} if args.tether_glimmer else {}
+    if not args.eager_norms:
+        # The teacher runs eager (the feature hooks need module calls), and vLLM's native RMSNorm is
+        # then several unfused fp32 kernels per norm: about 30% of a Glimmer step. Compile just the norm.
+        from vllm import ir as _vllm_ir
+        for _name in ("rms_norm", "fused_add_rms_norm"):
+            _op = getattr(_vllm_ir.ops, _name, None)
+            _impl = getattr(_op, "impls", {}).get("native") if _op is not None else None
+            if _impl is not None:
+                _impl.impl_fn = torch.compile(_impl.impl_fn, dynamic=True)
     llm = LLM(
         **extra_llm,
         model=model_path,
