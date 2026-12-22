@@ -15,9 +15,12 @@ from myron.tether.glimmer import (
     FEATURES,
     MAGIC,
     batches,
+    copy_bound,
+    cycle_screen,
     overlap,
     prompts,
     resume,
+    token_digest,
     unpack,
     write_batch,
 )
@@ -65,7 +68,8 @@ def capture(lm, ids, steps, sampler, draft, key, stops, probe=None):
     if sum(isinstance(c, Affine8KVCache) for c in cache) != 13:
         raise ValueError("Missing affine8 global caches")
     batch = ids.shape[0]
-    states = [SimpleNamespace(uid=i, depth_sizer=None) for i in range(batch)]
+    states = [SimpleNamespace(uid=i, depth_sizer=None, draft_sampler=None) for i in range(batch)]
+    requests = [SimpleNamespace(tokens=[tokens], samplers=[sampler]) for tokens in ids.tolist()] if draft else []
     x = ids
     values = []
     pending = {}
@@ -88,13 +92,15 @@ def capture(lm, ids, steps, sampler, draft, key, stops, probe=None):
         pending = {"anchor": x[:, 0], "prev": lm.model.norm(hidden[-1][:, -1]),
                    "mid": hidden[layers.index(25)][:, -1], "embed": lm.model.embed_norm(lm.model.embed_tokens(x))[:, 0]}
         if draft:
-            context = mx.concatenate(hidden[:-1], axis=-1)
             if probe is not None:
-                probe(j, context, x)
-            entries = [(s, draft._row(i), context[i:i+1], x[i], sampler) for i, s in enumerate(states)]
-            proposal = draft._draft_batched(entries)
-            pending["draft_ids"] = mx.stack([q.ids[0] for _, q in proposal])
-            pending["draft_p"] = mx.exp(mx.stack([q.logq[0] for _, q in proposal]))
+                probe(j, mx.concatenate(hidden[:-1], axis=-1), x)
+            jobs = []
+            for i, token in enumerate(x[:, 0].tolist()):
+                requests[i].tokens[0].append(token)
+                jobs.append((requests[i], states[i], [h[i:i+1] for h in hidden[:-1]], x[i], None))
+            draft.draft(jobs)
+            pending["draft_ids"] = mx.stack([s.draft_accept_lps.ids[0] for s in states])
+            pending["draft_p"] = mx.exp(mx.stack([s.draft_accept_lps.logq[0] for s in states]))
         mx.eval(pending)
     data = {}
     for k in values[0]:
@@ -137,11 +143,18 @@ def harvest(args):
         draft = load_dflash_drafter(str(args.draft), model, tokenizer=tokenizer, quant_enabled=True) if args.draft else None
         sampler = make_sampler(temp=1.0, top_p=0.95, top_k=64)
         stops = json.loads((args.target / "generation_config.json").read_text())["eos_token_id"]
-        groups = encode_prompts(tokenizer, args.target, args.split, args.batch, args.groups, args.max_prompt)
+        groups = encode_prompts(tokenizer, args.target, args.split, args.batch,
+                                args.groups + args.skip_groups, args.max_prompt)[args.skip_groups:]
         meta = {"split": args.split, "groups": args.groups, "batch": args.batch, "steps": args.steps,
                 "seed": args.seed, "target_config": hashlib.sha256((args.target / "config.json").read_bytes()).hexdigest(),
                 "mlx": mx.__version__, "device": mx.device_info()["device_name"], "kv": "affine8",
                 "top_k": 64, "top_p": 0.95, "temperature": 1.0}
+        if args.skip_groups:
+            meta["skip_groups"] = args.skip_groups
+        if draft:
+            meta["reference"] = "omlx.draft"
+            meta["block"] = draft._next_block([SimpleNamespace(depth_sizer=None)] * args.batch)
+            meta["draft_config"] = hashlib.sha256((args.draft / "config.json").read_bytes()).hexdigest()
         stream.write(MAGIC + json.dumps(meta).encode() + b"\n")
         stats = []
         if args.resume:
@@ -152,8 +165,10 @@ def harvest(args):
             group = groups[i]
             start = time.monotonic()
             ids = mx.array([row for _, row in group], dtype=mx.int32)
-            data = capture(model.language_model, ids, args.steps, sampler, draft, mx.random.key(args.seed + i), stops)
+            key = mx.random.key(args.seed + args.skip_groups + i)
+            data = capture(model.language_model, ids, args.steps, sampler, draft, key, stops)
             data["prompts"] = np.array([digest for digest, _ in group])
+            data["token_digest"] = np.array(token_digest(group))
             record = {"prompt_tokens": ids.shape[1], "rows": len(data["anchor"]),
                       "capped": int((data["lengths"] == args.steps).sum()),
                       "seconds": round(time.monotonic() - start, 3), "mlx_peak_bytes": mx.get_peak_memory()}
@@ -179,21 +194,74 @@ def predict(lm, weight, previous, middle, anchor):
     return mx.concatenate(inputs, axis=-1) @ weight
 
 
+def one_slot(weights, previous, embedding):
+    """MLX equivalent of FlashTether.forward with exactly one slot."""
+    from mlx import nn
+
+    inputs = [mx.fast.rms_norm(x, None, 1e-6) for x in (previous, embedding)]
+    h = mx.concatenate(inputs, axis=-1) @ weights["anchor.weight"].T
+    gate, value = mx.split(h @ weights["gate.weight"].T, 2, axis=-1)
+    h = h + nn.silu(gate) * value
+    slot = (h @ weights["mix.weight"].T) + weights["slot"] + h
+    refined = slot + nn.silu(slot) @ weights["refine.weight"].T
+    return mx.fast.rms_norm(refined, None, 1e-6) @ weights["head.weight"].T
+
+
+def load_slot(bundle):
+    weights = {k: mx.array(bundle[k]) for k in ("anchor.weight", "gate.weight", "mix.weight", "slot",
+                                               "refine.weight", "head.weight")}
+    probe = mx.array(bundle["probe"])
+    # Check the algebra in FP32 before measuring the reduced-precision Metal path.
+    with mx.stream(mx.cpu):
+        logits = one_slot(weights, probe[0], probe[1])
+    expected = bundle["ref"]
+    error = float(np.max(np.abs(np.asarray(logits) - expected)))
+    if not error < 1e-3:
+        raise ValueError(f"CPU and MLX readouts disagree: {error}")
+    vocab = bundle["vocabulary"]
+    if len(vocab) != logits.shape[-1] or not np.all(vocab[1:] > vocab[:-1]) or vocab[0] < 0:
+        raise ValueError("Invalid shortlist")
+    packed = {k: v.astype(mx.bfloat16) for k, v in weights.items()}
+    actual = one_slot(packed, *probe.astype(mx.bfloat16)).astype(mx.float32)
+    deployed_error = float(np.max(np.abs(np.asarray(actual) - expected)))
+    if not np.isfinite(deployed_error):
+        raise ValueError("Non-finite BF16 logits")
+    return packed, mx.array(vocab, mx.int32), error, deployed_error
+
+
 def score(args):
     from omlx.utils.sampling import make_sampler
 
     with np.load(args.weights, allow_pickle=False) as bundle:
         train = json.loads(str(bundle["metadata"]))
-        weight = mx.array(bundle["weight"]).astype(mx.bfloat16)
+        soft = train.get("architecture") == "FlashTether"
+        if soft:
+            weights, vocab, error, deployed_error = load_slot(bundle)
+        else:
+            weight = mx.array(bundle["weight"]).astype(mx.bfloat16)
     config = hashlib.sha256((args.target / "config.json").read_bytes()).hexdigest()
-    if train["target_config"] != config or tuple(train["features"]) != FEATURES:
+    if train["target_config"] != config or (not soft and tuple(train["features"]) != FEATURES):
         raise ValueError("Target or feature layout mismatch")
+    mx.set_cache_limit(512 * 1024**2)
     model, _ = load_target(args.target)
     lm = model.language_model
-    if weight.shape != (len(FEATURES) * lm.args.hidden_size, lm.args.hidden_size):
+    if not soft and weight.shape != (len(FEATURES) * lm.args.hidden_size, lm.args.hidden_size):
         raise ValueError("Readout shape mismatch")
+    if soft and int(vocab[-1]) >= lm.args.vocab_size:
+        raise ValueError("Shortlist exceeds target vocabulary")
     sampler = make_sampler(temp=1.0, top_p=0.95, top_k=64)
+
+    def propose(previous, middle, token):
+        if soft:
+            embedding = lm.model.embed_norm(lm.model.embed_tokens(token))
+            logits = one_slot(weights, previous, embedding)
+            ids, logp = support(logits[:, None], sampler)
+            return mx.take(vocab, ids), logp
+        h = predict(lm, weight, previous, middle, token)
+        return support(head(lm, h[:, None]), sampler)
+
     groups, reference, candidate, greedy, parity = [], [], [], [], []
+    retained, positions, prompts_scored, copy_ceiling = [], [], [], []
     times = []
     for meta, data in batches(sys.stdin.buffer, "validation"):
         for k in ("target_config", "top_k", "temperature", "top_p", "kv"):
@@ -205,20 +273,32 @@ def score(args):
         if not np.array_equal(np.array(emb.astype(mx.bfloat16).view(mx.uint16)), data["embed"]):
             raise ValueError("Anchor embedding mismatch")
         target = data["target_ids"], data["target_p"]
+        if soft:
+            retained.extend((np.isin(target[0], np.asarray(vocab)) * target[1]).sum(-1).tolist())
         reference.append(overlap(*target, data["draft_ids"], data["draft_p"]))
-        predicted = predict(lm, weight, prev, mid, anchor)
-        mx.eval(predicted)
         # Recompute the target from its stored post-norm states to bound shape-dependent rounding.
-        for x, results in [(labels, parity), (predicted, candidate)]:
+        for results in (parity, candidate):
             outputs = []
-            for start in range(0, len(x), 32):
-                logits = head(lm, x[start:start + 32, None, :])
-                ids, logp = support(logits, sampler)
+            for start in range(0, len(anchor), meta["batch"]):
+                ix = slice(start, start + meta["batch"])
+                if results is parity:
+                    ids, logp = support(head(lm, labels[ix, None]), sampler)
+                else:
+                    ids, logp = propose(prev[ix], mid[ix], anchor[ix])
                 outputs.append((np.array(ids), np.array(mx.exp(logp))))
             ids, probs = (np.concatenate(z) for z in zip(*outputs))
             results.append(overlap(*target, ids, probs))
             if results is candidate:
                 greedy.append(ids[:, 0] == target[0][:, 0])
+                copy_ceiling.append(copy_bound(*target, ids, probs, data["anchor"], data["lengths"].tolist()))
+        start = 0
+        for length in data["lengths"].tolist():
+            ix = slice(start, start + length)
+            if length:
+                prompts_scored.append({"rows": length, "dflash": float(reference[-1][ix].mean()),
+                                       "readout": float(candidate[-1][ix].mean())})
+                positions.extend(range(length))
+            start += length
         groups.append({"rows": len(anchor), "dflash": float(reference[-1].mean()),
                        "readout": float(candidate[-1].mean()), "target_replay": float(parity[-1].mean())})
         if not times:
@@ -228,8 +308,7 @@ def score(args):
             for i in range(36):
                 mx.synchronize()
                 start = time.perf_counter()
-                h = predict(lm, weight, prev[:b], mid[:b], anchor[:b])
-                ids, logp = support(head(lm, h[:, None]), sampler)
+                ids, logp = propose(prev[:b], mid[:b], anchor[:b])
                 pick = mx.random.categorical(logp)
                 token = mx.take_along_axis(ids, pick[:, None], axis=-1)
                 mx.eval(token, ids, logp)
@@ -243,8 +322,24 @@ def score(args):
               "dflash": float(np.concatenate(reference).mean()), "readout": float(np.concatenate(candidate).mean()),
               "readout_argmax": float(np.concatenate(greedy).mean()), "target_replay": float(np.concatenate(parity).mean()),
               "median_ms": statistics.median(times), "times_ms": times, "peak_bytes": mx.get_peak_memory()}
+    if soft:
+        result["export_max_error"] = error
+        result["bf16_probe_max_error"] = deployed_error
+        result["architecture"] = train["architecture"]
+        result["shortlist_target_mass"] = statistics.mean(retained)
+    result["validation"] = meta
+    result["by_prompt"] = prompts_scored
+    result["recent_64_mixture_upper_bound"] = float(np.concatenate(copy_ceiling).mean())
+    result["prompt_wins"] = sum(p["readout"] > p["dflash"] for p in prompts_scored)
+    after = np.array(positions) >= 3
+    if after.any():
+        result["after_first_three"] = {name: float(np.concatenate(v)[after].mean())
+                                       for name, v in [("dflash", reference), ("readout", candidate)]}
+    if args.stages:
+        result["fixed_overlap_estimates"] = cycle_screen(json.loads(args.stages.read_text()), b, result["dflash"],
+                                                         result["readout"], result["median_ms"])
     args.receipt.write_text(json.dumps(result, indent=1) + "\n")
-    print({k: v for k, v in result.items() if k not in ("times_ms", "groups")})
+    print({k: v for k, v in result.items() if k not in ("times_ms", "groups", "by_prompt")})
 
 
 def windows(args):
@@ -260,7 +355,8 @@ def windows(args):
     sampler = make_sampler(temp=1.0, top_p=0.95, top_k=64)
     groups = encode_prompts(tokenizer, args.target, "validation", 3, args.groups, 384)
     stops = json.loads((args.target / "generation_config.json").read_text())["eos_token_id"]
-    widths = (1, 4, 16, 64)
+    block_size = draft._next_block([SimpleNamespace(depth_sizer=None)] * 3)
+    widths = (1, 4, 16, 64, draft.ring_slots)
     times = {width: [] for width in widths}
     scores = {width: [] for width in (*widths, "reference")}
     for i, group in enumerate(groups):
@@ -278,9 +374,12 @@ def windows(args):
             for width in widths:
                 mx.synchronize()
                 start = time.perf_counter()
-                block = mx.concatenate([x, mx.full_like(x, net.config.mask_token_id)], axis=1)
+                masks = mx.full((3, block_size - 1), net.config.mask_token_id, dtype=mx.int32)
+                block = mx.concatenate([x, masks], axis=1)
                 h = net._hidden(block, history[:, -width:], net.make_cache())[:, 1:]
-                proposals = selection.select_fused(net.candidate_selector, h, net._logits(h), x[:, 0], [sampler] * 3)
+                logits = net.lm_head(h) * net.config.output_multiplier if draft.post_softcap else net._logits(h)
+                proposals = selection.select_fused(net.candidate_selector, h, logits, x[:, 0], [sampler] * 3,
+                                                    post_softcap=draft.post_softcap, valid_vocab_size=draft.valid_vocab_size)
                 tok = mx.stack([t for t, _ in proposals])
                 idx = mx.stack([q.ids[0] for _, q in proposals])
                 probs = mx.exp(mx.stack([q.logq[0] for _, q in proposals]))
@@ -298,7 +397,8 @@ def windows(args):
             valid = np.arange(0, args.steps, args.stride)[None] < data["lengths"][:, None]
             idx, prob = (np.stack(values, axis=1)[valid] for values in zip(*outputs[width]))
             scores[width].extend(overlap(*target, idx, prob).tolist())
-    result = {"rows": len(scores["reference"]), "stride": args.stride, "batch": 3, "block": 2,
+    result = {"rows": len(scores["reference"]), "stride": args.stride, "batch": 3, "block": block_size,
+              "groups": args.groups, "steps": args.steps, "seed": args.seed, "peak_bytes": mx.get_peak_memory(),
               "overlap": {k: statistics.mean(v) for k, v in scores.items()},
               "median_ms": {k: statistics.median(v[3:] or v) for k, v in times.items()}}
     args.receipt.write_text(json.dumps(result, indent=1) + "\n")

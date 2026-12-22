@@ -1,4 +1,4 @@
-"""One-step Glimmer Tether experiments. No torch, MLX or checkpoint is needed to fit a readout."""
+"""One-step Glimmer Tether experiments. The linear fit needs only NumPy."""
 
 import argparse
 import hashlib
@@ -51,6 +51,11 @@ def write_batch(stream, data):
     stream.write(raw.getbuffer())
 
 
+def token_digest(group):
+    """Separate exact rendered token identity from the normalized text split key."""
+    return hashlib.sha256(np.asarray([ids for _, ids in group], dtype="<i4").tobytes()).hexdigest()
+
+
 def batches(stream, split, *, allow_short=False):
     if stream.readline(128) != MAGIC:
         raise ValueError("Invalid capture format")
@@ -99,7 +104,8 @@ def resume(stream, output, meta, groups):
     """Copy complete, verified groups and resume only at a record boundary."""
     offsets = []
     for i, (old, data) in enumerate(batches(stream, meta["split"], allow_short=True)):
-        if old != meta or data["prompts"].tolist() != [digest for digest, _ in groups[i]]:
+        if (old != meta or data["prompts"].tolist() != [digest for digest, _ in groups[i]]
+                or str(data.get("token_digest")) != token_digest(groups[i])):
             raise ValueError("Resume source or settings changed")
         write_batch(output, data)
         offsets.append({"prompt_tokens": len(groups[i][0][1]), "rows": len(data["anchor"]),
@@ -129,6 +135,45 @@ def overlap(ids, probs, other_ids, other_probs):
             raise ValueError("Duplicate support")
     same = ids[..., :, None] == other_ids[..., None, :]
     return np.sum(np.minimum(probs[..., :, None], other_probs[..., None, :]) * same, axis=(-1, -2))
+
+
+def cycle_screen(stages, batch, reference, candidate, proposal_ms):
+    """Sensitivity to cycle cost at fixed overlap, for anchor + one proposal only."""
+    estimates = {}
+    for row in stages:
+        if row["batch"] != batch or row["width"] != 2:
+            continue
+        cycle, draft = row["total_ms"], row["draft_ms"]
+        if not 0 <= draft < cycle or proposal_ms < 0:
+            raise ValueError("Invalid stage timing")
+        other = cycle - draft
+        estimates[row["sample"]] = {
+            "break_even_overlap": (1 + reference) * (other + proposal_ms) / cycle - 1,
+            "break_even_if_free": (1 + reference) * other / cycle - 1,
+            "relative_rate": (1 + candidate) / (1 + reference) * cycle / (other + proposal_ms),
+        }
+    if not estimates:
+        raise ValueError("No one-proposal measurements at the requested batch size")
+    return estimates
+
+
+def copy_bound(ids, probs, draft_ids, draft_probs, anchors, lengths, window=64):
+    """Optimistic overlap if any mixture with a recent-token copy proposal were free.
+
+    Outside the copy support the mixture cannot raise q. Inside, credit the entire
+    target mass, even if no single mixture weight could achieve it.
+    """
+    if window < 1 or sum(lengths) != len(anchors) or len(anchors) != len(ids):
+        raise ValueError("Invalid copy history")
+    seen = np.zeros_like(ids, dtype=bool)
+    start = 0
+    for length in lengths:
+        for i in range(start, start + length):
+            recent = anchors[max(start, i - window + 1):i + 1]
+            seen[i] = (ids[i, :, None] == recent).any(-1)
+        start += length
+    q = ((ids[..., None] == draft_ids[:, None]) * draft_probs[:, None]).sum(-1)
+    return np.where(seen, probs, np.minimum(probs, q)).sum(-1)
 
 
 FEATURES = ("prev", "mid", "embed")
@@ -186,6 +231,7 @@ def main(argv=None):
     h.add_argument("--draft", type=Path, help="Reference assistant for validation only")
     h.add_argument("--split", choices=["train", "validation"], required=True)
     h.add_argument("--groups", type=int, required=True)
+    h.add_argument("--skip-groups", type=int, default=0, help="Skip complete prompt groups before sampling")
     h.add_argument("--batch", type=int, default=3)
     h.add_argument("--steps", type=int, default=128)
     h.add_argument("--max-prompt", type=int, default=384)
@@ -196,9 +242,17 @@ def main(argv=None):
     t.add_argument("--ridge", type=float, default=0.1)
     t.add_argument("--out", type=Path, required=True)
     t.add_argument("--receipt", type=Path, required=True)
+    d = sub.add_parser("distill", help="Fit the one-slot Tether on filtered teacher probabilities using CPU PyTorch")
+    d.add_argument("--width", type=int, default=384)
+    d.add_argument("--vocab", type=int, default=4096)
+    d.add_argument("--epochs", type=int, default=6)
+    d.add_argument("--seed", type=int, default=20261220)
+    d.add_argument("--out", type=Path, required=True)
+    d.add_argument("--receipt", type=Path, required=True)
     s = sub.add_parser("score", help="Compare the readout to DFlash on validation batches from stdin")
     s.add_argument("target", type=Path)
     s.add_argument("weights", type=Path)
+    s.add_argument("--stages", type=Path, help="Engine stage-medians JSON for a one-proposal cost estimate")
     s.add_argument("--receipt", type=Path, required=True)
     w = sub.add_parser("windows", help="Test a frozen assistant with no persistent draft KV")
     w.add_argument("target", type=Path)
@@ -212,7 +266,7 @@ def main(argv=None):
     if args.action == "harvest":
         if sys.stdout.isatty():
             parser.error("Redirect the binary capture to a file or pipe")
-        if min(args.groups, args.batch, args.steps, args.max_prompt) < 1:
+        if min(args.groups, args.batch, args.steps, args.max_prompt) < 1 or args.skip_groups < 0:
             parser.error("Positive batch sizes and lengths required")
         if (args.split == "validation") != bool(args.draft):
             parser.error("Supply --draft only and always for validation")
@@ -220,6 +274,11 @@ def main(argv=None):
         harvest(args)
     elif args.action == "fit":
         train(args)
+    elif args.action == "distill":
+        if args.vocab < 64 or min(args.epochs, args.width) < 1:
+            parser.error("Need at least 64 shortlist entries, a positive width and a positive epoch count")
+        from myron.tether.glimmer_distill import distill
+        distill(args)
     elif args.action == "windows":
         if min(args.groups, args.steps, args.stride) < 1:
             parser.error("Positive groups, steps and stride required")
