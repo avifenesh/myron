@@ -11,9 +11,10 @@ def _cfg():
 
 def test_glimmer_preset_reads_nope_full_attention_layers():
     cfg = Qwen4TetherConfig.glimmer_defaults()
-    assert cfg.target_kv_layer_ids == (39, 43, 47, 51)
+    assert cfg.target_kv_layer_ids == (35, 39, 43, 47, 51)
     assert all(i % 4 == 3 for i in cfg.target_kv_layer_ids)
-    assert cfg.target_kv_nope == (True, True, True, True)
+    assert cfg.target_kv_nope == (True,) * 5
+    assert (cfg.kv_window_size, cfg.kv_sink_tokens, cfg.d_draft) == (1024, 16, 2048)
     assert (cfg.hidden_size, cfg.hc_count, cfg.vocab_size, cfg.target_head_dim) == (6656, 1, 202048, 128)
     assert not cfg.use_ple_ngram
 

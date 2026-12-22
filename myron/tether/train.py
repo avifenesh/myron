@@ -1151,6 +1151,7 @@ def main() -> None:
     ap.add_argument("--v4-gdn", action="store_true", help="Enable Zero-KV TargetGdnStateReadout (10,18,26,34,38) + strided QSA (11,19,27,35,39) on Tether v4")
     ap.add_argument("--v4-selector", action="store_true", help="Enable Fused Rank-256 TrilinearCandidateSelector on Tether v4")
     ap.add_argument("--kv-window-size", type=int, default=0, help="Override kv_window_size (e.g. 512)")
+    ap.add_argument("--d-draft", type=int, default=0, help="Draft trunk width for --tether-glimmer (default 2048)")
     ap.add_argument("--kv-sink-tokens", type=int, default=-1, help="Override kv_sink_tokens (e.g. 8)")
     ap.add_argument("--num-draft-layers", type=int, default=5, help="Number of draft layers for Tether v4")
     ap.add_argument("--dagger-start-frac", type=float, default=0.35, help="Fraction of training steps after which Stage-2 DAgger rollout ramps up")
@@ -1325,8 +1326,9 @@ def main() -> None:
     if args.tether_glimmer:
         cfg = Qwen4TetherConfig.glimmer_defaults(
             num_draft_layers=min(args.num_draft_layers, 13),
-            kv_window_size=args.kv_window_size if args.kv_window_size > 0 else 128,
-            kv_sink_tokens=args.kv_sink_tokens if args.kv_sink_tokens >= 0 else 8,
+            kv_window_size=args.kv_window_size if args.kv_window_size > 0 else 1024,
+            kv_sink_tokens=args.kv_sink_tokens if args.kv_sink_tokens >= 0 else 16,
+            d_draft=args.d_draft or 2048,
         )
         cfg.slot0_weight_boost = args.slot0_weight_boost
     elif args.ablation_v1:

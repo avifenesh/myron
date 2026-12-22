@@ -487,8 +487,8 @@ class Qwen4TetherConfig:
         )
 
     @classmethod
-    def glimmer_defaults(cls, num_draft_layers: int = 4, *, d_draft: int = 1536,
-                         kv_window_size: int = 128, kv_sink_tokens: int = 8) -> Qwen4TetherConfig:
+    def glimmer_defaults(cls, num_draft_layers: int = 5, *, d_draft: int = 2048,
+                         kv_window_size: int = 1024, kv_sink_tokens: int = 16) -> Qwen4TetherConfig:
         """A small Tether for Muse Glimmer 1.5 (dense, 52 layers, 3 sliding RoPE : 1 full NoPE).
 
         It reads the upper full-attention layers, which are NoPE and hold the whole context; one
