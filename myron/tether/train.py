@@ -1005,12 +1005,23 @@ def evaluate_validation(
 
 
 def save_tether_checkpoint(model: Qwen4TetherModel, out_dir: Path, step: int, val_summary: dict[str, Any] | None = None) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    model.config.save_pretrained(out_dir)
+    """Write config, weights and meta to a sibling temp directory, then swap it in, so a reader never
+    sees a half-written checkpoint."""
+    import shutil
+    tmp = out_dir.with_name(out_dir.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    model.config.save_pretrained(tmp)
     state = model.export_inference_state_dict()
-    save_file(state, str(out_dir / "model.safetensors"))
+    save_file(state, str(tmp / "model.safetensors"))
     meta = {"step": step, "val_summary": val_summary}
-    (out_dir / "training_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    (tmp / "training_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    old = out_dir.with_name(out_dir.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if out_dir.exists():
+        out_dir.rename(old)
+    tmp.rename(out_dir)
+    shutil.rmtree(old, ignore_errors=True)
 
 
 def set_trunk_trainable(model: Qwen4TetherModel, trainable: bool) -> None:
@@ -1789,6 +1800,8 @@ def main() -> None:
             break
 
     if is_master:
+        # Always leave the final weights, next to the best-on-validation ones.
+        save_tether_checkpoint(model, out_dir / "last", global_step, None)
         print(
             f"[train] DONE {global_step} steps in {time.perf_counter()-t_run0:.1f}s "
             f"(best val expected_tokens_per_cycle={best_exp_tok:.3f}) -> {out_dir}",
