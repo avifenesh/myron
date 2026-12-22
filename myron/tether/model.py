@@ -512,7 +512,7 @@ class Qwen4TetherConfig:
             target_num_kv_heads=2,
             target_head_dim=128,
             cross_num_q_heads=8,
-            self_num_heads=12,
+            self_num_heads=d_draft // 128,
             self_head_dim=128,
             rotary_dim=128,
             rope_theta=500_000.0,
