@@ -151,12 +151,12 @@ def _register_teacher_quant(model_path: str) -> None:
 
 
 def _teacher_bf16_weight(module: torch.nn.Module) -> torch.Tensor:
-    """A teacher embedding / LM head weight as BF16; an mlx_affine 4-bit teacher's is dequantized once."""
+    """A teacher embedding / LM head weight as BF16. An mlx_affine 4-bit teacher's module is switched to
+    its exact BF16 dequant in place, so the teacher and the capture share one copy."""
     if hasattr(module, "scales") and hasattr(module, "biases"):
-        from myron.quant.vllm_mlx_affine import dequantize_module
+        from myron.quant.vllm_mlx_affine import to_bf16_module
 
-        with torch.no_grad():
-            return dequantize_module(module)
+        return to_bf16_module(module)
     return module.weight.detach()
 
 

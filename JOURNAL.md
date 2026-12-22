@@ -1109,3 +1109,10 @@ I ran plain decode on [the same two signed cores used for 8K timing](benchmarks/
 ## 2026-12-20 22:40 Jerusalem · Slice 17 · BF16 reader control
 
 On the two GB10s, [both readers ran the original signed BF16 core](benchmarks/receipts/quant/flash/native-reader-control.json). All 144 teacher observations matched byte for byte. Each reader matched 92/92 cold replay choices, and the four short answer texts were identical. Six of 12 non-warmup sampled streams differed. Changing the reader alone did not reproduce the replay failures on this core; one launch per reader cannot separate reader effects on sampled continuations from launch-to-launch variation.
+
+
+## 2026-12-22 23:45 Jerusalem · Glimmer 4-bit teacher on an RTX 5090
+
+The FP8 dequant teacher (30 GB) does not fit a 5090 next to anything. vLLM 0.35 has no BF16 kernel for MLX's affine format: Marlin takes float zero points only in FP16, and integer zero points cannot hold MLX's per-group BF16 bias. So `myron/quant/vllm_mlx_affine.py` adds quant_method `mlx_affine`: the codes stay packed (4.5 bits per weight with scale and bias), and each matrix is dequantized by a Triton kernel right before the same cuBLAS GEMM vLLM runs for BF16. The kernel copies MLX's CPU rounding, bf16(bf16(s*q) + b); a plain fp32 fma differed in 45% of real weights, and Triton folded a bf16 round trip away, so the inner rounding is done by hand. `tools/quant/glimmer_affine_export.py` writes the checkpoint as a byte copy of the quant's language tensors (15.7 GB).
+
+[Receipt](benchmarks/receipts/quant/glimmer/teacher-affine4-5090.json). 0 mismatching bits against mx.dequantize over 62 tensors (2.64e9 weights), so the weights equal the BF16 dequant teacher's. On the panel against the MLX quant's own logprobs: KL_topk 0.00094 and top-1 98.1% for this teacher, against 0.0218 and 93.2% for the BF16 release teacher. Prefill 3,578 tok/s on 4K prompts; the teacher worker with capture hooks streams 3,899 tok/s, 938 anchors/s, 4.7 KB per token. The worker OOMed until the capture's BF16 embedding and head became the model's own (switched in place, +3.8 GB instead of +5.4 GB) and --gpu-mem-util dropped to 0.72.

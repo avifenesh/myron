@@ -5,6 +5,8 @@ The windows are built exactly as tools/quant/glimmer_gate.py builds them (same p
 windows per domain and length), so positions line up with the MLX runs on the Mac.
 
     python glimmer_teacher_probe.py MODEL_DIR PANEL.jsonl OUT.npz --windows 4 --length 4096 --topk 20
+
+A glimmer_affine_export.py checkpoint (quant_method mlx_affine) is detected from its config.json.
 """
 import argparse
 import json
@@ -77,6 +79,15 @@ def main():
     ids, domains = panel_ids(args.panel, Path(args.model) / "tokenizer.json", args.windows, args.length)
     if args.engine == "sglang":
         return sglang_probe(args, ids, domains)
+    quant = json.loads((Path(args.model) / "config.json").read_text()).get("quantization_config", {})
+    if quant.get("quant_method") == "mlx_affine":
+        # glimmer_affine_export.py checkpoint: the method is registered in this process, so the engine runs here too.
+        import os
+        import sys
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from myron.quant.vllm_mlx_affine import register
+        register()
     from vllm import LLM, SamplingParams
     llm = LLM(model=args.model, max_model_len=args.length + 8, gpu_memory_utilization=0.9,
               enable_prefix_caching=False, quantization=args.quantization, limit_mm_per_prompt={"image": 0})

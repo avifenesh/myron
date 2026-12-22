@@ -1,0 +1,56 @@
+{
+  "format": "myron-receipt/1",
+  "date": "2026-12-22",
+  "slice": "glimmer 4-bit teacher on RTX 5090",
+  "gpu": "RTX 5090 32 GB (instabox myron-5090-1221 / myron-5090-isl2)",
+  "vllm": "0.35.0",
+  "torch": "2.14.0+cu130",
+  "checkpoint": {
+    "tool": "tools/quant/glimmer_affine_export.py",
+    "source": "oq4e-c435-g64-vl (MLX affine, 4-bit g64, all language modules incl. embed and lm_head)",
+    "bytes": 15670313984,
+    "quant_method": "mlx_affine"
+  },
+  "exactness": {
+    "reference": "mx.dequantize on CPU (as glimmer_dequant_export.py)",
+    "tensors": 62,
+    "weights": 2639396864,
+    "mismatching_bits": 0
+  },
+  "panel_kl": {
+    "file": "teacher-affine4-5090-kl.json",
+    "windows": 48,
+    "length": 4096,
+    "topk": 20,
+    "against": "the MLX quant's own logprobs (glimmer_gate hidden run oq4vl)",
+    "affine4_teacher": {
+      "kl_topk_mean": 0.00094,
+      "kl_topk_p99": 0.0048,
+      "top1_pct": 98.08,
+      "topk_overlap_pct": 97.94
+    },
+    "bf16_release_teacher": {
+      "kl_topk_mean": 0.0218,
+      "kl_topk_p99": 0.206,
+      "top1_pct": 93.16,
+      "topk_overlap_pct": 89.18
+    }
+  },
+  "prefill_probe": {
+    "tool": "glimmer_teacher_probe.py (compiled, prompt_logprobs top-20)",
+    "prompt_len": 4096,
+    "tok_s": 3578
+  },
+  "teacher_worker": {
+    "tool": "myron.tether.teacher_worker",
+    "flags": "--gpu-mem-util 0.72 --max-batch-tokens 16384 --batch-size 8 --anchors-per-seq 512 --region-len 512 --kv-wire fp8",
+    "tok_s": 3899,
+    "anchors_s": 938,
+    "wire_bytes_per_token": 4728,
+    "gpu_peak_mib": 30436,
+    "failed": [
+      "--max-batch-tokens 65536: no KV memory left",
+      "--max-batch-tokens 20480 at util 0.9 with separate BF16 embed+head copies: OOM in capture"
+    ]
+  }
+}

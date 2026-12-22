@@ -1,0 +1,201 @@
+{
+  "run": "panel/oq4vl.safetensors",
+  "head": "q24-affine",
+  "teachers": {
+    "affine4": {
+      "all": {
+        "positions": 196560,
+        "kl_topk_mean": 0.0009402567241210735,
+        "kl_topk_p99": 0.004773529838540943,
+        "top1_agreement_pct": 98.08404558404558,
+        "topk_overlap_pct": 97.9375
+      },
+      "domains": {
+        "prose": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0008367910038684054,
+          "kl_topk_p99": 0.006373878645542613,
+          "top1_agreement_pct": 98.32112332112331,
+          "topk_overlap_pct": 97.74542236328125
+        },
+        "math": {
+          "positions": 16380,
+          "kl_topk_mean": 0.00037717393532481154,
+          "kl_topk_p99": 0.00290712808140053,
+          "top1_agreement_pct": 98.90720390720391,
+          "topk_overlap_pct": 98.32356262207031
+        },
+        "code": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0008601553086109795,
+          "kl_topk_p99": 0.009605146558380129,
+          "top1_agreement_pct": 99.02930402930403,
+          "topk_overlap_pct": 96.20542907714844
+        },
+        "lang-fra_Latn": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0006456807155510765,
+          "kl_topk_p99": 0.0032218538899303106,
+          "top1_agreement_pct": 97.84493284493284,
+          "topk_overlap_pct": 98.29303741455078
+        },
+        "lang-deu_Latn": {
+          "positions": 16380,
+          "kl_topk_mean": 0.000675045849494116,
+          "kl_topk_p99": 0.00367292557833435,
+          "top1_agreement_pct": 97.68620268620268,
+          "topk_overlap_pct": 98.22587585449219
+        },
+        "lang-spa_Latn": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0006791994999052742,
+          "kl_topk_p99": 0.0030116840552715006,
+          "top1_agreement_pct": 97.55189255189255,
+          "topk_overlap_pct": 98.3324203491211
+        },
+        "lang-rus_Cyrl": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0006906798394519956,
+          "kl_topk_p99": 0.0035566438397833305,
+          "top1_agreement_pct": 97.84493284493284,
+          "topk_overlap_pct": 98.14773559570312
+        },
+        "lang-heb_Hebr": {
+          "positions": 16380,
+          "kl_topk_mean": 0.000703912577828297,
+          "kl_topk_p99": 0.003912268902128814,
+          "top1_agreement_pct": 98.13797313797313,
+          "topk_overlap_pct": 98.10621643066406
+        },
+        "lang-arb_Arab": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0007137353509041155,
+          "kl_topk_p99": 0.003884981509396363,
+          "top1_agreement_pct": 97.5946275946276,
+          "topk_overlap_pct": 98.07661437988281
+        },
+        "lang-zho_Hans": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0007568353165787222,
+          "kl_topk_p99": 0.003499496695517387,
+          "top1_agreement_pct": 97.64346764346764,
+          "topk_overlap_pct": 98.06929016113281
+        },
+        "lang-jpn_Jpan": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0008691814963791867,
+          "kl_topk_p99": 0.0035286379235605955,
+          "top1_agreement_pct": 98.2051282051282,
+          "topk_overlap_pct": 98.21305847167969
+        },
+        "chat": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0034746897955559037,
+          "kl_topk_p99": 0.03559890072066862,
+          "top1_agreement_pct": 98.24175824175823,
+          "topk_overlap_pct": 97.51129150390625
+        }
+      }
+    },
+    "bf16release": {
+      "all": {
+        "positions": 196560,
+        "kl_topk_mean": 0.02180538244222598,
+        "kl_topk_p99": 0.20590063463623895,
+        "top1_agreement_pct": 93.16391941391942,
+        "topk_overlap_pct": 89.17605590820312
+      },
+      "domains": {
+        "prose": {
+          "positions": 16380,
+          "kl_topk_mean": 0.030335984733609437,
+          "kl_topk_p99": 0.35410119482628527,
+          "top1_agreement_pct": 92.71672771672772,
+          "topk_overlap_pct": 88.03723907470703
+        },
+        "math": {
+          "positions": 16380,
+          "kl_topk_mean": 0.008486086549590698,
+          "kl_topk_p99": 0.08847242520269992,
+          "top1_agreement_pct": 96.54456654456655,
+          "topk_overlap_pct": 90.6306381225586
+        },
+        "code": {
+          "positions": 16380,
+          "kl_topk_mean": 0.013340122128719883,
+          "kl_topk_p99": 0.13411300672375936,
+          "top1_agreement_pct": 96.33699633699634,
+          "topk_overlap_pct": 85.2445068359375
+        },
+        "lang-fra_Latn": {
+          "positions": 16380,
+          "kl_topk_mean": 0.019265447914729214,
+          "kl_topk_p99": 0.1630425490027313,
+          "top1_agreement_pct": 92.92429792429793,
+          "topk_overlap_pct": 90.21214294433594
+        },
+        "lang-deu_Latn": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0230070134353559,
+          "kl_topk_p99": 0.2148171486971058,
+          "top1_agreement_pct": 92.25885225885226,
+          "topk_overlap_pct": 89.3543930053711
+        },
+        "lang-spa_Latn": {
+          "positions": 16380,
+          "kl_topk_mean": 0.017331363660970288,
+          "kl_topk_p99": 0.13097516712116763,
+          "top1_agreement_pct": 92.68009768009769,
+          "topk_overlap_pct": 90.780517578125
+        },
+        "lang-rus_Cyrl": {
+          "positions": 16380,
+          "kl_topk_mean": 0.02159731788258679,
+          "kl_topk_p99": 0.19030160350836195,
+          "top1_agreement_pct": 92.32600732600733,
+          "topk_overlap_pct": 89.6700210571289
+        },
+        "lang-heb_Hebr": {
+          "positions": 16380,
+          "kl_topk_mean": 0.024341073879723223,
+          "kl_topk_p99": 0.2126352984802227,
+          "top1_agreement_pct": 92.2893772893773,
+          "topk_overlap_pct": 88.79822540283203
+        },
+        "lang-arb_Arab": {
+          "positions": 16380,
+          "kl_topk_mean": 0.02484272250176743,
+          "kl_topk_p99": 0.2108791579470693,
+          "top1_agreement_pct": 91.88034188034187,
+          "topk_overlap_pct": 88.7060317993164
+        },
+        "lang-zho_Hans": {
+          "positions": 16380,
+          "kl_topk_mean": 0.022693602568553996,
+          "kl_topk_p99": 0.18673143985472138,
+          "top1_agreement_pct": 92.3870573870574,
+          "topk_overlap_pct": 89.72008514404297
+        },
+        "lang-jpn_Jpan": {
+          "positions": 16380,
+          "kl_topk_mean": 0.02158812266880571,
+          "kl_topk_p99": 0.1562206366421642,
+          "top1_agreement_pct": 92.64346764346764,
+          "topk_overlap_pct": 90.02777099609375
+        },
+        "chat": {
+          "positions": 16380,
+          "kl_topk_mean": 0.0348357313822992,
+          "kl_topk_p99": 0.4666197103361778,
+          "top1_agreement_pct": 92.97924297924298,
+          "topk_overlap_pct": 88.9310073852539
+        }
+      }
+    }
+  },
+  "pair": {
+    "a": "affine4",
+    "b": "bf16release",
+    "top1_agreement_pct": 93.22446072446073
+  }
+}
