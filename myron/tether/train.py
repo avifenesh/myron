@@ -49,6 +49,13 @@ def tokenize_conversation_with_assistant_mask(
     max_seq_len: int,
 ) -> tuple[list[int], list[bool]] | None:
     """Build exact token sequence + boolean mask marking assistant completion positions."""
+    if "prompt_ids" in rec and "response_ids" in rec:
+        # Pre-tokenized rows (agent traffic logs, regenerated turns): exact ids, response is the target.
+        p_ids, r_ids = list(rec["prompt_ids"]), list(rec["response_ids"])
+        ids, mask = (p_ids + r_ids)[:max_seq_len], ([False] * len(p_ids) + [True] * len(r_ids))[:max_seq_len]
+        if sum(mask) < 24 or len(ids) < 32:
+            return None
+        return ids, mask
     effort = rec.get("effort", "off")
     tpl_base: dict[str, Any] = {"tokenize": True}
     if effort == "off":
@@ -126,7 +133,7 @@ def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[list[int], list[bool], str,
     res = tokenize_conversation_with_assistant_mask(_MP_TOK_INSTANCE, rec, _MP_MAX_SEQ_LEN)
     if res is None:
         return None
-    return (res[0], res[1], rec.get("domain", "prose"), len(rec.get("turns") or []))
+    return (res[0], res[1], rec.get("domain", "prose"), len(rec.get("turns") or []) or (1 if "response_ids" in rec else 0))
 
 
 def _head_dim(mod: nn.Module) -> int:
