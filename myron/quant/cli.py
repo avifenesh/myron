@@ -358,6 +358,50 @@ def cmd_graft_glimmer_vision(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_requant_glimmer_vision(args: argparse.Namespace) -> int:
+    from .glimmer_vision import Plan
+
+    plan = Plan(args.base, args.bf16, args.modules, bits=args.bits, group=args.group)
+    calibration = None
+    if args.method == "gptq" and args.hessians:
+        from .glimmer_vision_mlx import hessian_of
+
+        index = Path(args.hessians) / "index.json"
+        if not index.is_file():
+            if not args.calib:
+                raise SystemExit(f"{args.hessians} holds no hessians; --calib collects them")
+            from .glimmer_vision_mlx import calibration_images, collect_hessians
+
+            images, calibration = calibration_images(args.calib, args.bf16, args.max_image_tokens)
+            collect_hessians(args.base, images, args.hessians, log=lambda m: print(m, flush=True))
+            (Path(args.hessians) / "calibration.json").write_text(json.dumps(calibration, indent=2) + "\n")
+        calibration = json.loads(index.read_text())
+        extra = Path(args.hessians) / "calibration.json"
+        if extra.is_file():
+            calibration.update(json.loads(extra.read_text()))
+        calibration["damp"] = args.damp
+        results = {}
+        for done, stem in enumerate(plan.stems, 1):
+            results[stem] = plan.quantize(stem, hessian_of(args.hessians, stem), "gptq", damp=args.damp)
+            if done % 10 == 0 or done == len(plan.stems):
+                print(f"gptq {done}/{len(plan.stems)} modules", flush=True)
+    elif args.method == "gptq":
+        if not args.calib:
+            raise SystemExit("--method gptq needs --calib or --hessians")
+        from .glimmer_vision_mlx import calibrate, calibration_images
+
+        images, calibration = calibration_images(args.calib, args.bf16, args.max_image_tokens)
+        results, run = calibrate(plan, images, damp=args.damp, log=lambda m: print(m, flush=True))
+        calibration.update(run, sequential=True)
+    else:
+        results = {stem: plan.quantize(stem) for stem in plan.stems}
+    receipt = plan.write(results, args.out, vision_only=args.vision_only, base_id=args.base_id, bf16_id=args.bf16_id,
+                         calibration=calibration)
+    print(json.dumps({k: receipt[k] for k in ("spec", "bits", "group_size", "modules", "before", "bytes", "error")},
+                     indent=2))
+    return 0
+
+
 def cmd_flash(args):
     from .flash_pack import convert
 
@@ -444,6 +488,29 @@ def main(argv=None) -> int:
     p_graft.add_argument("--language-id", help="Hugging Face repo id of the language build, recorded in the receipt")
     p_graft.add_argument("--vision-id", help="Hugging Face repo id of the vision build, recorded in the receipt")
     p_graft.set_defaults(func=cmd_graft_glimmer_vision)
+
+    p_rv = sub.add_parser("requant-glimmer-vision",
+                          help="Rewrite chosen vision modules of an MLX Glimmer build as MLX affine codes from BF16")
+    p_rv.add_argument("base", help="MLX build whose other tensors are copied")
+    p_rv.add_argument("bf16", help="The BF16 release the modules are quantized from")
+    p_rv.add_argument("out", help="Empty output directory")
+    p_rv.add_argument("--modules", default="8bit",
+                      help="Comma list: all, Nbit (modules the base holds at N bits), q_proj, k_proj, v_proj, proj, fc1, "
+                           "fc2, layers=A-B")
+    p_rv.add_argument("--bits", type=int, default=4, choices=(4, 8))
+    p_rv.add_argument("--group", type=int, default=64, choices=(32, 64, 128))
+    p_rv.add_argument("--method", default="rtn", choices=("rtn", "gptq"),
+                      help="rtn: round to nearest; gptq: fit to the input second moments on --calib images "
+                           "(serving engine's Python)")
+    p_rv.add_argument("--calib", help="Image panel directory (data/panel.jsonl) for gptq")
+    p_rv.add_argument("--hessians", help="Directory of input second moments for gptq: read when present, else "
+                                         "collected there from --calib in one pass of the base tower")
+    p_rv.add_argument("--max-image-tokens", type=int, default=1024, help="Merged-token cap per calibration image")
+    p_rv.add_argument("--damp", type=float, default=0.01, help="GPTQ damping, a fraction of the mean diagonal")
+    p_rv.add_argument("--vision-only", action="store_true", help="Write only the vision tensors (for the gate)")
+    p_rv.add_argument("--base-id", help="Hugging Face repo id of the base build, recorded in the receipt")
+    p_rv.add_argument("--bf16-id", help="Hugging Face repo id of the BF16 release, recorded in the receipt")
+    p_rv.set_defaults(func=cmd_requant_glimmer_vision)
 
     p_glim = sub.add_parser("import-glimmer",
                             help="Write MLX affine weights from a Muse Glimmer 1.5 INT4 release, codes unchanged")
