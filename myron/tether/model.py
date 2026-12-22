@@ -114,25 +114,29 @@ if _HAS_TRITON:
         G: tl.constexpr,
         GS: tl.constexpr,
         SET_IDX: tl.constexpr,
+        GP: tl.constexpr = 0,
     ):
+        # GP: G rounded up to a power of two (tl.arange needs one); extra groups are masked off.
         pid = tl.program_id(0).to(tl.int64)
         t = pid % K_LEN
-        g_offs = tl.arange(0, G)[:, None]
+        g_offs = tl.arange(0, GP if GP > 0 else G)[:, None]
         s_offs = tl.arange(0, GS)[None, :]
         c_offs = g_offs * GS + s_offs
+        g_ok = g_offs < G
+        c_ok = g_ok & (s_offs < GS)
 
-        x0 = tl.load(x_ptr + pid * H + c_offs).to(tl.float32)
-        b0 = tl.load(base_ptr + (SET_IDX * 2 + 0) * H + c_offs).to(tl.float32)
-        d0 = tl.load(dyn_ptr + ((pid * 2 + SET_IDX) * 2 + 0) * G + g_offs).to(tl.float32)
+        x0 = tl.load(x_ptr + pid * H + c_offs, mask=c_ok, other=0.0).to(tl.float32)
+        b0 = tl.load(base_ptr + (SET_IDX * 2 + 0) * H + c_offs, mask=c_ok, other=0.0).to(tl.float32)
+        d0 = tl.load(dyn_ptr + ((pid * 2 + SET_IDX) * 2 + 0) * G + g_offs, mask=g_ok, other=0.0).to(tl.float32)
         acc = (b0 + d0) * x0
 
         if t > 0:
-            x1 = tl.load(x_ptr + (pid - 1) * H + c_offs).to(tl.float32)
-            b1 = tl.load(base_ptr + (SET_IDX * 2 + 1) * H + c_offs).to(tl.float32)
-            d1 = tl.load(dyn_ptr + ((pid * 2 + SET_IDX) * 2 + 1) * G + g_offs).to(tl.float32)
+            x1 = tl.load(x_ptr + (pid - 1) * H + c_offs, mask=c_ok, other=0.0).to(tl.float32)
+            b1 = tl.load(base_ptr + (SET_IDX * 2 + 1) * H + c_offs, mask=c_ok, other=0.0).to(tl.float32)
+            d1 = tl.load(dyn_ptr + ((pid * 2 + SET_IDX) * 2 + 1) * G + g_offs, mask=g_ok, other=0.0).to(tl.float32)
             acc += (b1 + d1) * x1
 
-        tl.store(y_ptr + pid * H + c_offs, acc.to(x_ptr.dtype.element_ty))
+        tl.store(y_ptr + pid * H + c_offs, acc.to(x_ptr.dtype.element_ty), mask=c_ok)
 
     @triton.jit
     def _trilinear_select_greedy_kernel(
@@ -822,6 +826,7 @@ class GroupedDynamicCausalConv(nn.Module):
                     G=self.groups,
                     GS=self.group_size,
                     SET_IDX=0,
+                    GP=triton.next_power_of_2(self.groups),
                 )
             return out.view(orig_shape), dyn_c
         prepared = self._convolve(flat, dyn[:, :, 0], self.base_kernel[0]).view(orig_shape)
@@ -852,6 +857,7 @@ class GroupedDynamicCausalConv(nn.Module):
                     G=self.groups,
                     GS=self.group_size,
                     SET_IDX=1,
+                    GP=triton.next_power_of_2(self.groups),
                 )
             return out.view(orig_shape)
         return self._convolve(flat, dyn_second, self.base_kernel[1]).view(orig_shape)

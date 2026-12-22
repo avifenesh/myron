@@ -50,3 +50,21 @@ def test_nope_cross_attention_ignores_query_position_rope_does_not():
 def test_model_layers_take_their_nope_flag():
     model = Qwen4TetherModel(_cfg())
     assert [layer.ctx_attn.nope for layer in model.layers] == [True, True]
+
+
+def test_dynamic_conv_triton_matches_torch_at_non_power_of_two_widths():
+    import pytest
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA for the Triton path")
+    from myron.tether.model import GroupedDynamicCausalConv
+    torch.manual_seed(0)
+    for width in (1536, 2048):
+        conv = GroupedDynamicCausalConv(width, 2, 16).cuda()
+        torch.nn.init.normal_(conv.base_kernel, std=0.1)
+        x = torch.randn(2, 3, 8, width, device="cuda")
+        with torch.no_grad():
+            fast, dyn = conv.prepare(x)
+            flat = x.reshape(-1, 8, width)
+            d = conv.kernel_projection(flat).view(flat.shape[0], 8, 2, 2, conv.groups)
+            ref = conv._convolve(flat, d[:, :, 0], conv.base_kernel[0]).view(x.shape)
+        assert torch.allclose(fast, ref, atol=1e-4, rtol=1e-4), width
