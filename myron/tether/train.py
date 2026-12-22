@@ -1141,6 +1141,8 @@ def main() -> None:
     ap.add_argument("--val-size", type=int, default=360)
     ap.add_argument("--cpu-offload-gb", type=float, default=0.0, help="vLLM teacher weights kept in host RAM (GiB), for GPUs that cannot hold the FP8 teacher")
     ap.add_argument("--resume-from", default="")
+    ap.add_argument("--teacher-quantization", default="",
+                    help="online quantization of the teacher, e.g. fp8: about 2x faster teacher forward, which is most of each step")
     ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
     ap.add_argument("--tether-v3", action="store_true", help="Train Zero-KV Tether v3 (GDN State Readout + Dynamic Conv + Fused Trilinear Selector)")
     ap.add_argument("--tether-glimmer", action="store_true", help="Train a small Tether for Muse Glimmer 1.5 (NoPE full-attention layers, one hidden stream)")
@@ -1305,6 +1307,7 @@ def main() -> None:
         enforce_eager=True,
         disable_log_stats=True,
         cpu_offload_gb=args.cpu_offload_gb,
+        quantization=args.teacher_quantization or None,
     )
     runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
     target_model = runner.get_model()
