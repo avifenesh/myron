@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--seed", type=int, default=20261222)
     ap.add_argument("--gpu-mem", type=float, default=0.92)
     ap.add_argument("--max-seqs", type=int, default=256)
+    ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams
@@ -65,6 +66,8 @@ def main():
     rng = random.Random(args.seed)
     efforts = [(e.split(":")[0], float(e.split(":")[1])) for e in args.efforts.split(",")]
     rows = load(args.prompts, args.limit, args.seed)
+    si, sn = (int(x) for x in args.shard.split("/"))
+    rows = rows[si::sn]
     out = Path(args.out)
     done = set()
     if out.exists():
