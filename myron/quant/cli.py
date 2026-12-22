@@ -328,6 +328,17 @@ def cmd_probe_2d(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_oq(args: argparse.Namespace) -> int:
+    from .oq_mlx import run
+
+    receipt = run(Path(args.src), Path(args.out), level=args.level, engine_python=Path(args.engine_python),
+                  enhanced=args.enhanced, imatrix=Path(args.imatrix) if args.imatrix else None,
+                  group_size=args.group, text_only=args.text_only, target_bpw=args.target_bpw,
+                  hard_cap_bpw=args.hard_cap_bpw)
+    print(json.dumps(receipt["census"]))
+    return 0
+
+
 def cmd_import_glimmer(args: argparse.Namespace) -> int:
     from .glimmer import import_checkpoint
 
@@ -449,6 +460,19 @@ def main(argv=None) -> int:
     p_glim.add_argument("--source-id", help="Hugging Face repo id of the source, recorded in the receipt")
     p_glim.add_argument("--workers", type=int, default=8)
     p_glim.set_defaults(func=cmd_import_glimmer)
+
+    p_oq = sub.add_parser("oq", help="Quantize a BF16 checkpoint with oMLX's mixed-precision oQ and record a receipt")
+    p_oq.add_argument("src", help="BF16 source checkpoint directory")
+    p_oq.add_argument("out", help="Output directory (must not exist)")
+    p_oq.add_argument("--level", type=float, required=True, help="oQ level: 2, 2.5, 2.7, 3, 3.5, 4, 5, 6 or 8")
+    p_oq.add_argument("--engine-python", required=True, help="Python of an oMLX checkout's environment")
+    p_oq.add_argument("--enhanced", action="store_true", help="oQe: imatrix-weighted calibration")
+    p_oq.add_argument("--imatrix", help="Existing oQe imatrix cache (.npz) to reuse")
+    p_oq.add_argument("--group", type=int, default=64, help="Default group size")
+    p_oq.add_argument("--text-only", action="store_true", help="Leave the vision tower out")
+    p_oq.add_argument("--target-bpw", type=float)
+    p_oq.add_argument("--hard-cap-bpw", type=float)
+    p_oq.set_defaults(func=cmd_oq)
 
     args = ap.parse_args(argv)
     if args.cmd == "solve":
