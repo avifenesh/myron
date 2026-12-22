@@ -38,6 +38,7 @@ def main():
     quant = config["quantization"]
     base = {"group_size": quant["group_size"], "bits": quant["bits"]}
     qnames = {name: row[0].name for name, row in Checkpoint(q).tensors.items()}
+    text_only = not any(n.startswith("language_model.") for n in qnames)
     loaded = {}
 
     def qget(name):
@@ -64,6 +65,8 @@ def main():
 
     for name in names:
         m = mlx_name(name, "muse_glimmer")
+        if text_only and m.startswith("language_model."):
+            m = m[len("language_model."):]  # oQ text-only output: mlx-lm names
         stem = m[:-len(".weight")] if m.endswith(".weight") else None
         if stem and stem + ".scales" in qnames:
             spec = quant.get(stem, quant.get(stem.replace("language_model.", "", 1), base))

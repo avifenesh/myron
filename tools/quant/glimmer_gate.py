@@ -89,9 +89,13 @@ class Imported:
         self.quant = json.loads((self.root / "config.json").read_text())["quantization"]
         # Not every writer records a weight map; the shard headers always name their tensors.
         self.index = {name: row[0].name for name, row in Checkpoint(self.root).tensors.items()}
+        self.text_only = not any(n.startswith("language_model.") for n in self.index)
 
     def fill(self, module, prefix):
         prefix = mlx_name(prefix, "muse_glimmer")
+        # oQ's text-only output uses mlx-lm names (model.layers.*), mlx-vlm builds language_model.*.
+        if self.text_only and prefix.startswith("language_model."):
+            prefix = prefix[len("language_model."):]
         files = {}
         for name, shard in self.index.items():
             if name.startswith(prefix):
