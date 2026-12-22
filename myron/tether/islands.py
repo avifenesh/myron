@@ -171,7 +171,110 @@ class S3Store:
         self.c.delete_object(Bucket=self.bucket, Key=self._k(key))
 
 
+class HttpStore:
+    """A store served over HTTP(S) by `islands serve` (for machines that only reach each other through
+    an HTTPS port proxy). The token travels in the X-Tether-Token header, from ISLAND_STORE_TOKEN."""
+
+    def __init__(self, url: str, token: str = ""):
+        self.url = url.rstrip("/")
+        self.headers = {"X-Tether-Token": token} if token else {}
+
+    def _req(self, method: str, path: str, data: bytes | None = None, timeout: float = 3600) -> bytes | None:
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        req = urllib.request.Request(self.url + "/" + urllib.parse.quote(path), method=method, data=data, headers=self.headers)
+        for attempt in range(6):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return r.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return None
+                if attempt == 5:
+                    raise
+            except OSError:
+                if attempt == 5:
+                    raise
+            time.sleep(2.0 * (attempt + 1))
+        return None
+
+    def put(self, key: str, data: bytes) -> None:
+        self._req("PUT", "o/" + key, data)
+
+    def get(self, key: str) -> bytes | None:
+        return self._req("GET", "o/" + key)
+
+    def list(self, prefix: str) -> list[str]:
+        return json.loads(self._req("GET", "l/" + prefix) or b"[]")
+
+    def delete(self, key: str) -> None:
+        self._req("DELETE", "o/" + key)
+
+
+def serve_store(root: str, host: str, port: int, token: str = ""):
+    """Serve a LocalStore directory: GET/PUT/DELETE /o/<key>, GET /l/<prefix> (JSON list)."""
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    store = LocalStore(root)
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            return
+
+        def _key(self) -> tuple[str, str] | None:
+            if token and self.headers.get("X-Tether-Token", "") != token:
+                self._send(403, b"forbidden")
+                return None
+            path = urllib.parse.unquote(self.path.split("?", 1)[0]).lstrip("/")
+            kind, _, key = path.partition("/")
+            if ".." in key.split("/"):
+                self._send(400, b"bad key")
+                return None
+            return kind, key
+
+        def _send(self, code: int, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            k = self._key()
+            if k is None:
+                return
+            if k[0] == "l":
+                return self._send(200, json.dumps(store.list(k[1])).encode())
+            data = store.get(k[1])
+            self._send(404, b"") if data is None else self._send(200, data)
+
+        def do_PUT(self):
+            k = self._key()
+            if k is None:
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            store.put(k[1], self.rfile.read(n))
+            self._send(200, b"ok")
+
+        def do_DELETE(self):
+            k = self._key()
+            if k is None:
+                return
+            store.delete(k[1])
+            self._send(200, b"ok")
+
+    srv = ThreadingHTTPServer((host, port), H)
+    srv.daemon_threads = True
+    return srv
+
+
 def open_store(url: str):
+    if url.startswith(("http://", "https://")):
+        return HttpStore(url, os.environ.get("ISLAND_STORE_TOKEN", ""))
     if url.startswith("s3://"):
         rest = url[5:]
         bucket, _, prefix = rest.partition("/")
@@ -212,10 +315,23 @@ def read_latest(store) -> dict[str, Any] | None:
     return json.loads(raw) if raw else None
 
 
-def publish_global(store, version: int, params: dict[str, torch.Tensor], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def ukey(v: int) -> str:
+    return f"global/u{v:06d}.safetensors"
+
+
+def publish_global(store, version: int, params: dict[str, torch.Tensor], extra: dict[str, Any] | None = None,
+                   update: dict[str, torch.Tensor] | None = None) -> dict[str, Any]:
+    """Write version `version`: full FP32 weights (for joiners) and, when given, the update from the
+    previous version (what syncing islands download; half the bytes in BF16)."""
     data = pack(params, torch.float32)
     store.put(gkey(version), data)
-    latest = {"version": version, "key": gkey(version), "sha256": sha256(data), "time": time.time(), **(extra or {})}
+    usha = None
+    if update is not None:
+        ub = pack(update)
+        store.put(ukey(version), ub)
+        usha = sha256(ub)
+    latest = {"version": version, "key": gkey(version), "sha256": sha256(data), "update_sha256": usha,
+              "time": time.time(), **(extra or {})}
     store.put("global/LATEST.json", json.dumps(latest).encode())
     return latest
 
@@ -246,6 +362,10 @@ class IslandClient:
         self.bootstrap = bootstrap
         self.join_timeout = join_timeout
         self.ref: dict[str, torch.Tensor] | None = None  # weights the next delta is taken against (CPU fp32)
+        self.global_copy: dict[str, torch.Tensor] | None = None  # the last global pulled (CPU fp32)
+        self._bg = None  # background sync thread
+        self._bg_result: dict[str, Any] | None = None
+        self._snap: dict[str, torch.Tensor] | None = None
         self.base_version = -1  # global version this island's lineage last pulled
         existing = [k for k in store.list(f"deltas/{island_id}/") if k.endswith(".json")]
         self.seq = 1 + max([int(Path(k).stem) for k in existing], default=-1)
@@ -262,22 +382,46 @@ class IslandClient:
                 self._load(model, latest)
                 return latest["version"]
             if self.bootstrap:
-                latest = publish_global(self.store, 0, params_of(model), {"bootstrap": self.island})
-                self._load(model, latest)
+                own = {k: p.detach().float().cpu().clone() for k, p in params_of(model).items()}
+                publish_global(self.store, 0, own, {"bootstrap": self.island})
+                self.global_copy = {k: v.clone() for k, v in own.items()}  # no need to download what we sent
+                self.ref = {k: v.clone() for k, v in own.items()}
+                self.base_version = 0
                 return 0
             if time.monotonic() - t0 > self.join_timeout:
                 raise TimeoutError("no global weights in the island store")
             time.sleep(self.poll_seconds)
 
+    def _newest(self, latest: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """The global weights of `latest`: our copy plus the BF16 updates since our base when the store
+        still has them all, else the full FP32 file."""
+        v = int(latest["version"])
+        if self.ref is not None and self.global_copy is not None and self.base_version >= 0 and v > self.base_version:
+            w = {k: t.clone() for k, t in self.global_copy.items()}
+            ok = True
+            for u in range(self.base_version + 1, v + 1):
+                blob = self.store.get(ukey(u))
+                if blob is None:
+                    ok = False
+                    break
+                for k, d in unpack(blob).items():
+                    if k in w:
+                        w[k].add_(d.float())
+            if ok:
+                return w
+        return {k: t.float() for k, t in fetch_global(self.store, latest).items()}
+
     @torch.no_grad()
-    def _load(self, model: torch.nn.Module, latest: dict[str, Any]) -> None:
-        g = fetch_global(self.store, latest)
+    def _load(self, model: torch.nn.Module, latest: dict[str, Any], carry: dict[str, torch.Tensor] | None = None) -> None:
+        g = self._newest(latest)
         own = params_of(model)
         missing = [k for k in own if k not in g]
         if missing:
             raise RuntimeError(f"global v{latest['version']} lacks {len(missing)} parameters (e.g. {missing[0]})")
         for k, p in own.items():
-            p.data.copy_(g[k].to(p.device, p.dtype))
+            src = g[k] if carry is None else g[k] + carry[k]
+            p.data.copy_(src.to(p.device, p.dtype))
+        self.global_copy = {k: g[k].float().clone() for k in own}
         self.ref = {k: g[k].float().clone() for k in own}
         self.base_version = int(latest["version"])
 
@@ -304,7 +448,7 @@ class IslandClient:
         `wait_seconds` for it). Returns what happened."""
         assert self.ref is not None, "join() first"
         own = params_of(model)
-        cur = {k: p.detach().float().cpu() for k, p in own.items()}
+        cur = {k: p.detach().float().cpu().clone() for k, p in own.items()}
         delta = {k: cur[k] - self.ref[k] for k in own}
         blob = pack(delta, self.delta_dtype)
         key = f"deltas/{self.island}/{self.seq:08d}"
@@ -335,6 +479,79 @@ class IslandClient:
                                                                     **(extra or {})}).encode())
         return {"pushed": meta["seq"], "pulled": pulled, "base_version": self.base_version,
                 "delta_bytes": len(blob), "sync_s": round(time.monotonic() - self.last_sync_t, 2)}
+
+
+def _start_async(client: IslandClient, model: torch.nn.Module, step: int, extra: dict[str, Any] | None = None) -> bool:
+    """Push in the background while training goes on; `_finish_async` applies a newer global as
+    global + (weights now - weights at the push), so local progress made during the sync is kept."""
+    import threading
+
+    if client._bg is not None:
+        return False
+    own = params_of(model)
+    snap = {k: p.detach().float().cpu().clone() for k, p in own.items()}
+    delta = {k: snap[k] - client.ref[k] for k in own}
+    client._snap = snap
+    client.ref = {k: client.ref[k] + delta[k].to(client.delta_dtype).float() for k in own}
+    tokens, steps = client.tokens_since, client.steps_since
+    client.tokens_since = 0
+    client.steps_since = 0
+    client.last_sync_t = time.monotonic()
+    seq = client.seq
+    client.seq += 1
+
+    def work():
+        t0 = time.monotonic()
+        blob = pack(delta, client.delta_dtype)
+        key = f"deltas/{client.island}/{seq:08d}"
+        meta = {"island": client.island, "seq": seq, "base_version": client.base_version, "tokens": tokens,
+                "steps": steps, "step": step, "sha256": sha256(blob), "time": time.time(), **(extra or {})}
+        client.store.put(key + ".safetensors", blob)
+        client.store.put(key + ".json", json.dumps(meta).encode())
+        t_push = time.monotonic() - t0
+        newest = None
+        while time.monotonic() - t0 < client.wait_seconds + t_push:
+            latest = read_latest(client.store)
+            if latest is not None and int(latest["version"]) > client.base_version:
+                newest = (latest, client._newest(latest))
+                break
+            time.sleep(client.poll_seconds)
+        client._bg_result = {"pushed": seq, "push_s": round(t_push, 1), "delta_bytes": len(blob), "newest": newest,
+                             "sync_s": round(time.monotonic() - t0, 1)}
+
+    client._bg = threading.Thread(target=work, daemon=True)
+    client._bg.start()
+    return True
+
+
+@torch.no_grad()
+def _finish_async(client: IslandClient, model: torch.nn.Module) -> dict[str, Any] | None:
+    if client._bg is None or client._bg.is_alive():
+        return None
+    client._bg.join()
+    client._bg = None
+    res, client._bg_result = client._bg_result or {}, None
+    newest = res.pop("newest", None)
+    if newest is not None:
+        latest, g = newest
+        own = params_of(model)
+        for k, p in own.items():
+            # Keep what this island learned while the sync ran, on top of the new global. That progress
+            # is in the weights but not in ref, so it goes into the next delta.
+            p.data.copy_((g[k] + (p.detach().float().cpu() - client._snap[k])).to(p.device, p.dtype))
+            client.ref[k] = g[k].clone()
+        client.global_copy = {k: g[k].clone() for k in own}
+        client.base_version = int(latest["version"])
+        res["pulled"] = client.base_version
+    else:
+        res["pulled"] = None
+    client._snap = None
+    res["base_version"] = client.base_version
+    return res
+
+
+IslandClient.sync_async = _start_async
+IslandClient.finish_async = _finish_async
 
 
 # ------------------------------------------------------------------------------------------------
@@ -483,7 +700,8 @@ class Coordinator:
         for k in self.store.list("global/"):
             if k.endswith(".safetensors"):
                 v = int(Path(k).stem[1:])
-                if v <= self.version - self.keep_globals:
+                keep = self.keep_globals if Path(k).stem.startswith("u") else 2
+                if v <= self.version - keep:
                     self.store.delete(k)
         for k in self.store.list("deltas/"):
             parts = k.split("/")
@@ -545,12 +763,21 @@ def main(argv: Iterable[str] | None = None) -> None:
     c.add_argument("--keep-globals", type=int, default=6)
     c.add_argument("--poll-seconds", type=float, default=10.0)
     c.add_argument("--max-rounds", type=int, default=0)
+    sv = sub.add_parser("serve", help="serve a store directory over HTTP (token from ISLAND_STORE_TOKEN)")
+    sv.add_argument("--dir", required=True)
+    sv.add_argument("--listen", default="127.0.0.1:18082")
     s = sub.add_parser("status")
     s.add_argument("--store", required=True)
     i = sub.add_parser("init", help="publish v0 from a checkpoint (dir with model.safetensors, FP32 or BF16)")
     i.add_argument("--store", required=True)
     i.add_argument("--from", dest="src", required=True)
     a = ap.parse_args(list(argv) if argv is not None else None)
+    if a.cmd == "serve":
+        host, port = a.listen.rsplit(":", 1)
+        srv = serve_store(a.dir, host, int(port), os.environ.get("ISLAND_STORE_TOKEN", ""))
+        print(f"[islands] serving {a.dir} on {a.listen}", flush=True)
+        srv.serve_forever()
+        return
     store = open_store(a.store)
     if a.cmd == "coordinate":
         Coordinator(store, outer_lr=a.outer_lr, momentum=a.outer_momentum, min_islands=a.min_islands,

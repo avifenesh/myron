@@ -159,3 +159,75 @@ def test_s3_store_with_stub_client():
     s.put("global/LATEST.json", json.dumps({"v": 1}).encode())
     assert s.get("global/LATEST.json") and s.get("nope") is None
     assert s.list("global/") == ["global/LATEST.json"]
+
+
+def test_update_chain_matches_full_global_bit_for_bit(tmp_path):
+    store = isl.LocalStore(tmp_path / "s")
+    a = _model(1)
+    ia = isl.IslandClient(store, "a", bootstrap=True, poll_seconds=0.01)
+    ia.join(a)
+    coord = isl.Coordinator(store, outer_lr=0.7, momentum=0.9, poll_seconds=0.01)
+    for r in range(3):
+        _train(a, 3, r)
+        ia.note(10)
+        ia.sync(a, r)
+        coord.round(coord.pending())
+    full = isl.fetch_global(store, isl.read_latest(store))
+    assert ia.pull(a) == 3  # follows the BF16 update chain from its base
+    late = isl.IslandClient(store, "b", poll_seconds=0.01)
+    late.join(_model(3))  # full download
+    # An island that only follows the BF16 updates ends on the same FP32 weights.
+    for k, v in full.items():
+        assert torch.equal(ia.global_copy[k], v.float()) and torch.equal(late.global_copy[k], v.float())
+
+
+def test_async_sync_keeps_progress_made_during_the_sync(tmp_path):
+    store = isl.LocalStore(tmp_path / "s")
+    a = _model(1)
+    ia = isl.IslandClient(store, "a", bootstrap=True, poll_seconds=0.01, wait_seconds=5)
+    ia.join(a)
+    coord = isl.Coordinator(store, outer_lr=1.0, momentum=0.0, poll_seconds=0.01)
+    _train(a, 3, 1)
+    ia.note(10)
+    assert ia.sync_async(a, 1)
+    snap = {k: v.detach().clone() for k, v in isl.params_of(a).items()}
+    _train(a, 2, 2)  # training goes on while the push is in flight
+    local = {k: v.detach() - snap[k] for k, v in isl.params_of(a).items()}
+    import time as _t
+
+    for _ in range(200):
+        if coord.pending():
+            break
+        _t.sleep(0.01)
+    coord.round(coord.pending())
+    res = None
+    for _ in range(500):
+        res = ia.finish_async(a)
+        if res is not None:
+            break
+        _t.sleep(0.01)
+    assert res is not None and res["pulled"] == 1
+    g = isl.fetch_global(store, isl.read_latest(store))
+    for k, v in isl.params_of(a).items():
+        assert torch.allclose(v.detach(), g[k] + local[k], atol=1e-6)
+        assert torch.equal(ia.ref[k], g[k])
+
+
+def test_http_store_roundtrip(tmp_path):
+    import threading
+
+    srv = isl.serve_store(str(tmp_path / "d"), "127.0.0.1", 0, token="t")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    s = isl.HttpStore(f"http://127.0.0.1:{srv.server_address[1]}", token="t")
+    s.put("deltas/a/00000001.json", b"{}")
+    assert s.get("deltas/a/00000001.json") == b"{}" and s.get("nope/x") is None
+    assert s.list("deltas/") == ["deltas/a/00000001.json"]
+    s.delete("deltas/a/00000001.json")
+    assert s.list("deltas/") == []
+    bad = isl.HttpStore(f"http://127.0.0.1:{srv.server_address[1]}", token="wrong")
+    try:
+        bad.get("x")
+        raise AssertionError("token not checked")
+    except Exception as exc:  # noqa: BLE001
+        assert "403" in str(exc)
+    srv.shutdown()

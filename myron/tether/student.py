@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grad-accum-steps", type=int, default=1, help="micro-batches per optimizer step")
     ap.add_argument("--student-rows", type=int, default=1, help="rows per micro-batch (records are split to this)")
     ap.add_argument("--student-anchors", type=int, default=0, help="anchors per micro-batch row group (0: all of the row's)")
+    ap.add_argument("--no-val", action="store_true", help="skip validation (another island validates the global weights)")
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=4,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
@@ -202,7 +203,7 @@ def main() -> None:
             frozen.with_suffix(".part").write_bytes(data)
             os.replace(frozen.with_suffix(".part"), frozen)
             print(f"[student] fetched target embedding + head ({len(data) / 1e9:.2f} GB in {time.perf_counter() - t0:.0f}s)", flush=True)
-        n_val = int(info.get("val_records", 0))
+        n_val = 0 if args.no_val else int(info.get("val_records", 0))
         vdir = out_dir / "val"
         have = sorted(vdir.glob("rec-*.ttr")) if vdir.is_dir() else []
         if len(have) != n_val:
@@ -427,9 +428,14 @@ def main() -> None:
                   f"gnorm={gnorm:.3f} lr={scheduler.get_last_lr()[0]:.2e} | consumed tok/s={tot_tok / el:,.0f} anchors/s={tot_anchor / el:,.0f} "
                   f"busy={compute_s / el:.0%} wait={fs['wait_s']:.0f}s in={fs['bytes'] / el / 1e6:.1f} MB/s agree_kept={kept:.2f} "
                   f"mem={torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB", flush=True)
-        if island is not None and island.due(args.island_sync_steps, args.island_sync_seconds):
-            r = island.sync(model, step, {"tok_s": round(tot_tok / (time.perf_counter() - t_run))})
-            print(f"[island] {json.dumps(r)}", flush=True)
+        if island is not None:
+            # Syncs run in the background; a newer global lands on top of the progress made meanwhile.
+            r = island.finish_async(model)
+            if r is not None:
+                print(f"[island] step {step}: {json.dumps(r)}", flush=True)
+            if island.due(args.island_sync_steps, args.island_sync_seconds) and island.sync_async(
+                    model, step, {"tok_s": round(tot_tok / (time.perf_counter() - t_run))}):
+                print(f"[island] step {step}: pushing delta {island.seq - 1} (base v{island.base_version})", flush=True)
         if args.save_every and step % args.save_every == 0:
             save_state()
         if args.eval_every and step % args.eval_every == 0 and val:
