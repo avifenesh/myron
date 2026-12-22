@@ -1158,8 +1158,9 @@ def main() -> None:
                     continue
                 try:
                     r = json.loads(line)
-                    if r["id"] not in seen_ids:
-                        seen_ids.add(r["id"])
+                    rid = r.get("id") or f"{r.get('sha')}:{r.get('turn', 0)}"
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
                         raw_rows.append(r)
                 except Exception:
                     pass

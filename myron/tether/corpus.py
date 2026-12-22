@@ -5,9 +5,12 @@ conversation skeleton: system prompt (optional), a list of user turns, a domain 
 The target answers turn 1 for the whole batch, then turn 2 with its own answer in the history, and so
 on, so later turns condition on the target's words, not a dataset's.
 
-Output, one JSON object per line (the format myron.tether.train reads):
-  {"sha", "domain", "effort", "system", "turns": [{"user", "assistant_content", "assistant_raw"}],
-   "finish": [...], "teacher": MODEL}
+History is sent back the way an API client sends it: each answer is split by the serving engine's
+reasoning parser into reasoning and content, and the chat template renders the next turn from those.
+
+Output, one JSON object per assistant turn (pre-tokenized rows, as myron.tether.train reads them):
+  {"sha", "turn", "domain", "effort", "prompt_ids", "response_ids", "finish", "teacher"}
+The prompt ids are exactly what the target was given and the response ids exactly what it sampled.
 
     python -m myron.tether.corpus --model DIR --prompts a.jsonl b.jsonl --out out.jsonl
 """
@@ -59,6 +62,7 @@ def main():
     ap.add_argument("--gpu-mem", type=float, default=0.92)
     ap.add_argument("--max-seqs", type=int, default=256)
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
+    ap.add_argument("--reasoning-parser", default="muse_glimmer", help="vLLM reasoning parser for history; '' keeps raw text")
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams
@@ -80,14 +84,18 @@ def main():
               limit_mm_per_prompt={"image": 0, "video": 0}, seed=args.seed)
     tok = llm.get_tokenizer()
     sp = SamplingParams(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
-                        max_tokens=args.max_new, seed=args.seed)
+                        max_tokens=args.max_new, seed=args.seed, skip_special_tokens=False)
+    parser = None
+    if args.reasoning_parser:
+        from vllm.reasoning import ReasoningParserManager
+        parser = ReasoningParserManager.get_reasoning_parser(args.reasoning_parser)(tok)
     started, written, tokens = time.time(), 0, 0
     with open(out, "a", encoding="utf-8") as fh:
         for lo in range(0, len(rows), args.batch):
             wave = rows[lo:lo + args.batch]
             for r in wave:
                 r["messages"] = ([{"role": "system", "content": r["system"]}] if r["system"] else [])
-                r["turns"], r["finish"], r["alive"] = [], [], True
+                r["alive"], r["done_turns"] = True, 0
             for t in range(max(len(r["users"]) for r in wave)):
                 live, prompts = [], []
                 for r in wave:
@@ -96,32 +104,31 @@ def main():
                     msgs = r["messages"] + [{"role": "user", "content": r["users"][t]}]
                     ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
                                                   reasoning_effort=r["effort"])
-                    if hasattr(ids, "input_ids"):
+                    if hasattr(ids, "keys"):
                         ids = ids["input_ids"]
+                    ids = list(ids)
                     if len(ids) + 256 > args.max_context:
                         r["alive"] = False
                         continue
+                    r["pending"] = ids
                     live.append(r)
-                    prompts.append({"prompt_token_ids": list(ids)})
+                    prompts.append({"prompt_token_ids": ids})
                 if not live:
                     break
                 for r, o in zip(live, llm.generate(prompts, sp, use_tqdm=False)):
                     c = o.outputs[0]
-                    raw = c.text
                     tokens += len(c.token_ids)
-                    r["messages"] += [{"role": "user", "content": r["users"][len(r["turns"])]},
-                                      {"role": "assistant", "content": raw}]
-                    r["turns"].append({"user": r["users"][len(r["turns"])], "assistant_content": raw,
-                                       "assistant_raw": raw})
-                    r["finish"].append(c.finish_reason)
+                    fh.write(json.dumps({"sha": r["sha"], "turn": t, "domain": r["domain"], "effort": r["effort"],
+                                         "prompt_ids": r["pending"], "response_ids": list(c.token_ids),
+                                         "finish": c.finish_reason, "teacher": args.model}) + "\n")
+                    written += 1
+                    reasoning, content = (parser.extract_reasoning(c.text, None) if parser else (None, c.text))
+                    answer = {"role": "assistant", "content": content or ""}
+                    if reasoning:
+                        answer["reasoning_content"] = reasoning
+                    r["messages"] += [{"role": "user", "content": r["users"][t]}, answer]
                     if c.finish_reason != "stop":
                         r["alive"] = False
-            for r in wave:
-                if r["turns"]:
-                    fh.write(json.dumps({"sha": r["sha"], "domain": r["domain"], "effort": r["effort"],
-                                         "system": r["system"], "turns": r["turns"], "finish": r["finish"],
-                                         "teacher": args.model}, ensure_ascii=False) + "\n")
-                    written += 1
             fh.flush()
             rate = tokens / max(1.0, time.time() - started)
             print(json.dumps({"written": written, "of": len(rows), "gen_tokens": tokens,
