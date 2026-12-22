@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grad-accum-steps", type=int, default=1, help="micro-batches per optimizer step")
     ap.add_argument("--student-rows", type=int, default=1, help="rows per micro-batch (records are split to this)")
     ap.add_argument("--student-anchors", type=int, default=0, help="anchors per micro-batch row group (0: all of the row's)")
+    ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=4,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
     ap.add_argument("--attn", choices=("flex", "sdpa"), default="flex",
@@ -327,6 +328,11 @@ def main() -> None:
         if abs(losses[0] - losses[1]) > 2e-3 * max(1.0, abs(losses[0])):
             raise SystemExit("flex attention disagrees with the dense mask; run with --attn sdpa")
         del b
+
+    if args.eval_at_start and val and step == 0:
+        t_e = time.perf_counter()
+        vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
+        print(f"[VAL step 0] {json.dumps(vs)} ({time.perf_counter() - t_e:.0f}s)", flush=True)
 
     def micro_batches():
         """Yield (record to ack when its last piece is used, domains, piece). Pieces (one row's anchor
