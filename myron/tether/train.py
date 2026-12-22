@@ -152,7 +152,9 @@ class TeacherFeatureCapture:
         gdn_layer_ids: tuple[int, ...] = (),
         hc_count: int = 4,
         max_batched_tokens: int = 20480,
+        hook_via_norm: bool = False,
     ):
+        self.hook_via_norm = hook_via_norm
         self.target_model = target_model
         # Qwen4 wraps the text model in `language_model`; Glimmer's vLLM class is the text model.
         self.lm = getattr(target_model, "language_model", target_model)
@@ -428,7 +430,30 @@ class TeacherFeatureCapture:
                 if isinstance(inp_ids, torch.Tensor):
                     self.captured_input_ids = inp_ids[:n].detach().cpu().clone()
 
-        self._hooks.append(self.backbone.register_forward_hook(_backbone_hook, with_kwargs=True))
+        if getattr(self, "hook_via_norm", False):
+            # vLLM's Glimmer class calls its text model's forward directly, so module hooks on the
+            # backbone never run. Its final norm and embedding are called normally: the norm's output
+            # is the backbone output, the embedding's input the token ids.
+            def _norm_hook(mod: nn.Module, args: Any, output: Any) -> None:
+                if not self.enabled or self.captured_mixed is not None:
+                    return
+                out_t = output[0] if isinstance(output, tuple) else output
+                if isinstance(out_t, torch.Tensor) and out_t.shape[0] >= self.expected_tokens > 0:
+                    n = self.expected_tokens
+                    self.captured_mixed = out_t[:n].detach().to(torch.bfloat16).clone()
+                    self.captured_hc = self.captured_mixed
+
+            def _embed_hook(mod: nn.Module, args: Any, output: Any) -> None:
+                if not self.enabled or self.captured_input_ids is not None:
+                    return
+                ids = args[0] if args else None
+                if isinstance(ids, torch.Tensor) and ids.shape[0] >= self.expected_tokens > 0:
+                    self.captured_input_ids = ids[: self.expected_tokens].detach().cpu().clone()
+
+            self._hooks.append(self.backbone.norm.register_forward_hook(_norm_hook))
+            self._hooks.append(self.backbone.embed_tokens.register_forward_hook(_embed_hook))
+        else:
+            self._hooks.append(self.backbone.register_forward_hook(_backbone_hook, with_kwargs=True))
 
     @torch.no_grad()
     def lookup_ple(
@@ -1309,6 +1334,7 @@ def main() -> None:
         gdn_layer_ids=cfg.target_gdn_layer_ids if cfg.use_gdn_state_readout else (),
         hc_count=cfg.hc_count,
         max_batched_tokens=max_batched + 1024,
+        hook_via_norm=cfg.target_family == "glimmer",
     )
     capturer.eos_token_id = int(cfg.eos_token_id)
     capturer.use_ple = bool(cfg.use_ple_ngram)
