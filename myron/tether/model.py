@@ -421,6 +421,10 @@ class Qwen4TetherConfig:
     eos_token_id: int = 248044
     split_swiglu_proj: bool = False
     feedback_dim: int = 0
+    # Per target KV layer: True when that target layer has no positional encoding (NoPE). Its keys
+    # carry no rotation, so the draft query is not rotated either. Empty means every layer is RoPE.
+    target_kv_nope: tuple[bool, ...] = ()
+    target_family: str = "qwen4"
 
     @classmethod
     def v1_compat_defaults(cls) -> dict[str, Any]:
@@ -476,6 +480,53 @@ class Qwen4TetherConfig:
             use_trilinear_selector=True,
             selector_rank=256,
             selector_top_k=16,
+        )
+
+    @classmethod
+    def glimmer_defaults(cls, num_draft_layers: int = 4, *, d_draft: int = 1536,
+                         kv_window_size: int = 128, kv_sink_tokens: int = 8) -> Qwen4TetherConfig:
+        """A small Tether for Muse Glimmer 1.5 (dense, 52 layers, 3 sliding RoPE : 1 full NoPE).
+
+        It reads the upper full-attention layers, which are NoPE and hold the whole context; one
+        hidden stream of width 6656; no n-gram table; the target's vocabulary and EOS.
+        """
+        nope_layers = tuple(range(3, 52, 4))  # 3, 7, ..., 51: Glimmer's full-attention layers
+        kv_layers = nope_layers[-num_draft_layers:]
+        return cls(
+            tether_version=4,
+            target_model_type="muse_glimmer_text",
+            target_family="glimmer",
+            hidden_size=6656,
+            hc_count=1,
+            use_anchor_residual=False,
+            clamp_feedback_gate=False,
+            d_draft=d_draft,
+            intermediate_size=2 * d_draft,
+            num_draft_layers=num_draft_layers,
+            target_kv_layer_ids=kv_layers,
+            target_kv_nope=(True,) * len(kv_layers),
+            target_num_kv_heads=2,
+            target_head_dim=128,
+            cross_num_q_heads=8,
+            self_num_heads=12,
+            self_head_dim=128,
+            rotary_dim=128,
+            rope_theta=500_000.0,
+            kv_window_size=kv_window_size,
+            kv_sink_tokens=kv_sink_tokens,
+            rms_norm_eps=1e-5,
+            vocab_size=202048,
+            eos_token_id=200001,
+            teacher_top_k=128,
+            shortlist_k=64,
+            base_loss_share=0.50,
+            dpace_survival_floor=0.25,
+            feedback_from_slot0=True,
+            slot0_weight_boost=1.8,
+            use_dynamic_conv=True,
+            use_ple_ngram=False,
+            split_swiglu_proj=True,
+            feedback_dim=768,
         )
 
     @classmethod
@@ -546,6 +597,7 @@ class Qwen4TetherConfig:
         d = dataclasses.asdict(self)
         d["target_kv_layer_ids"] = list(self.target_kv_layer_ids)
         d["target_gdn_layer_ids"] = list(self.target_gdn_layer_ids)
+        d["target_kv_nope"] = [bool(x) for x in self.target_kv_nope]
         d["architectures"] = ["Qwen4TetherModel"]
         d["dtype"] = "bfloat16"
         return d
@@ -563,6 +615,8 @@ class Qwen4TetherConfig:
             merged["target_kv_layer_ids"] = tuple(int(x) for x in merged["target_kv_layer_ids"])
         if "target_gdn_layer_ids" in merged:
             merged["target_gdn_layer_ids"] = tuple(int(x) for x in merged["target_gdn_layer_ids"])
+        if "target_kv_nope" in merged:
+            merged["target_kv_nope"] = tuple(bool(x) for x in merged["target_kv_nope"])
         return cls(**merged)
 
     def save_pretrained(self, save_dir: str | Path) -> None:
@@ -804,10 +858,15 @@ class GroupedDynamicCausalConv(nn.Module):
 
 
 class TargetKvCrossAttention(nn.Module):
-    """Zero-copy GQA cross-attention over a frozen Qwen4 target QSA layer's post-RoPE `(K_ctx, V_ctx)`."""
+    """Zero-copy GQA cross-attention over a frozen target attention layer's `(K_ctx, V_ctx)`.
 
-    def __init__(self, cfg: Qwen4TetherConfig):
+    RoPE target layers store rotated keys, so the draft query is rotated to its anchor position.
+    NoPE target layers (Glimmer's full-attention layers) store unrotated keys; the query is not rotated.
+    """
+
+    def __init__(self, cfg: Qwen4TetherConfig, nope: bool = False):
         super().__init__()
+        self.nope = nope
         self.num_kv_heads = cfg.target_num_kv_heads
         self.num_q_heads = cfg.cross_num_q_heads
         self.head_dim = cfg.target_head_dim
@@ -835,8 +894,9 @@ class TargetKvCrossAttention(nn.Module):
         q_len = num_anchors * block_size
         q = self.q_proj(self.pre_norm(h)).view(batch, q_len, self.num_q_heads, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
-        cos, sin = q_cos_sin
-        q = apply_partial_neox_rope(q, cos, sin)
+        if not self.nope:
+            cos, sin = q_cos_sin
+            q = apply_partial_neox_rope(q, cos, sin)
 
         group_size = self.num_q_heads // self.num_kv_heads
         m_q = group_size * q_len
@@ -892,8 +952,9 @@ class TargetKvCrossAttention(nn.Module):
         q_len = num_anchors * block_size
         q = self.q_proj(self.pre_norm(h)).view(batch, q_len, self.num_q_heads, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
-        cos, sin = q_cos_sin
-        q = apply_partial_neox_rope(q, cos, sin)
+        if not self.nope:
+            cos, sin = q_cos_sin
+            q = apply_partial_neox_rope(q, cos, sin)
 
         k_in = k_ctx.to(q.dtype)
         v_in = v_ctx.to(q.dtype)
@@ -1407,9 +1468,10 @@ class TrilinearCandidateSelector(nn.Module):
 
 
 class Qwen4TetherLayer(nn.Module):
-    def __init__(self, cfg: Qwen4TetherConfig):
+    def __init__(self, cfg: Qwen4TetherConfig, index: int = 0):
         super().__init__()
-        self.ctx_attn = TargetKvCrossAttention(cfg)
+        nope = bool(cfg.target_kv_nope[index]) if index < len(cfg.target_kv_nope) else False
+        self.ctx_attn = TargetKvCrossAttention(cfg, nope=nope)
         self.gdn_attn = TargetGdnStateReadout(cfg) if cfg.use_gdn_state_readout else None
         self.attention_conv = (
             GroupedDynamicCausalConv(cfg.d_draft, cfg.conv_kernel_size, cfg.conv_group_size)
@@ -1529,7 +1591,7 @@ class Qwen4TetherModel(nn.Module):
 
         self.slot_embeddings = nn.Parameter(torch.empty(config.max_block_size, config.d_draft))
         self.rotary_emb = Qwen4PartialRotaryEmbedding(config.rotary_dim, config.rope_theta)
-        self.layers = nn.ModuleList([Qwen4TetherLayer(config) for _ in range(config.num_draft_layers)])
+        self.layers = nn.ModuleList([Qwen4TetherLayer(config, i) for i in range(config.num_draft_layers)])
         self.final_norm = Qwen4ZeroCenteredRMSNorm(config.d_draft, eps=config.rms_norm_eps)
         self.out_proj = nn.Linear(config.d_draft, config.hidden_size, bias=False)
         if not config.use_anchor_residual:
