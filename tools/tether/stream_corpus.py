@@ -112,10 +112,39 @@ def _turns_from_messages(msgs) -> dict | None:
     return {"system": system, "turns": turns, "effort": "off"} if turns else None
 
 
+def tokenize_chat(tok, rec: dict, max_len: int):
+    """Chat rows through the target's template, assistant turns as targets.
+
+    The same construction as myron.tether.train.tokenize_conversation_with_assistant_mask (reasoning
+    off), kept here so the pool workers do not import torch.
+    """
+    kw = {"tokenize": True, "enable_thinking": False}
+    msgs = [{"role": "system", "content": rec["system"]}] if rec.get("system") else []
+    prev, ids, mask = 0, [], []
+    for t in rec["turns"]:
+        msgs.append({"role": "user", "content": t["user"]})
+        p = tok.apply_chat_template(list(msgs), add_generation_prompt=True, **kw)
+        p = list(p["input_ids"] if hasattr(p, "input_ids") or isinstance(p, dict) else p)
+        msgs.append({"role": "assistant", "content": t["assistant_content"]})
+        f = tok.apply_chat_template(list(msgs), add_generation_prompt=False, **kw)
+        f = list(f["input_ids"] if hasattr(f, "input_ids") or isinstance(f, dict) else f)
+        if len(p) < prev or len(f) <= len(p):
+            return None
+        ids.extend(p[prev:])
+        mask.extend([False] * (len(p) - prev))
+        ids.extend(f[len(p):])
+        mask.extend([True] * (len(f) - len(p)))
+        prev = len(f)
+        if len(ids) >= max_len:
+            ids, mask = ids[:max_len], mask[:max_len]
+            break
+    if sum(mask) < 24 or len(ids) < 32:
+        return None
+    return ids, mask
+
+
 def _encode(doc: dict) -> list:
     """-> [(ids, mask, domain, turns, key, contaminated)] rows of one document."""
-    from myron.tether.train import tokenize_conversation_with_assistant_mask
-
     kind, text = doc["kind"], doc.get("text") or ""
     key = hashlib.sha1(normalize(text).encode("utf-8", "ignore")).hexdigest()
     if _PANEL and (shingles(text) & _PANEL):
@@ -137,7 +166,7 @@ def _encode(doc: dict) -> list:
     rec = _turns_from_messages(doc["messages"])
     if rec is None:
         return []
-    res = tokenize_conversation_with_assistant_mask(_TOK, rec, max_row)
+    res = tokenize_chat(_TOK, rec, max_row)
     if res is None:
         return []
     return [(res[0], res[1], doc["domain"], len(rec["turns"]), key, False)]
@@ -154,6 +183,21 @@ def _encode_batch(docs: list) -> list:
 
 
 # ---- main side ---------------------------------------------------------------------------------
+def bounded_imap(pool, fn, items, window: int):
+    """Ordered results with at most `window` batches in flight. Pool.imap reads its input as fast as
+    it can, which pulled a streamed dataset into RAM (a 144 GB host ran out of memory)."""
+    from collections import deque
+
+    q: deque = deque()
+    for it in items:
+        q.append(pool.apply_async(fn, (it,)))
+        if len(q) >= window:
+            yield q.popleft().get()
+    while q:
+        yield q.popleft().get()
+
+
+
 def iter_docs(src: dict):
     from datasets import load_dataset
 
@@ -246,7 +290,7 @@ def main() -> None:
                     yield buf
 
             done = False
-            for res in pool.imap(_encode_batch, batches(src), chunksize=1):
+            for res in bounded_imap(pool, _encode_batch, batches(src), window=2 * args.workers):
                 for rows in res:
                     st["docs"] += 1
                     if not rows:
