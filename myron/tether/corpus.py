@@ -118,7 +118,9 @@ def main():
                         break
                     sp = SamplingParams(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
                                         max_tokens=min(args.max_new, args.max_context - len(ids)),
-                                        seed=args.seed + n * 64 + t, skip_special_tokens=False)
+                                        skip_special_tokens=False)
+                    # No per-request seed: seeded requests take vLLM's per-request sampling path, which
+                    # cost about 4x throughput at 512 sequences. The engine seed is set above.
                     final = None
                     async for o in engine.generate({"prompt_token_ids": ids}, sp, request_id=f"{r['sha'][:16]}-{t}"):
                         final = o
