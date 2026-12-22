@@ -2,8 +2,9 @@
 
 A drafter is trained on the target's own outputs, sampled the way it is served. Each input row is a
 conversation skeleton: system prompt (optional), a list of user turns, a domain and a reasoning effort.
-The target answers turn 1 for the whole batch, then turn 2 with its own answer in the history, and so
-on, so later turns condition on the target's words, not a dataset's.
+The target answers turn 1, then turn 2 with its own answer in the history, and so on, so later turns
+condition on the target's words, not a dataset's. Conversations run concurrently on vLLM's async
+engine and each moves to its next turn as soon as its answer is done, so the batch stays full.
 
 History is sent back the way an API client sends it: each answer is split by the serving engine's
 reasoning parser into reasoning and content, and the chat template renders the next turn from those.
@@ -53,19 +54,23 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--max-context", type=int, default=32768)
     ap.add_argument("--max-new", type=int, default=3072)
-    ap.add_argument("--batch", type=int, default=2048, help="conversations per generation wave")
+    ap.add_argument("--inflight", type=int, default=1024, help="conversations in flight at once")
     ap.add_argument("--efforts", default="low:0.35,medium:0.35,high:0.2,xhigh:0.1")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=64)
     ap.add_argument("--seed", type=int, default=20261222)
     ap.add_argument("--gpu-mem", type=float, default=0.92)
-    ap.add_argument("--max-seqs", type=int, default=256)
+    ap.add_argument("--max-seqs", type=int, default=512)
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
     ap.add_argument("--reasoning-parser", default="muse_glimmer", help="vLLM reasoning parser for history; '' keeps raw text")
     args = ap.parse_args()
 
-    from vllm import LLM, SamplingParams
+    import asyncio
+
+    from transformers import AutoTokenizer
+    from vllm import AsyncEngineArgs, SamplingParams
+    from vllm.v1.engine.async_llm import AsyncLLM
 
     rng = random.Random(args.seed)
     efforts = [(e.split(":")[0], float(e.split(":")[1])) for e in args.efforts.split(",")]
@@ -79,61 +84,72 @@ def main():
     rows = [r for r in rows if r["sha"] not in done]
     for r in rows:
         r["effort"] = r["effort"] or rng.choices([e for e, _ in efforts], [w for _, w in efforts])[0]
-    llm = LLM(model=args.model, max_model_len=args.max_context, gpu_memory_utilization=args.gpu_mem,
-              max_num_seqs=args.max_seqs, enable_prefix_caching=True,
-              limit_mm_per_prompt={"image": 0, "video": 0}, seed=args.seed)
-    tok = llm.get_tokenizer()
-    sp = SamplingParams(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
-                        max_tokens=args.max_new, seed=args.seed, skip_special_tokens=False)
+    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     parser = None
     if args.reasoning_parser:
         from vllm.reasoning import ReasoningParserManager
         parser = ReasoningParserManager.get_reasoning_parser(args.reasoning_parser)(tok)
-    started, written, tokens = time.time(), 0, 0
-    with open(out, "a", encoding="utf-8") as fh:
-        for lo in range(0, len(rows), args.batch):
-            wave = rows[lo:lo + args.batch]
-            for r in wave:
-                r["messages"] = ([{"role": "system", "content": r["system"]}] if r["system"] else [])
-                r["alive"], r["done_turns"] = True, 0
-            for t in range(max(len(r["users"]) for r in wave)):
-                live, prompts = [], []
-                for r in wave:
-                    if not r["alive"] or t >= len(r["users"]):
-                        continue
-                    msgs = r["messages"] + [{"role": "user", "content": r["users"][t]}]
+
+    async def run() -> None:
+        engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
+            model=args.model, max_model_len=args.max_context, gpu_memory_utilization=args.gpu_mem,
+            max_num_seqs=args.max_seqs, enable_prefix_caching=True,
+            limit_mm_per_prompt={"image": 0, "video": 0}, seed=args.seed))
+        stats = {"written": 0, "convs": 0, "tokens": 0}
+        started = time.time()
+        fh = open(out, "a", encoding="utf-8")
+        gate = asyncio.Semaphore(args.inflight)
+
+        async def conversation(r: dict, n: int) -> None:
+            # Each conversation advances on its own, so the engine batch never waits for a wave's tail.
+            async with gate:
+                messages = [{"role": "system", "content": r["system"]}] if r["system"] else []
+                for t, user in enumerate(r["users"]):
+                    msgs = messages + [{"role": "user", "content": user}]
                     ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
                                                   reasoning_effort=r["effort"])
                     if hasattr(ids, "keys"):
                         ids = ids["input_ids"]
                     ids = list(ids)
                     if len(ids) + 256 > args.max_context:
-                        r["alive"] = False
-                        continue
-                    r["pending"] = ids
-                    live.append(r)
-                    prompts.append({"prompt_token_ids": ids})
-                if not live:
-                    break
-                for r, o in zip(live, llm.generate(prompts, sp, use_tqdm=False)):
-                    c = o.outputs[0]
-                    tokens += len(c.token_ids)
+                        break
+                    sp = SamplingParams(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+                                        max_tokens=min(args.max_new, args.max_context - len(ids)),
+                                        seed=args.seed + n * 64 + t, skip_special_tokens=False)
+                    final = None
+                    async for o in engine.generate({"prompt_token_ids": ids}, sp, request_id=f"{r['sha'][:16]}-{t}"):
+                        final = o
+                    c = final.outputs[0]
+                    stats["tokens"] += len(c.token_ids)
                     fh.write(json.dumps({"sha": r["sha"], "turn": t, "domain": r["domain"], "effort": r["effort"],
-                                         "prompt_ids": r["pending"], "response_ids": list(c.token_ids),
+                                         "prompt_ids": ids, "response_ids": list(c.token_ids),
                                          "finish": c.finish_reason, "teacher": args.model}) + "\n")
-                    written += 1
+                    stats["written"] += 1
+                    if c.finish_reason != "stop":
+                        break
                     reasoning, content = (parser.extract_reasoning(c.text, None) if parser else (None, c.text))
                     answer = {"role": "assistant", "content": content or ""}
                     if reasoning:
                         answer["reasoning_content"] = reasoning
-                    r["messages"] += [{"role": "user", "content": r["users"][t]}, answer]
-                    if c.finish_reason != "stop":
-                        r["alive"] = False
-            fh.flush()
-            rate = tokens / max(1.0, time.time() - started)
-            print(json.dumps({"written": written, "of": len(rows), "gen_tokens": tokens,
-                              "tok_per_s": round(rate)}), flush=True)
+                    messages = msgs + [answer]
+                stats["convs"] += 1
 
+        async def report() -> None:
+            while True:
+                await asyncio.sleep(60)
+                fh.flush()
+                rate = stats["tokens"] / max(1.0, time.time() - started)
+                print(json.dumps({"written": stats["written"], "convs": stats["convs"], "of": len(rows),
+                                  "gen_tokens": stats["tokens"], "tok_per_s": round(rate)}), flush=True)
+
+        reporter = asyncio.create_task(report())
+        await asyncio.gather(*(conversation(r, n) for n, r in enumerate(rows)))
+        reporter.cancel()
+        fh.close()
+        print(json.dumps({"done": True, **stats}), flush=True)
+        engine.shutdown()
+
+    asyncio.run(run())
 
 if __name__ == "__main__":
     main()
