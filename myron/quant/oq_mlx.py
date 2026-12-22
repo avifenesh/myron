@@ -82,7 +82,9 @@ def run(source: Path, out: Path, *, level: float, engine_python: Path, enhanced:
             "target_bpw": target_bpw, "hard_cap_bpw": hard_cap_bpw}
     if imatrix is not None:
         args["imatrix_cache_path"] = str(imatrix)
-    engine = engine_python.resolve().parents[2]
+    # The venv's python is a symlink into the base interpreter; resolving it would leave the
+    # engine checkout and record some other repository's commit.
+    engine = engine_python.absolute().parents[2]
     commit = subprocess.run(["git", "-C", str(engine), "rev-parse", "HEAD"], capture_output=True,
                             text=True).stdout.strip()
     started = time.time()
@@ -99,5 +101,15 @@ def run(source: Path, out: Path, *, level: float, engine_python: Path, enhanced:
         "census": census(out),
         "shards": {p.name: _sha256(p) for p in sorted(out.glob("*.safetensors"))},
     }
+    report_path = out / "oq_imatrix_report.json"
+    if imatrix is not None and report_path.exists():
+        report = json.loads(report_path.read_text())
+        receipt["imatrix_applied"] = len(report.get("applied", []))
+        receipt["imatrix_missing"] = len(report.get("missing", []))
     (out / "myron-oq.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    if imatrix is not None and receipt.get("imatrix_applied") == 0:
+        # oQ quantizes a tensor without importance weights when its imatrix entry is not found,
+        # so a naming mismatch gives a plain quant under an "e" label.
+        raise SystemExit(f"{out}: the imatrix matched none of the quantized tensors "
+                         f"({receipt['imatrix_missing']} missing)")
     return receipt
