@@ -871,6 +871,27 @@ def init_from_checkpoint(store, ckpt: str) -> dict[str, Any]:
     return publish_global(store, 0, {k: v.float() for k, v in sd.items()}, {"init": Path(ckpt).name})
 
 
+def export_checkpoint(store, cfg_json: str, out: str) -> dict[str, Any]:
+    """Write the newest global as a Tether checkpoint dir (config.json + model.safetensors in the
+    inference format of save_tether_checkpoint), for loaders that read trained checkpoints."""
+    from myron.tether.model import Qwen4TetherConfig, Qwen4TetherModel
+    from myron.tether.train import save_tether_checkpoint
+
+    latest = read_latest(store)
+    if latest is None:
+        raise SystemExit("no global weights in the store")
+    raw = json.loads(Path(cfg_json).read_text())
+    cfg = Qwen4TetherConfig.from_dict(raw.get("cfg", raw))
+    model = Qwen4TetherModel(cfg).float()
+    g = fetch_global(store, latest)
+    missing, unexpected = model.load_state_dict({k: v.float() for k, v in g.items()}, strict=False)
+    if unexpected or [k for k in missing if k in dict(model.named_parameters())]:
+        raise SystemExit(f"global does not match the config: missing={missing[:3]} unexpected={unexpected[:3]}")
+    meta = {"global_version": int(latest["version"]), "used": latest.get("used"), "time": latest.get("time")}
+    save_tether_checkpoint(model, Path(out), int(latest["version"]), meta)
+    return {"out": out, **meta}
+
+
 def main(argv: Iterable[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -888,6 +909,10 @@ def main(argv: Iterable[str] | None = None) -> None:
     sv = sub.add_parser("serve", help="serve a store directory over HTTP (token from ISLAND_STORE_TOKEN)")
     sv.add_argument("--dir", required=True)
     sv.add_argument("--listen", default="127.0.0.1:18082")
+    ex = sub.add_parser("export", help="write the newest global as a Tether checkpoint dir")
+    ex.add_argument("--store", required=True)
+    ex.add_argument("--config", required=True, help="config.json of a Tether checkpoint, or a teacher's info.json")
+    ex.add_argument("--out", required=True)
     s = sub.add_parser("status")
     s.add_argument("--store", required=True)
     i = sub.add_parser("init", help="publish v0 from a checkpoint (dir with model.safetensors, FP32 or BF16)")
@@ -905,6 +930,8 @@ def main(argv: Iterable[str] | None = None) -> None:
         Coordinator(store, outer_lr=a.outer_lr, momentum=a.outer_momentum, min_islands=a.min_islands,
                     round_timeout=a.round_timeout, max_staleness=a.max_staleness, staleness_decay=a.staleness_decay,
                     keep_globals=a.keep_globals, poll_seconds=a.poll_seconds).run(a.max_rounds)
+    elif a.cmd == "export":
+        print(json.dumps(export_checkpoint(store, a.config, a.out), default=str))
     elif a.cmd == "status":
         print(json.dumps(status(store), indent=1))
     elif a.cmd == "init":

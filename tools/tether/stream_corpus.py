@@ -25,6 +25,7 @@ import json
 import multiprocessing as mp
 import os
 import re
+import shutil
 import sys
 import time
 import unicodedata
@@ -192,6 +193,7 @@ def main() -> None:
     ap.add_argument("--text-context", type=int, default=32, help="leading text tokens that are context only")
     ap.add_argument("--panel", action="append", default=[], help="eval panel jsonl file or dir (repeat)")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--min-free-gb", type=float, default=30.0, help="stop cleanly when the output disk has less free space")
     ap.add_argument("--batch-docs", type=int, default=64)
     args = ap.parse_args()
     # Python's hash() is salted per process; shingles are compared across the pool's processes.
@@ -223,6 +225,7 @@ def main() -> None:
     ctx = mp.get_context("spawn")
     # Python's hash() is salted per process: shingles must be computed in one process family.
     # Workers get the same salt through PYTHONHASHSEED (set below if missing).
+    low_disk = False
     with ctx.Pool(args.workers, initializer=_init, initargs=(str(Path(args.tokenizer).expanduser()), panel, cfg)) as pool:
         for src in sources:
             budget = int(src["budget"] * args.scale)
@@ -277,6 +280,10 @@ def main() -> None:
                     if st["tokens"] >= budget:
                         done = True
                         break
+                if st["docs"] % 2048 < args.batch_docs and shutil.disk_usage(out).free < args.min_free_gb * 1e9:
+                    st["stopped"] = f"free disk below {args.min_free_gb} GB"
+                    low_disk = True
+                    done = True
                 if done:
                     break
             for w in writers.values():
@@ -288,6 +295,9 @@ def main() -> None:
                                                 "budget": budget, **st}
             mpath.write_text(json.dumps(manifest, indent=1))
             print(f"[corpus] {src['name']}: {json.dumps(st)}", flush=True)
+            if low_disk:
+                print("[corpus] stopping: low disk", flush=True)
+                break
     tot = sum(v["tokens"] for v in manifest["sources"].values())
     print(f"[corpus] total train tokens {tot:,} -> {out}", flush=True)
 

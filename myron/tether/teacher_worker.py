@@ -67,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--worker-id", type=int, default=0)
     ap.add_argument("--num-workers", type=int, default=1, help="teachers sharing one corpus: batch i goes to worker i % n")
     ap.add_argument("--seed", type=int, default=20261222)
+    ap.add_argument("--seq-offset", type=int, default=0,
+                    help="first record number of this plan: a new data plan on an existing spool must not reuse numbers")
     ap.add_argument("--max-records", type=int, default=0, help="stop after this many records (0: the whole corpus)")
     ap.add_argument("--state-dir", default="", help="where the acked-state lives without a spool")
     ap.add_argument("--packed-glob", default="", help="packed shards (tools/tether/stream_corpus.py), e.g. '/data/corpus/*/train/*.json'")
@@ -265,7 +267,7 @@ def main() -> None:
     last = time.perf_counter()
     done_here = 0
     for k, bi in enumerate(mine):
-        seq = bi
+        seq = bi + args.seq_offset
         if q.is_acked(seq) or seq in q.pending:
             continue
         batch = plan[bi]

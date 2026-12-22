@@ -240,3 +240,23 @@ def test_http_store_roundtrip(tmp_path):
     except Exception as exc:  # noqa: BLE001
         assert "403" in str(exc)
     srv.shutdown()
+
+
+def test_export_checkpoint_round_trips_into_the_model(tmp_path):
+    from safetensors.torch import load_file
+
+    from myron.tether.model import Qwen4TetherConfig, Qwen4TetherModel
+
+    cfg = Qwen4TetherConfig.glimmer_defaults(num_draft_layers=2, d_draft=256)
+    cfg.hidden_size, cfg.vocab_size = 64, 97
+    torch.manual_seed(0)
+    m = Qwen4TetherModel(cfg)
+    store = isl.LocalStore(tmp_path / "s")
+    isl.publish_global(store, 3, isl.params_of(m))
+    (tmp_path / "cfg.json").write_text(json.dumps({"cfg": cfg.to_dict()}))
+    info = isl.export_checkpoint(store, str(tmp_path / "cfg.json"), str(tmp_path / "out"))
+    assert info["global_version"] == 3
+    sd = load_file(str(tmp_path / "out" / "model.safetensors"))
+    ref = m.export_inference_state_dict()
+    assert set(sd) == set(ref) and all(torch.equal(sd[k], ref[k]) for k in ref)
+    assert (tmp_path / "out" / "config.json").is_file()
