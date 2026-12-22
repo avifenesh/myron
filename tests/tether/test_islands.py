@@ -181,10 +181,15 @@ def test_update_chain_matches_full_global_bit_for_bit(tmp_path):
         assert torch.equal(ia.global_copy[k], v.float()) and torch.equal(late.global_copy[k], v.float())
 
 
-def test_async_sync_keeps_progress_made_during_the_sync(tmp_path):
+import pytest
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_async_sync_keeps_progress_made_during_the_sync(tmp_path, on_disk):
     store = isl.LocalStore(tmp_path / "s")
     a = _model(1)
-    ia = isl.IslandClient(store, "a", bootstrap=True, poll_seconds=0.01, wait_seconds=5)
+    ia = isl.IslandClient(store, "a", bootstrap=True, poll_seconds=0.01, wait_seconds=5,
+                          cache_dir=(tmp_path / "cache") if on_disk else None)
     ia.join(a)
     coord = isl.Coordinator(store, outer_lr=1.0, momentum=0.0, poll_seconds=0.01)
     _train(a, 3, 1)

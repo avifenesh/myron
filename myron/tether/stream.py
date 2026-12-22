@@ -948,11 +948,22 @@ class HttpFeed:
         with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
             return r.read()
 
+    def _retry(self, fn, what: str, tries: int = 60):
+        for i in range(tries):
+            try:
+                return fn()
+            except Exception as exc:
+                if i == tries - 1:
+                    raise
+                print(f"[feed] {what}: {type(exc).__name__}: {exc}; retry in 30s", flush=True)
+                time.sleep(30)
+        return None
+
     def info(self, url: str | None = None) -> dict[str, Any]:
-        return json.loads(self._req("GET", (url or self.urls[0]) + "/info", 60))
+        return self._retry(lambda: json.loads(self._req("GET", (url or self.urls[0]) + "/info", 60)), "info")
 
     def frozen(self, url: str | None = None) -> bytes:
-        return self._req("GET", (url or self.urls[0]) + "/frozen", 3600)
+        return self._retry(lambda: self._req("GET", (url or self.urls[0]) + "/frozen", 3600), "frozen")
 
     def val_records(self, n: int, url: str | None = None) -> list[tuple[dict[str, Any], dict[str, torch.Tensor]]]:
         return [decode_record(self._req("GET", f"{url or self.urls[0]}/val/{i}", 600)) for i in range(n)]

@@ -396,6 +396,42 @@ def fetch_global(store, latest: dict[str, Any]) -> dict[str, torch.Tensor]:
     return unpack(data)
 
 
+class FlatFile:
+    """FP32 tensors in one flat file on local disk, written and read one tensor at a time, so an
+    island keeps its last global and its push snapshot out of host RAM (small-RAM GPU boxes)."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.index: dict[str, tuple[int, tuple[int, ...]]] = {}
+
+    def write(self, items) -> None:
+        import numpy as np
+
+        tmp = self.path.with_suffix(".part")
+        off = 0
+        index = {}
+        with open(tmp, "wb") as f:
+            for k, t in items:
+                a = t.detach().float().cpu().contiguous().numpy()
+                f.write(a.tobytes())
+                index[k] = (off, tuple(a.shape))
+                off += a.size
+        os.replace(tmp, self.path)
+        self.index = index
+        _ = np  # keep numpy imported once
+
+    def get(self, k: str) -> torch.Tensor:
+        import numpy as np
+
+        off, shape = self.index[k]
+        n = int(np.prod(shape)) if shape else 1
+        mm = np.memmap(self.path, dtype=np.float32, mode="r", offset=off * 4, shape=(n,))
+        return torch.from_numpy(np.array(mm)).reshape(shape)
+
+    def keys(self):
+        return self.index.keys()
+
+
 # ------------------------------------------------------------------------------------------------
 # Island (client) side
 # ------------------------------------------------------------------------------------------------
@@ -406,7 +442,7 @@ class IslandClient:
 
     def __init__(self, store, island_id: str, *, delta_dtype: torch.dtype = torch.bfloat16,
                  wait_seconds: float = 0.0, poll_seconds: float = 5.0, bootstrap: bool = False,
-                 join_timeout: float = 3600.0):
+                 join_timeout: float = 3600.0, cache_dir: str | Path | None = None):
         self.store = store
         self.island = island_id
         self.delta_dtype = delta_dtype
@@ -418,13 +454,30 @@ class IslandClient:
         self.global_copy: dict[str, torch.Tensor] | None = None  # the last global pulled (CPU fp32)
         self._bg = None  # background sync thread
         self._bg_result: dict[str, Any] | None = None
-        self._snap: dict[str, torch.Tensor] | None = None
+        self._snap: dict[str, torch.Tensor] | FlatFile | None = None
+        # With a cache dir the last global and the push snapshot live on local disk, not in RAM.
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        if self.cache_dir:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.base_version = -1  # global version this island's lineage last pulled
         existing = [k for k in store.list(f"deltas/{island_id}/") if k.endswith(".json")]
         self.seq = 1 + max([int(Path(k).stem) for k in existing], default=-1)
         self.last_sync_t = time.monotonic()
         self.tokens_since = 0
         self.steps_since = 0
+
+    def _set_global_copy(self, items: dict[str, torch.Tensor]) -> None:
+        if self.cache_dir is None:
+            self.global_copy = dict(items)
+            return
+        ff = FlatFile(self.cache_dir / "global.f32")
+        ff.write(items.items())
+        self.global_copy = ff
+
+    def _global_items(self):
+        gc = self.global_copy
+        for k in list(gc.keys()):
+            yield k, (gc.get(k) if isinstance(gc, FlatFile) else gc[k].clone())
 
     def join(self, model: torch.nn.Module) -> int:
         """Load the newest global into `model` (or publish v0 from it when bootstrapping an empty store)."""
@@ -437,8 +490,8 @@ class IslandClient:
             if self.bootstrap:
                 own = {k: p.detach().float().cpu().clone() for k, p in params_of(model).items()}
                 publish_global(self.store, 0, own, {"bootstrap": self.island})
-                # No need to download what we sent. ref and global_copy share tensors (never changed in place).
-                self.global_copy = dict(own)
+                # No need to download what we sent.
+                self._set_global_copy(own)
                 self.ref = dict(own)
                 self.base_version = 0
                 return 0
@@ -451,7 +504,7 @@ class IslandClient:
         still has them all, else the full FP32 file."""
         v = int(latest["version"])
         if self.ref is not None and self.global_copy is not None and self.base_version >= 0 and v > self.base_version:
-            w = {k: t.clone() for k, t in self.global_copy.items()}
+            w = dict(self._global_items())
             ok = True
             for u in range(self.base_version + 1, v + 1):
                 blob = self.store.get(ukey(u))
@@ -476,7 +529,7 @@ class IslandClient:
             src = g[k] if carry is None else g[k] + carry[k]
             p.data.copy_(src.to(p.device, p.dtype))
         gf = {k: g[k].float() for k in own}
-        self.global_copy = dict(gf)  # shares tensors with ref; neither is changed in place
+        self._set_global_copy(gf)
         self.ref = dict(gf)
         self.base_version = int(latest["version"])
 
@@ -544,10 +597,22 @@ def _start_async(client: IslandClient, model: torch.nn.Module, step: int, extra:
     if client._bg is not None:
         return False
     own = params_of(model)
-    snap = {k: p.detach().float().cpu().clone() for k, p in own.items()}
-    delta = {k: snap[k] - client.ref[k] for k in own}
-    client._snap = snap
-    client.ref = {k: client.ref[k] + delta[k].to(client.delta_dtype).float() for k in own}
+    delta: dict[str, torch.Tensor] = {}
+
+    def snapshots():
+        for k, p in own.items():  # one tensor at a time: small-RAM hosts
+            cur = p.detach().float().cpu().clone()
+            d = (cur - client.ref[k]).to(client.delta_dtype)
+            delta[k] = d
+            client.ref[k] = client.ref[k] + d.float()  # what the coordinator will see; rounding is fed back
+            yield k, cur
+
+    if client.cache_dir is not None:
+        ff = FlatFile(client.cache_dir / "snap.f32")
+        ff.write(snapshots())
+        client._snap = ff
+    else:
+        client._snap = dict(snapshots())
     tokens, steps = client.tokens_since, client.steps_since
     client.tokens_since = 0
     client.steps_since = 0
@@ -557,7 +622,7 @@ def _start_async(client: IslandClient, model: torch.nn.Module, step: int, extra:
 
     def work():
         t0 = time.monotonic()
-        blob = pack(delta, client.delta_dtype)
+        blob = pack(delta)
         key = f"deltas/{client.island}/{seq:08d}"
         meta = {"island": client.island, "seq": seq, "base_version": client.base_version, "tokens": tokens,
                 "steps": steps, "step": step, "sha256": sha256(blob), "time": time.time(), **(extra or {})}
@@ -590,12 +655,14 @@ def _finish_async(client: IslandClient, model: torch.nn.Module) -> dict[str, Any
     if newest is not None:
         latest, g = newest
         own = params_of(model)
+        snap = client._snap
         for k, p in own.items():
             # Keep what this island learned while the sync ran, on top of the new global. That progress
             # is in the weights but not in ref, so it goes into the next delta.
-            p.data.copy_((g[k] + (p.detach().float().cpu() - client._snap[k])).to(p.device, p.dtype))
+            s = snap.get(k) if isinstance(snap, FlatFile) else snap[k]
+            p.data.copy_((g[k] + (p.detach().float().cpu() - s)).to(p.device, p.dtype))
             client.ref[k] = g[k]
-        client.global_copy = {k: g[k] for k in own}
+        client._set_global_copy(g)
         client.base_version = int(latest["version"])
         res["pulled"] = client.base_version
     else:

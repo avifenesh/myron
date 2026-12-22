@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--spool", action="append", default=[], help="spool directory to train from (feature cache)")
     ap.add_argument("--spool-epochs", type=int, default=1)
     ap.add_argument("--streams", type=int, default=4, help="parallel HTTP fetchers per teacher")
-    ap.add_argument("--prefetch", type=int, default=6, help="decoded records held ready")
+    ap.add_argument("--prefetch", type=int, default=3, help="decoded records held ready")
     ap.add_argument("--student-id", default="")
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--lr", type=float, default=5e-4)
@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--student-anchors", type=int, default=0, help="anchors per micro-batch row group (0: all of the row's)")
     ap.add_argument("--no-val", action="store_true", help="skip validation (another island validates the global weights)")
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
-    ap.add_argument("--mix-records", type=int, default=4,
+    ap.add_argument("--mix-records", type=int, default=3,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
     ap.add_argument("--attn", choices=("flex", "sdpa"), default="flex",
                     help="cross-attention over the target K/V: flex (block-sparse sink+window mask) or sdpa (dense bool mask)")
@@ -90,8 +90,8 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> di
     k_blk = cfg.default_block_size
     with torch.no_grad():
         def rows():
-            for raw in val:
-                meta, t = st.decode_record(raw)
+            for path in val:
+                meta, t = st.decode_record(Path(path).read_bytes())
                 for i, part in enumerate(st.split_record(t, 1)):
                     yield {"domains": meta["domains"][i : i + 1]}, part
 
@@ -213,15 +213,16 @@ def main() -> None:
             for i in range(n_val):
                 p = vdir / st.spool_name(i)
                 if not p.is_file():
-                    p.with_suffix(".part").write_bytes(feed._req("GET", f"{feed.urls[0]}/val/{i}", 1800))
+                    data = feed._retry(lambda i=i: feed._req("GET", f"{feed.urls[0]}/val/{i}", 1800), f"val {i}")
+                    p.with_suffix(".part").write_bytes(data)
                     os.replace(p.with_suffix(".part"), p)
             have = sorted(vdir.glob("rec-*.ttr"))
-        val = [p.read_bytes() for p in have]  # decoded at evaluation time: host RAM is small on some boxes
+        val = list(have)  # read and decoded at evaluation time: host RAM is small on some boxes
     else:
         info = json.loads((Path(args.spool[0]) / "info.json").read_text())
         frozen = Path(args.spool[0]) / "frozen.safetensors"
         vdir = Path(args.spool[0]) / "val"
-        val = [p.read_bytes() for p in sorted(vdir.glob("rec-*.ttr"))] if vdir.is_dir() else []
+        val = sorted(vdir.glob("rec-*.ttr")) if vdir.is_dir() else []
         feed = st.SpoolFeed(args.spool, epochs=args.spool_epochs, seed=args.seed, prefetch=args.prefetch)
     for a in args.spool[1:]:
         if json.loads((Path(a) / "info.json").read_text())["frozen_sha256"] != info["frozen_sha256"]:
@@ -275,7 +276,8 @@ def main() -> None:
 
         island = isl.IslandClient(isl.open_store(args.island_store), args.island_id or student_id,
                                   delta_dtype=torch.bfloat16 if args.island_delta_dtype == "bf16" else torch.float32,
-                                  wait_seconds=args.island_wait_seconds, bootstrap=args.island_bootstrap)
+                                  wait_seconds=args.island_wait_seconds, bootstrap=args.island_bootstrap,
+                                  cache_dir=out_dir / "island-cache")
         v = island.join(model)
         print(f"[island] {island.island} joined at global v{v}", flush=True)
 
@@ -305,7 +307,7 @@ def main() -> None:
 
     if args.attn == "flex" and val:
         # The block-sparse path must give the dense path's loss: check once on a slice of a validation row.
-        _meta0, t0v = st.decode_record(val[0])
+        _meta0, t0v = st.decode_record(Path(val[0]).read_bytes())
         tv = split_anchors(st.split_record(t0v, 1)[0], 16)[0]
         b = st.assemble_batch(tv, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
                               block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
