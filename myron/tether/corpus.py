@@ -63,6 +63,8 @@ def main():
     ap.add_argument("--gpu-mem", type=float, default=0.92)
     ap.add_argument("--max-seqs", type=int, default=512)
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
+    ap.add_argument("--quantization", default=None,
+                    help="online weight quantization for generation only, e.g. fp8; the text, not logits, is kept")
     ap.add_argument("--reasoning-parser", default="muse_glimmer", help="vLLM reasoning parser for history; '' keeps raw text")
     args = ap.parse_args()
 
@@ -93,7 +95,7 @@ def main():
     async def run() -> None:
         engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
             model=args.model, max_model_len=args.max_context, gpu_memory_utilization=args.gpu_mem,
-            max_num_seqs=args.max_seqs, enable_prefix_caching=True,
+            max_num_seqs=args.max_seqs, enable_prefix_caching=True, quantization=args.quantization,
             limit_mm_per_prompt={"image": 0, "video": 0}, seed=args.seed))
         stats = {"written": 0, "convs": 0, "tokens": 0}
         started = time.time()
