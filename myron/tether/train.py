@@ -141,6 +141,25 @@ def _head_dim(mod: nn.Module) -> int:
     return int(getattr(mod, "head_dim", None) or getattr(mod, "head_size"))
 
 
+def _register_teacher_quant(model_path: str) -> None:
+    """A checkpoint from tools/quant/glimmer_affine_export.py (quant_method mlx_affine) needs its vLLM method registered."""
+    cfg = Path(model_path) / "config.json"
+    if cfg.exists() and json.loads(cfg.read_text()).get("quantization_config", {}).get("quant_method") == "mlx_affine":
+        from myron.quant.vllm_mlx_affine import register
+
+        register()
+
+
+def _teacher_bf16_weight(module: torch.nn.Module) -> torch.Tensor:
+    """A teacher embedding / LM head weight as BF16; an mlx_affine 4-bit teacher's is dequantized once."""
+    if hasattr(module, "scales") and hasattr(module, "biases"):
+        from myron.quant.vllm_mlx_affine import dequantize_module
+
+        with torch.no_grad():
+            return dequantize_module(module)
+    return module.weight.detach()
+
+
 class TeacherFeatureCapture:
     """Zero-overhead prefill 4-stream HC + post-mixer `mixed` + QSA KV + GDN `S_anchor` extractor."""
 
@@ -159,8 +178,8 @@ class TeacherFeatureCapture:
         # Qwen4 wraps the text model in `language_model`; Glimmer's vLLM class is the text model.
         self.lm = getattr(target_model, "language_model", target_model)
         self.backbone = self.lm.model
-        self.embed_weight: torch.Tensor = self.backbone.embed_tokens.weight.detach()
-        self.lm_head_weight: torch.Tensor = self.lm.lm_head.weight.detach()
+        self.embed_weight: torch.Tensor = _teacher_bf16_weight(self.backbone.embed_tokens)
+        self.lm_head_weight: torch.Tensor = _teacher_bf16_weight(self.lm.lm_head)
         self.hidden_size = int(self.embed_weight.shape[1])
         self.hc_count = hc_count
         self.layer_ids = layer_ids
@@ -1123,72 +1142,8 @@ def build_optimizer(
     )
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model-path", default="Qwen/Qwen4-35B-A3B-FP8")
-    ap.add_argument("--harvest-glob", default="/data/harvest/out_*.jsonl")
-    ap.add_argument("--output-dir", default="/data/checkpoints/Qwen4-35B-A3B-Tether-v3")
-    ap.add_argument("--max-seq-len", type=int, default=2048)
-    ap.add_argument("--batch-size", type=int, default=6)
-    ap.add_argument("--anchors-per-seq", type=int, default=40)
-    ap.add_argument("--epochs", type=int, default=2)
-    ap.add_argument("--max-steps", type=int, default=0)
-    ap.add_argument("--lr", type=float, default=5.0e-4)
-    ap.add_argument("--trunk-lr-scale", type=float, default=0.08, help="LR multiplier on warm-started v2 trunk")
-    ap.add_argument("--freeze-trunk-steps", type=int, default=500, help="Freeze warm-started v2 trunk for first N steps")
-    ap.add_argument("--gpu-mem-util", type=float, default=0.62)
-    ap.add_argument("--eval-every", type=int, default=300)
-    ap.add_argument("--val-size", type=int, default=360)
-    ap.add_argument("--cpu-offload-gb", type=float, default=0.0, help="vLLM teacher weights kept in host RAM (GiB), for GPUs that cannot hold the FP8 teacher")
-    ap.add_argument("--resume-from", default="")
-    ap.add_argument("--eager-norms", action="store_true", help="keep vLLM's uncompiled native RMSNorm in the teacher")
-    ap.add_argument("--teacher-quantization", default="",
-                    help="online quantization of the teacher, e.g. fp8: about 2x faster teacher forward, which is most of each step")
-    ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
-    ap.add_argument("--tether-v3", action="store_true", help="Train Zero-KV Tether v3 (GDN State Readout + Dynamic Conv + Fused Trilinear Selector)")
-    ap.add_argument("--tether-glimmer", action="store_true", help="Train a small Tether for Muse Glimmer 1.5 (NoPE full-attention layers, one hidden stream)")
-    ap.add_argument("--tether-v4", action="store_true", help="Train Unified Zero-KV Tether v4 (Target PLE 3-gram + Sink+Local QSA + d_draft=2048 split-SwiGLU + Top-64 PLE Feedback / Selector + DAgger)")
-    ap.add_argument("--v4-gdn", action="store_true", help="Enable Zero-KV TargetGdnStateReadout (10,18,26,34,38) + strided QSA (11,19,27,35,39) on Tether v4")
-    ap.add_argument("--v4-selector", action="store_true", help="Enable Fused Rank-256 TrilinearCandidateSelector on Tether v4")
-    ap.add_argument("--kv-window-size", type=int, default=0, help="Override kv_window_size (e.g. 512)")
-    ap.add_argument("--d-draft", type=int, default=0, help="Draft trunk width for --tether-glimmer (default 2048)")
-    ap.add_argument("--kv-sink-tokens", type=int, default=-1, help="Override kv_sink_tokens (e.g. 8)")
-    ap.add_argument("--num-draft-layers", type=int, default=5, help="Number of draft layers for Tether v4")
-    ap.add_argument("--dagger-start-frac", type=float, default=0.35, help="Fraction of training steps after which Stage-2 DAgger rollout ramps up")
-    ap.add_argument("--dagger-max-prob", type=float, default=0.50, help="Peak probability of on-policy DAgger self-rollout in Stage 2")
-    ap.add_argument("--ple-dropout", type=float, default=0.30, help="Per-anchor PLE dropout rate for zero-fault CPU/SSD-offload compatibility")
-    ap.add_argument("--feedback-from-slot0", action="store_true", help="Run TokenFeedbackCell starting at slot 0 (bonus_emb)")
-    ap.add_argument("--slot0-weight-boost", type=float, default=1.8)
-    ap.add_argument("--ablation-v1", action="store_true", help="Run v1 1-stream baseline config for controlled ablation")
-    ap.add_argument("--cache-dir", default="/data/tmp", help="Directory for tokenized pickle cache")
-    ap.add_argument("--pre-head-norm-lr-scale", type=float, default=4.0, help="LR multiplier on pre_head_norm")
-    ap.add_argument("--selector-lr-scale", type=float, default=1.5, help="LR multiplier on selector hidden_projection")
-    ap.add_argument("--codebook-lr-scale", type=float, default=3.5, help="LR multiplier on folded sparse codebooks (wd=0)")
-    ap.add_argument("--prose-upsample", type=float, default=0.0, help="Extra epoch fraction for prose/multilingual long sequences (anti-overfit balanced boost)")
-    ap.add_argument("--deep-turn-upsample", type=float, default=0.0, help="Extra epoch fraction for >=3-turn / >=1024-tok multi-turn conversations across all domains")
-    ap.add_argument("--long-ctx-upsample", type=float, default=0.0, help="Extra upsample multiplier for >=3800-token long-context rows")
-    ap.add_argument("--max-batch-tokens", type=int, default=0, help="Dynamic padded token budget (bsz * max_l) per GPU step (e.g. 34816 for L=16384)")
-    ap.add_argument("--grad-accum-steps", type=int, default=1, help="Number of micro-batches accumulated per optimizer step")
-    ap.add_argument("--dp-host", default="127.0.0.1", help="Master IP/hostname for StatelessProcessGroup NCCL gradient sync")
-    ap.add_argument("--dp-rank", type=int, default=0, help="Data-parallel worker rank (0..dp_world_size-1)")
-    ap.add_argument("--dp-world-size", type=int, default=1, help="Number of data-parallel GPUs")
-    ap.add_argument("--dp-port", type=int, default=29541, help="Localhost port for StatelessProcessGroup NCCL gradient sync")
-    ap.add_argument("--compile-student", action="store_true", help="torch.compile static-shape student submodules (.forward) for Blackwell SM120 fusion")
-    args = ap.parse_args()
-
-    is_master = args.dp_rank == 0
-    from vllm import LLM
-
-    snap_candidates = (
-        glob.glob("/data/hf_cache/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
-        + glob.glob("/mnt/Data/cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
-    )
-    model_path = snap_candidates[0] if (snap_candidates and args.model_path == "Qwen/Qwen4-35B-A3B-FP8") else args.model_path
-    if args.tether_glimmer:
-        tok = AutoTokenizer.from_pretrained(model_path)
-    else:
-        tok = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
-
+def load_training_rows(args: Any, model_path: str, is_master: bool) -> tuple[list[tuple[list[int], list[bool], str, int]], list[tuple[list[int], list[bool], str]]]:
+    """Read and tokenize the --harvest-glob rows (cached), then split train / validation."""
     raw_rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for fp in sorted(glob.glob(args.harvest_glob)):
@@ -1285,6 +1240,15 @@ def main() -> None:
             flush=True,
         )
 
+    return train_data_4, val_data
+
+
+def build_teacher_llm(args: Any, model_path: str, *, max_num_seqs: int = 0) -> tuple[Any, int]:
+    """The in-process vLLM teacher: eager (the capture hooks need module calls), prefill only."""
+    from vllm import LLM
+
+    _register_teacher_quant(model_path)
+
     if args.max_batch_tokens > 0:
         max_batched = max(16384, args.max_seq_len + 256, args.max_batch_tokens + 1024)
     else:
@@ -1312,7 +1276,7 @@ def main() -> None:
         kv_cache_dtype="bfloat16",
         gpu_memory_utilization=args.gpu_mem_util,
         max_model_len=max(4096, args.max_seq_len + 64),
-        max_num_seqs=max(16, args.batch_size + 2),
+        max_num_seqs=max_num_seqs or max(16, args.batch_size + 2),
         max_num_batched_tokens=max_batched,
         enable_prefix_caching=False,
         enforce_eager=True,
@@ -1320,6 +1284,83 @@ def main() -> None:
         cpu_offload_gb=args.cpu_offload_gb,
         quantization=args.teacher_quantization or None,
     )
+    return llm, max_batched
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-path", default="Qwen/Qwen4-35B-A3B-FP8")
+    ap.add_argument("--harvest-glob", default="/data/harvest/out_*.jsonl")
+    ap.add_argument("--output-dir", default="/data/checkpoints/Qwen4-35B-A3B-Tether-v3")
+    ap.add_argument("--max-seq-len", type=int, default=2048)
+    ap.add_argument("--batch-size", type=int, default=6)
+    ap.add_argument("--anchors-per-seq", type=int, default=40)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--lr", type=float, default=5.0e-4)
+    ap.add_argument("--trunk-lr-scale", type=float, default=0.08, help="LR multiplier on warm-started v2 trunk")
+    ap.add_argument("--freeze-trunk-steps", type=int, default=500, help="Freeze warm-started v2 trunk for first N steps")
+    ap.add_argument("--gpu-mem-util", type=float, default=0.62)
+    ap.add_argument("--eval-every", type=int, default=300)
+    ap.add_argument("--val-size", type=int, default=360)
+    ap.add_argument("--cpu-offload-gb", type=float, default=0.0, help="vLLM teacher weights kept in host RAM (GiB), for GPUs that cannot hold the FP8 teacher")
+    ap.add_argument("--resume-from", default="")
+    ap.add_argument("--eager-norms", action="store_true", help="keep vLLM's uncompiled native RMSNorm in the teacher")
+    ap.add_argument("--teacher-quantization", default="",
+                    help="online quantization of the teacher, e.g. fp8: about 2x faster teacher forward, which is most of each step")
+    ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
+    ap.add_argument("--tether-v3", action="store_true", help="Train Zero-KV Tether v3 (GDN State Readout + Dynamic Conv + Fused Trilinear Selector)")
+    ap.add_argument("--tether-glimmer", action="store_true", help="Train a small Tether for Muse Glimmer 1.5 (NoPE full-attention layers, one hidden stream)")
+    ap.add_argument("--tether-v4", action="store_true", help="Train Unified Zero-KV Tether v4 (Target PLE 3-gram + Sink+Local QSA + d_draft=2048 split-SwiGLU + Top-64 PLE Feedback / Selector + DAgger)")
+    ap.add_argument("--v4-gdn", action="store_true", help="Enable Zero-KV TargetGdnStateReadout (10,18,26,34,38) + strided QSA (11,19,27,35,39) on Tether v4")
+    ap.add_argument("--v4-selector", action="store_true", help="Enable Fused Rank-256 TrilinearCandidateSelector on Tether v4")
+    ap.add_argument("--kv-window-size", type=int, default=0, help="Override kv_window_size (e.g. 512)")
+    ap.add_argument("--d-draft", type=int, default=0, help="Draft trunk width for --tether-glimmer (default 2048)")
+    ap.add_argument("--kv-sink-tokens", type=int, default=-1, help="Override kv_sink_tokens (e.g. 8)")
+    ap.add_argument("--num-draft-layers", type=int, default=5, help="Number of draft layers for Tether v4")
+    ap.add_argument("--dagger-start-frac", type=float, default=0.35, help="Fraction of training steps after which Stage-2 DAgger rollout ramps up")
+    ap.add_argument("--dagger-max-prob", type=float, default=0.50, help="Peak probability of on-policy DAgger self-rollout in Stage 2")
+    ap.add_argument("--ple-dropout", type=float, default=0.30, help="Per-anchor PLE dropout rate for zero-fault CPU/SSD-offload compatibility")
+    ap.add_argument("--feedback-from-slot0", action="store_true", help="Run TokenFeedbackCell starting at slot 0 (bonus_emb)")
+    ap.add_argument("--slot0-weight-boost", type=float, default=1.8)
+    ap.add_argument("--ablation-v1", action="store_true", help="Run v1 1-stream baseline config for controlled ablation")
+    ap.add_argument("--cache-dir", default="/data/tmp", help="Directory for tokenized pickle cache")
+    ap.add_argument("--pre-head-norm-lr-scale", type=float, default=4.0, help="LR multiplier on pre_head_norm")
+    ap.add_argument("--selector-lr-scale", type=float, default=1.5, help="LR multiplier on selector hidden_projection")
+    ap.add_argument("--codebook-lr-scale", type=float, default=3.5, help="LR multiplier on folded sparse codebooks (wd=0)")
+    ap.add_argument("--prose-upsample", type=float, default=0.0, help="Extra epoch fraction for prose/multilingual long sequences (anti-overfit balanced boost)")
+    ap.add_argument("--deep-turn-upsample", type=float, default=0.0, help="Extra epoch fraction for >=3-turn / >=1024-tok multi-turn conversations across all domains")
+    ap.add_argument("--long-ctx-upsample", type=float, default=0.0, help="Extra upsample multiplier for >=3800-token long-context rows")
+    ap.add_argument("--max-batch-tokens", type=int, default=0, help="Dynamic padded token budget (bsz * max_l) per GPU step (e.g. 34816 for L=16384)")
+    ap.add_argument("--grad-accum-steps", type=int, default=1, help="Number of micro-batches accumulated per optimizer step")
+    ap.add_argument("--dp-host", default="127.0.0.1", help="Master IP/hostname for StatelessProcessGroup NCCL gradient sync")
+    ap.add_argument("--dp-rank", type=int, default=0, help="Data-parallel worker rank (0..dp_world_size-1)")
+    ap.add_argument("--dp-world-size", type=int, default=1, help="Number of data-parallel GPUs")
+    ap.add_argument("--dp-port", type=int, default=29541, help="Localhost port for StatelessProcessGroup NCCL gradient sync")
+    ap.add_argument("--compile-student", action="store_true", help="torch.compile static-shape student submodules (.forward) for Blackwell SM120 fusion")
+    ap.add_argument("--island-store", default="", help="islands (DiLoCo) store: dir, ssh://host/path or s3://bucket/prefix")
+    ap.add_argument("--island-id", default="", help="this island's name (default: hostname)")
+    ap.add_argument("--island-sync-steps", type=int, default=0, help="push/pull every N optimizer steps")
+    ap.add_argument("--island-sync-seconds", type=float, default=0.0, help="or every S seconds (single-GPU islands only)")
+    ap.add_argument("--island-wait-seconds", type=float, default=120.0, help="after a push, wait this long for a newer global")
+    ap.add_argument("--island-bootstrap", action="store_true", help="publish this island's starting weights as v0 when the store is empty")
+    args = ap.parse_args()
+
+    is_master = args.dp_rank == 0
+    from vllm import LLM
+
+    snap_candidates = (
+        glob.glob("/data/hf_cache/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
+        + glob.glob("/mnt/Data/cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
+    )
+    model_path = snap_candidates[0] if (snap_candidates and args.model_path == "Qwen/Qwen4-35B-A3B-FP8") else args.model_path
+    if args.tether_glimmer:
+        tok = AutoTokenizer.from_pretrained(model_path)
+    else:
+        tok = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
+
+    train_data_4, val_data = load_training_rows(args, model_path, is_master)
+    llm, max_batched = build_teacher_llm(args, model_path)
     runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
     target_model = runner.get_model()
 
@@ -1420,6 +1461,18 @@ def main() -> None:
     elif model.candidate_selector is not None:
         model.candidate_selector.bind_target_basis(_sdev(capturer.embed_weight, device), _sdev(capturer.lm_head_weight, device))
         print("[train] Bound factorized PCA-256 target embed/lm_head basis to CandidateSelector", flush=True)
+
+    island = None
+    if args.island_store:
+        if args.dp_world_size > 1 and args.island_sync_seconds > 0:
+            raise SystemExit("--island-sync-seconds needs a single-GPU island; use --island-sync-steps with DP")
+        if is_master:
+            from myron.tether import islands as _isl
+
+            island = _isl.IslandClient(_isl.open_store(args.island_store), args.island_id or os.uname().nodename,
+                                       wait_seconds=args.island_wait_seconds, bootstrap=args.island_bootstrap)
+            print(f"[island] {island.island} joined at global v{island.join(model)}", flush=True)
+        # The DP init below broadcasts rank 0's (now global) weights to the other ranks.
 
     dp_nccl = None
     if args.dp_world_size > 1:
@@ -1743,6 +1796,21 @@ def main() -> None:
             scheduler.step()
             global_step += 1
             dt = time.perf_counter() - t_step0
+            if args.island_store:
+                if island is not None:
+                    island.note(accum_tokens * args.dp_world_size)
+                due = (args.island_sync_steps > 0 and global_step % args.island_sync_steps == 0) or (
+                    island is not None and args.island_sync_seconds > 0 and island.due(0, args.island_sync_seconds))
+                if due:
+                    if island is not None:
+                        info = island.sync(model, global_step, {"tok_s": round(accum_tokens * args.dp_world_size / max(dt, 1e-6))})
+                        print(f"[island] step {global_step}: {json.dumps(info)}", flush=True)
+                    if dp_nccl is not None:
+                        with torch.no_grad():
+                            for p in model.parameters():
+                                if not is_master:
+                                    p.data.zero_()
+                                dp_nccl.all_reduce(p.data, out_tensor=p.data)
 
             if is_master and (global_step <= 5 or global_step % 25 == 0 or global_step == total_steps):
                 mem_gib = torch.cuda.max_memory_allocated() / (1024**3)

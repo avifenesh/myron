@@ -1,0 +1,566 @@
+"""Islands: DiLoCo-style training across machines that share no fast network.
+
+Each island is one student (or one online trainer) training on its own data. Every --island-sync-steps
+inner steps (or --island-sync-seconds) it uploads the change of its weights since it last synced,
+then pulls the newest global weights if the coordinator has made them. The coordinator averages the
+islands' changes (weighted by tokens, discounted by staleness), applies them with an outer optimizer
+(Nesterov momentum, as in DiLoCo: lr 0.7, momentum 0.9) and publishes the next global version.
+
+No island waits for another: a slow island's change is applied late (bounded staleness, older than
+--max-staleness versions is dropped), an island that stops simply stops contributing, and one that
+comes back pulls the newest global and continues. Every change is applied exactly once: an island's
+delta is always taken against the weights it last pushed or pulled, never re-sent.
+
+Store layout (a directory, an rsync/ssh target or an S3 bucket such as Cloudflare R2):
+  global/LATEST.json                {"version": g, "key": ..., "sha256": ...}
+  global/v000012.safetensors        fp32 parameters of version g
+  deltas/<island>/00000007.safetensors + .json   one pushed change (bf16 by default) + its metadata
+  islands/<island>.json             heartbeat (step, tokens/s)
+  coord/state.json, coord/momentum.safetensors   outer optimizer state, for a restarted coordinator
+
+S3 credentials come from the usual AWS environment/profile chain (R2: an access key pair and
+ISLAND_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com); they are never on the command line
+or in a log line.
+
+    python -m myron.tether.islands coordinate --store s3://bucket/run1 --min-islands 2
+    python -m myron.tether.islands status --store /data/islands/run1
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import torch
+from safetensors.torch import load as st_load
+from safetensors.torch import save as st_save
+
+# ------------------------------------------------------------------------------------------------
+# Stores
+# ------------------------------------------------------------------------------------------------
+
+
+class LocalStore:
+    """A directory (local disk or a mounted share). Writes are atomic renames."""
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def put(self, key: str, data: bytes) -> None:
+        p = self.root / key
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".part-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, p)
+
+    def get(self, key: str) -> bytes | None:
+        try:
+            return (self.root / key).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def list(self, prefix: str) -> list[str]:
+        base = self.root / prefix
+        if not base.exists():
+            return []
+        return sorted(str(p.relative_to(self.root)) for p in base.rglob("*") if p.is_file() and not p.name.startswith(".part-"))
+
+    def delete(self, key: str) -> None:
+        try:
+            (self.root / key).unlink()
+        except FileNotFoundError:
+            pass
+
+
+class SshStore:
+    """A directory on a coordinator host, reached with rsync over ssh (`ssh://host/abs/path`).
+
+    rsync writes to a temporary name and renames, so readers never see half a file.
+    """
+
+    def __init__(self, host: str, root: str, ssh: str = "ssh"):
+        self.host, self.root, self.ssh = host, root.rstrip("/"), ssh
+        self._dirs: set[str] = set()
+
+    def _sh(self, cmd: str, data: bytes | None = None) -> bytes:
+        r = subprocess.run(shlex.split(self.ssh) + [self.host, cmd], input=data, capture_output=True, check=False, timeout=3600)
+        if r.returncode != 0:
+            raise RuntimeError(f"ssh store: {cmd.split()[0]} failed: {r.stderr.decode(errors='replace')[-300:]}")
+        return r.stdout
+
+    def put(self, key: str, data: bytes) -> None:
+        d = os.path.dirname(f"{self.root}/{key}")
+        if d not in self._dirs:
+            self._sh(f"mkdir -p {shlex.quote(d)}")
+            self._dirs.add(d)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            tmp = f.name
+        try:
+            r = subprocess.run(["rsync", "-q", "-e", self.ssh, tmp, f"{self.host}:{self.root}/{key}"], capture_output=True, check=False, timeout=3600)
+            if r.returncode != 0:
+                raise RuntimeError(f"ssh store: rsync put failed: {r.stderr.decode(errors='replace')[-300:]}")
+        finally:
+            os.unlink(tmp)
+
+    def get(self, key: str) -> bytes | None:
+        with tempfile.TemporaryDirectory() as td:
+            dst = os.path.join(td, "x")
+            r = subprocess.run(["rsync", "-q", "-e", self.ssh, f"{self.host}:{self.root}/{key}", dst], capture_output=True, check=False, timeout=3600)
+            if r.returncode != 0:
+                return None
+            return Path(dst).read_bytes()
+
+    def list(self, prefix: str) -> list[str]:
+        out = self._sh(f"cd {shlex.quote(self.root)} 2>/dev/null && find {shlex.quote(prefix)} -type f ! -name '.*' 2>/dev/null || true")
+        return sorted(x.strip().removeprefix("./") for x in out.decode().splitlines() if x.strip())
+
+    def delete(self, key: str) -> None:
+        self._sh(f"rm -f {shlex.quote(self.root + '/' + key)}")
+
+
+class S3Store:
+    """An S3-compatible bucket (Cloudflare R2: set ISLAND_S3_ENDPOINT). Credentials from the AWS chain."""
+
+    def __init__(self, bucket: str, prefix: str, client: Any = None):
+        if client is None:
+            import boto3
+
+            client = boto3.client("s3", endpoint_url=os.environ.get("ISLAND_S3_ENDPOINT") or None)
+        self.c, self.bucket, self.prefix = client, bucket, prefix.strip("/")
+
+    def _k(self, key: str) -> str:
+        return f"{self.prefix}/{key}" if self.prefix else key
+
+    def put(self, key: str, data: bytes) -> None:
+        self.c.put_object(Bucket=self.bucket, Key=self._k(key), Body=data)
+
+    def get(self, key: str) -> bytes | None:
+        try:
+            return self.c.get_object(Bucket=self.bucket, Key=self._k(key))["Body"].read()
+        except Exception as exc:  # NoSuchKey and friends
+            if "NoSuchKey" in type(exc).__name__ or "NoSuchKey" in str(exc) or "404" in str(exc):
+                return None
+            raise
+
+    def list(self, prefix: str) -> list[str]:
+        out, token = [], None
+        while True:
+            kw = {"Bucket": self.bucket, "Prefix": self._k(prefix)}
+            if token:
+                kw["ContinuationToken"] = token
+            r = self.c.list_objects_v2(**kw)
+            cut = len(self.prefix) + 1 if self.prefix else 0
+            out.extend(o["Key"][cut:] for o in r.get("Contents", []))
+            if not r.get("IsTruncated"):
+                return sorted(out)
+            token = r.get("NextContinuationToken")
+
+    def delete(self, key: str) -> None:
+        self.c.delete_object(Bucket=self.bucket, Key=self._k(key))
+
+
+def open_store(url: str):
+    if url.startswith("s3://"):
+        rest = url[5:]
+        bucket, _, prefix = rest.partition("/")
+        return S3Store(bucket, prefix)
+    if url.startswith("ssh://"):
+        rest = url[6:]
+        host, _, path = rest.partition("/")
+        return SshStore(host, "/" + path)
+    return LocalStore(url.removeprefix("file://"))
+
+
+# ------------------------------------------------------------------------------------------------
+# Tensor helpers
+# ------------------------------------------------------------------------------------------------
+
+def params_of(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {n: p for n, p in model.named_parameters()}
+
+
+def pack(tensors: dict[str, torch.Tensor], dtype: torch.dtype | None = None) -> bytes:
+    return st_save({k: (v.detach().to(dtype) if dtype else v.detach()).cpu().contiguous() for k, v in tensors.items()})
+
+
+def unpack(data: bytes) -> dict[str, torch.Tensor]:
+    return st_load(data)
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def gkey(v: int) -> str:
+    return f"global/v{v:06d}.safetensors"
+
+
+def read_latest(store) -> dict[str, Any] | None:
+    raw = store.get("global/LATEST.json")
+    return json.loads(raw) if raw else None
+
+
+def publish_global(store, version: int, params: dict[str, torch.Tensor], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = pack(params, torch.float32)
+    store.put(gkey(version), data)
+    latest = {"version": version, "key": gkey(version), "sha256": sha256(data), "time": time.time(), **(extra or {})}
+    store.put("global/LATEST.json", json.dumps(latest).encode())
+    return latest
+
+
+def fetch_global(store, latest: dict[str, Any]) -> dict[str, torch.Tensor]:
+    data = store.get(latest["key"])
+    if data is None or sha256(data) != latest["sha256"]:
+        raise RuntimeError(f"global v{latest['version']} missing or corrupt in the store")
+    return unpack(data)
+
+
+# ------------------------------------------------------------------------------------------------
+# Island (client) side
+# ------------------------------------------------------------------------------------------------
+
+
+class IslandClient:
+    """Push this island's change, pull the newest global. Rank 0 of an island calls this."""
+
+    def __init__(self, store, island_id: str, *, delta_dtype: torch.dtype = torch.bfloat16,
+                 wait_seconds: float = 0.0, poll_seconds: float = 5.0, bootstrap: bool = False,
+                 join_timeout: float = 3600.0):
+        self.store = store
+        self.island = island_id
+        self.delta_dtype = delta_dtype
+        self.wait_seconds = wait_seconds
+        self.poll_seconds = poll_seconds
+        self.bootstrap = bootstrap
+        self.join_timeout = join_timeout
+        self.ref: dict[str, torch.Tensor] | None = None  # weights the next delta is taken against (CPU fp32)
+        self.base_version = -1  # global version this island's lineage last pulled
+        existing = [k for k in store.list(f"deltas/{island_id}/") if k.endswith(".json")]
+        self.seq = 1 + max([int(Path(k).stem) for k in existing], default=-1)
+        self.last_sync_t = time.monotonic()
+        self.tokens_since = 0
+        self.steps_since = 0
+
+    def join(self, model: torch.nn.Module) -> int:
+        """Load the newest global into `model` (or publish v0 from it when bootstrapping an empty store)."""
+        t0 = time.monotonic()
+        while True:
+            latest = read_latest(self.store)
+            if latest is not None:
+                self._load(model, latest)
+                return latest["version"]
+            if self.bootstrap:
+                latest = publish_global(self.store, 0, params_of(model), {"bootstrap": self.island})
+                self._load(model, latest)
+                return 0
+            if time.monotonic() - t0 > self.join_timeout:
+                raise TimeoutError("no global weights in the island store")
+            time.sleep(self.poll_seconds)
+
+    @torch.no_grad()
+    def _load(self, model: torch.nn.Module, latest: dict[str, Any]) -> None:
+        g = fetch_global(self.store, latest)
+        own = params_of(model)
+        missing = [k for k in own if k not in g]
+        if missing:
+            raise RuntimeError(f"global v{latest['version']} lacks {len(missing)} parameters (e.g. {missing[0]})")
+        for k, p in own.items():
+            p.data.copy_(g[k].to(p.device, p.dtype))
+        self.ref = {k: g[k].float().clone() for k in own}
+        self.base_version = int(latest["version"])
+
+    def pull(self, model: torch.nn.Module) -> int | None:
+        """Load a newer global if there is one (no push). Returns its version."""
+        latest = read_latest(self.store)
+        if latest is not None and int(latest["version"]) > self.base_version:
+            self._load(model, latest)
+            return int(latest["version"])
+        return None
+
+    def note(self, tokens: int) -> None:
+        self.tokens_since += int(tokens)
+        self.steps_since += 1
+
+    def due(self, sync_steps: int, sync_seconds: float) -> bool:
+        if sync_steps > 0 and self.steps_since >= sync_steps:
+            return True
+        return sync_seconds > 0 and self.steps_since > 0 and (time.monotonic() - self.last_sync_t) >= sync_seconds
+
+    @torch.no_grad()
+    def sync(self, model: torch.nn.Module, step: int, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Push the delta since the last sync; pull a newer global when there is one (waiting up to
+        `wait_seconds` for it). Returns what happened."""
+        assert self.ref is not None, "join() first"
+        own = params_of(model)
+        cur = {k: p.detach().float().cpu() for k, p in own.items()}
+        delta = {k: cur[k] - self.ref[k] for k in own}
+        blob = pack(delta, self.delta_dtype)
+        key = f"deltas/{self.island}/{self.seq:08d}"
+        meta = {"island": self.island, "seq": self.seq, "base_version": self.base_version, "tokens": self.tokens_since,
+                "steps": self.steps_since, "step": step, "sha256": sha256(blob), "time": time.time(), **(extra or {})}
+        self.store.put(key + ".safetensors", blob)
+        self.store.put(key + ".json", json.dumps(meta).encode())  # metadata last: the commit marker
+        self.seq += 1
+        # The next delta continues from here unless a newer global replaces the weights below.
+        # Keep the pushed weights exactly as the coordinator will see them (rounded to delta_dtype).
+        self.ref = {k: self.ref[k] + delta[k].to(self.delta_dtype).float() for k in own}
+        self.tokens_since = 0
+        self.steps_since = 0
+        self.last_sync_t = time.monotonic()
+        pulled = None
+        t0 = time.monotonic()
+        while True:
+            latest = read_latest(self.store)
+            if latest is not None and int(latest["version"]) > self.base_version:
+                self._load(model, latest)
+                pulled = int(latest["version"])
+                break
+            if time.monotonic() - t0 >= self.wait_seconds:
+                break
+            time.sleep(self.poll_seconds)
+        self.store.put(f"islands/{self.island}.json", json.dumps({"island": self.island, "step": step,
+                                                                    "base_version": self.base_version, "time": time.time(),
+                                                                    **(extra or {})}).encode())
+        return {"pushed": meta["seq"], "pulled": pulled, "base_version": self.base_version,
+                "delta_bytes": len(blob), "sync_s": round(time.monotonic() - self.last_sync_t, 2)}
+
+
+# ------------------------------------------------------------------------------------------------
+# Coordinator
+# ------------------------------------------------------------------------------------------------
+
+
+class OuterNesterov:
+    """DiLoCo's outer step: g = -(weighted mean of island deltas); m = mu*m + g; w -= lr*(mu*m + g)."""
+
+    def __init__(self, lr: float = 0.7, momentum: float = 0.9):
+        self.lr, self.mu = lr, momentum
+        self.m: dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def step(self, w: dict[str, torch.Tensor], outer_grad: dict[str, torch.Tensor]) -> None:
+        for k, g in outer_grad.items():
+            m = self.m.get(k)
+            if m is None:
+                m = torch.zeros_like(g)
+                self.m[k] = m
+            m.mul_(self.mu).add_(g)
+            w[k].sub_(self.lr * (g + self.mu * m))
+
+
+def aggregate(deltas: list[tuple[dict[str, torch.Tensor], float]]) -> dict[str, torch.Tensor]:
+    """Weighted mean of deltas (weights need not sum to one)."""
+    tot = sum(w for _, w in deltas)
+    out: dict[str, torch.Tensor] = {}
+    for d, w in deltas:
+        for k, v in d.items():
+            acc = out.get(k)
+            if acc is None:
+                out[k] = v.float() * (w / tot)
+            else:
+                acc.add_(v.float(), alpha=w / tot)
+    return out
+
+
+class Coordinator:
+    def __init__(self, store, *, outer_lr: float = 0.7, momentum: float = 0.9, min_islands: int = 1,
+                 round_timeout: float = 1800.0, max_staleness: int = 4, staleness_decay: float = 0.5,
+                 keep_globals: int = 6, poll_seconds: float = 10.0):
+        self.store = store
+        self.opt = OuterNesterov(outer_lr, momentum)
+        self.min_islands = min_islands
+        self.round_timeout = round_timeout
+        self.max_staleness = max_staleness
+        self.staleness_decay = staleness_decay
+        self.keep_globals = keep_globals
+        self.poll_seconds = poll_seconds
+        self.consumed: dict[str, int] = {}  # island -> highest delta seq applied
+        self.version = -1
+        self.w: dict[str, torch.Tensor] | None = None
+        self.log: list[dict[str, Any]] = []
+        self._resume()
+
+    def _resume(self) -> None:
+        st = self.store.get("coord/state.json")
+        latest = read_latest(self.store)
+        if latest is None:
+            return
+        self.w = {k: v.float().clone() for k, v in fetch_global(self.store, latest).items()}
+        self.version = int(latest["version"])
+        if st:
+            s = json.loads(st)
+            if int(s.get("version", -1)) == self.version:
+                self.consumed = {k: int(v) for k, v in s.get("consumed", {}).items()}
+                mom = self.store.get("coord/momentum.safetensors")
+                if mom:
+                    self.opt.m = {k: v.float().clone() for k, v in unpack(mom).items()}
+            else:
+                # The state file is from an older version than LATEST (crash between the two writes):
+                # deltas applied into LATEST are those with seq <= the ones recorded in LATEST itself.
+                self.consumed = {k: int(v) for k, v in (latest.get("consumed") or {}).items()}
+
+    def pending(self) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        for k in self.store.list("deltas/"):
+            if not k.endswith(".json"):
+                continue
+            parts = k.split("/")
+            island, seq = parts[1], int(Path(parts[2]).stem)
+            if seq <= self.consumed.get(island, -1):
+                continue
+            meta = json.loads(self.store.get(k) or b"{}")
+            if meta:
+                out.setdefault(island, []).append(meta)
+        for v in out.values():
+            v.sort(key=lambda m: m["seq"])
+        return out
+
+    def ready(self, pend: dict[str, list[dict[str, Any]]], since: float) -> bool:
+        if not pend:
+            return False
+        if len(pend) >= self.min_islands:
+            return True
+        return time.monotonic() - since >= self.round_timeout
+
+    @torch.no_grad()
+    def round(self, pend: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+        assert self.w is not None, "no global weights yet (an island bootstraps v0)"
+        parts: list[tuple[dict[str, torch.Tensor], float]] = []
+        used, dropped = {}, {}
+        for island, metas in pend.items():
+            summed: dict[str, torch.Tensor] | None = None
+            tokens = 0.0
+            weight = 0.0
+            for m in metas:
+                stale = self.version - int(m["base_version"])
+                self.consumed[island] = max(self.consumed.get(island, -1), int(m["seq"]))
+                if stale > self.max_staleness:
+                    dropped[f"{island}/{m['seq']}"] = stale
+                    continue
+                blob = self.store.get(f"deltas/{island}/{int(m['seq']):08d}.safetensors")
+                if blob is None or sha256(blob) != m["sha256"]:
+                    dropped[f"{island}/{m['seq']}"] = "corrupt"
+                    continue
+                d = unpack(blob)
+                if summed is None:
+                    summed = {k: v.float() for k, v in d.items()}
+                else:
+                    for k, v in d.items():
+                        summed[k].add_(v.float())
+                t = max(1.0, float(m.get("tokens", 1)))
+                tokens += t
+                weight += t * (self.staleness_decay ** max(0, stale))
+            if summed is not None:
+                # One island's consecutive pushes are pieces of one trajectory: their sum is its change.
+                parts.append((summed, weight))
+                used[island] = {"seqs": [m["seq"] for m in metas], "tokens": tokens, "weight": round(weight, 1)}
+        if parts:
+            mean = aggregate(parts)
+            outer_grad = {k: -v for k, v in mean.items() if k in self.w}
+            self.opt.step(self.w, outer_grad)
+        self.version += 1
+        publish_global(self.store, self.version, self.w, {"consumed": self.consumed, "used": used})
+        self.store.put("coord/momentum.safetensors", pack(self.opt.m, torch.float32) if self.opt.m else pack({"_": torch.zeros(1)}))
+        self.store.put("coord/state.json", json.dumps({"version": self.version, "consumed": self.consumed}).encode())
+        self._gc()
+        rec = {"version": self.version, "used": used, "dropped": dropped, "time": time.time()}
+        self.log.append(rec)
+        return rec
+
+    def _gc(self) -> None:
+        for k in self.store.list("global/"):
+            if k.endswith(".safetensors"):
+                v = int(Path(k).stem[1:])
+                if v <= self.version - self.keep_globals:
+                    self.store.delete(k)
+        for k in self.store.list("deltas/"):
+            parts = k.split("/")
+            if len(parts) == 3:
+                seq = int(Path(parts[2]).stem.split(".")[0])
+                if seq <= self.consumed.get(parts[1], -1) - 2:
+                    self.store.delete(k)
+
+    def run(self, max_rounds: int = 0) -> None:
+        since = time.monotonic()
+        while self.w is None:
+            self._resume()
+            if self.w is None:
+                time.sleep(self.poll_seconds)
+        rounds = 0
+        while True:
+            pend = self.pending()
+            if self.ready(pend, since):
+                rec = self.round(pend)
+                print(f"[coord] v{rec['version']} used={json.dumps(rec['used'])} dropped={rec['dropped']}", flush=True)
+                since = time.monotonic()
+                rounds += 1
+                if max_rounds and rounds >= max_rounds:
+                    return
+            else:
+                time.sleep(self.poll_seconds)
+
+
+def status(store) -> dict[str, Any]:
+    latest = read_latest(store)
+    hb = {}
+    for k in store.list("islands/"):
+        hb[Path(k).stem] = json.loads(store.get(k) or b"{}")
+    pend = {}
+    for k in store.list("deltas/"):
+        if k.endswith(".json"):
+            pend.setdefault(k.split("/")[1], []).append(int(Path(k).stem))
+    return {"latest": {k: v for k, v in (latest or {}).items() if k != "consumed"}, "islands": hb, "deltas_in_store": pend}
+
+
+def init_from_checkpoint(store, ckpt: str) -> dict[str, Any]:
+    from safetensors.torch import load_file
+
+    sd = load_file(str(Path(ckpt) / "model.safetensors") if Path(ckpt).is_dir() else ckpt)
+    return publish_global(store, 0, {k: v.float() for k, v in sd.items()}, {"init": Path(ckpt).name})
+
+
+def main(argv: Iterable[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("coordinate", help="run the outer loop")
+    c.add_argument("--store", required=True)
+    c.add_argument("--outer-lr", type=float, default=0.7)
+    c.add_argument("--outer-momentum", type=float, default=0.9)
+    c.add_argument("--min-islands", type=int, default=1, help="start a round once this many islands pushed")
+    c.add_argument("--round-timeout", type=float, default=1800.0, help="or this many seconds after the last round")
+    c.add_argument("--max-staleness", type=int, default=4)
+    c.add_argument("--staleness-decay", type=float, default=0.5)
+    c.add_argument("--keep-globals", type=int, default=6)
+    c.add_argument("--poll-seconds", type=float, default=10.0)
+    c.add_argument("--max-rounds", type=int, default=0)
+    s = sub.add_parser("status")
+    s.add_argument("--store", required=True)
+    i = sub.add_parser("init", help="publish v0 from a checkpoint (dir with model.safetensors, FP32 or BF16)")
+    i.add_argument("--store", required=True)
+    i.add_argument("--from", dest="src", required=True)
+    a = ap.parse_args(list(argv) if argv is not None else None)
+    store = open_store(a.store)
+    if a.cmd == "coordinate":
+        Coordinator(store, outer_lr=a.outer_lr, momentum=a.outer_momentum, min_islands=a.min_islands,
+                    round_timeout=a.round_timeout, max_staleness=a.max_staleness, staleness_decay=a.staleness_decay,
+                    keep_globals=a.keep_globals, poll_seconds=a.poll_seconds).run(a.max_rounds)
+    elif a.cmd == "status":
+        print(json.dumps(status(store), indent=1))
+    elif a.cmd == "init":
+        print(json.dumps({k: v for k, v in init_from_checkpoint(store, a.src).items() if k != "consumed"}))
+
+
+if __name__ == "__main__":
+    main()

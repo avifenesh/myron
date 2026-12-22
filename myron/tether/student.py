@@ -1,0 +1,331 @@
+"""Tether student: trains on teacher records, no target model in the process.
+
+    TETHER_STREAM_TOKEN=... python -m myron.tether.student --feed http://teacher:18080 \
+        --output-dir ckpt/glim-s1 --lr 5e-4 --max-steps 20000 --grad-accum-steps 1
+
+    python -m myron.tether.student --spool /data/spool/w0 --spool-epochs 2 ...   # from a feature cache
+
+The student takes the Tether config, the target's embedding and lm_head, and validation records from
+the teacher, so it trains exactly the drafter the teacher's features were captured for. Records are
+fetched and decoded on background threads; a record is acked only after the optimizer step that used
+it, so a student that dies loses nothing (the teacher reissues the claim). With --island-store the
+student is one island of a DiLoCo run (myron.tether.islands).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from myron.tether import stream as st
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--feed", action="append", default=[], help="teacher URL (repeat for several teachers)")
+    ap.add_argument("--spool", action="append", default=[], help="spool directory to train from (feature cache)")
+    ap.add_argument("--spool-epochs", type=int, default=1)
+    ap.add_argument("--streams", type=int, default=4, help="parallel HTTP fetchers per teacher")
+    ap.add_argument("--prefetch", type=int, default=6, help="decoded records held ready")
+    ap.add_argument("--student-id", default="")
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--lr", type=float, default=5e-4)
+    ap.add_argument("--trunk-lr-scale", type=float, default=0.08)
+    ap.add_argument("--pre-head-norm-lr-scale", type=float, default=4.0)
+    ap.add_argument("--selector-lr-scale", type=float, default=1.5)
+    ap.add_argument("--codebook-lr-scale", type=float, default=3.5)
+    ap.add_argument("--max-steps", type=int, default=20000, help="length of the LR schedule (optimizer steps)")
+    ap.add_argument("--warmup-steps", type=int, default=0, help="0: min(250, max(20, steps/15)) as online")
+    ap.add_argument("--grad-accum-steps", type=int, default=1, help="micro-batches per optimizer step")
+    ap.add_argument("--student-rows", type=int, default=4, help="rows per micro-batch (records are split to this)")
+    ap.add_argument("--resume-from", default="", help="weights to start from (a checkpoint dir)")
+    ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--save-every", type=int, default=250, help="training state for resume")
+    ap.add_argument("--agree-mask", choices=("off", "all", "external"), default="external",
+                    help="drop slots after the observed text leaves the teacher's greedy path (external: rows whose domain starts with 'x.')")
+    ap.add_argument("--compile-student", action="store_true")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--seed", type=int, default=20261222)
+    ap.add_argument("--stop-file", default="", help="when this file appears, save state and exit (another job wants the GPU)")
+    # islands
+    ap.add_argument("--island-store", default="", help="dir, ssh://host/path or s3://bucket/prefix")
+    ap.add_argument("--island-id", default="")
+    ap.add_argument("--island-sync-steps", type=int, default=0)
+    ap.add_argument("--island-sync-seconds", type=float, default=0.0)
+    ap.add_argument("--island-wait-seconds", type=float, default=120.0, help="after a push, how long to wait for a newer global")
+    ap.add_argument("--island-bootstrap", action="store_true", help="publish this student's weights as v0 when the store is empty")
+    ap.add_argument("--island-delta-dtype", choices=("bf16", "fp32"), default="bf16")
+    return ap
+
+
+def _sha_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def evaluate_records(model, val, cfg, device, emb, head) -> dict[str, Any]:
+    from myron.tether.model import compute_dpace_tether_loss
+
+    model.eval()
+    dom: dict[str, dict[str, float]] = {}
+    k_blk = cfg.default_block_size
+    with torch.no_grad():
+        for meta, t in val:
+            b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
+                                  block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
+            bmask = model.build_window_bool_mask(b["anchors"], b["max_l"], block_size=k_blk, ctx_valid_mask=b["ctx_valid"])
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                base_h, deltas, u = model.forward_training(
+                    b["bonus_emb"], b["anchor_hidden"], b["kv_padded"], b["anchors"], b["prefix_emb"],
+                    bonus_ple_emb=None, prefix_ple_embs=None, use_dagger=(model.token_feedback is not None),
+                    bonus_ids=b["bonus_ids"], prev2_ids=b["prev2_ids"], prev1_ids=b["prev1_ids"], embed_weight=emb,
+                    lm_head_weight=head, ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk,
+                    bool_attn_mask=bmask)
+            for r, d in enumerate(meta["domains"]):
+                _, m = compute_dpace_tether_loss(
+                    base_h[r : r + 1], None if deltas is None else deltas[r : r + 1], b["teacher_mixed_h"][r : r + 1],
+                    b["target_top_ids"][r : r + 1], b["target_top_lp"][r : r + 1], head, b["valid_mask"][r : r + 1],
+                    u_slots=u[r : r + 1], bonus_ids=b["bonus_ids"][r : r + 1], teacher_prefix_ids=b["prefix_ids"][r : r + 1],
+                    candidate_selector=model.candidate_selector, shortlist_k=cfg.shortlist_k,
+                    base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
+                    feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost,
+                    inject_missing_gt=False)
+                s = dom.setdefault(d, {"n": 0, "loss": 0.0, "exp_tok": 0.0, "s0": 0.0, "s1": 0.0})
+                s["n"] += 1
+                s["loss"] += m["loss"]
+                s["exp_tok"] += m["expected_tokens_per_cycle"]
+                s["s0"] += m["slot0_acc"]
+                s["s1"] += m["slot1_acc"]
+    model.train()
+    out = {"by_domain": {}}
+    n_all = sum(s["n"] for s in dom.values())
+    for d, s in sorted(dom.items()):
+        n = max(1, s["n"])
+        out["by_domain"][d] = {"count": s["n"], "loss": round(s["loss"] / n, 4), "expected_tokens_per_cycle": round(s["exp_tok"] / n, 3),
+                               "slot0_acc": round(s["s0"] / n, 4), "slot1_acc": round(s["s1"] / n, 4)}
+    out["overall_expected_tokens_per_cycle"] = round(sum(s["exp_tok"] for s in dom.values()) / max(1, n_all), 3)
+    out["overall_loss"] = round(sum(s["loss"] for s in dom.values()) / max(1, n_all), 4)
+    return out
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    from safetensors.torch import load_file
+
+    from myron.tether.model import (
+        Qwen4TetherConfig,
+        Qwen4TetherModel,
+        compute_dpace_tether_loss,
+    )
+    from myron.tether.train import build_optimizer, save_tether_checkpoint
+
+    if not args.feed and not args.spool:
+        raise SystemExit("give --feed URL or --spool DIR")
+    if args.stop_file and os.path.exists(args.stop_file):
+        raise SystemExit(f"{args.stop_file} exists: another job holds the GPU")
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device(args.device)
+    torch.cuda.set_device(device)
+    student_id = args.student_id or f"{os.uname().nodename}-{device.index or 0}"
+    token = os.environ.get("TETHER_STREAM_TOKEN", "")
+
+    # Run description, frozen target weights and validation records: from the teacher or the spool.
+    if args.feed:
+        feed = st.HttpFeed(args.feed, student=student_id, streams=args.streams, prefetch=args.prefetch, token=token)
+        info = feed.info()
+        frozen = out_dir / f"frozen-{info['frozen_sha256'][:16]}.safetensors"
+        if not frozen.is_file() or _sha_file(frozen) != info["frozen_sha256"]:
+            t0 = time.perf_counter()
+            data = feed.frozen()
+            frozen.with_suffix(".part").write_bytes(data)
+            os.replace(frozen.with_suffix(".part"), frozen)
+            print(f"[student] fetched target embedding + head ({len(data) / 1e9:.2f} GB in {time.perf_counter() - t0:.0f}s)", flush=True)
+        val = feed.val_records(int(info.get("val_records", 0)))
+    else:
+        info = json.loads((Path(args.spool[0]) / "info.json").read_text())
+        frozen = Path(args.spool[0]) / "frozen.safetensors"
+        vdir = Path(args.spool[0]) / "val"
+        val = [st.decode_record(p.read_bytes()) for p in sorted(vdir.glob("rec-*.ttr"))] if vdir.is_dir() else []
+        feed = st.SpoolFeed(args.spool, epochs=args.spool_epochs, seed=args.seed, prefetch=args.prefetch)
+    for a in args.spool[1:]:
+        if json.loads((Path(a) / "info.json").read_text())["frozen_sha256"] != info["frozen_sha256"]:
+            raise SystemExit(f"{a}: features of another target")
+    fz = load_file(str(frozen), device=str(device))
+    emb, head = fz["embed"], fz["lm_head"]
+    cfg = Qwen4TetherConfig.from_dict(info["cfg"])
+    cfg.save_pretrained(out_dir) if hasattr(cfg, "save_pretrained") else None
+    print(f"[student] {student_id}: target {info.get('model_path')} layers={cfg.target_kv_layer_ids} win={cfg.kv_window_size}+{cfg.kv_sink_tokens} "
+          f"anchors={info.get('anchors_per_seq')} region={info.get('region_len')} kv_wire={info.get('kv_wire')} val={len(val)}", flush=True)
+
+    model = Qwen4TetherModel(cfg).to(device=device, dtype=torch.float32)
+    warm = False
+    if args.resume_from:
+        sd = load_file(str(Path(args.resume_from) / "model.safetensors"))
+        loaded, skipped = model.warm_start_from_v2_state_dict(sd, embed_weight=emb, lm_head_weight=head)
+        warm = (model.candidate_selector is not None) or cfg.use_gdn_state_readout
+        print(f"[student] loaded {loaded} tensors from {args.resume_from} (skipped {len(skipped)})", flush=True)
+    optimizer = build_optimizer(model, args.lr, warm_started_v3=warm, trunk_lr_scale=args.trunk_lr_scale,
+                                pre_head_norm_lr_scale=args.pre_head_norm_lr_scale, selector_lr_scale=args.selector_lr_scale,
+                                codebook_lr_scale=args.codebook_lr_scale)
+    total = max(1, args.max_steps)
+    warmup = args.warmup_steps or min(250, max(20, total // 15))
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup:
+            return float(step + 1) / float(max(1, warmup))
+        prog = float(step - warmup) / float(max(1, total - warmup))
+        return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    step = 0
+    state_p = out_dir / "student_state.pt"
+    if state_p.is_file():
+        s = torch.load(state_p, map_location=device, weights_only=False)
+        model.load_state_dict(s["model"])
+        optimizer.load_state_dict(s["optimizer"])
+        scheduler.load_state_dict(s["scheduler"])
+        step = int(s["step"])
+        print(f"[student] resumed training state at step {step}", flush=True)
+    if args.compile_student:
+        for lyr in model.layers:
+            for attr in ("gdn_attn", "attention_conv", "self_attn", "mlp", "mlp_conv"):
+                subm = getattr(lyr, attr, None)
+                if subm is not None:
+                    subm.forward = torch.compile(subm.forward, dynamic=True)
+
+    island = None
+    if args.island_store:
+        from myron.tether import islands as isl
+
+        island = isl.IslandClient(isl.open_store(args.island_store), args.island_id or student_id,
+                                  delta_dtype=torch.bfloat16 if args.island_delta_dtype == "bf16" else torch.float32,
+                                  wait_seconds=args.island_wait_seconds, bootstrap=args.island_bootstrap)
+        v = island.join(model)
+        print(f"[island] {island.island} joined at global v{v}", flush=True)
+
+    def save_state() -> None:
+        tmp = state_p.with_suffix(".tmp")
+        torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(), "step": step}, tmp)
+        os.replace(tmp, state_p)
+
+    k_blk = cfg.default_block_size
+    best = -1.0
+    grad_accum = max(1, args.grad_accum_steps)
+    pending: list[tuple] = []
+    micro = 0
+    tok_acc = anc_acc = 0
+    kept_acc = []
+
+    t_run = time.perf_counter()
+    tot_tok = tot_anchor = 0
+    compute_s = 0.0
+    def micro_batches():
+        for item in feed:
+            _, _seq, meta, t = item
+            parts = st.split_record(t, args.student_rows)
+            row0 = 0
+            for j, p in enumerate(parts):
+                n = int(p["lengths"].numel())
+                doms = meta["domains"][row0 : row0 + n]
+                row0 += n
+                yield (item if j == len(parts) - 1 else None), doms, p
+
+    for done_item, doms, t in micro_batches():
+        t0 = time.perf_counter()
+        b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k, block_size=k_blk,
+                              device=device, eos_id=int(cfg.eos_token_id))
+        if args.agree_mask != "off":
+            sel = None
+            if args.agree_mask == "external":
+                sel = torch.tensor([str(d).startswith("x.") for d in doms], device=device)
+            if sel is None or bool(sel.any()):
+                kept_acc.append(st.apply_agreement_mask(b, sel))
+        bmask = model.build_window_bool_mask(b["anchors"], b["max_l"], block_size=k_blk, ctx_valid_mask=b["ctx_valid"])
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            base_h, deltas, u = model.forward_training(
+                b["bonus_emb"], b["anchor_hidden"], b["kv_padded"], b["anchors"], b["prefix_emb"],
+                bonus_ple_emb=None, prefix_ple_embs=None, use_dagger=False, bonus_ids=b["bonus_ids"],
+                prev2_ids=b["prev2_ids"], prev1_ids=b["prev1_ids"], embed_weight=emb, lm_head_weight=head,
+                ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk, bool_attn_mask=bmask)
+        loss, metrics = compute_dpace_tether_loss(
+            base_h, deltas, b["teacher_mixed_h"], b["target_top_ids"], b["target_top_lp"], head, b["valid_mask"],
+            u_slots=u, bonus_ids=b["bonus_ids"], teacher_prefix_ids=b["prefix_ids"], candidate_selector=model.candidate_selector,
+            shortlist_k=cfg.shortlist_k, base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
+            feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=True)
+        (loss / float(grad_accum)).backward()
+        del b, base_h, deltas, u
+        micro += 1
+        if done_item is not None:
+            pending.append(done_item)
+        tok_acc += int(t["tokens"].numel())
+        anc_acc += int(t["anchors"].numel())
+        if micro < grad_accum:
+            compute_s += time.perf_counter() - t0
+            continue
+        micro = 0
+        gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        scheduler.step()
+        step += 1
+        torch.cuda.synchronize(device)
+        compute_s += time.perf_counter() - t0
+        for it in pending:
+            feed.ack(it)
+        pending.clear()
+        tot_tok += tok_acc
+        tot_anchor += anc_acc
+        if island is not None:
+            island.note(tok_acc)
+        tok_acc = anc_acc = 0
+        if step <= 5 or step % 25 == 0:
+            el = time.perf_counter() - t_run
+            fs = feed.stats
+            kept = sum(kept_acc) / len(kept_acc) if kept_acc else 1.0
+            kept_acc.clear()
+            print(f"[step {step}] loss={metrics['loss']:.4f} base={metrics['base_kl']:.4f} cond={metrics['cond_kl']:.4f} "
+                  f"s0={metrics['slot0_acc']:.3f} s1={metrics['slot1_acc']:.3f} exp_tok={metrics['expected_tokens_per_cycle']:.3f} "
+                  f"gnorm={gnorm:.3f} lr={scheduler.get_last_lr()[0]:.2e} | consumed tok/s={tot_tok / el:,.0f} anchors/s={tot_anchor / el:,.0f} "
+                  f"busy={compute_s / el:.0%} wait={fs['wait_s']:.0f}s in={fs['bytes'] / el / 1e6:.1f} MB/s agree_kept={kept:.2f} "
+                  f"mem={torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB", flush=True)
+        if island is not None and island.due(args.island_sync_steps, args.island_sync_seconds):
+            r = island.sync(model, step, {"tok_s": round(tot_tok / (time.perf_counter() - t_run))})
+            print(f"[island] {json.dumps(r)}", flush=True)
+        if args.save_every and step % args.save_every == 0:
+            save_state()
+        if args.eval_every and step % args.eval_every == 0 and val:
+            vs = evaluate_records(model, val, cfg, device, emb, head)
+            print(f"[VAL step {step}] {json.dumps(vs)}", flush=True)
+            save_tether_checkpoint(model, out_dir / "latest", step, vs)
+            if vs["overall_expected_tokens_per_cycle"] >= best:
+                best = vs["overall_expected_tokens_per_cycle"]
+                save_tether_checkpoint(model, out_dir / "best", step, vs)
+        if step >= args.max_steps:
+            break
+        if args.stop_file and os.path.exists(args.stop_file):
+            print(f"[student] {args.stop_file} exists: saving state at step {step} and yielding the GPU", flush=True)
+            break
+    save_state()
+    save_tether_checkpoint(model, out_dir / "last", step, None)
+    feed.close()
+    print(f"[student] DONE {step} steps, {tot_tok:,} tokens, best val {best:.3f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
