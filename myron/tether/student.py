@@ -155,7 +155,18 @@ def main() -> None:
             frozen.with_suffix(".part").write_bytes(data)
             os.replace(frozen.with_suffix(".part"), frozen)
             print(f"[student] fetched target embedding + head ({len(data) / 1e9:.2f} GB in {time.perf_counter() - t0:.0f}s)", flush=True)
-        val = feed.val_records(int(info.get("val_records", 0)))
+        n_val = int(info.get("val_records", 0))
+        vdir = out_dir / "val"
+        have = sorted(vdir.glob("rec-*.ttr")) if vdir.is_dir() else []
+        if len(have) != n_val:
+            vdir.mkdir(exist_ok=True)
+            for i in range(n_val):
+                p = vdir / st.spool_name(i)
+                if not p.is_file():
+                    p.with_suffix(".part").write_bytes(feed._req("GET", f"{feed.urls[0]}/val/{i}", 1800))
+                    os.replace(p.with_suffix(".part"), p)
+            have = sorted(vdir.glob("rec-*.ttr"))
+        val = [st.decode_record(p.read_bytes()) for p in have]
     else:
         info = json.loads((Path(args.spool[0]) / "info.json").read_text())
         frozen = Path(args.spool[0]) / "frozen.safetensors"
