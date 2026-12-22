@@ -219,11 +219,15 @@ def test_http_store_roundtrip(tmp_path):
     srv = isl.serve_store(str(tmp_path / "d"), "127.0.0.1", 0, token="t")
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     s = isl.HttpStore(f"http://127.0.0.1:{srv.server_address[1]}", token="t")
+    s.PART = 7  # force a multi-part upload
+    big = bytes(range(256)) * 3
+    s.put("global/v000001.safetensors", big)
+    assert s.get("global/v000001.safetensors") == big
     s.put("deltas/a/00000001.json", b"{}")
     assert s.get("deltas/a/00000001.json") == b"{}" and s.get("nope/x") is None
     assert s.list("deltas/") == ["deltas/a/00000001.json"]
     s.delete("deltas/a/00000001.json")
-    assert s.list("deltas/") == []
+    assert s.list("deltas/") == [] and s.list("") == ["global/v000001.safetensors"]
     bad = isl.HttpStore(f"http://127.0.0.1:{srv.server_address[1]}", token="wrong")
     try:
         bad.get("x")

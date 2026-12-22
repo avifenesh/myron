@@ -89,11 +89,13 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> di
     dom: dict[str, dict[str, float]] = {}
     k_blk = cfg.default_block_size
     with torch.no_grad():
-        rows = []
-        for meta, t in val:
-            for i, part in enumerate(st.split_record(t, 1)):
-                rows.append(({"domains": meta["domains"][i : i + 1]}, part))
-        for meta, t in rows:
+        def rows():
+            for raw in val:
+                meta, t = st.decode_record(raw)
+                for i, part in enumerate(st.split_record(t, 1)):
+                    yield {"domains": meta["domains"][i : i + 1]}, part
+
+        for meta, t in rows():
             b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
                                   block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
             akw = attn_kwargs(b) if attn_kwargs is not None else {"bool_attn_mask": model.build_window_bool_mask(
@@ -214,12 +216,12 @@ def main() -> None:
                     p.with_suffix(".part").write_bytes(feed._req("GET", f"{feed.urls[0]}/val/{i}", 1800))
                     os.replace(p.with_suffix(".part"), p)
             have = sorted(vdir.glob("rec-*.ttr"))
-        val = [st.decode_record(p.read_bytes()) for p in have]
+        val = [p.read_bytes() for p in have]  # decoded at evaluation time: host RAM is small on some boxes
     else:
         info = json.loads((Path(args.spool[0]) / "info.json").read_text())
         frozen = Path(args.spool[0]) / "frozen.safetensors"
         vdir = Path(args.spool[0]) / "val"
-        val = [st.decode_record(p.read_bytes()) for p in sorted(vdir.glob("rec-*.ttr"))] if vdir.is_dir() else []
+        val = [p.read_bytes() for p in sorted(vdir.glob("rec-*.ttr"))] if vdir.is_dir() else []
         feed = st.SpoolFeed(args.spool, epochs=args.spool_epochs, seed=args.seed, prefetch=args.prefetch)
     for a in args.spool[1:]:
         if json.loads((Path(a) / "info.json").read_text())["frozen_sha256"] != info["frozen_sha256"]:
@@ -303,7 +305,7 @@ def main() -> None:
 
     if args.attn == "flex" and val:
         # The block-sparse path must give the dense path's loss: check once on a slice of a validation row.
-        _meta0, t0v = val[0]
+        _meta0, t0v = st.decode_record(val[0])
         tv = split_anchors(st.split_record(t0v, 1)[0], 16)[0]
         b = st.assemble_batch(tv, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
                               block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))

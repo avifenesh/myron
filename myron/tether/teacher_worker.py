@@ -174,6 +174,18 @@ def main() -> None:
 
     # The student needs the target's own embedding and head (quantized teachers included): ship them once.
     frozen_path = state_dir / "frozen.safetensors"
+    if frozen_path.is_file():
+        # A spool resumed by another teacher (say the exact 4-bit one after the FP8 one) must ship the
+        # same embedding and head, or the records on disk and the new ones disagree.
+        from safetensors.torch import load_file
+
+        old = load_file(str(frozen_path))
+        same = (torch.equal(old["embed"], capturer.embed_weight.detach().to(torch.bfloat16).cpu())
+                and torch.equal(old["lm_head"], capturer.lm_head_weight.detach().to(torch.bfloat16).cpu()))
+        print(f"[teacher] spool frozen weights {'match' if same else 'DIFFER from'} this teacher's embedding/head", flush=True)
+        if not same:
+            raise SystemExit("this spool belongs to a teacher with another embedding/head: use a new --spool")
+        del old
     if not frozen_path.is_file():
         from safetensors.torch import save_file
 
