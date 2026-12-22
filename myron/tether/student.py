@@ -46,7 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-steps", type=int, default=20000, help="length of the LR schedule (optimizer steps)")
     ap.add_argument("--warmup-steps", type=int, default=0, help="0: min(250, max(20, steps/15)) as online")
     ap.add_argument("--grad-accum-steps", type=int, default=1, help="micro-batches per optimizer step")
-    ap.add_argument("--student-rows", type=int, default=4, help="rows per micro-batch (records are split to this)")
+    ap.add_argument("--student-rows", type=int, default=1, help="rows per micro-batch (records are split to this)")
+    ap.add_argument("--student-anchors", type=int, default=0, help="anchors per micro-batch row group (0: all of the row's)")
+    ap.add_argument("--mix-records", type=int, default=4,
+                    help="shuffle micro-batches across this many records, so one step mixes many rows")
+    ap.add_argument("--attn", choices=("flex", "sdpa"), default="flex",
+                    help="cross-attention over the target K/V: flex (block-sparse sink+window mask) or sdpa (dense bool mask)")
     ap.add_argument("--resume-from", default="", help="weights to start from (a checkpoint dir)")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=250, help="training state for resume")
@@ -75,24 +80,28 @@ def _sha_file(p: Path) -> str:
     return h.hexdigest()
 
 
-def evaluate_records(model, val, cfg, device, emb, head) -> dict[str, Any]:
+def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> dict[str, Any]:
     from myron.tether.model import compute_dpace_tether_loss
 
     model.eval()
     dom: dict[str, dict[str, float]] = {}
     k_blk = cfg.default_block_size
     with torch.no_grad():
+        rows = []
         for meta, t in val:
+            for i, part in enumerate(st.split_record(t, 1)):
+                rows.append(({"domains": meta["domains"][i : i + 1]}, part))
+        for meta, t in rows:
             b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
                                   block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
-            bmask = model.build_window_bool_mask(b["anchors"], b["max_l"], block_size=k_blk, ctx_valid_mask=b["ctx_valid"])
+            akw = attn_kwargs(b) if attn_kwargs is not None else {"bool_attn_mask": model.build_window_bool_mask(
+                b["anchors"], b["max_l"], block_size=k_blk, ctx_valid_mask=b["ctx_valid"])}
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 base_h, deltas, u = model.forward_training(
                     b["bonus_emb"], b["anchor_hidden"], b["kv_padded"], b["anchors"], b["prefix_emb"],
                     bonus_ple_emb=None, prefix_ple_embs=None, use_dagger=(model.token_feedback is not None),
                     bonus_ids=b["bonus_ids"], prev2_ids=b["prev2_ids"], prev1_ids=b["prev1_ids"], embed_weight=emb,
-                    lm_head_weight=head, ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk,
-                    bool_attn_mask=bmask)
+                    lm_head_weight=head, ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk, **akw)
             for r, d in enumerate(meta["domains"]):
                 _, m = compute_dpace_tether_loss(
                     base_h[r : r + 1], None if deltas is None else deltas[r : r + 1], b["teacher_mixed_h"][r : r + 1],
@@ -118,6 +127,43 @@ def evaluate_records(model, val, cfg, device, emb, head) -> dict[str, Any]:
     out["overall_expected_tokens_per_cycle"] = round(sum(s["exp_tok"] for s in dom.values()) / max(1, n_all), 3)
     out["overall_loss"] = round(sum(s["loss"] for s in dom.values()) / max(1, n_all), 4)
     return out
+
+
+def make_flex(anchors: torch.Tensor, ctx_valid: torch.Tensor, block_size: int, window: int, sink: int):
+    """Block-sparse mask for the sink + local window: compute scales with the window, not the row."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    local_w = max(1, window - sink) if sink > 0 else window
+    bsz, m = anchors.shape
+    q_len, kv_len = m * block_size, ctx_valid.shape[1]
+    anc_q = anchors.repeat_interleave(block_size, dim=1)  # [B, M*K]
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        a = anc_q[b, q_idx]
+        keep = (kv_idx <= a) & ((kv_idx < sink) | (kv_idx > a - local_w)) if sink > 0 else (kv_idx <= a) & (kv_idx > a - window)
+        return keep & ctx_valid[b, kv_idx]
+
+    return create_block_mask(mask_mod, B=bsz, H=None, Q_LEN=q_len, KV_LEN=kv_len, device=anchors.device)
+
+
+_FLEX = None
+
+
+def flex_fn():
+    global _FLEX
+    if _FLEX is None:
+        from torch.nn.attention.flex_attention import flex_attention
+
+        _FLEX = torch.compile(flex_attention, dynamic=True)
+    return _FLEX
+
+
+def split_anchors(t: dict[str, torch.Tensor], per: int) -> list[dict[str, torch.Tensor]]:
+    """Cut each row's anchors into groups of `per` (anchors are sorted, so a group is a region)."""
+    m = int(t["anchors"].shape[1])
+    if per <= 0 or m <= per:
+        return [t]
+    return [{**t, "anchors": t["anchors"][:, a : a + per], "valid": t["valid"][:, a : a + per]} for a in range(0, m, per)]
 
 
 def main() -> None:
@@ -246,18 +292,77 @@ def main() -> None:
     t_run = time.perf_counter()
     tot_tok = tot_anchor = 0
     compute_s = 0.0
+    def attention_kwargs(b: dict[str, Any]) -> dict[str, Any]:
+        if args.attn == "flex":
+            return {"bool_attn_mask": None, "flex_fn": flex_fn(),
+                    "flex_block_mask": make_flex(b["anchors"], b["ctx_valid"], k_blk, cfg.kv_window_size, cfg.kv_sink_tokens)}
+        return {"bool_attn_mask": model.build_window_bool_mask(b["anchors"], b["max_l"], block_size=k_blk,
+                                                               ctx_valid_mask=b["ctx_valid"])}
+
+    if args.attn == "flex" and val:
+        # The block-sparse path must give the dense path's loss: check once on a slice of a validation row.
+        _meta0, t0v = val[0]
+        tv = split_anchors(st.split_record(t0v, 1)[0], 16)[0]
+        b = st.assemble_batch(tv, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
+                              block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
+        losses = []
+        model.eval()
+        for mode in ("sdpa", "flex"):
+            args.attn = mode
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                bh, dl, uu = model.forward_training(
+                    b["bonus_emb"], b["anchor_hidden"], b["kv_padded"], b["anchors"], b["prefix_emb"],
+                    bonus_ple_emb=None, prefix_ple_embs=None, use_dagger=False, bonus_ids=b["bonus_ids"],
+                    prev2_ids=b["prev2_ids"], prev1_ids=b["prev1_ids"], embed_weight=emb, lm_head_weight=head,
+                    ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk, **attention_kwargs(b))
+                lv, _ = compute_dpace_tether_loss(
+                    bh, dl, b["teacher_mixed_h"], b["target_top_ids"], b["target_top_lp"], head, b["valid_mask"],
+                    u_slots=uu, bonus_ids=b["bonus_ids"], teacher_prefix_ids=b["prefix_ids"],
+                    shortlist_k=cfg.shortlist_k, base_loss_share=cfg.base_loss_share,
+                    survival_floor=cfg.dpace_survival_floor, feedback_from_slot0=cfg.feedback_from_slot0,
+                    slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=False)
+            losses.append(float(lv))
+        model.train()
+        print(f"[student] attention check: sdpa loss {losses[0]:.5f} flex loss {losses[1]:.5f}", flush=True)
+        if abs(losses[0] - losses[1]) > 2e-3 * max(1.0, abs(losses[0])):
+            raise SystemExit("flex attention disagrees with the dense mask; run with --attn sdpa")
+        del b
+
     def micro_batches():
+        """Yield (record to ack when its last piece is used, domains, piece). Pieces (one row's anchor
+        group) of --mix-records records are shuffled together, so an optimizer step sees many rows."""
+        mix_rng = random.Random(args.seed + 1)
+        buf: list = []
+        left: dict[int, int] = {}
+        items: dict[int, tuple] = {}
+
+        def drain(final: bool):
+            mix_rng.shuffle(buf)
+            while buf:
+                key, doms, q, first = buf.pop()
+                left[key] -= 1
+                done = items.pop(key) if left[key] == 0 else None
+                yield done, doms, q, first
+
         for item in feed:
             _, _seq, meta, t = item
-            parts = st.split_record(t, args.student_rows)
+            key = id(item)
+            items[key] = item
             row0 = 0
-            for j, p in enumerate(parts):
+            n_pieces = 0
+            for p in st.split_record(t, args.student_rows):
                 n = int(p["lengths"].numel())
                 doms = meta["domains"][row0 : row0 + n]
                 row0 += n
-                yield (item if j == len(parts) - 1 else None), doms, p
+                for jj, q in enumerate(split_anchors(p, args.student_anchors)):
+                    buf.append((key, doms, q, jj == 0))
+                    n_pieces += 1
+            left[key] = n_pieces
+            if len(items) >= max(1, args.mix_records):
+                yield from drain(False)
+        yield from drain(True)
 
-    for done_item, doms, t in micro_batches():
+    for done_item, doms, t, first_piece in micro_batches():
         t0 = time.perf_counter()
         b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k, block_size=k_blk,
                               device=device, eos_id=int(cfg.eos_token_id))
@@ -267,13 +372,13 @@ def main() -> None:
                 sel = torch.tensor([str(d).startswith("x.") for d in doms], device=device)
             if sel is None or bool(sel.any()):
                 kept_acc.append(st.apply_agreement_mask(b, sel))
-        bmask = model.build_window_bool_mask(b["anchors"], b["max_l"], block_size=k_blk, ctx_valid_mask=b["ctx_valid"])
+        attn_kw = attention_kwargs(b)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             base_h, deltas, u = model.forward_training(
                 b["bonus_emb"], b["anchor_hidden"], b["kv_padded"], b["anchors"], b["prefix_emb"],
                 bonus_ple_emb=None, prefix_ple_embs=None, use_dagger=False, bonus_ids=b["bonus_ids"],
                 prev2_ids=b["prev2_ids"], prev1_ids=b["prev1_ids"], embed_weight=emb, lm_head_weight=head,
-                ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk, bool_attn_mask=bmask)
+                ple_lookup_fn=lambda *a: None, gdn_states=None, block_size=k_blk, **attn_kw)
         loss, metrics = compute_dpace_tether_loss(
             base_h, deltas, b["teacher_mixed_h"], b["target_top_ids"], b["target_top_lp"], head, b["valid_mask"],
             u_slots=u, bonus_ids=b["bonus_ids"], teacher_prefix_ids=b["prefix_ids"], candidate_selector=model.candidate_selector,
@@ -284,7 +389,8 @@ def main() -> None:
         micro += 1
         if done_item is not None:
             pending.append(done_item)
-        tok_acc += int(t["tokens"].numel())
+        if first_piece:  # a row's tokens count once, not once per anchor group
+            tok_acc += int(t["tokens"].numel())
         anc_acc += int(t["anchors"].numel())
         if micro < grad_accum:
             compute_s += time.perf_counter() - t0
@@ -321,7 +427,7 @@ def main() -> None:
         if args.save_every and step % args.save_every == 0:
             save_state()
         if args.eval_every and step % args.eval_every == 0 and val:
-            vs = evaluate_records(model, val, cfg, device, emb, head)
+            vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
             print(f"[VAL step {step}] {json.dumps(vs)}", flush=True)
             save_tether_checkpoint(model, out_dir / "latest", step, vs)
             if vs["overall_expected_tokens_per_cycle"] >= best:
