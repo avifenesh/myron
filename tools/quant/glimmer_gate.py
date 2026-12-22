@@ -3,6 +3,7 @@
 
   hidden  KIND DIR --panel P.jsonl --out RUN.safetensors   run a checkpoint over the panel, save final hidden states
   compare REF_KIND REF_DIR REF_RUN KIND DIR RUN --out R.json   full-vocabulary KL, top-1 agreement and perplexity
+  teacher KIND DIR RUN TEACHER.npz --out R.json   a vLLM/SGLang teacher's top-k against this model (distillation teacher choice)
 
 KIND is bf16 (the full-precision release), trained (the INT4 release decoded to the BF16 weights it was
 trained with), mlx (an import written by myron quant import-glimmer) or rtn4/rtn5/rtn6/rtn8 (the BF16
@@ -266,6 +267,46 @@ def run_compare(args):
     print(json.dumps(report["all"]))
 
 
+def run_teacher(args):
+    """How close a teacher's top-k (from tools/quant/glimmer_teacher_probe.py) is to this run's model.
+
+    Per position: top-1 agreement, overlap of the two top-k sets, and KL(teacher || model) over the
+    teacher's top-k, renormalized, using this model's exact log-probabilities at those token ids.
+    """
+    _, TextConfig = engine()
+    cfg = TextConfig.from_dict(json.loads((Path(args.dir) / "config.json").read_text())["text_config"])
+    got = mx.load(args.run)
+    t = np.load(args.teacher)
+    ids = np.array(got["ids"])
+    if not np.array_equal(ids, t["ids"]):
+        raise SystemExit("the teacher probe scored different tokens")
+    head = head_of(args.kind, args.dir, cfg)
+    k = t["top_ids"].shape[-1]
+    top1, overlap, kl = [], [], []
+    for w in range(ids.shape[0]):
+        for lo in range(0, ids.shape[1] - 1, args.chunk):
+            hi = min(ids.shape[1] - 1, lo + args.chunk)
+            z = head(got["hidden"][w, lo:hi].astype(mx.float32)).astype(mx.float32) * cfg.output_multiplier
+            z = mx.tanh(z / cfg.final_logit_softcapping) * cfg.final_logit_softcapping
+            q = z - mx.logsumexp(z, axis=-1, keepdims=True)
+            tid = mx.array(t["top_ids"][w, lo:hi])
+            q_at = np.array(mx.take_along_axis(q, tid, axis=-1))
+            mine = np.array(mx.argpartition(-q, kth=k - 1, axis=-1)[:, :k])
+            mx.eval(q)
+            p = t["top_lp"][w, lo:hi].astype(np.float64)
+            pn = np.exp(p - np.logaddexp.reduce(p, axis=-1, keepdims=True))
+            qn = q_at.astype(np.float64) - np.logaddexp.reduce(q_at.astype(np.float64), axis=-1, keepdims=True)
+            kl.append(np.sum(pn * (np.log(pn + 1e-30) - qn), axis=-1))
+            top1.append(np.array(mx.argmax(q, axis=-1)) == t["top_ids"][w, lo:hi, 0])
+            overlap.append(np.array([len(set(a) & set(b)) / k for a, b in zip(mine, t["top_ids"][w, lo:hi])]))
+    kl, top1, overlap = (np.concatenate(x) for x in (kl, top1, overlap))
+    report = {"teacher": args.teacher, "model": {"kind": args.kind, "dir": receipt_path(args.dir)},
+              "positions": int(kl.size), "kl_topk_mean": float(kl.mean()),
+              "top1_agreement_pct": float(100 * top1.mean()), "topk_overlap_pct": float(100 * overlap.mean())}
+    Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -288,6 +329,14 @@ def main():
     c.add_argument("--out", required=True)
     c.add_argument("--chunk", type=int, default=128)
     c.set_defaults(func=run_compare)
+    t = sub.add_parser("teacher", help="closeness of a teacher's top-k probe to this run's model")
+    t.add_argument("kind", choices=KINDS)
+    t.add_argument("dir")
+    t.add_argument("run")
+    t.add_argument("teacher", help="npz from tools/quant/glimmer_teacher_probe.py")
+    t.add_argument("--out", required=True)
+    t.add_argument("--chunk", type=int, default=128)
+    t.set_defaults(func=run_teacher)
     args = ap.parse_args()
     args.func(args)
 

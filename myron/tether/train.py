@@ -115,7 +115,10 @@ _MP_MAX_SEQ_LEN: int = 3072
 
 def _init_mp_tok_worker(model_path: str, max_seq_len: int) -> None:
     global _MP_TOK_INSTANCE, _MP_MAX_SEQ_LEN
-    _MP_TOK_INSTANCE = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
+    # Qwen4 ships a compatible tokenizer in a subfolder; Glimmer's is at the top level.
+    compat = os.path.join(model_path, "tokenizer-compat")
+    _MP_TOK_INSTANCE = (AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
+                        if os.path.isdir(compat) else AutoTokenizer.from_pretrained(model_path))
     _MP_MAX_SEQ_LEN = int(max_seq_len)
 
 
@@ -124,6 +127,11 @@ def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[list[int], list[bool], str,
     if res is None:
         return None
     return (res[0], res[1], rec.get("domain", "prose"), len(rec.get("turns") or []))
+
+
+def _head_dim(mod: nn.Module) -> int:
+    """vLLM attention wrappers name it head_dim; the Attention layer itself names it head_size."""
+    return int(getattr(mod, "head_dim", None) or getattr(mod, "head_size"))
 
 
 class TeacherFeatureCapture:
@@ -139,7 +147,8 @@ class TeacherFeatureCapture:
         max_batched_tokens: int = 20480,
     ):
         self.target_model = target_model
-        self.lm = target_model.language_model
+        # Qwen4 wraps the text model in `language_model`; Glimmer's vLLM class is the text model.
+        self.lm = getattr(target_model, "language_model", target_model)
         self.backbone = self.lm.model
         self.embed_weight: torch.Tensor = self.backbone.embed_tokens.weight.detach()
         self.lm_head_weight: torch.Tensor = self.lm.lm_head.weight.detach()
@@ -319,6 +328,10 @@ class TeacherFeatureCapture:
 
         for l_idx in self.layer_ids:
             attn_mod = self.backbone.layers[l_idx].self_attn
+            # Glimmer's self_attn wraps the cache-owning Attention layer in `.attn`.
+            inner = getattr(attn_mod, "attn", None)
+            if inner is not None and hasattr(inner, "kv_cache") and not hasattr(attn_mod, "kv_cache"):
+                attn_mod = inner
 
             def make_attn_hook(idx: int):
                 def _hook(mod: nn.Module, args: Any, output: Any) -> None:
@@ -340,12 +353,12 @@ class TeacherFeatureCapture:
                     rows = kvc[blk_id, :, blk_off, :]
                     if rows.dtype == torch.uint8:
                         rows = rows.view(torch.float8_e4m3fn).to(torch.bfloat16)
-                        k_t, v_t = rows.split(mod.head_dim, dim=-1)
+                        k_t, v_t = rows.split(_head_dim(mod), dim=-1)
                         k_t = k_t * getattr(mod, "_k_scale", 1.0)
                         v_t = v_t * getattr(mod, "_v_scale", 1.0)
                     else:
                         rows = rows.to(torch.bfloat16)
-                        k_t, v_t = rows.split(mod.head_dim, dim=-1)
+                        k_t, v_t = rows.split(_head_dim(mod), dim=-1)
                     self.captured_kv[idx] = (k_t.detach().clone(), v_t.detach().clone())
 
                 return _hook
@@ -717,7 +730,8 @@ def extract_batch_training_tensors(
     batch_idx = torch.arange(bsz, device=device).unsqueeze(1)
     anchor_hidden = hc_pad[batch_idx, anchors_t]
     prev1_ids = tokens_pad[batch_idx, anchors_t]
-    eos_id = int(capturer.ple_emb.eos_token_id) if capturer.ple_emb is not None else 248044
+    eos_id = (int(capturer.ple_emb.eos_token_id) if capturer.ple_emb is not None
+              else int(getattr(capturer, "eos_token_id", 248044)))
     prev2_raw = tokens_pad[batch_idx, (anchors_t - 1).clamp_min(0)]
     prev2_ids = torch.where(anchors_t > 0, prev2_raw, torch.full_like(prev2_raw, eos_id))
     bonus_pos = (anchors_t + 1).clamp(max=max_l - 1)
@@ -1086,6 +1100,7 @@ def main() -> None:
     ap.add_argument("--resume-from", default="")
     ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
     ap.add_argument("--tether-v3", action="store_true", help="Train Zero-KV Tether v3 (GDN State Readout + Dynamic Conv + Fused Trilinear Selector)")
+    ap.add_argument("--tether-glimmer", action="store_true", help="Train a small Tether for Muse Glimmer 1.5 (NoPE full-attention layers, one hidden stream)")
     ap.add_argument("--tether-v4", action="store_true", help="Train Unified Zero-KV Tether v4 (Target PLE 3-gram + Sink+Local QSA + d_draft=2048 split-SwiGLU + Top-64 PLE Feedback / Selector + DAgger)")
     ap.add_argument("--v4-gdn", action="store_true", help="Enable Zero-KV TargetGdnStateReadout (10,18,26,34,38) + strided QSA (11,19,27,35,39) on Tether v4")
     ap.add_argument("--v4-selector", action="store_true", help="Enable Fused Rank-256 TrilinearCandidateSelector on Tether v4")
@@ -1122,7 +1137,10 @@ def main() -> None:
         + glob.glob("/mnt/Data/cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
     )
     model_path = snap_candidates[0] if (snap_candidates and args.model_path == "Qwen/Qwen4-35B-A3B-FP8") else args.model_path
-    tok = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
+    if args.tether_glimmer:
+        tok = AutoTokenizer.from_pretrained(model_path)
+    else:
+        tok = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
 
     raw_rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -1227,7 +1245,9 @@ def main() -> None:
     # Keep Qwen4's 20.5B PLE n-gram table offloaded to CPU (`cpu_offload=True`, vLLM default) so 0 B of GPU VRAM
     # is spent on n-gram storage — matching real user deployments!
     print(f"[train] Initializing in-process vLLM FP8 teacher (vram={total_vram_gib:.1f}GiB, ple_cpu_offload=True)...", flush=True)
+    extra_llm: dict[str, Any] = {"limit_mm_per_prompt": {"image": 0, "video": 0}} if args.tether_glimmer else {}
     llm = LLM(
+        **extra_llm,
         model=model_path,
         trust_remote_code=True,
         language_model_only=True,
@@ -1245,7 +1265,14 @@ def main() -> None:
     runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
     target_model = runner.get_model()
 
-    if args.ablation_v1:
+    if args.tether_glimmer:
+        cfg = Qwen4TetherConfig.glimmer_defaults(
+            num_draft_layers=min(args.num_draft_layers, 13),
+            kv_window_size=args.kv_window_size if args.kv_window_size > 0 else 128,
+            kv_sink_tokens=args.kv_sink_tokens if args.kv_sink_tokens >= 0 else 8,
+        )
+        cfg.slot0_weight_boost = args.slot0_weight_boost
+    elif args.ablation_v1:
         cfg = Qwen4TetherConfig(**Qwen4TetherConfig.v1_compat_defaults())
     elif args.tether_v4:
         win_sz = args.kv_window_size if args.kv_window_size > 0 else (512 if args.v4_gdn else 128)
@@ -1275,6 +1302,7 @@ def main() -> None:
         hc_count=cfg.hc_count,
         max_batched_tokens=max_batched + 1024,
     )
+    capturer.eos_token_id = int(cfg.eos_token_id)
     capturer.use_ple = bool(cfg.use_ple_ngram)
     capturer.ple_in_feedback = bool(cfg.ple_in_feedback)
     if cfg.use_ple_ngram:
