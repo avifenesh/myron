@@ -96,6 +96,7 @@ def main():
         engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
             model=args.model, max_model_len=args.max_context, gpu_memory_utilization=args.gpu_mem,
             max_num_seqs=args.max_seqs, enable_prefix_caching=True, quantization=args.quantization,
+            disable_log_stats=False,
             limit_mm_per_prompt={"image": 0, "video": 0}, seed=args.seed))
         stats = {"written": 0, "convs": 0, "tokens": 0}
         started = time.time()
@@ -139,6 +140,7 @@ def main():
         async def report() -> None:
             while True:
                 await asyncio.sleep(60)
+                await engine.do_log_stats()
                 fh.flush()
                 rate = stats["tokens"] / max(1.0, time.time() - started)
                 print(json.dumps({"written": stats["written"], "convs": stats["convs"], "of": len(rows),
