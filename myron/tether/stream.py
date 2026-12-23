@@ -196,6 +196,9 @@ def capture_record(
     kv_wire: str = "bf16",
     hidden_wire: str = "bf16",
     copy_stream: torch.cuda.Stream | None = None,
+    native: bool = False,
+    native_wire: str = "",
+    fixed_anchors: tuple[list, list] | None = None,
 ) -> dict[str, Any]:
     """One prefill-only teacher forward over `batch_seqs`; returns the record's tensors.
 
@@ -223,7 +226,10 @@ def capture_record(
     assert len(capturer.captured_kv) == len(capturer.layer_ids)
 
     offsets = _align_offsets(capturer, batch_seqs, lengths, total)
-    anchors, valid = sample_batch_anchors(batch_seqs, num_anchors, block_size, rng, region_len=region_len)
+    if fixed_anchors is not None:  # re-capture of existing records (same rows, same anchors)
+        anchors, valid = fixed_anchors
+    else:
+        anchors, valid = sample_batch_anchors(batch_seqs, num_anchors, block_size, rng, region_len=region_len)
 
     dev = capturer.captured_mixed.device
     kv_pos_rows, h_pos_rows, kv_idx, h_idx = [], [], [], []
@@ -244,6 +250,13 @@ def capture_record(
          for l in capturer.layer_ids]
     ).to(torch.bfloat16)
     hidden = capturer.captured_mixed.index_select(0, h_index).to(torch.bfloat16)
+    native_host, native_dev = {}, {}
+    if native:
+        # Glimmer-native Tether fields (gn_*): real h47 and the mirror layers' K/V the drafter reads.
+        from myron.tether.glimmer_native import native_record_fields
+
+        native_host, native_dev = native_record_fields(capturer, lengths, offsets, anchors, block_size,
+                                                       wire=native_wire or kv_wire)
     capturer.clear()
 
     tokens = np.concatenate([np.asarray(s[0], dtype=np.int32) for s in batch_seqs])
@@ -256,8 +269,9 @@ def capture_record(
         "kv_cnt": torch.tensor([len(x) for x in kv_pos_rows], dtype=torch.int32),
         "h_pos": torch.from_numpy(np.concatenate(h_pos_rows)),
         "h_cnt": torch.tensor([len(x) for x in h_pos_rows], dtype=torch.int32),
+        **native_host,
     }
-    dev_t: dict[str, torch.Tensor] = {}
+    dev_t: dict[str, torch.Tensor] = dict(native_dev)
     for name, x, wire in (("kv", kv, kv_wire), ("hidden", hidden, hidden_wire)):
         if wire == "fp8":
             q, s = quantize_fp8_groups(x)

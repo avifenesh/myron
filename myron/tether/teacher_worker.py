@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from myron.tether import stream as st
@@ -74,6 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--packed-glob", default="", help="packed shards (tools/tether/stream_corpus.py), e.g. '/data/corpus/*/train/*.json'")
     ap.add_argument("--island-id", type=int, default=0, help="with --packed-glob: take shards k with k %% island-count == island-id")
     ap.add_argument("--island-count", type=int, default=1)
+    ap.add_argument("--glimmer-native", action="store_true",
+                    help="also capture the Glimmer-native Tether fields (gn_*: layer-47 hidden, layers 48-51 K/V); "
+                         "records stay readable by the baseline student")
+    ap.add_argument("--val-from", default="",
+                    help="directory of validation records (rec-*.ttr) to re-capture with the same rows and anchors "
+                         "instead of building validation from the corpus split")
     ap.add_argument("--harvest-frac", type=float, default=-1.0,
                     help="share of training tokens from the target-generated harvest rows when mixing with packed rows "
                          "(harvest rows are repeated or subsampled to reach it; -1: use each row once)")
@@ -173,6 +180,10 @@ def main() -> None:
     capturer = TeacherFeatureCapture(runner.get_model(), cfg.target_kv_layer_ids, gdn_layer_ids=(), hc_count=1,
                                      max_batched_tokens=max_batched + 1024, hook_via_norm=True)
     capturer.eos_token_id = int(cfg.eos_token_id)
+    if args.glimmer_native:
+        from myron.tether.glimmer_native import install_native_hooks
+
+        install_native_hooks(capturer)
 
     # The student needs the target's own embedding and head (quantized teachers included): ship them once.
     frozen_path = state_dir / "frozen.safetensors"
@@ -203,7 +214,7 @@ def main() -> None:
 
     kw = {"num_anchors": args.anchors_per_seq, "block_size": block, "window": cfg.kv_window_size,
           "sink": cfg.kv_sink_tokens, "region_len": args.region_len, "kv_wire": args.kv_wire,
-          "hidden_wire": args.hidden_wire}
+          "hidden_wire": args.hidden_wire, "native": bool(args.glimmer_native)}
     copy_stream = torch.cuda.Stream(device=capturer.embed_weight.device)
 
     # Validation records: built first and kept apart (worker 0 only).
@@ -213,14 +224,34 @@ def main() -> None:
     if vdir_old is not None and len(list(vdir_old.glob("rec-*.ttr"))) == len(val_plan) and val_plan:
         val_records = [p.read_bytes() for p in sorted(vdir_old.glob("rec-*.ttr"))]  # same rows, same anchors
         val_plan = []
+    if args.val_from:
+        val_plan = []
+        for bi, vp in enumerate(sorted(Path(args.val_from).glob("rec-*.ttr"))):
+            vmeta, vt = st.decode_record(vp.read_bytes())
+            lens = [int(x) for x in vt["lengths"].tolist()]
+            offs = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
+            anc_all, val_all = vt["anchors"].tolist(), vt["valid"].tolist()
+            # One row per forward (and per record): a validation record may hold more tokens than this
+            # teacher's batch budget, and the students validate row by row anyway.
+            for i in range(len(lens)):
+                seqs = [(vt["tokens"][offs[i] : offs[i + 1]].numpy(), None, vmeta["domains"][i])]
+                fixed = ([[int(a) for a in anc_all[i]]], [[[bool(v) for v in s] for s in val_all[i]]])
+                rec = st.capture_record(llm, capturer, seqs, rng=vrng, copy_stream=copy_stream, fixed_anchors=fixed,
+                                        **{**kw, "num_anchors": len(anc_all[i]), "region_len": 0, "kv_wire": "bf16",
+                                           "hidden_wire": "bf16", "native_wire": "bf16"})
+                t = st.finish_host_copy(rec)
+                val_records.append(st.encode_record(t, {"split": "val", "seq": len(val_records), "src": f"{vp.name}:{i}",
+                                                        "domains": rec["domains"]}, codec=args.codec, level=args.level))
+        print(f"[teacher] re-captured {len(val_records)} validation records from {args.val_from}", flush=True)
     for bi, batch in enumerate(val_plan):
-        rec = st.capture_record(llm, capturer, batch, rng=vrng, copy_stream=copy_stream, **{**kw, "num_anchors": 32, "region_len": 0, "kv_wire": "bf16", "hidden_wire": "bf16"})
+        rec = st.capture_record(llm, capturer, batch, rng=vrng, copy_stream=copy_stream, **{**kw, "num_anchors": 32, "region_len": 0, "kv_wire": "bf16", "hidden_wire": "bf16", "native_wire": "bf16"})
         t = st.finish_host_copy(rec)
         val_records.append(st.encode_record(t, {"split": "val", "seq": bi, "domains": rec["domains"]}, codec=args.codec, level=args.level))
     info = {"format": st.FORMAT, "cfg": cfg.to_dict(), "frozen_sha256": frozen_sha, "worker_id": args.worker_id,
             "num_workers": args.num_workers, "records": len(mine), "val_records": len(val_records),
             "kv_wire": args.kv_wire, "hidden_wire": args.hidden_wire, "codec": args.codec or st.default_codec(),
-            "anchors_per_seq": args.anchors_per_seq, "region_len": args.region_len, "model_path": Path(model_path).name}
+            "anchors_per_seq": args.anchors_per_seq, "region_len": args.region_len, "model_path": Path(model_path).name,
+            "glimmer_native": bool(args.glimmer_native)}
     (state_dir / "info.json").write_text(json.dumps(info, indent=1))
     if spool is not None and val_records:
         vdir = Path(args.spool) / "val"
