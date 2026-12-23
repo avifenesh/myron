@@ -1,0 +1,131 @@
+{
+ "data": "6000 --glimmer-native feed, harvest rows only (validation conversations excluded by sha), 163 records / 8.0M tokens recorded to isl3, same order for every run, 256 anchors per row",
+ "headline_val": "clean 324 rows (the 400 minus 76 sharing a conversation with slice-1o2-4k); K=8 and K=4 expected tokens/cycle, teacher-forced draft inputs",
+ "runs_at_8M": {
+  "sequential": {
+   "k8": 2.773,
+   "k4": 2.47,
+   "slot_acc": [
+    0.6438,
+    0.5459,
+    0.4879,
+    0.4667,
+    0.448,
+    0.438,
+    0.4262,
+    0.4275
+   ],
+   "mac_k8": {
+    "cycle_ms": 132,
+    "tok_s": 21
+   },
+   "mac_k4": {
+    "cycle_ms": 96.3,
+    "tok_s": 25.6
+   }
+  },
+  "block": {
+   "k8": 1.994,
+   "k4": 1.989,
+   "slot_acc": [
+    0.6263,
+    0.3269,
+    0.1726,
+    0.1113,
+    0.0883,
+    0.0758,
+    0.068,
+    0.0664
+   ],
+   "mac_k8": {
+    "cycle_ms": 76.9,
+    "tok_s": 25.9
+   },
+   "mac_k4": {
+    "cycle_ms": 72.8,
+    "tok_s": 27.3
+   }
+  },
+  "block_ar": {
+   "k8": 2.254,
+   "k4": 2.182,
+   "slot_acc": [
+    0.6317,
+    0.4354,
+    0.3404,
+    0.2997,
+    0.2733,
+    0.2593,
+    0.2498,
+    0.2442
+   ],
+   "mac_k8": {
+    "cycle_ms": 83.5,
+    "tok_s": 27
+   },
+   "mac_k4": {
+    "cycle_ms": 75.7,
+    "tok_s": 28.8
+   }
+  },
+  "block_ar_conf_decay08": {
+   "k8": 2.234,
+   "k4": 2.162,
+   "conf_calibration_mean": "predicted vs actual within 0.04 per slot (slot0 0.583 vs 0.621, slot7 0.242 vs 0.243)",
+   "mac_k8": {
+    "cycle_ms": 83.5,
+    "tok_s": 26.7
+   }
+  }
+ },
+ "curves_clean": {
+  "sequential": {
+   "2M": 2.2,
+   "4M": 2.488,
+   "6M": 2.671,
+   "8M": 2.773
+  },
+  "block_ar": {
+   "2M": 1.757,
+   "4M": 2.024,
+   "6M": 2.163,
+   "8M": 2.254
+  },
+  "block": {
+   "2M": 1.622,
+   "4M": 1.83,
+   "6M": 1.928,
+   "8M": 1.994
+  },
+  "block_ar_decay": {
+   "2M": 1.745,
+   "4M": 2.002,
+   "6M": 2.142,
+   "8M": 2.234
+  }
+ },
+ "mac_m5pro_ms": {
+  "trunk_plus_head_K1": 7.34,
+  "trunk_plus_head_K4": 8.08,
+  "trunk_plus_head_K8": 8.14,
+  "ar_head_step_with_64_row_scoring": 0.95,
+  "verify9": 68.8,
+  "verify1": 60.6
+ },
+ "reference": {
+  "dflash_live_tok_s": 42.4,
+  "dflash_tokens_per_cycle": 3.31,
+  "tether_v5_live_24gb_tok_s": 20.3
+ },
+ "nebius_local_block_epoch1": {
+  "all400_k8": 1.926,
+  "note": "slice spool, contaminated on 76 rows; stopped after epoch 1"
+ },
+ "served_logit_sequential_slice_mix": {
+  "2M": 2.362,
+  "4M": 2.554,
+  "6M": 2.688,
+  "note": "trained with x.* rows; checkpoint deleted by owner order"
+ },
+ "contamination": "76 of 400 validation rows share a >256-token prefix with slice-1o2-4k rows; earlier slice-trained numbers biased on them"
+}
