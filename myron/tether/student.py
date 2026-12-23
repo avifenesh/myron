@@ -57,6 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--served-logits", action="store_true",
                     help="teacher targets and student logits through the target's output map softcap*tanh(mult*z/softcap); "
                          "saved in the checkpoint config (logit_multiplier, logit_softcap) for the drafting runtime")
+    ap.add_argument("--served-teacher", action="store_true",
+                    help="teacher targets through the served map, student logits raw (the drafting runtime unchanged)")
     ap.add_argument("--logit-multiplier", type=float, default=0.19611613513818404, help="target's output_multiplier (Glimmer)")
     ap.add_argument("--logit-softcap", type=float, default=20.0, help="target's final_logit_softcapping (Glimmer)")
     ap.add_argument("--eval-teacher", choices=("train", "served", "both"), default="train",
@@ -253,7 +255,7 @@ def main() -> None:
     SERVED = (float(args.logit_multiplier), float(args.logit_softcap))
     if args.served_logits:
         cfg.logit_multiplier, cfg.logit_softcap = SERVED
-    TR = SERVED if args.served_logits else (1.0, 0.0)  # teacher map used for training targets
+    TR = SERVED if (args.served_logits or args.served_teacher) else (1.0, 0.0)  # teacher map for training targets
     ST = (float(cfg.logit_multiplier), float(cfg.logit_softcap))  # student map (also what drafting must apply)
     cfg.save_pretrained(out_dir) if hasattr(cfg, "save_pretrained") else None
     print(f"[student] {student_id}: target {info.get('model_path')} layers={cfg.target_kv_layer_ids} win={cfg.kv_window_size}+{cfg.kv_sink_tokens} "
