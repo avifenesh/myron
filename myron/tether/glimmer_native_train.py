@@ -61,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapter-blocks", type=int, default=2)
     ap.add_argument("--hidden-weights", default="1.0,0.25,0.25,0.25,0.25")
     ap.add_argument("--lk-eta", type=float, default=0.0, help="LK hybrid KL/TV output loss (0: KL)")
+    ap.add_argument("--epochs", type=int, default=1, help="passes over the spools (records reshuffled each pass)")
+    ap.add_argument("--anchors-per-row", type=int, default=0, help="random anchors per row per pass (0: all)")
+    ap.add_argument("--exclude-domains", default="", help="comma-separated domain prefixes left out of training (e.g. x.)")
+    ap.add_argument("--eval-each-epoch", action="store_true")
+    ap.add_argument("--train-eval-records", type=int, default=0, help="also report the metric on the first N training records")
     ap.add_argument("--block", action="store_true", help="block-parallel drafter (all K slots in one pass)")
     ap.add_argument("--raw-logits", action="store_true", help="distill raw lm_head scores (before 2026-12-23 runs)")
     ap.add_argument("--eval-every-tokens", type=int, default=0, help="validate every N row tokens (overrides --eval-every)")
@@ -73,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0):
+def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0, anchors_per_row=0, skip_domains=()):
     model.eval()
     dom: dict[str, dict[str, float]] = {}
     n = 0
@@ -83,6 +88,11 @@ def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0):
         if not has_native(t):
             raise SystemExit(f"{f}: no gn_* fields (re-capture validation with --glimmer-native)")
         for row in record_rows(t, meta, device, cfg.block_size):
+            if skip_domains and row.domain.startswith(tuple(skip_domains)):
+                continue
+            if anchors_per_row and row.anchors.shape[0] > anchors_per_row:
+                g = torch.Generator().manual_seed(len(row.tokens))
+                row = take_anchors(row, torch.randperm(row.anchors.shape[0], generator=g)[:anchors_per_row].sort().values.to(device))
             r = eval_row(model, row, emb, head, depth)
             s = dom.setdefault(row.domain, {"n": 0, "exp_tok": 0.0, "k4": 0.0, "s0": 0.0, "s1": 0.0})
             s["n"] += 1
@@ -181,29 +191,52 @@ def main() -> None:
         return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-    feed = st.SpoolFeed(args.spool, epochs=1, seed=args.seed, prefetch=2)
-    step, micro, tokens, t_start = 0, 0, 0, time.perf_counter()
+    feed = st.SpoolFeed(args.spool, epochs=args.epochs, seed=args.seed, prefetch=2)
+    n_files = len(feed.files)
+    step, micro, tokens, anchors_done, t_start = 0, 0, 0, 0, time.perf_counter()
     agg: dict[str, float] = {}
     log_path = out_dir / "train.jsonl"
     best = -1.0
     next_eval = args.eval_every_tokens
     gen = torch.Generator().manual_seed(args.seed)
+    skip = tuple(p for p in args.exclude_domains.split(",") if p)
+    train_eval_files = sorted(Path(args.spool[0]).glob("rec-*.ttr"))[: args.train_eval_records]
 
     def save(tag: str) -> None:
         save_file(model.trainable_state_dict(), str(out_dir / f"{tag}.safetensors.part"))
         os.replace(out_dir / f"{tag}.safetensors.part", out_dir / f"{tag}.safetensors")
 
+    def validate(tag: str) -> None:
+        nonlocal best
+        vs = evaluate(model, val_files, emb, head, cfg, args.eval_depth, device, args.val_rows)
+        vs.update(step=step, tokens=tokens, anchors=anchors_done, tag=tag)
+        if train_eval_files:  # the same metric on training rows (overfitting check)
+            tr = evaluate(model, train_eval_files, emb, head, cfg, args.eval_depth, device, 0, anchors_per_row=32,
+                          skip_domains=skip)
+            vs["train_rows_expected_tokens_per_cycle"] = tr["overall_expected_tokens_per_cycle"]
+            vs["train_rows_exp_tok_k4"] = tr["overall_exp_tok_k4"]
+        print(f"[gnative] val {tag}: {json.dumps(vs)}", flush=True)
+        with open(out_dir / "val.jsonl", "a") as fh:
+            fh.write(json.dumps(vs) + "\n")
+        if vs["overall_expected_tokens_per_cycle"] > best:
+            best = vs["overall_expected_tokens_per_cycle"]
+            save("best")
+
+    n_rec = 0
     for item in feed:
         _, _, meta, t = item
         if not has_native(t):
             raise SystemExit("record without gn_* fields: the spool was written without --glimmer-native")
-        tokens += int(sum(int(x) for x in t["lengths"].tolist()))
-        rows = record_rows(t, meta, device, cfg.block_size)
+        n_rec += 1
+        rows = [r for r in record_rows(t, meta, device, cfg.block_size) if not (skip and r.domain.startswith(skip))]
+        tokens += int(sum(r.tokens.shape[0] for r in rows))
         work = []
         for row in rows:
             m = row.anchors.shape[0]
             perm = torch.randperm(m, generator=gen).to(device)
-            for c0 in range(0, m, args.anchors):
+            if args.anchors_per_row:
+                perm = perm[: args.anchors_per_row]
+            for c0 in range(0, perm.numel(), args.anchors):
                 sel = perm[c0 : c0 + args.anchors].sort().values
                 work.append((row, sel))
         random.shuffle(work)
@@ -214,6 +247,7 @@ def main() -> None:
             out = draft_forward(model, sub, emb, args.depth, want_teacher_states=True)
             loss, m = native_loss(model, sub, out, head)
             (loss / args.grad_accum_steps).backward()
+            anchors_done += int(sel.numel())
             for k, v in m.items():
                 agg[k] = agg.get(k, 0.0) + v
             micro += 1
@@ -228,25 +262,22 @@ def main() -> None:
                 el = time.perf_counter() - t_start
                 n = args.grad_accum_steps * 25
                 rec = {k: round(v / n, 4) for k, v in agg.items()}
-                rec.update(step=step, tokens=tokens, tok_s=round(tokens / el), gnorm=round(float(gn), 3),
-                           lr=sched.get_last_lr()[0], mem_gib=round(torch.cuda.max_memory_allocated() / 2**30, 1))
+                rec.update(step=step, tokens=tokens, anchors=anchors_done, tok_s=round(tokens / el),
+                           anchors_s=round(anchors_done / el), gnorm=round(float(gn), 3), lr=sched.get_last_lr()[0],
+                           mem_gib=round(torch.cuda.max_memory_allocated() / 2**30, 1))
                 print(f"[gnative] {json.dumps(rec)}", flush=True)
                 with open(log_path, "a") as fh:
                     fh.write(json.dumps(rec) + "\n")
                 agg = {}
             if args.save_every and step % args.save_every == 0:
                 save("model")
-            due = (tokens >= next_eval) if args.eval_every_tokens else (args.eval_every and step % args.eval_every == 0)
-            if due:
+            if args.eval_every_tokens and tokens >= next_eval:
                 next_eval = tokens + args.eval_every_tokens
-                vs = evaluate(model, val_files, emb, head, cfg, args.eval_depth, device, args.val_rows)
-                vs.update(step=step, tokens=tokens)
-                print(f"[gnative] val step {step}: {json.dumps(vs)}", flush=True)
-                with open(out_dir / "val.jsonl", "a") as fh:
-                    fh.write(json.dumps(vs) + "\n")
-                if vs["overall_expected_tokens_per_cycle"] > best:
-                    best = vs["overall_expected_tokens_per_cycle"]
-                    save("best")
+                validate(f"step {step}")
+            elif not args.eval_every_tokens and not args.eval_each_epoch and args.eval_every and step % args.eval_every == 0:
+                validate(f"step {step}")
+        if args.eval_each_epoch and n_rec % n_files == 0:
+            validate(f"epoch {n_rec // n_files}")
         if args.max_tokens and tokens >= args.max_tokens:
             break
     save("model")
