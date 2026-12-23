@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--student-rows", type=int, default=1, help="rows per micro-batch (records are split to this)")
     ap.add_argument("--student-anchors", type=int, default=0, help="anchors per micro-batch row group (0: all of the row's)")
     ap.add_argument("--no-val", action="store_true", help="skip validation (another island validates the global weights)")
+    ap.add_argument("--eval-only", action="store_true", help="with --eval-at-start: validate and exit (with --island-store: the newest global)")
     ap.add_argument("--eval-on-pull", action="store_true", help="validate right after pulling a newer global")
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=3,
@@ -358,6 +359,11 @@ def main() -> None:
         t_e = time.perf_counter()
         vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
         print(f"[VAL step {step} start] {json.dumps(vs)} ({time.perf_counter() - t_e:.0f}s)", flush=True)
+        if args.eval_only:
+            if island is not None:
+                print(f"[VAL is of global v{island.base_version}]", flush=True)
+            feed.close()
+            return
 
     def micro_batches():
         """Yield (record to ack when its last piece is used, domains, piece). Pieces (one row's anchor
