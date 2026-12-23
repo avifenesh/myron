@@ -493,7 +493,8 @@ def main() -> None:
         if args.stop_file and os.path.exists(args.stop_file):
             print(f"[student] {args.stop_file} exists: saving state at step {step} and yielding the GPU", flush=True)
             break
-    save_state()
+    if args.save_every:
+        save_state()
     save_tether_checkpoint(model, out_dir / "last", step, None)
     feed.close()
     print(f"[student] DONE {step} steps, {tot_tok:,} tokens, best val {best:.3f}", flush=True)
