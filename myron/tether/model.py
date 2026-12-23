@@ -2113,10 +2113,9 @@ class Qwen4TetherModel(nn.Module):
             flex_block_mask=flex_block_mask,
             flex_fn=flex_fn,
         )
-        if self.config.use_trilinear_selector:
-            return base_hidden, None, u_slots
+        if self.config.use_trilinear_selector or self.token_feedback is None:
+            return base_hidden, None, u_slots  # no feedback cell (staged recipe, stage 1): base drafts only
 
-        assert self.token_feedback is not None
         if use_dagger and bonus_ids is not None and embed_weight is not None and lm_head_weight is not None:
             deltas = self._rollout_feedback_dagger(
                 u_slots,
@@ -2695,8 +2694,9 @@ def compute_dpace_tether_loss(
         else:
             prev_tok_ids = torch.cat((b_ids_flat, teacher_greedy_all[:, :-1]), dim=1)  # [N, K]
         delta_scores = candidate_selector.score_shortlist_parallel(u_flat, prev_tok_ids, shortlist_ids)
+    elif deltas is None:  # no token feedback (staged recipe, stage 1): the shortlist is scored by the base drafts
+        delta_scores = torch.zeros_like(shortlist_base_logits)
     else:
-        assert deltas is not None
         d_flat = deltas.reshape(n_total, k_fb, hidden_dim)
         delta_scores = torch.matmul(
             cand_w.to(d_flat.dtype),
