@@ -123,7 +123,8 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> di
                     base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
                     feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost,
                     inject_missing_gt=False)
-                s = dom.setdefault(d, {"n": 0, "loss": 0.0, "exp_tok": 0.0, "s0": 0.0, "s1": 0.0})
+                s = dom.setdefault(d, {"n": 0, "loss": 0.0, "exp_tok": 0.0, "s0": 0.0, "s1": 0.0, "alpha": 0.0})
+                s["alpha"] += sum(m["alpha_slots"]) / max(1, len(m["alpha_slots"]))
                 s["n"] += 1
                 s["loss"] += m["loss"]
                 s["exp_tok"] += m["expected_tokens_per_cycle"]
@@ -135,9 +136,12 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> di
     for d, s in sorted(dom.items()):
         n = max(1, s["n"])
         out["by_domain"][d] = {"count": s["n"], "loss": round(s["loss"] / n, 4), "expected_tokens_per_cycle": round(s["exp_tok"] / n, 3),
-                               "slot0_acc": round(s["s0"] / n, 4), "slot1_acc": round(s["s1"] / n, 4)}
+                               "slot0_acc": round(s["s0"] / n, 4), "slot1_acc": round(s["s1"] / n, 4),
+                               "alpha": round(s["alpha"] / n, 4)}
     out["overall_expected_tokens_per_cycle"] = round(sum(s["exp_tok"] for s in dom.values()) / max(1, n_all), 3)
     out["overall_loss"] = round(sum(s["loss"] for s in dom.values()) / max(1, n_all), 4)
+    # Mean over draft positions of sum min(p, q) on the teacher's top-k: the sampled-acceptance view.
+    out["overall_alpha"] = round(sum(s["alpha"] for s in dom.values()) / max(1, n_all), 4)
     return out
 
 
