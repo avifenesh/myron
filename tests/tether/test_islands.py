@@ -260,3 +260,28 @@ def test_export_checkpoint_round_trips_into_the_model(tmp_path):
     ref = m.export_inference_state_dict()
     assert set(sd) == set(ref) and all(torch.equal(sd[k], ref[k]) for k in ref)
     assert (tmp_path / "out" / "config.json").is_file()
+
+
+def test_rejoin_pushes_progress_made_since_the_last_push(tmp_path):
+    store = isl.LocalStore(tmp_path / "s")
+    a = _model(1)
+    ia = isl.IslandClient(store, "a", bootstrap=True, poll_seconds=0.01)
+    ia.join(a)
+    coord = isl.Coordinator(store, outer_lr=1.0, momentum=0.0, max_staleness=3, staleness_decay=1.0, poll_seconds=0.01)
+    _train(a, 3, 1)
+    ia.note(10)
+    ia.sync(a, 1)  # pushed on base v0
+    pushed = {k: v.detach().clone() for k, v in isl.params_of(a).items()}
+    _train(a, 3, 2)  # progress after the push, then the process dies
+    local = {k: v.detach().clone() for k, v in isl.params_of(a).items()}
+    coord.round(coord.pending())  # v1 = v0 + first delta
+    b = _model(9)
+    b.load_state_dict(a.state_dict())  # the restarted island resumes its own weights
+    ib = isl.IslandClient(store, "a", poll_seconds=0.01)
+    r = ib.rejoin(b, 2)
+    assert r["rejoined"] and r["pushed_on_base"] == 0
+    d = isl.unpack(store.get(f"deltas/a/{r['pushed']:08d}.safetensors"))
+    for k in d:
+        assert torch.allclose(d[k].float(), (local[k] - pushed[k]).to(torch.bfloat16).float(), atol=1e-3)
+    rec = coord.round(coord.pending())
+    assert "a" in rec["used"]

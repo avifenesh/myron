@@ -278,8 +278,12 @@ def main() -> None:
                                   delta_dtype=torch.bfloat16 if args.island_delta_dtype == "bf16" else torch.float32,
                                   wait_seconds=args.island_wait_seconds, bootstrap=args.island_bootstrap,
                                   cache_dir=out_dir / "island-cache")
-        v = island.join(model)
-        print(f"[island] {island.island} joined at global v{v}", flush=True)
+        if step > 0:
+            # Resumed from our own state: push what we learned since the last push, then pull.
+            print(f"[island] {island.island} rejoined: {json.dumps(island.rejoin(model, step))}", flush=True)
+        else:
+            v = island.join(model)
+            print(f"[island] {island.island} joined at global v{v}", flush=True)
 
     def save_state() -> None:
         tmp = state_p.with_suffix(".tmp")

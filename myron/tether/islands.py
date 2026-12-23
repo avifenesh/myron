@@ -533,6 +533,47 @@ class IslandClient:
         self.ref = dict(gf)
         self.base_version = int(latest["version"])
 
+    @torch.no_grad()
+    def rejoin(self, model: torch.nn.Module, step: int = 0) -> dict[str, Any]:
+        """Come back after a restart without throwing away local progress.
+
+        `model` holds the island's own resumed weights. Its last pushes all sit on one base version;
+        the weights it last pushed are that global plus those deltas. Push what changed since then
+        (a delta on the old base, applied with the usual staleness rule), then pull the newest
+        global. Falls back to join() for an island that never pushed or whose base is gone.
+        """
+        metas = sorted((json.loads(self.store.get(k) or b"{}") for k in self.store.list(f"deltas/{self.island}/")
+                        if k.endswith(".json")), key=lambda m: m.get("seq", -1))
+        metas = [m for m in metas if m]
+        if not metas:
+            return {"rejoined": False, "joined": self.join(model)}
+        base = int(metas[-1]["base_version"])
+        gblob = self.store.get(gkey(base))
+        if gblob is None:
+            return {"rejoined": False, "joined": self.join(model), "reason": f"base v{base} no longer in the store"}
+        g = {k: v.float() for k, v in unpack(gblob).items()}
+        ref = {k: v.clone() for k, v in g.items()}
+        for m in metas:
+            if int(m["base_version"]) != base:
+                continue
+            blob = self.store.get(f"deltas/{self.island}/{int(m['seq']):08d}.safetensors")
+            if blob is None:  # consumed and collected: its content is in a later global already
+                continue
+            for k, d in unpack(blob).items():
+                if k in ref:
+                    ref[k].add_(d.float())
+        self.base_version = base
+        self._set_global_copy(g)
+        self.ref = ref
+        del g
+        wait, self.wait_seconds = self.wait_seconds, 0.0
+        res = self.sync(model, step, {"rejoin": True})
+        self.wait_seconds = wait
+        latest = read_latest(self.store)
+        if latest is not None and int(latest["version"]) > self.base_version:
+            self._load(model, latest)
+        return {"rejoined": True, "pushed_on_base": base, **res, "base_version": self.base_version}
+
     def pull(self, model: torch.nn.Module) -> int | None:
         """Load a newer global if there is one (no push). Returns its version."""
         latest = read_latest(self.store)
