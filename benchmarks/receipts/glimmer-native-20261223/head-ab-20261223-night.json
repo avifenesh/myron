@@ -1,0 +1,107 @@
+{
+ "data": "same 8.0M feed tokens and order as the evening A/B, clean 324 rows, K=8 / K=4 tokens per cycle, teacher-forced draft inputs",
+ "mac_ms": {
+  "trunk_K1": 7.7,
+  "trunk_K7": 8.32,
+  "trunk_K8": 8.3,
+  "head_step_2x1536": 0.94,
+  "head_step_3x2048": 1.69,
+  "head_step_4x2048": 2.14,
+  "head_step_cross_2x1536": 1.21
+ },
+ "runs": {
+  "2x1536": {
+   "8M": [
+    2.254,
+    2.182
+   ],
+   "est_tok_s": {
+    "k4": 28.8,
+    "k8": 26.9
+   }
+  },
+  "3x2048": {
+   "2M": [
+    1.769,
+    1.757
+   ],
+   "4M": [
+    2.028,
+    1.997
+   ],
+   "6M": [
+    2.164,
+    2.109
+   ],
+   "8M": [
+    2.254,
+    2.182
+   ],
+   "est_tok_s": {
+    "k4": 27.9,
+    "k8": 25.4
+   }
+  },
+  "4x2048": {
+   "2M": [
+    1.75,
+    1.739
+   ],
+   "4M": [
+    2.02,
+    1.99
+   ],
+   "stopped": "at 4M, tracking 3x2048",
+   "est_tok_s_if_equal": {
+    "k4": 27.4
+   }
+  },
+  "cross_2x1536": {
+   "2M": [
+    1.77,
+    1.758
+   ],
+   "4M": [
+    2.022,
+    1.991
+   ],
+   "stopped": "at 4M, tracking 2x1536",
+   "est_tok_s_if_equal": {
+    "k4": 28
+   }
+  },
+  "two_pass_2x1536": {
+   "2M": [
+    1.92,
+    1.905
+   ],
+   "4M": [
+    2.176,
+    2.135
+   ],
+   "6M": [
+    2.296,
+    2.23
+   ],
+   "8M": [
+    2.404,
+    2.316
+   ],
+   "slot_acc_8M": [
+    0.644,
+    0.5317,
+    0.356,
+    0.314,
+    0.2797,
+    0.2629,
+    0.2548,
+    0.2495
+   ],
+   "est_tok_s": {
+    "k4": 27.7,
+    "k8": 26.3
+   }
+  }
+ },
+ "pick": "2x1536 single-pass block + AR head (+confidence): best estimated tok/s (28.8 at K=4); long feed run restarted from scratch on it"
+}
