@@ -54,9 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=3,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
-    ap.add_argument("--lk-eta", type=float, default=0.0,
+    ap.add_argument("--lk-eta", type=float, default=3.0,
                     help="LK hybrid loss: lam*KL + (1-lam)*TV per draft position, lam = exp(-eta*alpha) (paper default 3; 0: KL only)")
-    ap.add_argument("--logit-chunk-anchors", type=int, default=256,
+    ap.add_argument("--logit-chunk-anchors", type=int, default=32,
                     help="anchors per full-vocabulary logits chunk in the loss (smaller: lower memory peak)")
     ap.add_argument("--attn", choices=("flex", "sdpa"), default="flex",
                     help="cross-attention over the target K/V: flex (block-sparse sink+window mask) or sdpa (dense bool mask)")
