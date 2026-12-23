@@ -237,6 +237,19 @@
    "domain": "x.long",
    "license": "apache-2.0",
    "budget": 30000000
+  },
+  {
+   "name": "long-finepdfs",
+   "id": "HuggingFaceFW/finepdfs",
+   "revision": "220bac3acbf07789502c621d2d33952f51ac7f86",
+   "config": "eng_Latn",
+   "split": "train",
+   "kind": "text",
+   "field": "text",
+   "domain": "x.long",
+   "license": "odc-by",
+   "budget": 167000000,
+   "note": "stands in for science-arxiv and long-gutenberg, whose Common Pile JSON files hold documents too large for pyarrow's JSON reader"
   }
  ]
 }
