@@ -199,6 +199,7 @@ def capture_record(
     native: bool = False,
     native_wire: str = "",
     fixed_anchors: tuple[list, list] | None = None,
+    ext_layers: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ) -> dict[str, Any]:
     """One prefill-only teacher forward over `batch_seqs`; returns the record's tensors.
 
@@ -257,6 +258,13 @@ def capture_record(
 
         native_host, native_dev = native_record_fields(capturer, lengths, offsets, anchors, block_size,
                                                        wire=native_wire or kv_wire)
+    if ext_layers is not None:
+        from myron.tether.glimmer_native import ext_record_fields
+
+        eh, ed = ext_record_fields(capturer, lengths, offsets, anchors, block_size, ext_layers[0], ext_layers[1],
+                                   wire=native_wire or kv_wire)
+        native_host.update(eh)
+        native_dev.update(ed)
     capturer.clear()
 
     tokens = np.concatenate([np.asarray(s[0], dtype=np.int32) for s in batch_seqs])

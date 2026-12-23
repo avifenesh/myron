@@ -1039,3 +1039,124 @@ def native_tether_record(t: dict[str, torch.Tensor], layers: tuple[int, ...], wi
     out["kv_pos"] = torch.from_numpy(np.concatenate(pos_rows))
     out["kv_cnt"] = torch.tensor([len(p) for p in pos_rows], dtype=torch.int32)
     return out
+
+
+
+# ----------------------------------------------------------------------------------------------
+# Tether read-set study: K/V of any Glimmer layers through the depth (fields ek_*)
+# ----------------------------------------------------------------------------------------------
+
+def install_kv_hooks(capturer: Any, layers: tuple[int, ...]) -> None:
+    """K/V of the given attention layers from the attention call's inputs (after QK-norm; RoPE'd on local
+    layers, as the cache stores them), all positions of the forward."""
+    capturer.captured_ext_kv = {}
+    old_clear = capturer.clear
+
+    def clear() -> None:
+        old_clear()
+        capturer.captured_ext_kv = {}
+
+    capturer.clear = clear
+    for l_idx in layers:
+        attn_mod = capturer.backbone.layers[l_idx].self_attn
+        inner = getattr(attn_mod, "attn", None)
+        if inner is not None and hasattr(inner, "kv_cache"):
+            attn_mod = inner
+
+        def make(idx: int):
+            def _hook(mod, args, kwargs, output):
+                if not capturer.enabled or idx in capturer.captured_ext_kv:
+                    return
+                k_in = args[1] if len(args) > 1 else kwargs.get("key")
+                v_in = args[2] if len(args) > 2 else kwargs.get("value")
+                n = capturer.expected_tokens
+                if not isinstance(k_in, torch.Tensor) or k_in.shape[0] < n or n <= 0:
+                    return
+                hd = int(getattr(mod, "head_size", 128))
+                capturer.captured_ext_kv[idx] = (k_in[:n].reshape(n, -1, hd).to(torch.bfloat16).clone(),
+                                                 v_in[:n].reshape(n, -1, hd).to(torch.bfloat16).clone())
+
+            return _hook
+
+        capturer._hooks.append(attn_mod.register_forward_hook(make(l_idx), with_kwargs=True))
+
+
+@torch.no_grad()
+def ext_record_fields(capturer: Any, lengths: list[int], offsets: list[int], anchors: list, block_size: int,
+                      local_layers: tuple[int, ...], global_layers: tuple[int, ...], window: int = 2048,
+                      wire: str = "fp8") -> tuple[dict, dict]:
+    """ek_* fields: local layers at the union of each anchor's window (as gn_sw), global layers at every
+    position 0 .. last query of the row."""
+    from myron.tether.stream import quantize_fp8_groups
+
+    dev = next(iter(capturer.captured_ext_kv.values()))[0].device
+    sw_rows, g_lens, sw_idx, g_idx = [], [], [], []
+    for b, ln in enumerate(lengths):
+        q, g, sw = native_positions(anchors[b], ln, block_size, window)
+        sw_rows.append(sw)
+        g_lens.append(g)
+        sw_idx.append(sw.astype(np.int64) + offsets[b])
+        g_idx.append(np.arange(g, dtype=np.int64) + offsets[b])
+    si = torch.from_numpy(np.concatenate(sw_idx)).to(dev)
+    gi = torch.from_numpy(np.concatenate(g_idx)).to(dev)
+    host = {"ek_local_layers": torch.tensor(local_layers, dtype=torch.int32),
+            "ek_global_layers": torch.tensor(global_layers, dtype=torch.int32),
+            "ek_sw_pos": torch.from_numpy(np.concatenate(sw_rows)),
+            "ek_sw_cnt": torch.tensor([len(x) for x in sw_rows], dtype=torch.int32),
+            "ek_g_len": torch.tensor(g_lens, dtype=torch.int32)}
+    dev_t = {}
+    parts = {}
+    if local_layers:
+        parts["ek_sw_kv"] = torch.stack([torch.stack((capturer.captured_ext_kv[l][0].index_select(0, si),
+                                                      capturer.captured_ext_kv[l][1].index_select(0, si))) for l in local_layers])
+    if global_layers:
+        parts["ek_g_kv"] = torch.stack([torch.stack((capturer.captured_ext_kv[l][0].index_select(0, gi),
+                                                     capturer.captured_ext_kv[l][1].index_select(0, gi))) for l in global_layers])
+    for name, x in parts.items():
+        if wire == "fp8":
+            qq, ss = quantize_fp8_groups(x)
+            dev_t[name + "_q8"], dev_t[name + "_s"] = qq, ss
+        else:
+            dev_t[name] = x
+    return host, dev_t
+
+
+@torch.no_grad()
+def ext_tether_record(t: dict[str, torch.Tensor], layers: tuple[int, ...]) -> dict[str, torch.Tensor]:
+    """Tether record whose kv field holds the requested layers (any captured in ek_* or gn_*) at every position
+    0 .. last anchor of each row (local layers zero outside the captured window, where their masks never look)."""
+    from myron.tether.stream import wire_to_bf16
+
+    cpu = torch.device("cpu")
+    lengths = [int(x) for x in t["lengths"].tolist()]
+    loc = [int(x) for x in t["ek_local_layers"].tolist()]
+    glo = [int(x) for x in t["ek_global_layers"].tolist()]
+    sw = wire_to_bf16(t, "ek_sw_kv", cpu) if loc else None
+    gk = wire_to_bf16(t, "ek_g_kv", cpu) if glo else None
+    sw_off = np.concatenate([[0], np.cumsum(t["ek_sw_cnt"].numpy().astype(np.int64))])
+    g_off = np.concatenate([[0], np.cumsum(t["ek_g_len"].numpy().astype(np.int64))])
+    rows_kv, pos_rows = [], []
+    hd = (sw if sw is not None else gk).shape[-2:]
+    for b, ln in enumerate(lengths):
+        n = int(t["anchors"][b].max()) + 1
+        swp = torch.from_numpy(t["ek_sw_pos"][sw_off[b] : sw_off[b + 1]].numpy().astype(np.int64))
+        keep = swp < n
+        per = []
+        for l in layers:
+            if l in loc:
+                dst = torch.zeros((2, n) + tuple(hd), dtype=torch.bfloat16)
+                dst[:, swp[keep]] = sw[loc.index(l), :, sw_off[b] : sw_off[b + 1]][:, keep]
+                per.append(dst)
+            elif l in glo:
+                per.append(gk[glo.index(l), :, g_off[b] : g_off[b] + n])
+            else:
+                raise ValueError(f"layer {l} not captured in this record (local {loc}, global {glo})")
+        rows_kv.append(torch.stack(per))
+        pos_rows.append(np.arange(n, dtype=np.int32))
+    out = {k: v for k, v in t.items() if not k.startswith(("gn_", "ek_", "kv"))}
+    out["kv"] = torch.cat(rows_kv, dim=2).contiguous()
+    if torch.cuda.is_available():
+        out["kv"] = out["kv"].pin_memory()
+    out["kv_pos"] = torch.from_numpy(np.concatenate(pos_rows))
+    out["kv_cnt"] = torch.tensor([len(p) for p in pos_rows], dtype=torch.int32)
+    return out

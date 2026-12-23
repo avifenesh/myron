@@ -280,8 +280,16 @@ def main() -> None:
         from myron.tether.glimmer_native import native_tether_record
 
         global _CONVERT
-        _CONVERT = lambda t: native_tether_record(t, tuple(cfg.target_kv_layer_ids), int(cfg.kv_window_size),  # noqa: E731
-                                                  int(cfg.kv_sink_tokens)) if "gn_q_cnt" in t else t
+        from myron.tether.glimmer_native import ext_tether_record
+
+        def _conv(t):
+            if "ek_local_layers" in t:
+                return ext_tether_record(t, tuple(cfg.target_kv_layer_ids))
+            if "gn_q_cnt" in t:
+                return native_tether_record(t, tuple(cfg.target_kv_layer_ids))
+            return t
+
+        _CONVERT = _conv
         feed.transform = _CONVERT  # convert on the feed's threads; records already decoded pass through convert_record
     if args.val_dir:
         val = sorted(Path(args.val_dir).glob("rec-*.ttr"))

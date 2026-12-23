@@ -85,6 +85,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "records stay readable by the baseline student")
     ap.add_argument("--val-glob", default="",
                     help="validation = the held-out split of these rows only (keeps a fixed set when --harvest-glob grows)")
+    ap.add_argument("--ext-kv-layers", default="",
+                    help="read-set study: 'local,..;global,..' Glimmer layers whose K/V the record carries (ek_* fields)")
     ap.add_argument("--skip-val", action="store_true", help="no validation records (another spool holds them)")
     ap.add_argument("--val-from", default="",
                     help="directory of validation records (rec-*.ttr) to re-capture with the same rows and anchors "
@@ -295,6 +297,13 @@ def main() -> None:
         from myron.tether.glimmer_native import install_native_hooks
 
         install_native_hooks(capturer)
+    ext = None
+    if args.ext_kv_layers:
+        from myron.tether.glimmer_native import install_kv_hooks
+
+        loc_s, glo_s = args.ext_kv_layers.split(";")
+        ext = (tuple(int(x) for x in loc_s.split(",") if x), tuple(int(x) for x in glo_s.split(",") if x))
+        install_kv_hooks(capturer, ext[0] + ext[1])
 
     # The student needs the target's own embedding and head (quantized teachers included): ship them once.
     frozen_path = state_dir / "frozen.safetensors"
@@ -325,7 +334,7 @@ def main() -> None:
 
     kw = {"num_anchors": args.anchors_per_seq, "block_size": block, "window": cfg.kv_window_size,
           "sink": cfg.kv_sink_tokens, "region_len": args.region_len, "kv_wire": args.kv_wire,
-          "hidden_wire": args.hidden_wire, "native": bool(args.glimmer_native)}
+          "hidden_wire": args.hidden_wire, "native": bool(args.glimmer_native), "ext_layers": ext}
     copy_stream = torch.cuda.Stream(device=capturer.embed_weight.device)
 
     # Validation records: built first and kept apart (worker 0 only).
