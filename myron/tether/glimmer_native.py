@@ -73,6 +73,10 @@ class GlimmerNativeConfig:
     hidden_loss_weights: tuple[float, ...] = (1.0, 0.25, 0.25, 0.25, 0.25)  # h47', h48..h51
     kl_weight: float = 1.0
     survival_floor: float = 0.25
+    # LK hybrid output loss (Nebius, arXiv 2602.23881): lambda*KL + (1-lambda)*TV on the teacher's
+    # top-k support, lambda = exp(-lk_eta * sg[alpha]) per draft position, alpha = sum min(p, q).
+    # lk_eta = 0 keeps plain KL.
+    lk_eta: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -623,6 +627,10 @@ def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any]
         logits = F.linear(out["draft_final"][s], head_w).float()
         slp = logits.gather(1, ti) - torch.logsumexp(logits, dim=-1, keepdim=True)
         kl = (tlp.exp() * (tlp - slp)).sum(-1)
+        if cfg.lk_eta > 0:
+            alpha = torch.minimum(tlp.exp(), slp.exp()).sum(-1)
+            lam = torch.exp(-cfg.lk_eta * alpha.detach())
+            kl = lam * kl + (1.0 - lam) * (1.0 - alpha)
         w = vm * surv.clamp_min(cfg.survival_floor)
         if out["teacher_states"]:
             hid = torch.zeros_like(kl)
