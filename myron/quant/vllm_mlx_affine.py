@@ -50,6 +50,61 @@ def _dequant_kernel(w_ptr, s_ptr, b_ptr, o_ptr, N, K, KP, KG,
     tl.store(o_ptr + rn64[:, None] * K + rk[None, :], w, mask=mask)
 
 
+@triton.jit
+def _affine_matmul_kernel(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K, KP, KG, sxm, som,
+                          BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    """out[M, N] = x[M, K] @ W[N, K]^T with W dequantized in registers, exactly as _dequant_kernel does
+    (bf16(bf16(s*q) + b)), so the weights match the BF16 export bit for bit; fp32 accumulation."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rn64 = rn.to(tl.int64)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        xm = (rm[:, None] < M) & (rk[None, :] < K)
+        x = tl.load(x_ptr + rm[:, None].to(tl.int64) * sxm + rk[None, :], mask=xm, other=0.0)
+        wm = (rn[:, None] < N) & (rk[None, :] < K)
+        word = tl.load(w_ptr + rn64[:, None] * KP + (rk // 8)[None, :], mask=wm, other=0)
+        qv = ((word >> ((rk % 8) * 4)[None, :]) & 15).to(tl.float32)
+        s = tl.load(s_ptr + rn64[:, None] * KG + (rk // 64)[None, :], mask=wm, other=0).to(tl.float32)
+        b = tl.load(b_ptr + rn64[:, None] * KG + (rk // 64)[None, :], mask=wm, other=0).to(tl.float32)
+        u = (s * qv).to(tl.uint32, bitcast=True)
+        u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
+        w = (u.to(tl.float32, bitcast=True) + b).to(tl.bfloat16)
+        acc += tl.dot(x.to(tl.bfloat16), tl.trans(w))
+    om = (rm[:, None] < M) & (rn[None, :] < N)
+    tl.store(o_ptr + rm[:, None].to(tl.int64) * som + rn[None, :], acc.to(o_ptr.dtype.element_ty), mask=om)
+
+
+# Rows up to this many take the fused kernel (decode steps); bigger batches dequantize once and use cuBLAS.
+# RTX 5090, N=39936 K=6656: fused 0.43 / 0.61 ms at 64 / 128 rows vs dequant+GEMM 0.89 / 0.95; even at 256.
+FUSED_MAX_ROWS = int(os.environ.get("MYRON_MLX_AFFINE_FUSED_ROWS", "160"))
+
+
+def affine_matmul(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor) -> torch.Tensor:
+    """x [..., K] @ W^T for an MLX affine 4-bit W, without materializing W (decode-sized x)."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1])
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    m, k = x2.shape
+    n, kp = qweight.shape
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    # Tiles from a sweep on an RTX 5090 (Glimmer shapes).
+    if m <= 16:
+        bm, bn, nw = 16, 64, 4
+    elif m <= 64:
+        bm, bn, nw = 64, 64, 4
+    else:
+        bm, bn, nw = 128, 128, 8
+    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+    _affine_matmul_kernel[grid](x2, qweight, scales, biases, out, m, n, k, kp, scales.shape[1], x2.stride(0),
+                                out.stride(0), BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=64, num_warps=nw, num_stages=2)
+    return out.reshape(*shape[:-1], n)
+
+
 def dequantize(qweight: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor,
                out: torch.Tensor | None = None) -> torch.Tensor:
     """BF16 [N, K] from packed int32 [N, K/8] codes and [N, K/64] scales and biases, as mx.dequantize."""
@@ -72,7 +127,9 @@ def to_bf16_module(layer: torch.nn.Module) -> torch.Tensor:
     """Switch an embedding or LM head of this method to its exact BF16 dequant (unquantized method) and return
     the weight. A capture that needs the BF16 table anyway then shares it with the model instead of a second
     copy: +1.9 GB per table instead of +2.7 GB."""
-    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
 
     if not isinstance(getattr(layer, "quant_method", None), MlxAffineEmbeddingMethod):
         return layer.weight.detach()
@@ -120,6 +177,9 @@ class MlxAffineLinearMethod(_linear_method_base()):
         _make_params(layer, sum(output_partition_sizes), input_size_per_partition, params_dtype, extra_weight_attrs)
 
     def apply(self, layer, x, bias=None):
+        if x.numel() // x.shape[-1] <= FUSED_MAX_ROWS:
+            out = affine_matmul(x, layer.weight, layer.scales, layer.biases)
+            return out if bias is None else out + bias
         w = dequantize(layer.weight, layer.scales, layer.biases)
         return F.linear(x, w, bias)
 
@@ -181,7 +241,9 @@ def _config_cls():
 
         def get_quant_method(self, layer, prefix):
             from vllm.model_executor.layers.linear import LinearBase
-            from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                VocabParallelEmbedding,
+            )
 
             if "vision" in prefix:
                 return None
