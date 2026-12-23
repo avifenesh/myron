@@ -94,6 +94,15 @@ class GlimmerNativeConfig:
     ar_dim: int = 1536
     ar_layers: int = 2
     ar_heads: int = 12
+    # Confidence head (DSpark-style): per slot, the probability that the draft equals the target's greedy
+    # token, from the AR head's features (detached) and the draft distribution's max-prob and entropy;
+    # trained with BCE on the drafter's own outcomes; serving cuts the block where it falls.
+    conf_head: bool = False
+    conf_weight: float = 0.1
+    # Slot weights along the lookahead: "survival" (the drafter's own reach probability, floored) or
+    # "decay" (slot_decay ** s, P-EAGLE-style fixed emphasis on near slots).
+    slot_weighting: str = "survival"
+    slot_decay: float = 0.8
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -344,6 +353,7 @@ class ArSlotHead(nn.Module):
         mask = torch.triu(torch.full((k, k), float("-inf"), device=x.device), diagonal=1)
         for layer in self.layers:
             x = layer(x, src_mask=mask, is_causal=True)
+        self.last_feats = x
         return self.out(self.out_norm(x))
 
 
@@ -361,6 +371,8 @@ class GlimmerNativeDrafter(nn.Module):
             self.slot_bias = nn.Parameter(torch.zeros(k, cfg.adapter_dim, device=device))
             if cfg.ar_head:
                 self.ar = ArSlotHead(cfg).to(device)
+                if cfg.conf_head:
+                    self.conf = nn.Sequential(nn.Linear(cfg.ar_dim + 2, 256), nn.SiLU(), nn.Linear(256, 1)).to(device)
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         return {k: v.detach().contiguous() for k, v in self.named_parameters() if v.requires_grad}
@@ -727,9 +739,12 @@ def forward_block(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tens
         trunk = h.view(K, M, -1).transpose(0, 1)
         delta = model.ar(trunk, prev).transpose(0, 1).reshape(K * M, -1)
         fin = (fin.float() + delta).to(torch.bfloat16)
+        ar_feats = model.ar.last_feats.transpose(0, 1).reshape(K * M, -1)
     out: dict[str, Any] = {"draft_final": [fin[s * M : (s + 1) * M] for s in range(K)],
                            "draft_states": [[st_[s * M : (s + 1) * M] for st_ in states] for s in range(K)],
                            "teacher_states": []}
+    if cfg.ar_head:
+        out["ar_feats"] = [ar_feats[s * M : (s + 1) * M] for s in range(K)]
     if want_teacher_states:
         with torch.no_grad():
             th = row.h47_rows[_lookup(row.q_pos, p)]
@@ -753,6 +768,17 @@ def draft_forward(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tens
     return forward_row(model, row, emb_w, depth, want_teacher_states)
 
 
+def conf_logit(model: GlimmerNativeDrafter, feats: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    """Confidence head input: the AR head features (detached: it does not move the drafts) and the draft
+    distribution's max-prob and entropy."""
+    with torch.no_grad():
+        lp = torch.log_softmax(logits.float(), -1)
+        pmax = lp.max(-1).values.exp()
+        ent = -(lp.exp() * lp).sum(-1)
+    x = torch.cat((feats.detach().float(), pmax.unsqueeze(1), ent.unsqueeze(1)), 1)
+    return model.conf(x).squeeze(1)
+
+
 def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any], head_w: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
     """KL to the teacher's top-k (raw head scale, as the baseline Tether's loss) plus relative MSE of
     the mirrored states (h47', h48..h51), slots weighted by the drafter's own survival (with a floor),
@@ -765,6 +791,8 @@ def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any]
     wsum = torch.zeros((), device=dev)
     surv = torch.ones(row.anchors.shape[0], device=dev)
     hits = []
+    conf_tot = torch.zeros((), device=dev)
+    conf_n = torch.zeros((), device=dev) if getattr(model, "conf", None) is not None else None
     for s in range(depth):
         vm = row.valid[:, s].float()
         with torch.no_grad():
@@ -778,7 +806,10 @@ def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any]
             alpha = torch.minimum(tlp.exp(), slp.exp()).sum(-1)
             lam = torch.exp(-cfg.lk_eta * alpha.detach())
             kl = lam * kl + (1.0 - lam) * (1.0 - alpha)
-        w = vm * surv.clamp_min(cfg.survival_floor)
+        if cfg.slot_weighting == "decay":
+            w = vm * (cfg.slot_decay ** s)
+        else:
+            w = vm * surv.clamp_min(cfg.survival_floor)
         if out["teacher_states"]:
             hid = torch.zeros_like(kl)
             for j, wj in enumerate(cfg.hidden_loss_weights):
@@ -790,10 +821,19 @@ def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any]
         kl_tot = kl_tot + (w * kl).sum()
         wsum = wsum + w.sum()
         with torch.no_grad():
-            surv = surv * torch.softmax(logits, -1).gather(1, greedy.unsqueeze(1)).squeeze(1)
-            hits.append((logits.argmax(-1) == greedy) & row.valid[:, s])
+            probs = torch.softmax(logits, -1)
+            surv = surv * probs.gather(1, greedy.unsqueeze(1)).squeeze(1)
+            hit = (logits.argmax(-1) == greedy)
+            hits.append(hit & row.valid[:, s])
+        if getattr(model, "conf", None) is not None and "ar_feats" in out:
+            c = conf_logit(model, out["ar_feats"][s], logits)
+            bce = F.binary_cross_entropy_with_logits(c, hit.float(), reduction="none")
+            conf_tot = conf_tot + (vm * bce).sum()
+            conf_n = conf_n + vm.sum()
     denom = wsum.clamp_min(1.0)
     loss = (cfg.kl_weight * kl_tot + hid_tot) / denom
+    if conf_n is not None and float(conf_n) > 0:
+        loss = loss + cfg.conf_weight * conf_tot / conf_n
     with torch.no_grad():
         m = torch.stack(hits, dim=1).float()
         va = row.valid[:, 0]
@@ -837,20 +877,31 @@ def eval_row(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tensor, h
     slot 0 is valid, of the matched prefix length; slot s's draft is compared with the teacher's
     greedy token, draft inputs teacher-forced."""
     hits = []
+    conf_acc: dict[int, list] = {}
     for c0 in range(0, row.anchors.shape[0], chunk):
         sub = take_anchors(row, torch.arange(c0, min(row.anchors.shape[0], c0 + chunk), device=row.anchors.device))
         out = draft_forward(model, sub, emb_w, depth, want_teacher_states=False)
         hs = []
         for s in range(depth):
             greedy = F.linear(sub.final_h[:, s + 1], head_w).argmax(-1)
-            pred = F.linear(out["draft_final"][s], head_w).argmax(-1)
+            lg = F.linear(out["draft_final"][s], head_w)
+            pred = lg.argmax(-1)
             hs.append((pred == greedy) & sub.valid[:, s])
+            if getattr(model, "conf", None) is not None and "ar_feats" in out:
+                cp = torch.sigmoid(conf_logit(model, out["ar_feats"][s], scaled_logits(model.cfg, lg.float())))
+                vs_ = sub.valid[:, s]
+                conf_acc.setdefault(s, [0.0, 0.0, 0])
+                conf_acc[s][0] += float(cp[vs_].sum())
+                conf_acc[s][1] += float(((pred == greedy) & vs_).float().sum())
+                conf_acc[s][2] += int(vs_.sum())
         hits.append(torch.stack(hs, 1))
     m = torch.cat(hits).float()
     va = row.valid[:, 0]
     cum = torch.cumprod(m, 1)
     res = {"exp_tok": float((1.0 + cum[va].sum(1)).mean()) if bool(va.any()) else 1.0,
            "slot_acc": [float(m[:, s].sum() / row.valid[:, s].float().sum().clamp_min(1)) for s in range(depth)]}
+    if conf_acc:
+        res["conf"] = {s_: v for s_, v in conf_acc.items()}
     for k in (2, 3, 4, 6):
         if k <= depth:
             res[f"exp_tok_k{k}"] = float((1.0 + cum[va][:, :k].sum(1)).mean()) if bool(va.any()) else 1.0

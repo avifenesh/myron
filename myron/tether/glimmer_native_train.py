@@ -73,6 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--block", action="store_true", help="block-parallel drafter (all K slots in one pass)")
     ap.add_argument("--ar-head", action="store_true", help="with --block: light autoregressive head across the slots")
     ap.add_argument("--ar-dim", type=int, default=1536)
+    ap.add_argument("--conf-head", action="store_true", help="with --ar-head: per-slot acceptance confidence head")
+    ap.add_argument("--slot-decay", type=float, default=0.0, help="fixed slot weights decay**s instead of the survival weights")
     ap.add_argument("--ar-layers", type=int, default=2)
     ap.add_argument("--raw-logits", action="store_true", help="distill raw lm_head scores (before 2026-12-23 runs)")
     ap.add_argument("--eval-every-tokens", type=int, default=0, help="validate every N row tokens (overrides --eval-every)")
@@ -88,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
 def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0, anchors_per_row=0, skip_domains=()):
     model.eval()
     dom: dict[str, dict[str, float]] = {}
+    conf_tot: dict[int, list] = {}
     n = 0
     t0 = time.perf_counter()
     for f in val_files:
@@ -107,6 +110,11 @@ def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0, anchor
             s["k4"] += r.get("exp_tok_k4", 0.0)
             s["s0"] += r["slot_acc"][0]
             s["s1"] += r["slot_acc"][1] if len(r["slot_acc"]) > 1 else 0.0
+            for sl, (pc_, hit_, nv_) in (r.get("conf") or {}).items():
+                c_ = conf_tot.setdefault(int(sl), [0.0, 0.0, 0])
+                c_[0] += pc_
+                c_[1] += hit_
+                c_[2] += nv_
             slots = s.setdefault("slots", [0.0] * len(r["slot_acc"]))
             for j, v in enumerate(r["slot_acc"]):
                 slots[j] += v
@@ -124,6 +132,9 @@ def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0, anchor
                                "slot1_acc": round(s["s1"] / k, 4)}
     out["overall_expected_tokens_per_cycle"] = round(sum(s["exp_tok"] for s in dom.values()) / max(1, n), 3)
     out["overall_exp_tok_k4"] = round(sum(s["k4"] for s in dom.values()) / max(1, n), 3)
+    if conf_tot:  # calibration: mean predicted acceptance vs actual, per slot (anchor-weighted)
+        out["conf_calibration"] = {str(sl): {"predicted": round(v[0] / max(1, v[2]), 4), "actual": round(v[1] / max(1, v[2]), 4)}
+                                   for sl, v in sorted(conf_tot.items())}
     k = max((len(s.get("slots", [])) for s in dom.values()), default=0)
     out["overall_slot_acc"] = [round(sum(s["slots"][j] for s in dom.values() if "slots" in s) / max(1, n), 4) for j in range(k)]
     return out
@@ -154,7 +165,8 @@ def main() -> None:
                               hidden_loss_weights=tuple(float(x) for x in args.hidden_weights.split(",")),
                               lk_eta=args.lk_eta, served_logits=not args.raw_logits,
                               draft_mode="block" if args.block else "sequential", block_size=args.depth,
-                              ar_head=args.ar_head, ar_dim=args.ar_dim, ar_layers=args.ar_layers)
+                              ar_head=args.ar_head, ar_dim=args.ar_dim, ar_layers=args.ar_layers, conf_head=args.conf_head,
+                              slot_weighting="decay" if args.slot_decay > 0 else "survival", slot_decay=args.slot_decay or 0.8)
     if args.resume_from and (Path(args.resume_from) / "config.json").is_file():
         cfg = GlimmerNativeConfig.from_dict(json.loads((Path(args.resume_from) / "config.json").read_text()))
     model = GlimmerNativeDrafter(cfg, args.model_path, device)
@@ -232,7 +244,7 @@ def main() -> None:
         vs.update(step=step, tokens=tokens, anchors=anchors_done, tag=tag)
         if args.val_clean:
             vc = evaluate(model, sorted(Path(args.val_clean).glob("rec-*.ttr")), emb, head, cfg, args.eval_depth, device)
-            vs["clean"] = {k: vc[k] for k in ("rows", "overall_expected_tokens_per_cycle", "overall_exp_tok_k4", "overall_slot_acc")}
+            vs["clean"] = {k: vc[k] for k in ("rows", "overall_expected_tokens_per_cycle", "overall_exp_tok_k4", "overall_slot_acc", "conf_calibration") if k in vc}
         if train_eval_files:  # the same metric on training rows (overfitting check)
             tr = evaluate(model, train_eval_files, emb, head, cfg, args.eval_depth, device, 0, anchors_per_row=32,
                           skip_domains=skip)
