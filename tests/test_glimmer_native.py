@@ -36,3 +36,17 @@ def test_dequant_affine_matches_mlx_formula():
     sq = (s.float().repeat_interleave(64, 1) * torch.from_numpy(codes.astype(np.float32))).to(torch.bfloat16)
     want = (sq.float() + b.float().repeat_interleave(64, 1)).to(torch.bfloat16)
     assert torch.equal(got, want)
+
+
+def test_served_logits_scale_and_cap():
+    from myron.tether.glimmer_native import GlimmerNativeConfig, scaled_logits
+
+    cfg = GlimmerNativeConfig()
+    z = torch.tensor([[-500.0, -10.0, 0.0, 10.0, 500.0]])
+    got = scaled_logits(cfg, z)
+    want = torch.tanh(z * cfg.output_multiplier / 20.0) * 20.0
+    assert torch.allclose(got, want)
+    assert float(got.abs().max()) <= 20.0
+    assert torch.equal(got.argmax(-1), z.argmax(-1))  # greedy choice unchanged
+    cfg.served_logits = False
+    assert torch.equal(scaled_logits(cfg, z), z)

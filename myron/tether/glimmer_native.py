@@ -77,6 +77,12 @@ class GlimmerNativeConfig:
     # top-k support, lambda = exp(-lk_eta * sg[alpha]) per draft position, alpha = sum min(p, q).
     # lk_eta = 0 keeps plain KL.
     lk_eta: float = 0.0
+    # Score teacher and drafter with the served logits (output_multiplier, then the tanh softcap), so the
+    # distilled distribution is the one the target samples from. False: raw lm_head scores (5x sharper).
+    served_logits: bool = True
+    # Rows of these domain prefixes are external text: a slot stays valid only while every observed
+    # token before it is the teacher's greedy token (the baseline student's --agree-mask external).
+    agree_prefixes: tuple[str, ...] = ("x.",)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -606,6 +612,30 @@ def forward_row(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tensor
     return out
 
 
+def scaled_logits(cfg: GlimmerNativeConfig, logits: torch.Tensor) -> torch.Tensor:
+    if not cfg.served_logits:
+        return logits
+    cap = cfg.final_logit_softcapping
+    return torch.tanh(logits * (cfg.output_multiplier / cap)) * cap
+
+
+def agreement_mask(cfg: GlimmerNativeConfig, row: NativeRow, head_w: torch.Tensor) -> NativeRow:
+    """External text: drop slot s once an observed token at anchor+2 .. anchor+1+s left the teacher's
+    greedy path (serving never reaches such a slot)."""
+    if not any(row.domain.startswith(p) for p in cfg.agree_prefixes):
+        return row
+    with torch.no_grad():
+        K = row.valid.shape[1]
+        L = row.tokens.shape[0]
+        greedy = torch.stack([F.linear(row.final_h[:, s + 1], head_w).argmax(-1) for s in range(K - 1)], 1)
+        obs = row.tokens[(row.anchors.unsqueeze(1) + 2 + torch.arange(K - 1, device=row.tokens.device)).clamp(max=L - 1)]
+        ok = torch.ones_like(row.valid)
+        ok[:, 1:] = torch.cumprod((obs == greedy).to(torch.int32), dim=1).bool()
+    d = dict(row.__dict__)
+    d["valid"] = row.valid & ok
+    return NativeRow(**d)
+
+
 def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any], head_w: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
     """KL to the teacher's top-k (raw head scale, as the baseline Tether's loss) plus relative MSE of
     the mirrored states (h47', h48..h51), slots weighted by the drafter's own survival (with a floor),
@@ -621,10 +651,10 @@ def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any]
     for s in range(depth):
         vm = row.valid[:, s].float()
         with torch.no_grad():
-            tv, ti = torch.topk(F.linear(row.final_h[:, s + 1], head_w).float(), cfg.teacher_top_k, dim=-1)
+            tv, ti = torch.topk(scaled_logits(cfg, F.linear(row.final_h[:, s + 1], head_w).float()), cfg.teacher_top_k, dim=-1)
             tlp = torch.log_softmax(tv, dim=-1)
             greedy = ti[:, 0]
-        logits = F.linear(out["draft_final"][s], head_w).float()
+        logits = scaled_logits(cfg, F.linear(out["draft_final"][s], head_w).float())
         slp = logits.gather(1, ti) - torch.logsumexp(logits, dim=-1, keepdim=True)
         kl = (tlp.exp() * (tlp - slp)).sum(-1)
         if cfg.lk_eta > 0:

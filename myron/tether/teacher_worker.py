@@ -83,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--glimmer-native", action="store_true",
                     help="also capture the Glimmer-native Tether fields (gn_*: layer-47 hidden, layers 48-51 K/V); "
                          "records stay readable by the baseline student")
+    ap.add_argument("--skip-val", action="store_true", help="no validation records (another spool holds them)")
     ap.add_argument("--val-from", default="",
                     help="directory of validation records (rec-*.ttr) to re-capture with the same rows and anchors "
                          "instead of building validation from the corpus split")
@@ -240,7 +241,7 @@ def main() -> None:
     # Validation exactly as the online trainer builds it: rows sorted by length, 32 scattered anchors per
     # row from Random(12345), bf16 features, so the student's numbers compare with an online run's.
     val_plan = []
-    if args.worker_id == 0:
+    if args.worker_id == 0 and not args.skip_val:
         from myron.tether.train import pack_token_budget_batches
 
         val_plan = pack_token_budget_batches(sorted(val, key=lambda x: len(x[0])), min(args.batch_size, 8),

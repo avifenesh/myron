@@ -24,6 +24,7 @@ from myron.tether import stream as st
 from myron.tether.glimmer_native import (
     GlimmerNativeConfig,
     GlimmerNativeDrafter,
+    agreement_mask,
     eval_row,
     forward_row,
     has_native,
@@ -60,6 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapter-blocks", type=int, default=2)
     ap.add_argument("--hidden-weights", default="1.0,0.25,0.25,0.25,0.25")
     ap.add_argument("--lk-eta", type=float, default=0.0, help="LK hybrid KL/TV output loss (0: KL)")
+    ap.add_argument("--raw-logits", action="store_true", help="distill raw lm_head scores (before 2026-12-23 runs)")
+    ap.add_argument("--eval-every-tokens", type=int, default=0, help="validate every N row tokens (overrides --eval-every)")
+    ap.add_argument("--init-from", default="", help="trainable weights to start from (fresh optimizer and schedule)")
     ap.add_argument("--no-lora", action="store_true", help="adapter only (layers 48-51 exactly the target's)")
     ap.add_argument("--parity-only", type=int, default=0,
                     help="check that the frozen layers reproduce the target's final hidden on N validation rows, then exit")
@@ -123,10 +127,13 @@ def main() -> None:
     cfg = GlimmerNativeConfig(lora_rank=0 if args.no_lora else args.lora_rank, adapter_dim=args.adapter_dim,
                               adapter_blocks=args.adapter_blocks, train_depth=args.depth,
                               hidden_loss_weights=tuple(float(x) for x in args.hidden_weights.split(",")),
-                              lk_eta=args.lk_eta)
+                              lk_eta=args.lk_eta, served_logits=not args.raw_logits)
     if args.resume_from and (Path(args.resume_from) / "config.json").is_file():
         cfg = GlimmerNativeConfig.from_dict(json.loads((Path(args.resume_from) / "config.json").read_text()))
     model = GlimmerNativeDrafter(cfg, args.model_path, device)
+    if args.init_from:
+        model.load_trainable(load_file(str(Path(args.init_from) / "model.safetensors"), device=str(device)))
+        print(f"[gnative] init from {args.init_from}", flush=True)
     if args.resume_from:
         model.load_trainable(load_file(str(Path(args.resume_from) / "model.safetensors"), device=str(device)))
     (out_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=1))
@@ -177,6 +184,7 @@ def main() -> None:
     agg: dict[str, float] = {}
     log_path = out_dir / "train.jsonl"
     best = -1.0
+    next_eval = args.eval_every_tokens
     gen = torch.Generator().manual_seed(args.seed)
 
     def save(tag: str) -> None:
@@ -198,7 +206,7 @@ def main() -> None:
                 work.append((row, sel))
         random.shuffle(work)
         for row, sel in work:
-            sub = take_anchors(row, sel)
+            sub = agreement_mask(cfg, take_anchors(row, sel), head)
             if not bool(sub.valid[:, 0].any()):
                 continue
             out = forward_row(model, sub, emb, args.depth, want_teacher_states=True)
@@ -226,7 +234,9 @@ def main() -> None:
                 agg = {}
             if args.save_every and step % args.save_every == 0:
                 save("model")
-            if args.eval_every and step % args.eval_every == 0:
+            due = (tokens >= next_eval) if args.eval_every_tokens else (args.eval_every and step % args.eval_every == 0)
+            if due:
+                next_eval = tokens + args.eval_every_tokens
                 vs = evaluate(model, val_files, emb, head, cfg, args.eval_depth, device, args.val_rows)
                 vs.update(step=step, tokens=tokens)
                 print(f"[gnative] val step {step}: {json.dumps(vs)}", flush=True)
