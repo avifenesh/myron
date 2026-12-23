@@ -433,6 +433,17 @@ class Qwen4TetherConfig:
     # carry no rotation, so the draft query is not rotated either. Empty means every layer is RoPE.
     target_kv_nope: tuple[bool, ...] = ()
     target_family: str = "qwen4"
+    # Reader of the target caches: "tether" (learned q norm, static gate) or "glimmer" (GlimmerKvRead: the
+    # target layer's own read op with the Tether's own projections).
+    cross_reader: str = "tether"
+    qk_scale_factor: float = 0.0
+    reader_post_norm_eps: float = 1e-8
+    # Per target KV layer: the window the read covers (0: the whole context up to the anchor). Empty: the
+    # global kv_window_size / kv_sink_tokens window for every layer.
+    target_kv_windows: tuple[int, ...] = ()
+    # Draft slot s queries at anchor + query_pos_offset + s (1: the position of the token it continues).
+    query_pos_offset: int = 0
+    use_token_feedback: bool = True
 
     @classmethod
     def v1_compat_defaults(cls) -> dict[str, Any]:
@@ -625,6 +636,8 @@ class Qwen4TetherConfig:
             merged["target_gdn_layer_ids"] = tuple(int(x) for x in merged["target_gdn_layer_ids"])
         if "target_kv_nope" in merged:
             merged["target_kv_nope"] = tuple(bool(x) for x in merged["target_kv_nope"])
+        if "target_kv_windows" in merged:
+            merged["target_kv_windows"] = tuple(int(x) for x in merged["target_kv_windows"])
         return cls(**merged)
 
     def save_pretrained(self, save_dir: str | Path) -> None:
@@ -1006,6 +1019,54 @@ class TargetKvCrossAttention(nn.Module):
             )
         merged = attended.transpose(1, 2).reshape(batch, num_anchors, block_size, self.num_q_heads * self.head_dim)
         return self.o_proj(merged) * torch.tanh(self.gate).to(h.dtype)
+
+
+class GlimmerKvRead(nn.Module):
+    """A Tether reader that reads a Glimmer attention layer's cache the way the layer itself reads it.
+
+    Mirrors MuseGlimmerAttention: q = rms(q_proj(pre_norm(h))) * qk_scale_factor (scaleless RMSNorm over
+    head_dim; the stored keys are already normed), RoPE at the draft position on local layers (keys are
+    stored rotated; global layers have no positions), logits = q.k * head_dim^-0.5, 16 query heads per KV
+    head, read * sigmoid(gate_proj(pre_norm(h))), o_proj, then a centered RMSNorm (eps 1e-8) before the
+    residual add. All projections are the Tether's own (randomly initialized); none of the target's
+    weights is reused.
+    """
+
+    def __init__(self, cfg: "Qwen4TetherConfig", nope: bool = False, d_in: int | None = None):
+        super().__init__()
+        d = d_in or cfg.d_draft
+        self.nope = nope
+        self.num_kv_heads = cfg.target_num_kv_heads
+        self.num_q_heads = cfg.cross_num_q_heads
+        self.head_dim = cfg.target_head_dim
+        self.qk_scale = float(cfg.qk_scale_factor or 1.0)
+        self.eps = cfg.rms_norm_eps
+        self.pre_norm = Qwen4ZeroCenteredRMSNorm(d, eps=cfg.rms_norm_eps)
+        self.q_proj = nn.Linear(d, self.num_q_heads * self.head_dim, bias=False)
+        self.gate_proj = nn.Linear(d, self.num_q_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_q_heads * self.head_dim, d, bias=False)
+        self.post_norm = Qwen4ZeroCenteredRMSNorm(d, eps=cfg.reader_post_norm_eps)
+
+    def read(self, x: torch.Tensor, k_ctx: torch.Tensor, v_ctx: torch.Tensor, q_cos_sin, mask) -> torch.Tensor:
+        """x [B, Q, d] already pre-normed; k/v [B, Hkv, L, D]; mask [B, 1, Q, L] bool -> update [B, Q, d]."""
+        b, ql, _ = x.shape
+        q = self.q_proj(x).view(b, ql, self.num_q_heads, self.head_dim).float()
+        q = (q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True) + self.eps) * self.qk_scale).to(x.dtype).transpose(1, 2)
+        if not self.nope:
+            cos, sin = q_cos_sin
+            q = apply_partial_neox_rope(q, cos, sin)
+        rep = self.num_q_heads // self.num_kv_heads
+        k = k_ctx.to(q.dtype).repeat_interleave(rep, dim=1)
+        v = v_ctx.to(q.dtype).repeat_interleave(rep, dim=1)
+        att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.head_dim ** -0.5)
+        att = att.transpose(1, 2).reshape(b, ql, -1)
+        att = att * torch.sigmoid(self.gate_proj(x))
+        return self.post_norm(self.o_proj(att))
+
+    def forward(self, h, k_ctx, v_ctx, q_cos_sin, *, bool_attn_mask=None, flex_block_mask=None, flex_fn=None):
+        batch, num_anchors, block_size, _ = h.shape
+        x = self.pre_norm(h).reshape(batch, num_anchors * block_size, -1)
+        return self.read(x, k_ctx, v_ctx, q_cos_sin, bool_attn_mask).view(batch, num_anchors, block_size, -1)
 
 
 class TargetGdnStateReadout(nn.Module):
@@ -1481,7 +1542,7 @@ class Qwen4TetherLayer(nn.Module):
     def __init__(self, cfg: Qwen4TetherConfig, index: int = 0):
         super().__init__()
         nope = bool(cfg.target_kv_nope[index]) if index < len(cfg.target_kv_nope) else False
-        self.ctx_attn = TargetKvCrossAttention(cfg, nope=nope)
+        self.ctx_attn = GlimmerKvRead(cfg, nope=nope) if cfg.cross_reader == "glimmer" else TargetKvCrossAttention(cfg, nope=nope)
         self.gdn_attn = TargetGdnStateReadout(cfg) if cfg.use_gdn_state_readout else None
         self.attention_conv = (
             GroupedDynamicCausalConv(cfg.d_draft, cfg.conv_kernel_size, cfg.conv_group_size)
@@ -1612,7 +1673,7 @@ class Qwen4TetherModel(nn.Module):
             self.token_feedback = None
         else:
             self.candidate_selector = None
-            self.token_feedback = TokenFeedbackCell(config)
+            self.token_feedback = TokenFeedbackCell(config) if config.use_token_feedback else None
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -1641,7 +1702,8 @@ class Qwen4TetherModel(nn.Module):
                 nn.init.zeros_(mod.weight)
 
         for layer in self.layers:
-            nn.init.ones_(layer.ctx_attn.gate)
+            if hasattr(layer.ctx_attn, "gate"):
+                nn.init.ones_(layer.ctx_attn.gate)
             nn.init.ones_(layer.blk_attn.adj_gate)
             if layer.gdn_attn is not None:
                 nn.init.ones_(layer.gdn_attn.gate)
@@ -1724,6 +1786,31 @@ class Qwen4TetherModel(nn.Module):
         offsets = torch.arange(block_size, device=anchor_positions.device, dtype=anchor_positions.dtype)
         pos = anchor_positions.unsqueeze(-1) + offsets.view(1, 1, block_size)
         return pos.reshape(anchor_positions.shape[0], -1)
+
+    def build_layer_masks(self, anchor_positions: torch.Tensor, ctx_length: int, block_size: int, *,
+                          ctx_valid_mask: torch.Tensor | None = None) -> list[torch.Tensor]:
+        """One bool mask [B, 1, M*K, L] per target KV layer: keys <= anchor; on a layer with window W > 0 also
+        key > (slot query position) - W, the target's own sliding window seen from the draft position."""
+        cfg = self.config
+        kv_pos = torch.arange(ctx_length, device=anchor_positions.device).view(1, 1, 1, -1)
+        anc = anchor_positions.unsqueeze(-1).unsqueeze(-1)  # [B, M, 1, 1]
+        qpos = anc + int(cfg.query_pos_offset) + torch.arange(block_size, device=anchor_positions.device).view(1, 1, -1, 1)
+        base = kv_pos <= anc
+        if ctx_valid_mask is not None:
+            base = base & ctx_valid_mask.view(ctx_valid_mask.shape[0], 1, 1, -1)
+        out, cache = [], {}
+        for i in range(len(cfg.target_kv_layer_ids)):
+            w = int(cfg.target_kv_windows[i]) if i < len(cfg.target_kv_windows) else int(cfg.kv_window_size)
+            if w not in cache:
+                if w > 0:
+                    m = base & (kv_pos > qpos - w)
+                elif w < 0:  # ablation: the first 16 positions plus the newest |w| (a windowed global read)
+                    m = base & ((kv_pos < 16) | (kv_pos > anc - (-w))).expand(-1, -1, block_size, -1)
+                else:
+                    m = base.expand(-1, -1, block_size, -1)
+                cache[w] = m.reshape(anchor_positions.shape[0], 1, -1, ctx_length)
+            out.append(cache[w])
+        return out
 
     def build_window_bool_mask(
         self,
@@ -1828,7 +1915,7 @@ class Qwen4TetherModel(nn.Module):
             bonus_embedding, anchor_hidden, k_blk, bonus_ple_emb=bonus_ple_emb
         )
 
-        q_pos = self.slot_query_positions(anchor_positions, k_blk)
+        q_pos = self.slot_query_positions(anchor_positions, k_blk) + int(self.config.query_pos_offset)
         q_cos_sin = self.rotary_emb(q_pos, h.dtype)
         paged_anc_1d = anchor_positions.reshape(-1) if paged_kv_caches is not None else None
         win_sz = int(self.config.kv_window_size)
@@ -1855,7 +1942,7 @@ class Qwen4TetherModel(nn.Module):
                 paged_v_scale=p_vs,
                 kv_window_size=win_sz,
                 kv_sink_tokens=sink_sz,
-                bool_attn_mask=bool_attn_mask,
+                bool_attn_mask=bool_attn_mask[idx] if isinstance(bool_attn_mask, (list, tuple)) else bool_attn_mask,
                 flex_block_mask=flex_block_mask,
                 flex_fn=flex_fn,
             )

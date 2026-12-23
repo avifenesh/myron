@@ -29,6 +29,14 @@ import torch
 from myron.tether import stream as st
 
 
+_CONVERT: Any = None
+
+
+def convert_record(t: dict[str, Any]) -> dict[str, Any]:
+    """Records with Glimmer-native fields become Tether records over target layers 48-51 (--native-kv)."""
+    return t if _CONVERT is None else _CONVERT(t)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--feed", action="append", default=[], help="teacher URL (repeat for several teachers)")
@@ -75,6 +83,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--agree-mask", choices=("off", "all", "external"), default="external",
                     help="drop slots after the observed text leaves the teacher's greedy path (external: rows whose domain starts with 'x.')")
     ap.add_argument("--compile-student", action="store_true")
+    ap.add_argument("--cfg-override", default="", help="JSON merged into the Tether config from the feed/spool info")
+    ap.add_argument("--native-kv", action="store_true",
+                    help="build the kv field from the records' gn_* fields (target layers 48-51: sliding 48-50, global 51)")
+    ap.add_argument("--val-dir", default="", help="validation records from this directory instead of the spool's / feed's")
+    ap.add_argument("--lr-steps", default="",
+                    help="piecewise-constant peak LRs 'steps:lr,steps:lr' after the warmup (e.g. 550:5.5e-4,1650:2.8e-4); "
+                         "replaces the cosine schedule")
+    ap.add_argument("--profile-micro", type=int, default=0, help="profile 6 micro-batches after this many and print the top ops")
+    ap.add_argument("--hard-labels", action="store_true",
+                    help="SFT on the observed (target-generated) tokens: one-hot targets, no hidden matching")
+    ap.add_argument("--init-keep-last", default="",
+                    help="DIR:N - start from DIR's model keeping its last N draft layers (staged recipe)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=20261222)
     ap.add_argument("--stop-file", default="", help="when this file appears, save state and exit (another job wants the GPU)")
@@ -109,6 +129,7 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None, teach
         def rows():
             for path in val:
                 meta, t = st.decode_record(Path(path).read_bytes())
+                t = convert_record(t)
                 for i, part in enumerate(st.split_record(t, 1)):
                     yield {"domains": meta["domains"][i : i + 1]}, part
 
@@ -251,7 +272,19 @@ def main() -> None:
             raise SystemExit(f"{a}: features of another target")
     fz = load_file(str(frozen), device=str(device))
     emb, head = fz["embed"], fz["lm_head"]
-    cfg = Qwen4TetherConfig.from_dict(info["cfg"])
+    cfg_d = dict(info["cfg"])
+    if args.cfg_override:
+        cfg_d.update(json.loads(args.cfg_override))
+    cfg = Qwen4TetherConfig.from_dict(cfg_d)
+    if args.native_kv:
+        from myron.tether.glimmer_native import native_tether_record
+
+        global _CONVERT
+        _CONVERT = lambda t: native_tether_record(t, tuple(cfg.target_kv_layer_ids), int(cfg.kv_window_size),  # noqa: E731
+                                                  int(cfg.kv_sink_tokens)) if "gn_q_cnt" in t else t
+        feed.transform = _CONVERT  # convert on the feed's threads; records already decoded pass through convert_record
+    if args.val_dir:
+        val = sorted(Path(args.val_dir).glob("rec-*.ttr"))
     SERVED = (float(args.logit_multiplier), float(args.logit_softcap))
     if args.served_logits:
         cfg.logit_multiplier, cfg.logit_softcap = SERVED
@@ -268,15 +301,43 @@ def main() -> None:
         loaded, skipped = model.warm_start_from_v2_state_dict(sd, embed_weight=emb, lm_head_weight=head)
         warm = (model.candidate_selector is not None) or cfg.use_gdn_state_readout
         print(f"[student] loaded {loaded} tensors from {args.resume_from} (skipped {len(skipped)})", flush=True)
+    if args.init_keep_last:
+        import re
+
+        src_dir, keep = args.init_keep_last.rsplit(":", 1)
+        sd = load_file(str(Path(src_dir) / "model.safetensors"))
+        n_src = 1 + max(int(m.group(1)) for k in sd for m in [re.match(r"layers\.(\d+)\.", k)] if m)
+        drop = n_src - int(keep)
+        new_sd = {}
+        for k, v in sd.items():
+            m = re.match(r"layers\.(\d+)\.(.*)", k)
+            if m:
+                i = int(m.group(1))
+                if i >= drop:
+                    new_sd[f"layers.{i - drop}.{m.group(2)}"] = v
+            else:
+                new_sd[k] = v
+        res = model.load_state_dict(new_sd, strict=False)
+        print(f"[student] init from {src_dir}: kept layers {drop}..{n_src - 1} of {n_src}; missing {len(res.missing_keys)} "
+              f"(e.g. {res.missing_keys[:3]}), unexpected {len(res.unexpected_keys)}", flush=True)
     optimizer = build_optimizer(model, args.lr, warm_started_v3=warm, trunk_lr_scale=args.trunk_lr_scale,
                                 pre_head_norm_lr_scale=args.pre_head_norm_lr_scale, selector_lr_scale=args.selector_lr_scale,
                                 codebook_lr_scale=args.codebook_lr_scale)
     total = max(1, args.max_steps)
     warmup = args.warmup_steps or min(250, max(20, total // 15))
 
+    pieces = [(int(a), float(b)) for a, b in (x.split(":") for x in args.lr_steps.split(",") if x)] if args.lr_steps else []
+
     def lr_lambda(step: int) -> float:
         if step < warmup:
             return float(step + 1) / float(max(1, warmup))
+        if pieces:
+            acc = warmup
+            for n, lr in pieces:
+                acc += n
+                if step < acc:
+                    return lr / args.lr
+            return pieces[-1][1] / args.lr
         prog = float(step - warmup) / float(max(1, total - warmup))
         return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
@@ -342,15 +403,18 @@ def main() -> None:
     tot_tok = tot_anchor = 0
     compute_s = 0.0
     def attention_kwargs(b: dict[str, Any]) -> dict[str, Any]:
+        if cfg.cross_reader == "glimmer":  # per-layer masks: the target's own window on local layers, whole context on global
+            return {"bool_attn_mask": model.build_layer_masks(b["anchors"], b["max_l"], k_blk, ctx_valid_mask=b["ctx_valid"])}
         if args.attn == "flex":
             return {"bool_attn_mask": None, "flex_fn": flex_fn(),
                     "flex_block_mask": make_flex(b["anchors"], b["ctx_valid"], k_blk, cfg.kv_window_size, cfg.kv_sink_tokens)}
         return {"bool_attn_mask": model.build_window_bool_mask(b["anchors"], b["max_l"], block_size=k_blk,
                                                                ctx_valid_mask=b["ctx_valid"])}
 
-    if args.attn == "flex" and val:
+    if args.attn == "flex" and val and cfg.cross_reader != "glimmer":
         # The block-sparse path must give the dense path's loss: check once on a slice of a validation row.
         _meta0, t0v = st.decode_record(Path(val[0]).read_bytes())
+        t0v = convert_record(t0v)
         tv = split_anchors(st.split_record(t0v, 1)[0], 16)[0]
         b = st.assemble_batch(tv, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
                               block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
@@ -420,6 +484,7 @@ def main() -> None:
 
         for item in feed:
             _, _seq, meta, t = item
+            t = convert_record(t)
             key = id(item)
             items[key] = item
             row0 = 0
@@ -436,7 +501,23 @@ def main() -> None:
                 yield from drain(False)
         yield from drain(True)
 
+    prof = None
+    if args.profile_micro:
+        from torch.profiler import ProfilerActivity, profile, schedule
+
+        prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                       schedule=schedule(wait=args.profile_micro, warmup=2, active=6, repeat=1))
+        prof.start()
+    n_micro = 0
     for done_item, doms, t, first_piece in micro_batches():
+        if prof is not None:
+            prof.step()
+            n_micro += 1
+            if n_micro == args.profile_micro + 9:
+                prof.stop()
+                print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=25), flush=True)
+                print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=15), flush=True)
+                prof = None
         t0 = time.perf_counter()
         b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k, block_size=k_blk,
                               device=device, eos_id=int(cfg.eos_token_id), teacher_logit=TR)
@@ -446,6 +527,12 @@ def main() -> None:
                 sel = torch.tensor([str(d).startswith("x.") for d in doms], device=device)
             if sel is None or bool(sel.any()):
                 kept_acc.append(st.apply_agreement_mask(b, sel))
+        if args.hard_labels:
+            ids = b["target_top_ids"].clone()
+            ids[..., 0] = b["next_ids"]
+            lp = torch.full_like(b["target_top_lp"], -1e4)
+            lp[..., 0] = 0.0
+            b["target_top_ids"], b["target_top_lp"] = ids, lp
         attn_kw = attention_kwargs(b)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             base_h, deltas, u = model.forward_training(
@@ -459,7 +546,7 @@ def main() -> None:
             shortlist_k=cfg.shortlist_k, base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
             feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=True,
             logit_chunk_anchors=args.logit_chunk_anchors, lk_eta=args.lk_eta, lk_alpha=lk_alpha,
-            student_logit=ST, teacher_logit=TR)
+            student_logit=ST, teacher_logit=TR, hidden_l1_weight=0.0 if args.hard_labels else 0.04)
         a_now = torch.tensor(metrics["alpha_slots"])
         lk_alpha = a_now if lk_alpha is None else 0.9 * lk_alpha + 0.1 * a_now
         (loss / float(grad_accum)).backward()

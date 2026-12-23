@@ -415,6 +415,9 @@ def assemble_batch(
     slot_offsets_km1 = torch.arange(block_size - 1, device=device).view(1, 1, -1)
     prefix_pos = (anchors_t.unsqueeze(-1) + 2 + slot_offsets_km1).clamp(max=max_l - 1)
     prefix_ids = tokens_pad[batch_idx.unsqueeze(-1), prefix_pos]
+    # The observed token each slot continues to (anchor+2+s): the hard label of SFT on the target's own tokens.
+    next_pos = (anchors_t.unsqueeze(-1) + 2 + torch.arange(block_size, device=device).view(1, 1, -1)).clamp(max=max_l - 1)
+    next_ids = tokens_pad[batch_idx.unsqueeze(-1), next_pos]
     prefix_emb = F.embedding(prefix_ids, emb_w)
     slot_offsets_k = torch.arange(block_size, device=device).view(1, 1, -1)
     teacher_h_pos = (anchors_t.unsqueeze(-1) + 1 + slot_offsets_k).clamp(max=max_l - 1)
@@ -448,6 +451,7 @@ def assemble_batch(
         "gdn_states": None,
         "anchors": anchors_t,
         "prefix_ids": prefix_ids,
+        "next_ids": next_ids,
         "prefix_emb": prefix_emb,
         "prefix_ple_embs": None,
         "target_top_ids": target_top_ids,
@@ -953,6 +957,7 @@ class HttpFeed:
         self.stop = threading.Event()
         self.stats = {"records": 0, "bytes": 0, "fetch_s": 0.0, "decode_s": 0.0, "wait_s": 0.0}
         self.lock = threading.Lock()
+        self.transform = None
         self.threads = []
         for u in self.urls:
             for i in range(max(1, streams)):
@@ -1003,6 +1008,8 @@ class HttpFeed:
                 data = self._req("GET", f"{url}/rec/{seq}")
                 t1 = time.perf_counter()
                 meta, tensors = decode_record(data)
+                if self.transform is not None:
+                    tensors = self.transform(tensors)
                 t2 = time.perf_counter()
                 with self.lock:
                     self.stats["records"] += 1
@@ -1066,6 +1073,7 @@ class SpoolFeed:
         self.files = [f for i, f in enumerate(self.files) if i % shard[1] == shard[0]]
         self.epochs = epochs
         self.seed = seed
+        self.transform = None
         self.q: _q.Queue = _q.Queue(maxsize=max(1, prefetch))
         self.stats = {"records": 0, "bytes": 0, "fetch_s": 0.0, "decode_s": 0.0, "wait_s": 0.0}
         self.th = threading.Thread(target=self._run, daemon=True)
@@ -1080,6 +1088,8 @@ class SpoolFeed:
                 data = f.read_bytes()
                 t1 = time.perf_counter()
                 meta, tensors = decode_record(data)
+                if self.transform is not None:  # e.g. the Glimmer-native -> Tether kv rewrite, off the training thread
+                    tensors = self.transform(tensors)
                 self.stats["records"] += 1
                 self.stats["bytes"] += len(data)
                 self.stats["fetch_s"] += t1 - t0

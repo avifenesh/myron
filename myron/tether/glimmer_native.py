@@ -995,3 +995,47 @@ def eval_row(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tensor, h
         if k <= depth:
             res[f"exp_tok_k{k}"] = float((1.0 + cum[va][:, :k].sum(1)).mean()) if bool(va.any()) else 1.0
     return res
+
+
+@torch.no_grad()
+def native_tether_record(t: dict[str, torch.Tensor], layers: tuple[int, ...], window: int = 0, sink: int = 0) -> dict[str, torch.Tensor]:
+    """A record with gn_* fields rewritten as a Tether record whose kv field holds the target's stored K/V of
+    the given layers (sliding 48-50 from gn_sw_kv, global 51 from gn_g_kv) at every position 0 .. last
+    anchor of each row (the per-layer masks pick the window each layer reads; sliding layers are zero
+    outside the captured 2048 window, where their masks never look). Other fields are kept."""
+    from myron.tether.stream import wire_to_bf16
+
+    cpu = torch.device("cpu")
+    lengths = [int(x) for x in t["lengths"].tolist()]
+    sw = wire_to_bf16(t, "gn_sw_kv", cpu)  # [3, 2, Nsw, H, D] layers 48, 49, 50
+    gk = wire_to_bf16(t, "gn_g_kv", cpu)  # [2, Ng, H, D] layer 51
+    sw_off = np.concatenate([[0], np.cumsum(t["gn_sw_cnt"].numpy().astype(np.int64))])
+    g_off = np.concatenate([[0], np.cumsum(t["gn_g_len"].numpy().astype(np.int64))])
+    src = {48: 0, 49: 1, 50: 2}
+    rows_kv, pos_rows = [], []
+    for b, ln in enumerate(lengths):
+        a_max = int(t["anchors"][b].max())
+        n = a_max + 1
+        swp = torch.from_numpy(t["gn_sw_pos"][sw_off[b] : sw_off[b + 1]].numpy().astype(np.int64))
+        keep = swp < n
+        per_layer = []
+        for l in layers:
+            if l in src:
+                dst = torch.zeros((2, n) + tuple(sw.shape[-2:]), dtype=sw.dtype)
+                dst[:, swp[keep]] = sw[src[l], :, sw_off[b] : sw_off[b + 1]][:, keep]
+                per_layer.append(dst)
+            elif l == NATIVE_GLOBAL_LAYER:
+                if n > g_off[b + 1] - g_off[b]:
+                    raise ValueError("record lacks layer-51 K/V up to the last anchor")
+                per_layer.append(gk[:, g_off[b] : g_off[b] + n])
+            else:
+                raise ValueError(f"layer {l} is not in a Glimmer-native record (48-51 only)")
+        rows_kv.append(torch.stack(per_layer))
+        pos_rows.append(np.arange(n, dtype=np.int32))
+    out = {k: v for k, v in t.items() if not k.startswith("gn_") and not k.startswith("kv")}
+    out["kv"] = torch.cat(rows_kv, dim=2).contiguous()
+    if torch.cuda.is_available():
+        out["kv"] = out["kv"].pin_memory()
+    out["kv_pos"] = torch.from_numpy(np.concatenate(pos_rows))
+    out["kv_cnt"] = torch.tensor([len(p) for p in pos_rows], dtype=torch.int32)
+    return out
