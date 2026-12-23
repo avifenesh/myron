@@ -70,6 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=20261222)
     ap.add_argument("--seq-offset", type=int, default=0,
                     help="first record number of this plan: a new data plan on an existing spool must not reuse numbers")
+    ap.add_argument("--follow-glob", default="",
+                    help="target-generated rows arriving while the worker runs (jsonl, complete files), e.g. "
+                         "'/data/workspace/tether/islands-run2/harvest/*/chunk-*.jsonl'; mixed into the plan as they land")
+    ap.add_argument("--follow-every", type=int, default=2, help="one new-rows batch before every N planned records")
+    ap.add_argument("--follow-chunk", type=int, default=256, help="rows packed together (fixed, so restarts rebuild the same batches)")
     ap.add_argument("--max-records", type=int, default=0, help="stop after this many records (0: the whole corpus)")
     ap.add_argument("--state-dir", default="", help="where the acked-state lives without a spool")
     ap.add_argument("--packed-glob", default="", help="packed shards (tools/tether/stream_corpus.py), e.g. '/data/corpus/*/train/*.json'")
@@ -104,6 +109,78 @@ def plan_batches(rows: list, args: Any) -> list[list]:
         rng.shuffle(eb)
         out.extend(eb)
     return out
+
+
+class Follower:
+    """New target-generated rows (e.g. from a generator box) turned into batches as files land.
+
+    Files are read in sorted order and rows grouped in fixed chunks of `chunk` rows, so a restarted
+    worker rebuilds the same batches under the same record numbers (and skips the acked ones).
+    """
+
+    def __init__(self, pattern: str, args: Any, seen: set[str]):
+        self.pattern = pattern
+        self.args = args
+        self.seen = seen
+        self.files_done: set[str] = set()
+        self.pending_rows: list = []
+        self.batches: list = []
+        self.rows = 0
+        self.tokens = 0
+        self.lock = threading.Lock()
+        self.stop = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _scan(self) -> None:
+        import glob as _glob
+
+        from myron.tether.train import (
+            pack_token_budget_batches,
+            tokenize_conversation_with_assistant_mask,
+        )
+
+        for fp in sorted(_glob.glob(self.pattern)):
+            if fp in self.files_done:
+                continue
+            with open(fp, encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    rid = r.get("id") or f"{r.get('sha')}:{r.get('turn', 0)}"
+                    if rid in self.seen:
+                        continue
+                    self.seen.add(rid)
+                    res = tokenize_conversation_with_assistant_mask(None, r, self.args.max_seq_len)
+                    if res is None:
+                        continue
+                    self.pending_rows.append((res[0], res[1], r.get("domain", "chat")))
+            self.files_done.add(fp)
+            while len(self.pending_rows) >= self.args.follow_chunk:
+                chunk = sorted(self.pending_rows[: self.args.follow_chunk], key=lambda x: len(x[0]))
+                del self.pending_rows[: self.args.follow_chunk]
+                bs = pack_token_budget_batches(chunk, self.args.batch_size, self.args.max_batch_tokens,
+                                               drop_incomplete_short=False)
+                with self.lock:
+                    self.batches.extend(bs)
+                    self.rows += len(chunk)
+                    self.tokens += sum(len(x[0]) for x in chunk)
+
+    def _run(self) -> None:
+        while not self.stop:
+            try:
+                self._scan()
+            except Exception as exc:  # noqa: BLE001 - a bad file must not stop the worker
+                print(f"[teacher] follow: {type(exc).__name__}: {exc}", flush=True)
+            time.sleep(30)
+
+    def take(self):
+        with self.lock:
+            return self.batches.pop(0) if self.batches else None
 
 
 def mix_rows(harvest: list, ext: list, frac: float, rng: random.Random) -> list:
@@ -293,16 +370,34 @@ def main() -> None:
     for th in pool:
         th.start()
 
+    follower = None
+    follow_n = 0
+    follow_base = args.seq_offset + 50_000_000
+    if args.follow_glob:
+        follower = Follower(args.follow_glob, args, set())
+    harvest_unique_tok = sum(len(x[0]) for x in rows4)
+
+    def items():
+        nonlocal follow_n
+        for k, bi in enumerate(mine):
+            if follower is not None and k % max(1, args.follow_every) == 0:
+                # One new-rows batch per slot; drain faster when they pile up.
+                for _ in range(1 if len(follower.batches) < 8 else 4):
+                    fb = follower.take()
+                    if fb is None:
+                        break
+                    yield k, follow_base + follow_n, fb, follow_base + follow_n
+                    follow_n += 1
+            yield k, bi + args.seq_offset, plan[bi], bi
+
     t_start = time.perf_counter()
     gpu_s = 0.0
     last = time.perf_counter()
     done_here = 0
-    for k, bi in enumerate(mine):
-        seq = bi + args.seq_offset
+    for k, seq, batch, rkey in items():
         if q.is_acked(seq) or seq in q.pending:
             continue
-        batch = plan[bi]
-        rng = random.Random(args.seed * 1000003 + bi)
+        rng = random.Random(args.seed * 1000003 + rkey)
         t0 = time.perf_counter()
         rec = st.capture_record(llm, capturer, batch, rng=rng, copy_stream=copy_stream, **kw)
         gpu_s += time.perf_counter() - t0
@@ -322,7 +417,9 @@ def main() -> None:
                   f"anchors/s={s['anchors'] / el:,.0f} wire={s['wire'] / max(1, s['tok']):,.0f} B/tok "
                   f"({s['wire'] / max(1, s['anchors']):,.0f} B/anchor, x{s['raw'] / max(1, s['wire']):.2f} codec) "
                   f"out={snap['bytes_out'] / el / 1e6:.1f} MB/s queue={snap['pending']} claimed={snap['claimed']} "
-                  f"acked={snap['acked']}", flush=True)
+                  f"acked={snap['acked']}" + (f" | new target rows {follower.rows:,} ({follower.tokens:,} tok, "
+                                              f"{follow_n} batches); distinct target tokens "
+                                              f"{harvest_unique_tok + follower.tokens:,}" if follower else ""), flush=True)
     for _ in pool:
         enc_q.put(None)
     for th in pool:

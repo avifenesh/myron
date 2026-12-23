@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -65,11 +66,19 @@ def main():
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
     ap.add_argument("--quantization", default=None,
                     help="online weight quantization for generation only, e.g. fp8; the text, not logits, is kept")
+    ap.add_argument("--exclude", nargs="*", default=[],
+                    help="harvest/output jsonl files whose conversation shas are skipped (rows already generated)")
+    ap.add_argument("--panel", action="append", default=[],
+                    help="eval panel jsonl (file or dir): prompts sharing a 13-word shingle with it are skipped")
     ap.add_argument("--reasoning-parser", default="muse_glimmer", help="vLLM reasoning parser for history; '' keeps raw text")
     args = ap.parse_args()
 
     import asyncio
 
+    # An exact 4-bit checkpoint (quant_method mlx_affine) needs its vLLM method before the engine exists.
+    from myron.tether.train import _register_teacher_quant
+
+    _register_teacher_quant(args.model)
     from transformers import AutoTokenizer
     from vllm import AsyncEngineArgs, SamplingParams
     from vllm.v1.engine.async_llm import AsyncLLM
@@ -77,6 +86,27 @@ def main():
     rng = random.Random(args.seed)
     efforts = [(e.split(":")[0], float(e.split(":")[1])) for e in args.efforts.split(",")]
     rows = load(args.prompts, args.limit, args.seed)
+    skip = set()
+    for fp in args.exclude:
+        with open(fp, encoding="utf-8") as fh_x:
+            for line in fh_x:
+                if line.strip():
+                    skip.add(json.loads(line).get("sha"))
+    n0 = len(rows)
+    rows = [r for r in rows if r["sha"] not in skip]
+    n_dup = n0 - len(rows)
+    n_panel = 0
+    if args.panel:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "tether"))
+        from stream_corpus import panel_texts, shingles
+
+        bad: set[int] = set()
+        for t in panel_texts(args.panel):
+            bad |= shingles(t)
+        keep = [r for r in rows if not (shingles("\n".join([r["system"]] + r["users"])) & bad)]
+        n_panel = len(rows) - len(keep)
+        rows = keep
+    print(json.dumps({"prompts": n0, "already_generated": n_dup, "panel_overlap": n_panel, "new": len(rows)}), flush=True)
     si, sn = (int(x) for x in args.shard.split("/"))
     rows = rows[si::sn]
     out = Path(args.out)
