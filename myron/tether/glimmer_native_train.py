@@ -73,6 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--block", action="store_true", help="block-parallel drafter (all K slots in one pass)")
     ap.add_argument("--ar-head", action="store_true", help="with --block: light autoregressive head across the slots")
     ap.add_argument("--ar-dim", type=int, default=1536)
+    ap.add_argument("--ar-heads", type=int, default=12)
+    ap.add_argument("--ar-cross", action="store_true", help="AR head layers attend the trunk states and the layer-50 K/V")
+    ap.add_argument("--two-pass", action="store_true", help="block: slot 0 alone, then slots 1..K-1 with slot 0's token")
     ap.add_argument("--conf-head", action="store_true", help="with --ar-head: per-slot acceptance confidence head")
     ap.add_argument("--slot-decay", type=float, default=0.0, help="fixed slot weights decay**s instead of the survival weights")
     ap.add_argument("--ar-layers", type=int, default=2)
@@ -166,6 +169,7 @@ def main() -> None:
                               lk_eta=args.lk_eta, served_logits=not args.raw_logits,
                               draft_mode="block" if args.block else "sequential", block_size=args.depth,
                               ar_head=args.ar_head, ar_dim=args.ar_dim, ar_layers=args.ar_layers, conf_head=args.conf_head,
+                              ar_heads=args.ar_heads, ar_cross=args.ar_cross, two_pass=args.two_pass,
                               slot_weighting="decay" if args.slot_decay > 0 else "survival", slot_decay=args.slot_decay or 0.8)
     if args.resume_from and (Path(args.resume_from) / "config.json").is_file():
         cfg = GlimmerNativeConfig.from_dict(json.loads((Path(args.resume_from) / "config.json").read_text()))

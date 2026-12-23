@@ -94,6 +94,13 @@ class GlimmerNativeConfig:
     ar_dim: int = 1536
     ar_layers: int = 2
     ar_heads: int = 12
+    # AR head layers also cross-attend the block's trunk states and the target's real K/V of the last
+    # sliding mirror layer (50), RoPE'd at each slot's position (the cheap version of "each new token passes
+    # through layers that attend the caches").
+    ar_cross: bool = False
+    ar_cross_heads: int = 4
+    # Two trunk passes per block: slot 0 alone, then slots 1..K-1 with slot 0's drafted token as a real input.
+    two_pass: bool = False
     # Confidence head (DSpark-style): per slot, the probability that the draft equals the target's greedy
     # token, from the AR head's features (detached) and the draft distribution's max-prob and entropy;
     # trained with BCE on the drafter's own outcomes; serving cuts the block where it falls.
@@ -329,6 +336,38 @@ class StateAdapter(nn.Module):
         return (self.keep * state.float() + delta).to(torch.bfloat16)
 
 
+class ArCrossLayer(nn.Module):
+    """Pre-norm layer over the slot sequence: causal self-attention, attention to the block's trunk states,
+    attention to the target's real layer-50 K/V (RoPE at the slot's position), MLP."""
+
+    def __init__(self, cfg: GlimmerNativeConfig):
+        super().__init__()
+        a = cfg.ar_dim
+        self.n1, self.n2, self.n3, self.n4 = (nn.RMSNorm(a, eps=1e-6) for _ in range(4))
+        self.self_attn = nn.MultiheadAttention(a, cfg.ar_heads, batch_first=True)
+        self.trunk_attn = nn.MultiheadAttention(a, cfg.ar_heads, batch_first=True)
+        self.hc = cfg.ar_cross_heads
+        self.cq = nn.Linear(a, self.hc * cfg.head_dim, bias=False)
+        self.co = nn.Linear(self.hc * cfg.head_dim, a, bias=False)
+        nn.init.zeros_(self.co.weight)
+        self.mlp = nn.Sequential(nn.Linear(a, 4 * a), nn.GELU(), nn.Linear(4 * a, a))
+        self.cfg = cfg
+
+    def forward(self, x, trunk_kv, mask, cache):
+        M, K, _ = x.shape
+        y = self.n1(x)
+        x = x + self.self_attn(y, y, y, attn_mask=mask, need_weights=False)[0]
+        y = self.n2(x)
+        x = x + self.trunk_attn(y, trunk_kv, trunk_kv, need_weights=False)[0]
+        if cache is not None:
+            ck, cv, allow, pos = cache  # ck/cv [N, Hkv, D]; allow [M*K, N]; pos [M*K] (anchor-major)
+            q = self.cq(self.n3(x)).reshape(M * K, self.hc, -1)
+            q = rope_neox(plain_rms(q.float(), self.cfg.rms_norm_eps).to(ck.dtype), pos, self.cfg.rope_theta)
+            o = masked_attention(q, ck, cv, allow).reshape(M, K, -1)  # cached keys are already normed and RoPE'd
+            x = x + self.co(o.float())
+        return x + self.mlp(self.n4(x))
+
+
 class ArSlotHead(nn.Module):
     """Causal module over the K slots of a block (width ar_dim), output: a delta in the normalized hidden space."""
 
@@ -338,21 +377,31 @@ class ArSlotHead(nn.Module):
         self.u_in = nn.Linear(d, a, bias=False)
         self.e_in = nn.Linear(d, a, bias=False)
         self.pos = nn.Parameter(torch.zeros(cfg.block_size, a))
-        self.layers = nn.ModuleList([nn.TransformerEncoderLayer(a, cfg.ar_heads, 4 * a // 1, dropout=0.0, activation="gelu",
-                                                                 batch_first=True, norm_first=True) for _ in range(cfg.ar_layers)])
+        if cfg.ar_cross:
+            self.trunk_in = nn.Linear(d, a, bias=False)
+            self.layers = nn.ModuleList([ArCrossLayer(cfg) for _ in range(cfg.ar_layers)])
+        else:
+            self.layers = nn.ModuleList([nn.TransformerEncoderLayer(a, cfg.ar_heads, 4 * a // 1, dropout=0.0, activation="gelu",
+                                                                     batch_first=True, norm_first=True) for _ in range(cfg.ar_layers)])
+        self.cross = cfg.ar_cross
         self.out_norm = nn.RMSNorm(a, eps=1e-6)
         self.out = nn.Linear(a, d, bias=False)
         nn.init.zeros_(self.out.weight)
         self.eps = cfg.rms_norm_eps
 
-    def forward(self, trunk: torch.Tensor, prev_emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, trunk: torch.Tensor, prev_emb: torch.Tensor, cache=None) -> torch.Tensor:
         """trunk [M, K, C] (pre-norm trunk output), prev_emb [M, K, C] (normalized embedding of the token before each
         slot's target: the bonus for slot 0) -> delta [M, K, C]."""
         k = trunk.shape[1]
         x = self.u_in(plain_rms(trunk.float(), self.eps)) + self.e_in(prev_emb.float()) + self.pos[:k]
         mask = torch.triu(torch.full((k, k), float("-inf"), device=x.device), diagonal=1)
-        for layer in self.layers:
-            x = layer(x, src_mask=mask, is_causal=True)
+        if self.cross:
+            tkv = self.trunk_in(plain_rms(trunk.float(), self.eps))
+            for layer in self.layers:
+                x = layer(x, tkv, mask, cache)
+        else:
+            for layer in self.layers:
+                x = layer(x, src_mask=mask, is_causal=True)
         self.last_feats = x
         return self.out(self.out_norm(x))
 
@@ -713,31 +762,71 @@ def forward_block(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tens
     W = cfg.sliding_window
     state = row.h47_rows[_lookup(row.q_pos, a)]  # [M, C]
     bonus = embed_norm(emb_w, row.tokens[(a + 1).clamp(max=L - 1)], cfg.rms_norm_eps)
-    embs = torch.cat([bonus.unsqueeze(0), model.mask_emb[: K - 1].to(bonus.dtype).unsqueeze(1).expand(K - 1, M, -1)], 0)
-    h = model.adapter(state.unsqueeze(0).expand(K, M, -1).reshape(K * M, -1), embs.reshape(K * M, -1),
-                      slot_bias=model.slot_bias[:K].unsqueeze(1).expand(K, M, -1).reshape(K * M, -1))
-    p = (a.unsqueeze(0) + 1 + torch.arange(K, device=dev).unsqueeze(1)).clamp(max=L - 1).reshape(-1)  # slot-major
-    anc = a.repeat(K)
-    slot = torch.arange(K, device=dev).repeat_interleave(M)
-    idx = torch.arange(M, device=dev).repeat(K)
-    allow_block = (idx.unsqueeze(1) == idx.unsqueeze(0)) & (slot.unsqueeze(0) <= slot.unsqueeze(1))
-    states = [h]
-    for li, layer in enumerate(model.layers):
-        x, q, k, v = layer.qkv(h, p, lora=True)
-        ck, cv, cpos = _ctx(row, li, layer)
-        allow_real = cpos.unsqueeze(0) <= anc.unsqueeze(1)
-        if layer.sliding:
-            allow_real = allow_real & (p.unsqueeze(1) - cpos.unsqueeze(0) < W)
-        attn = masked_attention(q, torch.cat((ck, k)), torch.cat((cv, v)), torch.cat((allow_real, allow_block), 1))
-        h = layer.finish(h, x, attn, lora=True)
-        states.append(h)
+    p_all = (a.unsqueeze(0) + 1 + torch.arange(K, device=dev).unsqueeze(1)).clamp(max=L - 1)  # [K, M]
+
+    def trunk_pass(h, slots, pre):
+        """Mirror layers over the given slots (slot-major [len(slots)*M]); pre: per layer (k, v) of earlier
+        draft keys of this cycle laid out slot-major over pre_slots (visible to every later slot of the anchor)."""
+        n = len(slots)
+        p = p_all[slots].reshape(-1)
+        anc = a.repeat(n)
+        slot = torch.tensor(slots, device=dev).repeat_interleave(M)
+        idx = torch.arange(M, device=dev).repeat(n)
+        allow_block = (idx.unsqueeze(1) == idx.unsqueeze(0)) & (slot.unsqueeze(0) <= slot.unsqueeze(1))
+        states, kvs = [h], []
+        for li, layer in enumerate(model.layers):
+            x, q, k, v = layer.qkv(h, p, lora=True)
+            ck, cv, cpos = _ctx(row, li, layer)
+            allow_real = cpos.unsqueeze(0) <= anc.unsqueeze(1)
+            if layer.sliding:
+                allow_real = allow_real & (p.unsqueeze(1) - cpos.unsqueeze(0) < W)
+            keys, vals, allows = [ck], [cv], [allow_real]
+            if pre is not None:
+                pk, pv, pidx = pre[li]
+                keys.append(pk)
+                vals.append(pv)
+                allows.append(idx.unsqueeze(1) == pidx.unsqueeze(0))
+            keys.append(k)
+            vals.append(v)
+            allows.append(allow_block)
+            attn = masked_attention(q, torch.cat(keys), torch.cat(vals), torch.cat(allows, 1))
+            h = layer.finish(h, x, attn, lora=True)
+            states.append(h)
+            kvs.append((k, v, idx))
+        return h, states, kvs
+
+    if cfg.two_pass:
+        h0 = model.adapter(state, bonus, slot_bias=model.slot_bias[0].unsqueeze(0).expand(M, -1))
+        hA, statesA, kvA = trunk_pass(h0, [0], None)
+        st1 = statesA[0]  # h47' of slot 0 (position a+1)
+        tok1 = embed_norm(emb_w, row.tokens[(a + 2).clamp(max=L - 1)], cfg.rms_norm_eps)  # slot 0's draft, teacher-forced
+        embs = torch.cat([tok1.unsqueeze(0), model.mask_emb[1 : K - 1].to(tok1.dtype).unsqueeze(1).expand(K - 2, M, -1)], 0)
+        hB_in = model.adapter(st1.unsqueeze(0).expand(K - 1, M, -1).reshape((K - 1) * M, -1), embs.reshape((K - 1) * M, -1),
+                              slot_bias=model.slot_bias[1:K].unsqueeze(1).expand(K - 1, M, -1).reshape((K - 1) * M, -1))
+        hB, statesB, _ = trunk_pass(hB_in, list(range(1, K)), kvA)
+        h = torch.cat((hA, hB))
+        states = [torch.cat((sa, sb)) for sa, sb in zip(statesA, statesB)]
+    else:
+        embs = torch.cat([bonus.unsqueeze(0), model.mask_emb[: K - 1].to(bonus.dtype).unsqueeze(1).expand(K - 1, M, -1)], 0)
+        h_in = model.adapter(state.unsqueeze(0).expand(K, M, -1).reshape(K * M, -1), embs.reshape(K * M, -1),
+                             slot_bias=model.slot_bias[:K].unsqueeze(1).expand(K, M, -1).reshape(K * M, -1))
+        h, states, _ = trunk_pass(h_in, list(range(K)), None)
+    p = p_all.reshape(-1)
     fin = model.final(h)
     if cfg.ar_head:
         # previous token of slot s: the bonus (a+1) for s=0, the observed token at a+1+s after it (teacher-forced)
         prev_ids = row.tokens[(a.unsqueeze(1) + 1 + torch.arange(K, device=dev).unsqueeze(0)).clamp(max=L - 1)]  # [M, K]
         prev = embed_norm(emb_w, prev_ids, cfg.rms_norm_eps)
         trunk = h.view(K, M, -1).transpose(0, 1)
-        delta = model.ar(trunk, prev).transpose(0, 1).reshape(K * M, -1)
+        cache = None
+        if cfg.ar_cross:
+            li = max(i for i, sl in enumerate(cfg.sliding) if sl)  # the last sliding mirror layer (50)
+            ck, cv, cpos = _ctx(row, li, model.layers[li])
+            pq = p_all.t().reshape(-1)  # anchor-major
+            aq = a.repeat_interleave(K)
+            allow = (cpos.unsqueeze(0) <= aq.unsqueeze(1)) & (pq.unsqueeze(1) - cpos.unsqueeze(0) < W)
+            cache = (ck, cv, allow, pq)
+        delta = model.ar(trunk, prev, cache).transpose(0, 1).reshape(K * M, -1)
         fin = (fin.float() + delta).to(torch.bfloat16)
         ar_feats = model.ar.last_feats.transpose(0, 1).reshape(K * M, -1)
     out: dict[str, Any] = {"draft_final": [fin[s * M : (s + 1) * M] for s in range(K)],
