@@ -54,6 +54,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=3,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
+    ap.add_argument("--served-logits", action="store_true",
+                    help="teacher targets and student logits through the target's output map softcap*tanh(mult*z/softcap); "
+                         "saved in the checkpoint config (logit_multiplier, logit_softcap) for the drafting runtime")
+    ap.add_argument("--logit-multiplier", type=float, default=0.19611613513818404, help="target's output_multiplier (Glimmer)")
+    ap.add_argument("--logit-softcap", type=float, default=20.0, help="target's final_logit_softcapping (Glimmer)")
+    ap.add_argument("--eval-teacher", choices=("train", "served", "both"), default="train",
+                    help="teacher distribution for validation: as trained, the served one, or both")
     ap.add_argument("--lk-eta", type=float, default=3.0,
                     help="LK hybrid loss: lam*KL + (1-lam)*TV per draft position, lam = exp(-eta*alpha) (paper default 3; 0: KL only)")
     ap.add_argument("--logit-chunk-anchors", type=int, default=32,
@@ -90,7 +97,7 @@ def _sha_file(p: Path) -> str:
     return h.hexdigest()
 
 
-def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> dict[str, Any]:
+def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None, teacher_logit=(1.0, 0.0)) -> dict[str, Any]:
     from myron.tether.model import compute_dpace_tether_loss
 
     model.eval()
@@ -105,7 +112,7 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> di
 
         for meta, t in rows():
             b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k,
-                                  block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id))
+                                  block_size=k_blk, device=device, eos_id=int(cfg.eos_token_id), teacher_logit=teacher_logit)
             akw = attn_kwargs(b) if attn_kwargs is not None else {"bool_attn_mask": model.build_window_bool_mask(
                 b["anchors"], b["max_l"], block_size=k_blk, ctx_valid_mask=b["ctx_valid"])}
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -122,7 +129,8 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None) -> di
                     candidate_selector=model.candidate_selector, shortlist_k=cfg.shortlist_k,
                     base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
                     feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost,
-                    inject_missing_gt=False)
+                    inject_missing_gt=False, student_logit=(cfg.logit_multiplier, cfg.logit_softcap),
+                    teacher_logit=teacher_logit)
                 s = dom.setdefault(d, {"n": 0, "loss": 0.0, "exp_tok": 0.0, "s0": 0.0, "s1": 0.0, "alpha": 0.0})
                 s["alpha"] += sum(m["alpha_slots"]) / max(1, len(m["alpha_slots"]))
                 s["n"] += 1
@@ -242,6 +250,11 @@ def main() -> None:
     fz = load_file(str(frozen), device=str(device))
     emb, head = fz["embed"], fz["lm_head"]
     cfg = Qwen4TetherConfig.from_dict(info["cfg"])
+    SERVED = (float(args.logit_multiplier), float(args.logit_softcap))
+    if args.served_logits:
+        cfg.logit_multiplier, cfg.logit_softcap = SERVED
+    TR = SERVED if args.served_logits else (1.0, 0.0)  # teacher map used for training targets
+    ST = (float(cfg.logit_multiplier), float(cfg.logit_softcap))  # student map (also what drafting must apply)
     cfg.save_pretrained(out_dir) if hasattr(cfg, "save_pretrained") else None
     print(f"[student] {student_id}: target {info.get('model_path')} layers={cfg.target_kv_layer_ids} win={cfg.kv_window_size}+{cfg.kv_sink_tokens} "
           f"anchors={info.get('anchors_per_seq')} region={info.get('region_len')} kv_wire={info.get('kv_wire')} val={len(val)}", flush=True)
@@ -364,9 +377,22 @@ def main() -> None:
             raise SystemExit("flex attention disagrees with the dense mask; run with --attn sdpa")
         del b
 
+    def eval_all():
+        """Validation under the training teacher map, the served one, or both (served first when both)."""
+        modes = {"train": [("", TR)], "served": [("", SERVED)], "both": [("", SERVED), ("raw_teacher_", (1.0, 0.0))]}
+        out = None
+        for tag, tl in modes[args.eval_teacher]:
+            vs_ = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs, teacher_logit=tl)
+            if out is None:
+                out = vs_
+            else:
+                out[tag + "overall_expected_tokens_per_cycle"] = vs_["overall_expected_tokens_per_cycle"]
+                out[tag + "overall_alpha"] = vs_["overall_alpha"]
+        return out
+
     if args.eval_at_start and val:
         t_e = time.perf_counter()
-        vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
+        vs = eval_all()
         print(f"[VAL step {step} start] {json.dumps(vs)} ({time.perf_counter() - t_e:.0f}s)", flush=True)
         if args.eval_only:
             if island is not None:
@@ -411,7 +437,7 @@ def main() -> None:
     for done_item, doms, t, first_piece in micro_batches():
         t0 = time.perf_counter()
         b = st.assemble_batch(t, embed_weight=emb, lm_head_weight=head, teacher_top_k=cfg.teacher_top_k, block_size=k_blk,
-                              device=device, eos_id=int(cfg.eos_token_id))
+                              device=device, eos_id=int(cfg.eos_token_id), teacher_logit=TR)
         if args.agree_mask != "off":
             sel = None
             if args.agree_mask == "external":
@@ -430,7 +456,8 @@ def main() -> None:
             u_slots=u, bonus_ids=b["bonus_ids"], teacher_prefix_ids=b["prefix_ids"], candidate_selector=model.candidate_selector,
             shortlist_k=cfg.shortlist_k, base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
             feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=True,
-            logit_chunk_anchors=args.logit_chunk_anchors, lk_eta=args.lk_eta, lk_alpha=lk_alpha)
+            logit_chunk_anchors=args.logit_chunk_anchors, lk_eta=args.lk_eta, lk_alpha=lk_alpha,
+            student_logit=ST, teacher_logit=TR)
         a_now = torch.tensor(metrics["alpha_slots"])
         lk_alpha = a_now if lk_alpha is None else 0.9 * lk_alpha + 0.1 * a_now
         (loss / float(grad_accum)).backward()
@@ -478,7 +505,7 @@ def main() -> None:
                 if args.eval_on_pull and r.get("pulled") is not None and val:
                     # The weights are the new global plus the few steps made while the sync ran: the
                     # closest look at the global this island gets without a pause.
-                    vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
+                    vs = eval_all()
                     print(f"[VAL global v{r['pulled']} at step {step}] {json.dumps(vs)}", flush=True)
             if island.due(args.island_sync_steps, args.island_sync_seconds) and island.sync_async(
                     model, step, {"tok_s": round(tot_tok / (time.perf_counter() - t_run))}):
@@ -486,7 +513,7 @@ def main() -> None:
         if args.save_every and step % args.save_every == 0:
             save_state()
         if args.eval_every and step % args.eval_every == 0 and val:
-            vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
+            vs = eval_all()
             print(f"[VAL step {step}] {json.dumps(vs)}", flush=True)
             save_tether_checkpoint(model, out_dir / "latest", step, vs)
             if vs["overall_expected_tokens_per_cycle"] >= best:

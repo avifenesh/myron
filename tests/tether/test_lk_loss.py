@@ -59,3 +59,26 @@ def test_lk_off_by_default_and_alpha_reported():
     l0, m0 = compute_dpace_tether_loss(**common)
     l1, _ = compute_dpace_tether_loss(**common, lk_eta=3.0, lk_alpha=torch.tensor(m0["alpha_slots"]))
     assert len(m0["alpha_slots"]) == k and not torch.allclose(l0, l1)
+
+
+def test_served_logit_map_gradient_matches_autograd():
+    """Student logits through the target's map softcap*tanh(mult*z/softcap): value and gradient."""
+    from myron.tether.model import served_logits
+
+    for lam in (None, torch.tensor([0.9, 0.5, 0.2, 0.0])):
+        b, head, ids, tlp, mask = _inputs(seed=3)
+        out = _FusedShortlistAndBaseKL.apply(b, head, ids, tlp, tlp.exp(), mask, 5, 1, False, False, 0.25, 1.8, 4,
+                                             True, lam, 0.196, 20.0)
+        out[0].backward()
+        b2 = b.detach().clone().requires_grad_(True)
+        logq = F.log_softmax(served_logits(b2 @ head.T, 0.196, 20.0), dim=-1)
+        lq = logq.gather(-1, ids)
+        p = tlp.exp()
+        kl = (p * (tlp - lq)).sum(-1)
+        tv = 1 - torch.minimum(p, lq.exp()).sum(-1)
+        rows = kl if lam is None else lam.view(1, -1) * kl + (1 - lam.view(1, -1)) * tv
+        w = out[4].detach()
+        ref = (rows * w).sum() / w.sum().clamp_min(1.0)
+        ref.backward()
+        assert torch.allclose(out[0], ref, atol=1e-5)
+        assert torch.allclose(b.grad, b2.grad, atol=1e-5), (b.grad - b2.grad).abs().max()

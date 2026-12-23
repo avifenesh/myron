@@ -357,6 +357,7 @@ def assemble_batch(
     device: torch.device,
     eos_id: int,
     topk_chunk: int = 2048,
+    teacher_logit: tuple[float, float] = (1.0, 0.0),
 ) -> dict[str, Any]:
     """The dict `extract_batch_training_tensors` returns, from a record (Glimmer-shaped targets)."""
     lengths = [int(x) for x in t["lengths"].tolist()]
@@ -424,6 +425,10 @@ def assemble_batch(
     for s in range(0, th_flat.shape[0], topk_chunk):
         e = min(th_flat.shape[0], s + topk_chunk)
         logits = F.linear(th_flat[s:e], head_w)
+        if teacher_logit != (1.0, 0.0):
+            from myron.tether.model import served_logits
+
+            logits = served_logits(logits, *teacher_logit)  # the distribution the target samples from
         vals, idx = torch.topk(logits, k=teacher_top_k, dim=-1)
         ids_c.append(idx)
         lp_c.append(torch.log_softmax(vals.float(), dim=-1).to(torch.bfloat16))

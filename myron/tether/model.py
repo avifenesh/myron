@@ -398,6 +398,10 @@ class Qwen4TetherConfig:
     rms_norm_eps: float = 1e-6
     vocab_size: int = 248320
     teacher_top_k: int = 128
+    # The target's served logits are softcap * tanh(multiplier * z / softcap) (Glimmer: 0.196, 20).
+    # Training and drafting must apply the same map to the student's logits (1.0 / 0.0: raw z).
+    logit_multiplier: float = 1.0
+    logit_softcap: float = 0.0
     shortlist_k: int = 64
     base_loss_share: float = 0.50
     dpace_survival_floor: float = 0.25
@@ -2283,6 +2287,13 @@ class _FrozenHeadTopKSoftKL(torch.autograd.Function):
         return (grad_h.float() * grad_output.float()).to(grad_h.dtype), None, None, None, None, None
 
 
+def served_logits(z: torch.Tensor, multiplier: float = 1.0, softcap: float = 0.0) -> torch.Tensor:
+    """The target's output map: softcap * tanh(multiplier * z / softcap), or multiplier * z without a cap."""
+    if softcap > 0.0:
+        return torch.tanh(z.float() * (multiplier / softcap)) * softcap
+    return z if multiplier == 1.0 else z * multiplier
+
+
 class _FusedShortlistAndBaseKL(torch.autograd.Function):
     """Single-pass chunked full-vocab `248,320` projection computing BOTH:
       1) Inference-matched Top-K shortlist + DPACE survival weights (`w_chunk`), AND
@@ -2308,6 +2319,8 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
         logit_chunk_anchors: int,
         need_grad: bool,
         lk_lam: torch.Tensor | None = None,
+        s_mult: float = 1.0,
+        s_cap: float = 0.0,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2343,6 +2356,17 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
             t_p = tprob_flat[start:end]
 
             b_logits = F.linear(b_flat[start:end].to(lm_head_weight.dtype), lm_head_weight)
+            b_deriv = None
+            if s_cap > 0.0 or s_mult != 1.0:
+                # Served logits f(z) = cap * tanh(mult * z / cap); the gradient takes f'(z) below.
+                if s_cap > 0.0:
+                    th_ = torch.tanh(b_logits.float() * (s_mult / s_cap))
+                    b_logits = th_ * s_cap
+                    b_deriv = (1.0 - th_ * th_).mul_(s_mult)
+                    del th_
+                else:
+                    b_logits = b_logits.float() * s_mult
+                    b_deriv = s_mult
             b_fb_logits = b_logits[:, fb_start:, :]
             top_vals, top_idx = torch.topk(b_fb_logits, k=eff_shortlist_k, dim=-1)
             top_vals_f = top_vals.float()
@@ -2421,6 +2445,8 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
                         probs.mul_(lam3 + (1.0 - lam3) * a_sum)
                         probs.scatter_add_(-1, t_ids, -(lam3 * t_p + (1.0 - lam3) * m_s * b_top_prob))
                     probs.mul_(w_chunk.unsqueeze(-1))
+                    if b_deriv is not None:
+                        probs.mul_(b_deriv)
                     grad_h_unnorm[start:end] = torch.matmul(
                         probs.to(lm_head_weight.dtype), lm_head_weight
                     ).to(b_flat.dtype)
@@ -2459,7 +2485,7 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
     def backward(ctx: Any, grad_mean_kl: torch.Tensor, *_unused: Any) -> tuple[torch.Tensor | None, ...]:
         grad_h_unnorm, denom_base = ctx.saved_tensors
         scale = grad_mean_kl.float() / denom_base.float()
-        return (grad_h_unnorm.float() * scale).to(grad_h_unnorm.dtype), *(None,) * 14
+        return (grad_h_unnorm.float() * scale).to(grad_h_unnorm.dtype), *(None,) * 16
 
 
 def compute_dpace_tether_loss(
@@ -2485,6 +2511,8 @@ def compute_dpace_tether_loss(
     logit_chunk_anchors: int = 256,
     lk_eta: float = 0.0,
     lk_alpha: torch.Tensor | None = None,
+    student_logit: tuple[float, float] = (1.0, 0.0),
+    teacher_logit: tuple[float, float] = (1.0, 0.0),
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact Inference-Matched Dual Distillation Loss supporting both v1/v2 `TokenFeedbackCell`
     and v3 `TrilinearCandidateSelector` (plus exact autoregressive unassisted `true_al` on val!).
@@ -2537,6 +2565,8 @@ def compute_dpace_tether_loss(
         logit_chunk_anchors,
         bool(b_flat.requires_grad and torch.is_grad_enabled()),
         lk_lam,
+        float(student_logit[0]),
+        float(student_logit[1]),
     )
     denom_base = weights_all.sum().clamp_min(1.0)
     norm_weights_base = (weights_all / denom_base).reshape(-1)
@@ -2558,10 +2588,10 @@ def compute_dpace_tether_loss(
     # Loss 2: Shortlist Soft-KL (`TrilinearCandidateSelector` in v3, `TokenFeedbackCell` in v1/v2)
     cand_w = F.embedding(shortlist_ids, lm_head_weight)  # [N, K_fb, C, D]
     with torch.no_grad():
-        teacher_cand_logits = torch.matmul(
+        teacher_cand_logits = served_logits(torch.matmul(
             cand_w.to(th_flat.dtype),
             th_flat[:, fb_start:, :].unsqueeze(-1),
-        ).squeeze(-1).float()
+        ).squeeze(-1).float(), *teacher_logit)
         teacher_cand_lp = F.log_softmax(teacher_cand_logits, dim=-1)
         teacher_cand_p = teacher_cand_lp.exp()
 
