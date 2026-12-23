@@ -1,0 +1,21 @@
+{
+ "quant": "/Users/avifenesh/models/glimmer15/oq4e-c435-g64-vl",
+ "ctx": 4096,
+ "target_step_ms": 60.55015835154336,
+ "target_verify9_ms": 68.82814374985173,
+ "native_step_ms": 7.902499998454004,
+ "native_step_nohead_ms": 4.811618750682101,
+ "head_ms": 2.9347770992899314,
+ "tether_q24-final_block8_ms": 7.663239550311118,
+ "tether_q24-final_layers": [
+  5,
+  1536,
+  128
+ ],
+ "tether_q24-v2-s800_block8_ms": 13.655379149713553,
+ "tether_q24-v2-s800_layers": [
+  13,
+  2048,
+  1024
+ ]
+}

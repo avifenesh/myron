@@ -1,0 +1,63 @@
+{
+ "date": "2026-12-23",
+ "target": "Muse Glimmer 1.5 30B, q24-affine (MLX oq4e-c435-g64-vl bytes), frozen sha 2c04d899",
+ "val": "islands' 400 validation rows and anchors, re-captured (--val-from), expected tokens/cycle K=8 as the baseline student reports it",
+ "train": "slice-1o2-4k harvest, one epoch, 8,138,259 row tokens, 703 records, same spool and order for every run; 5090 (myron-5090-isl3)",
+ "parity": {
+  "torch_vs_vllm_final_hidden_cos": 0.99997,
+  "greedy_agree": 1,
+  "mlx_vs_torch_cos": 0.9999,
+  "mlx_greedy_agree": 0.982
+ },
+ "equal_tokens": {
+  "baseline_tether_13L_scratch": {
+   "3.0M": 1.358,
+   "6.0M": 1.513,
+   "8.14M": 1.604
+  },
+  "native_kl": {
+   "3.1M": 2.099,
+   "6.0M": 2.425,
+   "8.14M": 2.582,
+   "8.14M_k4": 2.331
+  },
+  "native_lk_eta3": {
+   "3.1M": 2.064,
+   "6.0M": 2.37,
+   "8.14M": 2.533,
+   "8.14M_k4": 2.301
+  }
+ },
+ "island_reference_same_rows": {
+  "global_v5": 2.117,
+  "global_v8": 2.081,
+  "student_A_best": 2.19,
+  "tokens": "several hundred million"
+ },
+ "mac_m5pro_ms": {
+  "target_step": 60.6,
+  "target_verify9": 68.8,
+  "native_step": 7.9,
+  "native_step_no_head": 4.8,
+  "head": 2.9,
+  "tether_5L_block8": 7.7,
+  "tether_13L_block8": 13.7
+ },
+ "live_mac_m5pro_T0_code_chat_256tok": {
+  "tether_gv5_adaptive": {
+   "tok_s": 23.44,
+   "tok_cycle": "1.67-2.44"
+  },
+  "native_adaptive": {
+   "tok_s": 21.09,
+   "tok_cycle": "1.60-2.51"
+  },
+  "native_fixed_d2": {
+   "tok_s": 22.24
+  },
+  "native_fixed_d4": {
+   "tok_s": 19.91,
+   "tok_cycle": "1.98-2.61"
+  }
+ }
+}

@@ -1,0 +1,56 @@
+{
+ "model_type": "glimmer_native_tether",
+ "hidden_size": 6656,
+ "intermediate_size": 19968,
+ "num_heads": 32,
+ "num_kv_heads": 2,
+ "head_dim": 128,
+ "vocab_size": 202048,
+ "mirror_layers": [
+  48,
+  49,
+  50,
+  51
+ ],
+ "sliding": [
+  true,
+  true,
+  true,
+  false
+ ],
+ "state_layer": 47,
+ "sliding_window": 2048,
+ "rope_theta": 500000.0,
+ "rms_norm_eps": 1e-05,
+ "post_norm_eps": 1e-08,
+ "qk_scale_factor": 3.87,
+ "output_multiplier": 0.19611613513818404,
+ "final_logit_softcapping": 20.0,
+ "lora_rank": 32,
+ "lora_alpha": 32.0,
+ "lora_targets": [
+  "q",
+  "k",
+  "v",
+  "g",
+  "o",
+  "mg",
+  "mu",
+  "md"
+ ],
+ "adapter_dim": 2048,
+ "adapter_blocks": 2,
+ "block_size": 8,
+ "train_depth": 8,
+ "teacher_top_k": 128,
+ "eos_token_id": 200001,
+ "hidden_loss_weights": [
+  1.0,
+  0.25,
+  0.25,
+  0.25,
+  0.25
+ ],
+ "kl_weight": 1.0,
+ "survival_floor": 0.25
+}
