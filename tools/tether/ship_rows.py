@@ -28,6 +28,7 @@ def main() -> None:
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--every", type=float, default=300.0)
     ap.add_argument("--min-rows", type=int, default=64)
+    ap.add_argument("--once", action="store_true", help="ship what is there (any number of rows) and exit")
     args = ap.parse_args()
     src = Path(args.src)
     state_p = src.with_suffix(src.suffix + ".shipped.json")
@@ -40,7 +41,7 @@ def main() -> None:
                 data = f.read()
             end = data.rfind(b"\n") + 1  # complete lines only
             lines = [ln for ln in data[:end].splitlines() if ln.strip()]
-            if len(lines) >= args.min_rows:
+            if len(lines) >= (1 if args.once else args.min_rows):
                 tok = sum(len(json.loads(ln).get("response_ids", [])) for ln in lines)
                 store.put(f"{args.prefix}/chunk-{st['chunk']:06d}.jsonl", b"\n".join(lines) + b"\n")
                 st["offset"] += end
@@ -50,6 +51,8 @@ def main() -> None:
                 state_p.write_text(json.dumps(st))
                 print(json.dumps({"shipped_chunk": st["chunk"] - 1, "rows": len(lines), "response_tokens": tok,
                                   "total_rows": st["rows"], "total_response_tokens": st["tokens"]}), flush=True)
+        if args.once:
+            return
         time.sleep(args.every)
 
 
