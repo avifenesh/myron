@@ -71,6 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-each-epoch", action="store_true")
     ap.add_argument("--train-eval-records", type=int, default=0, help="also report the metric on the first N training records")
     ap.add_argument("--block", action="store_true", help="block-parallel drafter (all K slots in one pass)")
+    ap.add_argument("--ar-head", action="store_true", help="with --block: light autoregressive head across the slots")
+    ap.add_argument("--ar-dim", type=int, default=1536)
+    ap.add_argument("--ar-layers", type=int, default=2)
     ap.add_argument("--raw-logits", action="store_true", help="distill raw lm_head scores (before 2026-12-23 runs)")
     ap.add_argument("--eval-every-tokens", type=int, default=0, help="validate every N row tokens (overrides --eval-every)")
     ap.add_argument("--init-from", default="", help="trainable weights to start from (fresh optimizer and schedule)")
@@ -150,7 +153,8 @@ def main() -> None:
                               adapter_blocks=args.adapter_blocks, train_depth=args.depth,
                               hidden_loss_weights=tuple(float(x) for x in args.hidden_weights.split(",")),
                               lk_eta=args.lk_eta, served_logits=not args.raw_logits,
-                              draft_mode="block" if args.block else "sequential", block_size=args.depth)
+                              draft_mode="block" if args.block else "sequential", block_size=args.depth,
+                              ar_head=args.ar_head, ar_dim=args.ar_dim, ar_layers=args.ar_layers)
     if args.resume_from and (Path(args.resume_from) / "config.json").is_file():
         cfg = GlimmerNativeConfig.from_dict(json.loads((Path(args.resume_from) / "config.json").read_text()))
     model = GlimmerNativeDrafter(cfg, args.model_path, device)

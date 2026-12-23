@@ -86,6 +86,14 @@ class GlimmerNativeConfig:
     # "sequential": one mirror pass per draft step (inputs teacher-forced in training); "block": all K
     # slots in one pass (DFlash-style), slots past the bonus enter with learned mask embeddings.
     draft_mode: str = "sequential"
+    # Block mode with a light autoregressive head across slots: the trunk (layers 48-51) runs once over
+    # the K slots; a small causal module over the slot sequence reads each slot's trunk state and the
+    # embedding of the token drafted before it (teacher-forced in training) and adds a delta to the
+    # normalized hidden, so logits = trunk logits + head . delta (scores few candidate rows at serving).
+    ar_head: bool = False
+    ar_dim: int = 1536
+    ar_layers: int = 2
+    ar_heads: int = 12
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -312,6 +320,33 @@ class StateAdapter(nn.Module):
         return (self.keep * state.float() + delta).to(torch.bfloat16)
 
 
+class ArSlotHead(nn.Module):
+    """Causal module over the K slots of a block (width ar_dim), output: a delta in the normalized hidden space."""
+
+    def __init__(self, cfg: GlimmerNativeConfig):
+        super().__init__()
+        d, a = cfg.hidden_size, cfg.ar_dim
+        self.u_in = nn.Linear(d, a, bias=False)
+        self.e_in = nn.Linear(d, a, bias=False)
+        self.pos = nn.Parameter(torch.zeros(cfg.block_size, a))
+        self.layers = nn.ModuleList([nn.TransformerEncoderLayer(a, cfg.ar_heads, 4 * a // 1, dropout=0.0, activation="gelu",
+                                                                 batch_first=True, norm_first=True) for _ in range(cfg.ar_layers)])
+        self.out_norm = nn.RMSNorm(a, eps=1e-6)
+        self.out = nn.Linear(a, d, bias=False)
+        nn.init.zeros_(self.out.weight)
+        self.eps = cfg.rms_norm_eps
+
+    def forward(self, trunk: torch.Tensor, prev_emb: torch.Tensor) -> torch.Tensor:
+        """trunk [M, K, C] (pre-norm trunk output), prev_emb [M, K, C] (normalized embedding of the token before each
+        slot's target: the bonus for slot 0) -> delta [M, K, C]."""
+        k = trunk.shape[1]
+        x = self.u_in(plain_rms(trunk.float(), self.eps)) + self.e_in(prev_emb.float()) + self.pos[:k]
+        mask = torch.triu(torch.full((k, k), float("-inf"), device=x.device), diagonal=1)
+        for layer in self.layers:
+            x = layer(x, src_mask=mask, is_causal=True)
+        return self.out(self.out_norm(x))
+
+
 class GlimmerNativeDrafter(nn.Module):
     def __init__(self, cfg: GlimmerNativeConfig, model_path: str | Path, device: torch.device):
         super().__init__()
@@ -324,6 +359,8 @@ class GlimmerNativeDrafter(nn.Module):
             k = cfg.block_size
             self.mask_emb = nn.Parameter(torch.randn(k - 1, cfg.hidden_size, device=device) * 0.02)
             self.slot_bias = nn.Parameter(torch.zeros(k, cfg.adapter_dim, device=device))
+            if cfg.ar_head:
+                self.ar = ArSlotHead(cfg).to(device)
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         return {k: v.detach().contiguous() for k, v in self.named_parameters() if v.requires_grad}
@@ -683,6 +720,13 @@ def forward_block(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tens
         h = layer.finish(h, x, attn, lora=True)
         states.append(h)
     fin = model.final(h)
+    if cfg.ar_head:
+        # previous token of slot s: the bonus (a+1) for s=0, the observed token at a+1+s after it (teacher-forced)
+        prev_ids = row.tokens[(a.unsqueeze(1) + 1 + torch.arange(K, device=dev).unsqueeze(0)).clamp(max=L - 1)]  # [M, K]
+        prev = embed_norm(emb_w, prev_ids, cfg.rms_norm_eps)
+        trunk = h.view(K, M, -1).transpose(0, 1)
+        delta = model.ar(trunk, prev).transpose(0, 1).reshape(K * M, -1)
+        fin = (fin.float() + delta).to(torch.bfloat16)
     out: dict[str, Any] = {"draft_final": [fin[s * M : (s + 1) * M] for s in range(K)],
                            "draft_states": [[st_[s * M : (s + 1) * M] for st_ in states] for s in range(K)],
                            "teacher_states": []}
