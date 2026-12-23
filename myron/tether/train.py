@@ -1153,7 +1153,8 @@ def load_training_rows(args: Any, model_path: str, is_master: bool) -> tuple[lis
                     continue
                 try:
                     r = json.loads(line)
-                    rid = r.get("id") or f"{r.get('sha')}:{r.get('turn', 0)}"
+                    # Two harvests may answer the same prompts (another quant of the target): both stay.
+                    rid = r.get("id") or f"{r.get('sha')}:{r.get('turn', 0)}:{r.get('teacher', '')}"
                     if rid not in seen_ids:
                         seen_ids.add(rid)
                         raw_rows.append(r)
