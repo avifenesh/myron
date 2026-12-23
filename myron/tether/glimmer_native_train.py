@@ -100,6 +100,9 @@ def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0, anchor
             s["k4"] += r.get("exp_tok_k4", 0.0)
             s["s0"] += r["slot_acc"][0]
             s["s1"] += r["slot_acc"][1] if len(r["slot_acc"]) > 1 else 0.0
+            slots = s.setdefault("slots", [0.0] * len(r["slot_acc"]))
+            for j, v in enumerate(r["slot_acc"]):
+                slots[j] += v
             n += 1
             if max_rows and n >= max_rows:
                 break
@@ -114,6 +117,8 @@ def evaluate(model, val_files, emb, head, cfg, depth, device, max_rows=0, anchor
                                "slot1_acc": round(s["s1"] / k, 4)}
     out["overall_expected_tokens_per_cycle"] = round(sum(s["exp_tok"] for s in dom.values()) / max(1, n), 3)
     out["overall_exp_tok_k4"] = round(sum(s["k4"] for s in dom.values()) / max(1, n), 3)
+    k = max((len(s.get("slots", [])) for s in dom.values()), default=0)
+    out["overall_slot_acc"] = [round(sum(s["slots"][j] for s in dom.values() if "slots" in s) / max(1, n), 4) for j in range(k)]
     return out
 
 
