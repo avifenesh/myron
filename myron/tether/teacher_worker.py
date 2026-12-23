@@ -223,12 +223,33 @@ def main() -> None:
     if args.val_glob:
         # Validation is the split of --val-glob alone (the fixed 400 rows); every other row trains,
         # including the rows this larger glob's own split would have held out.
+        # Rows are matched by conversation sha, not tokens: the same prompts answered by another
+        # quant of the target (oq4c vs q24) must not train while their twins validate.
+        import glob as _glob
+        import hashlib as _hl
+
+        import numpy as _np
+
+        def _key(ids) -> bytes:
+            return _hl.md5(_np.asarray(list(ids)[: args.max_seq_len], dtype=_np.int64).tobytes()).digest()
+
+        sha_of: dict[bytes, str] = {}
+        for fp in sorted(set(_glob.glob(args.harvest_glob)) | set(_glob.glob(args.val_glob))):
+            with open(fp, encoding="utf-8", errors="ignore") as fh_r:
+                for line in fh_r:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if "prompt_ids" in r and "response_ids" in r:
+                        sha_of[_key(list(r["prompt_ids"]) + list(r["response_ids"]))] = r.get("sha", "")
         _, val_fixed = load_training_rows(argparse.Namespace(**{**vars(args), "harvest_glob": args.val_glob}), model_path, True)
-        vkeys = {hash(tuple(int(t) for t in x[0])) for x in val_fixed}
+        vshas = {sha_of.get(_key(x[0])) for x in val_fixed} - {None, ""}
         pool = list(rows4) + [(x[0], x[1], x[2], 1) for x in val]
-        rows4 = [x for x in pool if hash(tuple(int(t) for t in x[0])) not in vkeys]
-        print(f"[teacher] validation = split of {args.val_glob} ({len(val_fixed)} rows); "
-              f"{len(pool) - len(rows4)} of them removed from training; training rows {len(rows4)}", flush=True)
+        rows4 = [x for x in pool if sha_of.get(_key(x[0])) not in vshas]
+        del sha_of
+        print(f"[teacher] validation = split of {args.val_glob} ({len(val_fixed)} rows, {len(vshas)} conversations); "
+              f"{len(pool) - len(rows4)} rows of those conversations removed from training; training rows {len(rows4)}", flush=True)
         val = val_fixed
     rows = [(x[0], x[1], x[2]) for x in rows4]
     if args.packed_glob:
