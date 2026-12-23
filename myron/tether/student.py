@@ -263,8 +263,18 @@ def main() -> None:
         s = torch.load(state_p, map_location=device, weights_only=False, mmap=True)
         model.load_state_dict(s["model"])
         optimizer.load_state_dict(s["optimizer"])
+        # The LRs of this run's flags win over the saved ones (a resumed run may lower the peak), the
+        # schedule position and the optimizer moments are kept.
+        want = [g["lr"] for g in build_optimizer(model, args.lr, warm_started_v3=warm, trunk_lr_scale=args.trunk_lr_scale,
+                                                 pre_head_norm_lr_scale=args.pre_head_norm_lr_scale,
+                                                 selector_lr_scale=args.selector_lr_scale,
+                                                 codebook_lr_scale=args.codebook_lr_scale).param_groups]
         scheduler.load_state_dict(s["scheduler"])
         step = int(s["step"])
+        scheduler.base_lrs = list(want)
+        for g, base in zip(optimizer.param_groups, want):
+            g["initial_lr"] = base
+            g["lr"] = base * lr_lambda(step)
         print(f"[student] resumed training state at step {step}", flush=True)
     if args.compile_student:
         for lyr in model.layers:
