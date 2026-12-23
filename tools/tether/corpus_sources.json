@@ -131,7 +131,10 @@
    "field": "text",
    "domain": "x.code",
    "license": "openly licensed per document (Blue Oak certified list; metadata.license)",
-   "budget": 120000000
+   "budget": 120000000,
+   "load_kwargs": {
+    "chunksize": 268435456
+   }
   },
   {
    "name": "code-chat",

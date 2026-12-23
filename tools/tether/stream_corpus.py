@@ -183,6 +183,15 @@ def _encode_batch(docs: list) -> list:
 
 
 # ---- main side ---------------------------------------------------------------------------------
+def guarded(gen, st: dict):
+    """A source that fails mid-stream (a malformed file on the Hub) ends there; the run goes on."""
+    try:
+        yield from gen
+    except Exception as exc:  # noqa: BLE001
+        st["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        print(f"[corpus] source failed, keeping what it wrote: {st['error']}", flush=True)
+
+
 def bounded_imap(pool, fn, items, window: int):
     """Ordered results with at most `window` batches in flight. Pool.imap reads its input as fast as
     it can, which pulled a streamed dataset into RAM (a 144 GB host ran out of memory)."""
@@ -204,6 +213,7 @@ def iter_docs(src: dict):
     kw = {"split": src.get("split", "train"), "streaming": True, "revision": src["revision"]}
     if src.get("config"):
         kw["name"] = src["config"]
+    kw.update(src.get("load_kwargs") or {})
     ds = load_dataset(src["id"], **kw)
     for r in ds:
         if src["kind"] == "text":
@@ -290,7 +300,7 @@ def main() -> None:
                     yield buf
 
             done = False
-            for res in bounded_imap(pool, _encode_batch, batches(src), window=2 * args.workers):
+            for res in guarded(bounded_imap(pool, _encode_batch, batches(src), window=2 * args.workers), st):
                 for rows in res:
                     st["docs"] += 1
                     if not rows:

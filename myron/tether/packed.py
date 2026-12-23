@@ -85,7 +85,21 @@ def select_shards(stems: list[str], island: int, islands: int) -> list[str]:
     return [s for i, s in enumerate(stems) if islands <= 1 or i % islands == island]
 
 
+def _raise_fd_limit() -> None:
+    """Each shard keeps two memory maps open (tokens, masks); hundreds of shards pass the usual 1024."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = hard if hard != resource.RLIM_INFINITY else 1 << 16
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
 def load_packed_rows(glob_pat: str, *, island: int = 0, islands: int = 1, max_len: int = 0) -> list[tuple[Any, Any, str, int]]:
+    _raise_fd_limit()
     rows = []
     for stem in select_shards(shard_stems(glob_pat), island, islands):
         for ids, msk, dom, turns in read_packed(stem):
