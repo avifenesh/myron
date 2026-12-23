@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
     ap.add_argument("--quantization", default=None,
                     help="online weight quantization for generation only, e.g. fp8; the text, not logits, is kept")
+    ap.add_argument("--reverse", action="store_true",
+                    help="work the shard from its end (a second generator on a shard another box works from the start)")
     ap.add_argument("--kv-cache-dtype", default="auto", help="auto (model dtype) or fp8: twice the sequences in flight")
     ap.add_argument("--exclude", nargs="*", default=[],
                     help="harvest/output jsonl files whose conversation shas are skipped (rows already generated)")
@@ -110,6 +112,8 @@ def main():
     print(json.dumps({"prompts": n0, "already_generated": n_dup, "panel_overlap": n_panel, "new": len(rows)}), flush=True)
     si, sn = (int(x) for x in args.shard.split("/"))
     rows = rows[si::sn]
+    if args.reverse:
+        rows = rows[::-1]
     out = Path(args.out)
     done = set()
     if out.exists():
