@@ -2307,6 +2307,7 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
         slot0_weight_boost: float,
         logit_chunk_anchors: int,
         need_grad: bool,
+        lk_lam: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2329,6 +2330,7 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
         slot_totals = torch.zeros(k_blk, device=b_flat.device, dtype=torch.float32)
         shortlist_recall_hits = torch.zeros((), device=b_flat.device, dtype=torch.float32)
         shortlist_recall_tot = torch.zeros((), device=b_flat.device, dtype=torch.float32)
+        alpha_sum = torch.zeros(k_blk, device=b_flat.device, dtype=torch.float32)
 
         unnorm_kl_sum = b_flat.new_zeros((), dtype=torch.float32)
         grad_h_unnorm = torch.empty_like(b_flat) if need_grad else None
@@ -2393,14 +2395,31 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
             slot_totals += m_chunk.float().sum(dim=0)
 
             kl_rows = (t_p * (t_lp - log_q_top)).sum(dim=-1)
-            unnorm_kl_sum = unnorm_kl_sum + (kl_rows * w_chunk).sum()
+            alpha_sum += (tv_accept * m_chunk.float()).sum(dim=0)
+            if lk_lam is not None:
+                # LK hybrid (arXiv 2602.23881): lam * KL + (1 - lam) * TV per draft position, TV over
+                # the teacher's top-k support (tokens outside it add nothing to sum min(p, q)).
+                lam = lk_lam.view(1, -1).float()
+                rows = lam * kl_rows + (1.0 - lam) * (1.0 - tv_accept)
+            else:
+                rows = kl_rows
+            unnorm_kl_sum = unnorm_kl_sum + (rows * w_chunk).sum()
 
             if need_grad and grad_h_unnorm is not None:
                 if float(w_chunk.abs().max().item()) == 0.0:
                     grad_h_unnorm[start:end].zero_()
                 else:
                     probs = torch.exp(b_logits_f - b_lse)
-                    probs.scatter_add_(-1, t_ids, -t_p)
+                    if lk_lam is None:
+                        probs.scatter_add_(-1, t_ids, -t_p)
+                    else:
+                        # d/dz [lam KL + (1-lam) TV] = lam (q - p) + (1-lam) q (A - m), with
+                        # m = 1[x in top-k and q_x < p_x] and A = sum_x m_x q_x.
+                        lam3 = lk_lam.view(1, -1, 1).float()
+                        m_s = (b_top_prob < t_p).float()
+                        a_sum = (m_s * b_top_prob).sum(dim=-1, keepdim=True)
+                        probs.mul_(lam3 + (1.0 - lam3) * a_sum)
+                        probs.scatter_add_(-1, t_ids, -(lam3 * t_p + (1.0 - lam3) * m_s * b_top_prob))
                     probs.mul_(w_chunk.unsqueeze(-1))
                     grad_h_unnorm[start:end] = torch.matmul(
                         probs.to(lm_head_weight.dtype), lm_head_weight
@@ -2421,6 +2440,7 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
             slot_totals,
             shortlist_recall_hits,
             shortlist_recall_tot,
+            alpha_sum,
         )
         return (
             mean_base_kl,
@@ -2432,13 +2452,14 @@ class _FusedShortlistAndBaseKL(torch.autograd.Function):
             slot_totals,
             shortlist_recall_hits,
             shortlist_recall_tot,
+            alpha_sum,
         )
 
     @staticmethod
     def backward(ctx: Any, grad_mean_kl: torch.Tensor, *_unused: Any) -> tuple[torch.Tensor | None, ...]:
         grad_h_unnorm, denom_base = ctx.saved_tensors
         scale = grad_mean_kl.float() / denom_base.float()
-        return (grad_h_unnorm.float() * scale).to(grad_h_unnorm.dtype), *(None,) * 13
+        return (grad_h_unnorm.float() * scale).to(grad_h_unnorm.dtype), *(None,) * 14
 
 
 def compute_dpace_tether_loss(
@@ -2462,6 +2483,8 @@ def compute_dpace_tether_loss(
     hidden_l1_weight: float = 0.04,
     inject_missing_gt: bool = True,
     logit_chunk_anchors: int = 256,
+    lk_eta: float = 0.0,
+    lk_alpha: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact Inference-Matched Dual Distillation Loss supporting both v1/v2 `TokenFeedbackCell`
     and v3 `TrilinearCandidateSelector` (plus exact autoregressive unassisted `true_al` on val!).
@@ -2479,6 +2502,12 @@ def compute_dpace_tether_loss(
     tlp_flat = target_top_logprobs.reshape(n_total, k_blk, -1).float()
     tprob_flat = tlp_flat.exp()
     mask_flat = valid_slot_mask.reshape(n_total, k_blk)
+    lk_lam = None
+    if lk_eta > 0.0:
+        # lam per draft position from the acceptance aggregated over the batch (stop-gradient); the
+        # caller passes a running value (the previous batches'), 0.5 before the first.
+        a_prev = lk_alpha if lk_alpha is not None else torch.full((k_blk,), 0.5)
+        lk_lam = torch.exp(-lk_eta * a_prev.detach().float().to(base_hidden.device)).clamp(0.0, 1.0)
 
     # Single-pass Full-Vocab Top-128 Soft-KL + Top-K Shortlist + DPACE Survival
     (
@@ -2491,6 +2520,7 @@ def compute_dpace_tether_loss(
         slot_totals,
         shortlist_recall_hits,
         shortlist_recall_tot,
+        alpha_sum,
     ) = _FusedShortlistAndBaseKL.apply(
         b_flat,
         lm_head_weight,
@@ -2506,6 +2536,7 @@ def compute_dpace_tether_loss(
         slot0_weight_boost,
         logit_chunk_anchors,
         bool(b_flat.requires_grad and torch.is_grad_enabled()),
+        lk_lam,
     )
     denom_base = weights_all.sum().clamp_min(1.0)
     norm_weights_base = (weights_all / denom_base).reshape(-1)
@@ -2559,6 +2590,11 @@ def compute_dpace_tether_loss(
     student_cand_lp = F.log_softmax(student_cand_logits, dim=-1)
 
     shortlist_kl_rows = (teacher_cand_p * (teacher_cand_lp - student_cand_lp)).sum(dim=-1)
+    if lk_lam is not None:
+        # The served proposal is the shortlist argmax/sample: the same LK hybrid on its distribution.
+        tv_sl = 1.0 - torch.minimum(teacher_cand_p, student_cand_lp.exp()).sum(dim=-1)
+        lam_fb = lk_lam[fb_start:].view(1, -1)
+        shortlist_kl_rows = lam_fb * shortlist_kl_rows + (1.0 - lam_fb) * tv_sl
     if use_selector:
         # Down-weight Slot 0 (`0.12`, where `base_logits` already saw `bonus_id` + `bonus_ple`) so shared
         # `hidden_projection` + codebooks dedicate ~98% of their gradient energy to Slots 1..7 transitions,
@@ -2671,5 +2707,7 @@ def compute_dpace_tether_loss(
         "base_slot1_acc": base_acc[1] if len(base_acc) > 1 else 0.0,
         "expected_tokens_per_cycle": exp_cycle,
         "marginal_tokens_per_cycle": 1.0 + exp_draft,
+        # Acceptance alpha = sum min(p, q) on the teacher's top-k, per draft position (for LK's lam).
+        "alpha_slots": (alpha_sum / safe_tot).tolist(),
     }
     return loss, metrics

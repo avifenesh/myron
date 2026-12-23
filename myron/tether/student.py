@@ -54,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=3,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
+    ap.add_argument("--lk-eta", type=float, default=0.0,
+                    help="LK hybrid loss: lam*KL + (1-lam)*TV per draft position, lam = exp(-eta*alpha) (paper default 3; 0: KL only)")
+    ap.add_argument("--logit-chunk-anchors", type=int, default=256,
+                    help="anchors per full-vocabulary logits chunk in the loss (smaller: lower memory peak)")
     ap.add_argument("--attn", choices=("flex", "sdpa"), default="flex",
                     help="cross-attention over the target K/V: flex (block-sparse sink+window mask) or sdpa (dense bool mask)")
     ap.add_argument("--resume-from", default="", help="weights to start from (a checkpoint dir)")
@@ -311,6 +315,7 @@ def main() -> None:
     grad_accum = max(1, args.grad_accum_steps)
     pending: list[tuple] = []
     micro = 0
+    lk_alpha: torch.Tensor | None = None  # running acceptance per draft position (LK's lam)
     tok_acc = anc_acc = 0
     kept_acc = []
 
@@ -420,7 +425,10 @@ def main() -> None:
             base_h, deltas, b["teacher_mixed_h"], b["target_top_ids"], b["target_top_lp"], head, b["valid_mask"],
             u_slots=u, bonus_ids=b["bonus_ids"], teacher_prefix_ids=b["prefix_ids"], candidate_selector=model.candidate_selector,
             shortlist_k=cfg.shortlist_k, base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
-            feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=True)
+            feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=True,
+            logit_chunk_anchors=args.logit_chunk_anchors, lk_eta=args.lk_eta, lk_alpha=lk_alpha)
+        a_now = torch.tensor(metrics["alpha_slots"])
+        lk_alpha = a_now if lk_alpha is None else 0.9 * lk_alpha + 0.1 * a_now
         (loss / float(grad_accum)).backward()
         del b, base_h, deltas, u
         micro += 1
@@ -456,7 +464,7 @@ def main() -> None:
             print(f"[step {step}] loss={metrics['loss']:.4f} base={metrics['base_kl']:.4f} cond={metrics['cond_kl']:.4f} "
                   f"s0={metrics['slot0_acc']:.3f} s1={metrics['slot1_acc']:.3f} exp_tok={metrics['expected_tokens_per_cycle']:.3f} "
                   f"gnorm={gnorm:.3f} lr={scheduler.get_last_lr()[0]:.2e} | consumed tok/s={tot_tok / el:,.0f} anchors/s={tot_anchor / el:,.0f} "
-                  f"busy={compute_s / el:.0%} wait={fs['wait_s']:.0f}s in={fs['bytes'] / el / 1e6:.1f} MB/s agree_kept={kept:.2f} "
+                  f"alpha=[{','.join(f'{x:.2f}' for x in (lk_alpha.tolist() if lk_alpha is not None else []))}] busy={compute_s / el:.0%} wait={fs['wait_s']:.0f}s in={fs['bytes'] / el / 1e6:.1f} MB/s agree_kept={kept:.2f} "
                   f"mem={torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB", flush=True)
         if island is not None:
             # Syncs run in the background; a newer global lands on top of the progress made meanwhile.
