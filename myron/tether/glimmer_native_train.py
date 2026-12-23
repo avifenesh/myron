@@ -25,8 +25,8 @@ from myron.tether.glimmer_native import (
     GlimmerNativeConfig,
     GlimmerNativeDrafter,
     agreement_mask,
+    draft_forward,
     eval_row,
-    forward_row,
     has_native,
     native_loss,
     record_rows,
@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapter-blocks", type=int, default=2)
     ap.add_argument("--hidden-weights", default="1.0,0.25,0.25,0.25,0.25")
     ap.add_argument("--lk-eta", type=float, default=0.0, help="LK hybrid KL/TV output loss (0: KL)")
+    ap.add_argument("--block", action="store_true", help="block-parallel drafter (all K slots in one pass)")
     ap.add_argument("--raw-logits", action="store_true", help="distill raw lm_head scores (before 2026-12-23 runs)")
     ap.add_argument("--eval-every-tokens", type=int, default=0, help="validate every N row tokens (overrides --eval-every)")
     ap.add_argument("--init-from", default="", help="trainable weights to start from (fresh optimizer and schedule)")
@@ -127,7 +128,8 @@ def main() -> None:
     cfg = GlimmerNativeConfig(lora_rank=0 if args.no_lora else args.lora_rank, adapter_dim=args.adapter_dim,
                               adapter_blocks=args.adapter_blocks, train_depth=args.depth,
                               hidden_loss_weights=tuple(float(x) for x in args.hidden_weights.split(",")),
-                              lk_eta=args.lk_eta, served_logits=not args.raw_logits)
+                              lk_eta=args.lk_eta, served_logits=not args.raw_logits,
+                              draft_mode="block" if args.block else "sequential", block_size=args.depth)
     if args.resume_from and (Path(args.resume_from) / "config.json").is_file():
         cfg = GlimmerNativeConfig.from_dict(json.loads((Path(args.resume_from) / "config.json").read_text()))
     model = GlimmerNativeDrafter(cfg, args.model_path, device)
@@ -209,7 +211,7 @@ def main() -> None:
             sub = agreement_mask(cfg, take_anchors(row, sel), head)
             if not bool(sub.valid[:, 0].any()):
                 continue
-            out = forward_row(model, sub, emb, args.depth, want_teacher_states=True)
+            out = draft_forward(model, sub, emb, args.depth, want_teacher_states=True)
             loss, m = native_loss(model, sub, out, head)
             (loss / args.grad_accum_steps).backward()
             for k, v in m.items():

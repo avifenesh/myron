@@ -83,6 +83,9 @@ class GlimmerNativeConfig:
     # Rows of these domain prefixes are external text: a slot stays valid only while every observed
     # token before it is the teacher's greedy token (the baseline student's --agree-mask external).
     agree_prefixes: tuple[str, ...] = ("x.",)
+    # "sequential": one mirror pass per draft step (inputs teacher-forced in training); "block": all K
+    # slots in one pass (DFlash-style), slots past the bonus enter with learned mask embeddings.
+    draft_mode: str = "sequential"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -296,9 +299,11 @@ class StateAdapter(nn.Module):
         self.keep = nn.Parameter(torch.ones(d))
         self.eps = cfg.rms_norm_eps
 
-    def forward(self, state: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, state: torch.Tensor, emb: torch.Tensor, slot_bias: torch.Tensor | None = None) -> torch.Tensor:
         sn = plain_rms(state.float(), self.eps)
         z = self.inp(torch.cat((sn, emb.float()), dim=-1))
+        if slot_bias is not None:
+            z = z + slot_bias.float()
         for blk in self.blocks:
             y = blk["norm"](z)
             z = z + blk["down"](F.silu(blk["gate"](y)) * blk["up"](y))
@@ -315,6 +320,10 @@ class GlimmerNativeDrafter(nn.Module):
         self.layers = nn.ModuleList([MirrorLayer(cfg, ck, l, s, device) for l, s in zip(cfg.mirror_layers, cfg.sliding)])
         self.register_buffer("final_norm", ck.raw(text_prefix(ck) + "norm.weight", device).float(), persistent=False)
         self.adapter = StateAdapter(cfg).to(device)
+        if cfg.draft_mode == "block":
+            k = cfg.block_size
+            self.mask_emb = nn.Parameter(torch.randn(k - 1, cfg.hidden_size, device=device) * 0.02)
+            self.slot_bias = nn.Parameter(torch.zeros(k, cfg.adapter_dim, device=device))
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         return {k: v.detach().contiguous() for k, v in self.named_parameters() if v.requires_grad}
@@ -636,6 +645,70 @@ def agreement_mask(cfg: GlimmerNativeConfig, row: NativeRow, head_w: torch.Tenso
     return NativeRow(**d)
 
 
+def forward_block(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tensor, depth: int,
+                  want_teacher_states: bool = True) -> dict[str, Any]:
+    """Block-parallel draft: all K slots of every anchor in ONE pass of the mirror layers.
+
+    Slot s sits at position p = anchor + 1 + s. Slot 0 enters as adapter(h47[anchor], embed(bonus)), as
+    depth 1 of the sequential drafter; slots s >= 1 do not know their input token and enter as
+    adapter(h47[anchor], mask_emb[s-1]), plus a learned per-slot bias in the adapter. Each slot's query
+    sees the target's real K/V at positions <= anchor (the window on sliding layers) and the block's own
+    K/V of slots <= s (causal), so the K drafts of a cycle cost one pass. Output slot s predicts the
+    token at anchor + 2 + s, as the sequential slot s."""
+    cfg = model.cfg
+    dev = row.tokens.device
+    L = row.tokens.shape[0]
+    a = row.anchors
+    M = a.shape[0]
+    K = depth
+    W = cfg.sliding_window
+    state = row.h47_rows[_lookup(row.q_pos, a)]  # [M, C]
+    bonus = embed_norm(emb_w, row.tokens[(a + 1).clamp(max=L - 1)], cfg.rms_norm_eps)
+    embs = torch.cat([bonus.unsqueeze(0), model.mask_emb[: K - 1].to(bonus.dtype).unsqueeze(1).expand(K - 1, M, -1)], 0)
+    h = model.adapter(state.unsqueeze(0).expand(K, M, -1).reshape(K * M, -1), embs.reshape(K * M, -1),
+                      slot_bias=model.slot_bias[:K].unsqueeze(1).expand(K, M, -1).reshape(K * M, -1))
+    p = (a.unsqueeze(0) + 1 + torch.arange(K, device=dev).unsqueeze(1)).clamp(max=L - 1).reshape(-1)  # slot-major
+    anc = a.repeat(K)
+    slot = torch.arange(K, device=dev).repeat_interleave(M)
+    idx = torch.arange(M, device=dev).repeat(K)
+    allow_block = (idx.unsqueeze(1) == idx.unsqueeze(0)) & (slot.unsqueeze(0) <= slot.unsqueeze(1))
+    states = [h]
+    for li, layer in enumerate(model.layers):
+        x, q, k, v = layer.qkv(h, p, lora=True)
+        ck, cv, cpos = _ctx(row, li, layer)
+        allow_real = cpos.unsqueeze(0) <= anc.unsqueeze(1)
+        if layer.sliding:
+            allow_real = allow_real & (p.unsqueeze(1) - cpos.unsqueeze(0) < W)
+        attn = masked_attention(q, torch.cat((ck, k)), torch.cat((cv, v)), torch.cat((allow_real, allow_block), 1))
+        h = layer.finish(h, x, attn, lora=True)
+        states.append(h)
+    fin = model.final(h)
+    out: dict[str, Any] = {"draft_final": [fin[s * M : (s + 1) * M] for s in range(K)],
+                           "draft_states": [[st_[s * M : (s + 1) * M] for st_ in states] for s in range(K)],
+                           "teacher_states": []}
+    if want_teacher_states:
+        with torch.no_grad():
+            th = row.h47_rows[_lookup(row.q_pos, p)]
+            ts = [th]
+            for li, layer in enumerate(model.layers):
+                x, q, k, v = layer.qkv(th, p, lora=False)
+                ck, cv, cpos = _ctx(row, li, layer)
+                allow = cpos.unsqueeze(0) <= p.unsqueeze(1)
+                if layer.sliding:
+                    allow = allow & (p.unsqueeze(1) - cpos.unsqueeze(0) < W)
+                th = layer.finish(th, x, masked_attention(q, ck, cv, allow), lora=False)
+                ts.append(th)
+            out["teacher_states"] = [[t_[s * M : (s + 1) * M] for t_ in ts] for s in range(K)]
+    return out
+
+
+def draft_forward(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tensor, depth: int,
+                  want_teacher_states: bool = True) -> dict[str, Any]:
+    if model.cfg.draft_mode == "block":
+        return forward_block(model, row, emb_w, depth, want_teacher_states)
+    return forward_row(model, row, emb_w, depth, want_teacher_states)
+
+
 def native_loss(model: GlimmerNativeDrafter, row: NativeRow, out: dict[str, Any], head_w: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
     """KL to the teacher's top-k (raw head scale, as the baseline Tether's loss) plus relative MSE of
     the mirrored states (h47', h48..h51), slots weighted by the drafter's own survival (with a floor),
@@ -722,7 +795,7 @@ def eval_row(model: GlimmerNativeDrafter, row: NativeRow, emb_w: torch.Tensor, h
     hits = []
     for c0 in range(0, row.anchors.shape[0], chunk):
         sub = take_anchors(row, torch.arange(c0, min(row.anchors.shape[0], c0 + chunk), device=row.anchors.device))
-        out = forward_row(model, sub, emb_w, depth, want_teacher_states=False)
+        out = draft_forward(model, sub, emb_w, depth, want_teacher_states=False)
         hs = []
         for s in range(depth):
             greedy = F.linear(sub.final_h[:, s + 1], head_w).argmax(-1)
