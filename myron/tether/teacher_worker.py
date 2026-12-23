@@ -83,6 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--glimmer-native", action="store_true",
                     help="also capture the Glimmer-native Tether fields (gn_*: layer-47 hidden, layers 48-51 K/V); "
                          "records stay readable by the baseline student")
+    ap.add_argument("--val-glob", default="",
+                    help="validation = the held-out split of these rows only (keeps a fixed set when --harvest-glob grows)")
     ap.add_argument("--skip-val", action="store_true", help="no validation records (another spool holds them)")
     ap.add_argument("--val-from", default="",
                     help="directory of validation records (rec-*.ttr) to re-capture with the same rows and anchors "
@@ -218,6 +220,16 @@ def main() -> None:
     torch.manual_seed(args.seed)
     model_path = args.model_path
     rows4, val = load_training_rows(args, model_path, True)
+    if args.val_glob:
+        # Validation is the split of --val-glob alone (the fixed 400 rows); every other row trains,
+        # including the rows this larger glob's own split would have held out.
+        _, val_fixed = load_training_rows(argparse.Namespace(**{**vars(args), "harvest_glob": args.val_glob}), model_path, True)
+        vkeys = {hash(tuple(int(t) for t in x[0])) for x in val_fixed}
+        pool = list(rows4) + [(x[0], x[1], x[2], 1) for x in val]
+        rows4 = [x for x in pool if hash(tuple(int(t) for t in x[0])) not in vkeys]
+        print(f"[teacher] validation = split of {args.val_glob} ({len(val_fixed)} rows); "
+              f"{len(pool) - len(rows4)} of them removed from training; training rows {len(rows4)}", flush=True)
+        val = val_fixed
     rows = [(x[0], x[1], x[2]) for x in rows4]
     if args.packed_glob:
         from myron.tether.packed import load_packed_rows
