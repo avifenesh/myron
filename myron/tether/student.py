@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--student-rows", type=int, default=1, help="rows per micro-batch (records are split to this)")
     ap.add_argument("--student-anchors", type=int, default=0, help="anchors per micro-batch row group (0: all of the row's)")
     ap.add_argument("--no-val", action="store_true", help="skip validation (another island validates the global weights)")
+    ap.add_argument("--eval-on-pull", action="store_true", help="validate right after pulling a newer global")
     ap.add_argument("--eval-at-start", action="store_true", help="validate the starting weights first (step-0 baseline)")
     ap.add_argument("--mix-records", type=int, default=3,
                     help="shuffle micro-batches across this many records, so one step mixes many rows")
@@ -456,6 +457,11 @@ def main() -> None:
             r = island.finish_async(model)
             if r is not None:
                 print(f"[island] step {step}: {json.dumps(r)}", flush=True)
+                if args.eval_on_pull and r.get("pulled") is not None and val:
+                    # The weights are the new global plus the few steps made while the sync ran: the
+                    # closest look at the global this island gets without a pause.
+                    vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
+                    print(f"[VAL global v{r['pulled']} at step {step}] {json.dumps(vs)}", flush=True)
             if island.due(args.island_sync_steps, args.island_sync_seconds) and island.sync_async(
                     model, step, {"tok_s": round(tot_tok / (time.perf_counter() - t_run))}):
                 print(f"[island] step {step}: pushing delta {island.seq - 1} (base v{island.base_version})", flush=True)
