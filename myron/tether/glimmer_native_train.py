@@ -61,6 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapter-blocks", type=int, default=2)
     ap.add_argument("--hidden-weights", default="1.0,0.25,0.25,0.25,0.25")
     ap.add_argument("--lk-eta", type=float, default=0.0, help="LK hybrid KL/TV output loss (0: KL)")
+    ap.add_argument("--feed", default="", help="teacher URL (HTTP claim/ack, token in TETHER_STREAM_TOKEN) instead of --spool")
+    ap.add_argument("--feed-streams", type=int, default=8)
+    ap.add_argument("--val-clean", default="", help="second validation dir (rows whose conversations no training spool holds)")
+    ap.add_argument("--student-id", default="gnative")
     ap.add_argument("--epochs", type=int, default=1, help="passes over the spools (records reshuffled each pass)")
     ap.add_argument("--anchors-per-row", type=int, default=0, help="random anchors per row per pass (0: all)")
     ap.add_argument("--exclude-domains", default="", help="comma-separated domain prefixes left out of training (e.g. x.)")
@@ -136,6 +140,8 @@ def main() -> None:
     spool0 = Path(args.spool[0]) if args.spool else None
     frozen = Path(args.frozen) if args.frozen else spool0 / "frozen.safetensors"
     vdir = Path(args.val) if args.val else spool0 / "val"
+    if args.feed and not args.frozen:
+        raise SystemExit("--feed needs --frozen (the target embedding + head)")
     val_files = sorted(vdir.glob("rec-*.ttr"))
     fz = load_file(str(frozen), device=str(device))
     emb, head = fz["embed"], fz["lm_head"]
@@ -196,8 +202,13 @@ def main() -> None:
         return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-    feed = st.SpoolFeed(args.spool, epochs=args.epochs, seed=args.seed, prefetch=2)
-    n_files = len(feed.files)
+    if args.feed:
+        feed = st.HttpFeed([args.feed], student=args.student_id, streams=args.feed_streams, prefetch=3,
+                           token=os.environ.get("TETHER_STREAM_TOKEN", ""))
+        n_files = 0
+    else:
+        feed = st.SpoolFeed(args.spool, epochs=args.epochs, seed=args.seed, prefetch=2)
+        n_files = len(feed.files)
     step, micro, tokens, anchors_done, t_start = 0, 0, 0, 0, time.perf_counter()
     agg: dict[str, float] = {}
     log_path = out_dir / "train.jsonl"
@@ -205,7 +216,7 @@ def main() -> None:
     next_eval = args.eval_every_tokens
     gen = torch.Generator().manual_seed(args.seed)
     skip = tuple(p for p in args.exclude_domains.split(",") if p)
-    train_eval_files = sorted(Path(args.spool[0]).glob("rec-*.ttr"))[: args.train_eval_records]
+    train_eval_files = sorted(Path(args.spool[0]).glob("rec-*.ttr"))[: args.train_eval_records] if args.spool else []
 
     def save(tag: str) -> None:
         save_file(model.trainable_state_dict(), str(out_dir / f"{tag}.safetensors.part"))
@@ -215,6 +226,9 @@ def main() -> None:
         nonlocal best
         vs = evaluate(model, val_files, emb, head, cfg, args.eval_depth, device, args.val_rows)
         vs.update(step=step, tokens=tokens, anchors=anchors_done, tag=tag)
+        if args.val_clean:
+            vc = evaluate(model, sorted(Path(args.val_clean).glob("rec-*.ttr")), emb, head, cfg, args.eval_depth, device)
+            vs["clean"] = {k: vc[k] for k in ("rows", "overall_expected_tokens_per_cycle", "overall_exp_tok_k4", "overall_slot_acc")}
         if train_eval_files:  # the same metric on training rows (overfitting check)
             tr = evaluate(model, train_eval_files, emb, head, cfg, args.eval_depth, device, 0, anchors_per_row=32,
                           skip_domains=skip)
@@ -281,7 +295,8 @@ def main() -> None:
                 validate(f"step {step}")
             elif not args.eval_every_tokens and not args.eval_each_epoch and args.eval_every and step % args.eval_every == 0:
                 validate(f"step {step}")
-        if args.eval_each_epoch and n_rec % n_files == 0:
+        feed.ack(item)
+        if args.eval_each_epoch and n_files and n_rec % n_files == 0:
             validate(f"epoch {n_rec // n_files}")
         if args.max_tokens and tokens >= args.max_tokens:
             break
