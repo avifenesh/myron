@@ -337,14 +337,16 @@ def main() -> None:
             losses.append(float(lv))
         model.train()
         print(f"[student] attention check: sdpa loss {losses[0]:.5f} flex loss {losses[1]:.5f}", flush=True)
-        if abs(losses[0] - losses[1]) > 2e-3 * max(1.0, abs(losses[0])):
+        # A wrong mask moves the loss by far more than BF16 noise between the two kernels (0.04-0.7%
+        # measured on trained weights over 16 anchors); 2% catches the former, tolerates the latter.
+        if abs(losses[0] - losses[1]) > 2e-2 * max(1.0, abs(losses[0])):
             raise SystemExit("flex attention disagrees with the dense mask; run with --attn sdpa")
         del b
 
-    if args.eval_at_start and val and step == 0:
+    if args.eval_at_start and val:
         t_e = time.perf_counter()
         vs = evaluate_records(model, val, cfg, device, emb, head, attention_kwargs)
-        print(f"[VAL step 0] {json.dumps(vs)} ({time.perf_counter() - t_e:.0f}s)", flush=True)
+        print(f"[VAL step {step} start] {json.dumps(vs)} ({time.perf_counter() - t_e:.0f}s)", flush=True)
 
     def micro_batches():
         """Yield (record to ack when its last piece is used, domains, piece). Pieces (one row's anchor
