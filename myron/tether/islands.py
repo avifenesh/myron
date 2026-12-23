@@ -886,7 +886,7 @@ class Coordinator:
         for k in self.store.list("global/"):
             if k.endswith(".safetensors"):
                 v = int(Path(k).stem[1:])
-                keep = self.keep_globals if Path(k).stem.startswith("u") else 2
+                keep = self.keep_globals  # full globals too: a restarted island rebuilds its base from one
                 if v <= self.version - keep:
                     self.store.delete(k)
         for k in self.store.list("deltas/"):
