@@ -534,7 +534,7 @@ class IslandClient:
         self.base_version = int(latest["version"])
 
     @torch.no_grad()
-    def rejoin(self, model: torch.nn.Module, step: int = 0) -> dict[str, Any]:
+    def rejoin(self, model: torch.nn.Module, step: int = 0, merge_tokens_per_step: float = 0.0) -> dict[str, Any]:
         """Come back after a restart without throwing away local progress.
 
         `model` holds the island's own resumed weights. Its last pushes all sit on one base version;
@@ -545,8 +545,12 @@ class IslandClient:
         metas = sorted((json.loads(self.store.get(k) or b"{}") for k in self.store.list(f"deltas/{self.island}/")
                         if k.endswith(".json")), key=lambda m: m.get("seq", -1))
         metas = [m for m in metas if m]
-        if not metas:
+        if not metas and not (merge_tokens_per_step > 0 and read_latest(self.store) is not None):
             return {"rejoined": False, "joined": self.join(model)}
+        if not metas:
+            # Never pushed to this store, but trained elsewhere: merge toward our weights, weighted as
+            # `step` steps of `merge_tokens_per_step` tokens.
+            metas = [{"base_version": -1, "tokens": merge_tokens_per_step * max(1, step), "steps": max(1, step), "step": 0}]
         base = int(metas[-1]["base_version"])
         last = metas[-1]
         per_step = float(last.get("tokens", 0)) / max(1, int(last.get("steps", 1)))

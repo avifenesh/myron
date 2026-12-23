@@ -70,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--island-sync-seconds", type=float, default=0.0)
     ap.add_argument("--island-wait-seconds", type=float, default=120.0, help="after a push, how long to wait for a newer global")
     ap.add_argument("--island-bootstrap", action="store_true", help="publish this student's weights as v0 when the store is empty")
+    ap.add_argument("--island-merge-tokens-per-step", type=float, default=0.0,
+                    help="joining a store with weights trained elsewhere: push them as a merge, weighted as this many tokens per step")
     ap.add_argument("--island-delta-dtype", choices=("bf16", "fp32"), default="bf16")
     return ap
 
@@ -281,7 +283,7 @@ def main() -> None:
                                   cache_dir=out_dir / "island-cache")
         if step > 0:
             # Resumed from our own state: push what we learned since the last push, then pull.
-            print(f"[island] {island.island} rejoined: {json.dumps(island.rejoin(model, step))}", flush=True)
+            print(f"[island] {island.island} rejoined: {json.dumps(island.rejoin(model, step, args.island_merge_tokens_per_step))}", flush=True)
         else:
             v = island.join(model)
             print(f"[island] {island.island} joined at global v{v}", flush=True)
