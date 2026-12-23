@@ -548,9 +548,23 @@ class IslandClient:
         if not metas:
             return {"rejoined": False, "joined": self.join(model)}
         base = int(metas[-1]["base_version"])
+        last = metas[-1]
+        per_step = float(last.get("tokens", 0)) / max(1, int(last.get("steps", 1)))
+        # Credit the steps since the last push with tokens, so the coordinator weighs this delta fairly.
+        self.tokens_since = int(per_step * max(0, step - int(last.get("step", step))))
+        self.steps_since = max(1, step - int(last.get("step", step)))
         gblob = self.store.get(gkey(base))
+        merge = False
         if gblob is None:
-            return {"rejoined": False, "joined": self.join(model), "reason": f"base v{base} no longer in the store"}
+            # The base was collected. Push the island's whole difference from the newest global: the
+            # coordinator moves the global toward this island's weights by the usual weighted step.
+            latest = read_latest(self.store)
+            if latest is None:
+                return {"rejoined": False, "joined": self.join(model)}
+            base = int(latest["version"])
+            gblob = self.store.get(gkey(base))
+            metas = []
+            merge = True
         g = {k: v.float() for k, v in unpack(gblob).items()}
         ref = {k: v.clone() for k, v in g.items()}
         for m in metas:
@@ -566,8 +580,13 @@ class IslandClient:
         self._set_global_copy(g)
         self.ref = ref
         del g
+        # Push through the per-tensor path (the plain sync holds several FP32 copies: too much for a
+        # 23 GB host), without waiting for a new global.
         wait, self.wait_seconds = self.wait_seconds, 0.0
-        res = self.sync(model, step, {"rejoin": True})
+        self.sync_async(model, step, {"rejoin": True})
+        self._bg.join()
+        res = self.finish_async(model) or {}
+        res["merge"] = merge
         self.wait_seconds = wait
         latest = read_latest(self.store)
         if latest is not None and int(latest["version"]) > self.base_version:

@@ -257,7 +257,8 @@ def main() -> None:
     step = 0
     state_p = out_dir / "student_state.pt"
     if state_p.is_file():
-        s = torch.load(state_p, map_location=device, weights_only=False)
+        # mmap: the 12 GB state must not pass through host RAM (23 GB boxes ran out of memory here).
+        s = torch.load(state_p, map_location=device, weights_only=False, mmap=True)
         model.load_state_dict(s["model"])
         optimizer.load_state_dict(s["optimizer"])
         scheduler.load_state_dict(s["scheduler"])
