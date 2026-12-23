@@ -66,6 +66,7 @@ def main():
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th conversation starting at i")
     ap.add_argument("--quantization", default=None,
                     help="online weight quantization for generation only, e.g. fp8; the text, not logits, is kept")
+    ap.add_argument("--kv-cache-dtype", default="auto", help="auto (model dtype) or fp8: twice the sequences in flight")
     ap.add_argument("--exclude", nargs="*", default=[],
                     help="harvest/output jsonl files whose conversation shas are skipped (rows already generated)")
     ap.add_argument("--panel", action="append", default=[],
@@ -126,6 +127,7 @@ def main():
         engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
             model=args.model, max_model_len=args.max_context, gpu_memory_utilization=args.gpu_mem,
             max_num_seqs=args.max_seqs, enable_prefix_caching=True, quantization=args.quantization,
+            kv_cache_dtype=args.kv_cache_dtype,
             disable_log_stats=False,
             limit_mm_per_prompt={"image": 0, "video": 0}, seed=args.seed))
         stats = {"written": 0, "convs": 0, "tokens": 0}
