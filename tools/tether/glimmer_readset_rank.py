@@ -57,9 +57,20 @@ def main():
     akw = lambda b: {"bool_attn_mask": model.build_layer_masks(b["anchors"], b["max_l"], cfg.default_block_size,  # noqa: E731
                                                                ctx_valid_mask=b["ctx_valid"])}
     files = sorted(glob.glob(str(Path(args.val) / "rec-*.ttr")))
-    split_dir = Path(tempfile.mkdtemp(dir=os.environ.get("RANK_TMP", str(Path(args.out).parent))))
-    atexit.register(shutil.rmtree, split_dir, True)  # the split copies are as large as the val set
-    lfiles = length_split(files, split_dir)
+    # length buckets: relabel each row's domain by its length while decoding (no copies of the val set)
+    _decode = st.decode_record
+
+    def _decode_by_length(data):
+        meta, t = _decode(data)
+        meta = dict(meta)
+        meta["domains"] = [("<2K" if int(n) < 2048 else "2-8K" if int(n) < 8192 else "8-32K" if int(n) < 32768 else ">32K")
+                           for n in t["lengths"].tolist()]
+        return meta, t
+
+    class _ByLength(list):
+        pass
+
+    lfiles = _ByLength(files)
     readers = [l.ctx_attn for l in model.layers]
     orig = [r.forward for r in readers]
 
@@ -68,7 +79,12 @@ def main():
             r.forward = (lambda *a, **k: torch.zeros_like(a[0])) if i in idx else orig[i]
 
     def ev(files_):
-        v = stu.evaluate_records(model, files_, cfg, dev, emb, head, attn_kwargs=akw)
+        if isinstance(files_, _ByLength):
+            st.decode_record = _decode_by_length
+        try:
+            v = stu.evaluate_records(model, list(files_), cfg, dev, emb, head, attn_kwargs=akw)
+        finally:
+            st.decode_record = _decode
         return {"overall": v["overall_expected_tokens_per_cycle"],
                 **{d: x["expected_tokens_per_cycle"] for d, x in v["by_domain"].items()}}
 

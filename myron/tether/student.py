@@ -545,6 +545,21 @@ def main() -> None:
                 yield from drain(False)
         yield from drain(True)
 
+    if os.environ.get("TETHER_NAN_HOOKS"):
+        # diagnosis: stop at the first module whose output is not finite, printing where and the input range
+        def _nan_hook(name):
+            def hook(mod, inp, out):
+                o = out[0] if isinstance(out, (tuple, list)) else out
+                if torch.is_tensor(o) and o.is_floating_point() and not bool(torch.isfinite(o).all()):
+                    ins = [float(x.detach().float().abs().max()) for x in inp if torch.is_tensor(x) and x.is_floating_point()]
+                    w = {n: float(p.detach().float().abs().max()) for n, p in mod.named_parameters(recurse=False)}
+                    print(f"[nan] first non-finite output at {name} ({type(mod).__name__}); input absmax {ins}; weights absmax {w}", flush=True)
+                    torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, os.environ["TETHER_NAN_HOOKS"])
+                    raise SystemExit(7)
+            return hook
+        for _n, _m in model.named_modules():
+            _m.register_forward_hook(_nan_hook(_n))
+
     prof = None
     if args.profile_micro:
         from torch.profiler import ProfilerActivity, profile, schedule
