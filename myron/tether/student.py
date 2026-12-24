@@ -93,6 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--profile-micro", type=int, default=0, help="profile 6 micro-batches after this many and print the top ops")
     ap.add_argument("--hard-labels", action="store_true",
                     help="SFT on the observed (target-generated) tokens: one-hot targets, no hidden matching")
+    ap.add_argument("--init-keep-layers", default="",
+                    help="DIR:i,j,k - start from DIR's model keeping draft layers i, j, k (in that order) and everything else")
     ap.add_argument("--init-keep-last", default="",
                     help="DIR:N - start from DIR's model keeping its last N draft layers (staged recipe)")
     ap.add_argument("--device", default="cuda:0")
@@ -309,6 +311,24 @@ def main() -> None:
         loaded, skipped = model.warm_start_from_v2_state_dict(sd, embed_weight=emb, lm_head_weight=head)
         warm = (model.candidate_selector is not None) or cfg.use_gdn_state_readout
         print(f"[student] loaded {loaded} tensors from {args.resume_from} (skipped {len(skipped)})", flush=True)
+    if args.init_keep_layers:
+        import re
+
+        src_dir, keep_s = args.init_keep_layers.rsplit(":", 1)
+        keep_idx = [int(x) for x in keep_s.split(",")]
+        sd = load_file(str(Path(src_dir) / "model.safetensors"))
+        new_sd = {}
+        for k, v in sd.items():
+            m = re.match(r"layers\.(\d+)\.(.*)", k)
+            if m:
+                i = int(m.group(1))
+                if i in keep_idx:
+                    new_sd[f"layers.{keep_idx.index(i)}.{m.group(2)}"] = v
+            else:
+                new_sd[k] = v
+        res = model.load_state_dict(new_sd, strict=False)
+        print(f"[student] init from {src_dir}: kept draft layers {keep_idx}; missing {len(res.missing_keys)} "
+              f"(e.g. {res.missing_keys[:3]}), unexpected {len(res.unexpected_keys)}", flush=True)
     if args.init_keep_last:
         import re
 
