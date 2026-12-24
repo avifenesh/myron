@@ -90,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-steps", default="",
                     help="piecewise-constant peak LRs 'steps:lr,steps:lr' after the warmup (e.g. 550:5.5e-4,1650:2.8e-4); "
                          "replaces the cosine schedule")
+    ap.add_argument("--ckpt-every", type=int, default=0, help="also write a checkpoint to step-N every N updates")
     ap.add_argument("--row-anchors", type=int, default=0, help="random anchors per row per pass (0: all the record's)")
     ap.add_argument("--record-repeats", type=int, default=1, help="passes over each fetched record (fresh anchors each)")
     ap.add_argument("--hidden-l1", type=float, default=0.04, help="hidden-state L1 weight (0: output distribution only)")
@@ -669,6 +670,8 @@ def main() -> None:
                 print(f"[island] step {step}: pushing delta {island.seq - 1} (base v{island.base_version})", flush=True)
         if args.save_every and step % args.save_every == 0:
             save_state()
+        if args.ckpt_every and step % args.ckpt_every == 0:
+            save_tether_checkpoint(model, out_dir / f"step-{step}", step, None)
         if args.eval_every and step % args.eval_every == 0 and val:
             vs = eval_all()
             print(f"[VAL step {step}] {json.dumps(vs)}", flush=True)
