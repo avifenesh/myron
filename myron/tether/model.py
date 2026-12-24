@@ -2805,6 +2805,8 @@ def compute_dpace_tether_loss(
 
     true_al: float | None = None
     chain_slots: list[float] = []  # P(all slots up to d match the teacher's greedy token), per depth d
+    t1_al: float | None = None
+    t1_chain: list[float] = []
     with torch.no_grad():
         if use_selector and not inject_missing_gt:
             # Exact unassisted autoregressive rollout over Top-16 shortlist!
@@ -2850,6 +2852,11 @@ def compute_dpace_tether_loss(
                     cum_matches = torch.cumprod(matches, dim=1)
                     true_al = float((1.0 + cum_matches[valid_anc].sum(dim=1).mean()).item())
                     chain_slots = cum_matches[valid_anc].mean(dim=0).tolist()
+                    # T=1 engine rule: slot d is accepted with probability p_target(drafted token) (one-hot q)
+                    p_hit = (tlp_flat.exp() * (ids_flat == full_pred.unsqueeze(-1)).float()).sum(dim=-1) * mask_flat.float()
+                    cum_p = torch.cumprod(p_hit, dim=1)
+                    t1_al = float((1.0 + cum_p[valid_anc].sum(dim=1).mean()).item())
+                    t1_chain = cum_p[valid_anc].mean(dim=0).tolist()
 
     safe_tot = slot_totals.clamp_min(1.0)
     cond_acc = (slot_cond_hits / safe_tot).tolist()
@@ -2877,6 +2884,8 @@ def compute_dpace_tether_loss(
         "expected_tokens_per_cycle": exp_cycle,
         "marginal_tokens_per_cycle": 1.0 + exp_draft,
         "chain_slots": chain_slots,
+        "t1_tokens_per_cycle": t1_al,
+        "t1_chain_slots": t1_chain,
         "n_chain_anchors": int(mask_flat[:, 0].sum().item()),
         # Acceptance alpha = sum min(p, q) on the teacher's top-k, per draft position (for LK's lam).
         "alpha_slots": (alpha_sum / safe_tot).tolist(),
