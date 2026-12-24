@@ -444,6 +444,8 @@ class Qwen4TetherConfig:
     # Draft slot s queries at anchor + query_pos_offset + s (1: the position of the token it continues).
     query_pos_offset: int = 0
     use_token_feedback: bool = True
+    # Baseline for read-set studies: every reader returns zero (the drafter sees only the final state and token).
+    no_read: bool = False
 
     @classmethod
     def v1_compat_defaults(cls) -> dict[str, Any]:
@@ -1046,6 +1048,7 @@ class GlimmerKvRead(nn.Module):
         self.gate_proj = nn.Linear(d, self.num_q_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_q_heads * self.head_dim, d, bias=False)
         self.post_norm = Qwen4ZeroCenteredRMSNorm(d, eps=cfg.reader_post_norm_eps)
+        self.no_read = bool(getattr(cfg, "no_read", False))
 
     def read(self, x: torch.Tensor, k_ctx: torch.Tensor, v_ctx: torch.Tensor, q_cos_sin, mask) -> torch.Tensor:
         """x [B, Q, d] already pre-normed; k/v [B, Hkv, L, D]; mask [B, 1, Q, L] bool -> update [B, Q, d]."""
@@ -1064,6 +1067,8 @@ class GlimmerKvRead(nn.Module):
         return self.post_norm(self.o_proj(att))
 
     def forward(self, h, k_ctx, v_ctx, q_cos_sin, *, bool_attn_mask=None, flex_block_mask=None, flex_fn=None):
+        if self.no_read:
+            return torch.zeros_like(h)
         batch, num_anchors, block_size, _ = h.shape
         x = self.pre_norm(h).reshape(batch, num_anchors * block_size, -1)
         return self.read(x, k_ctx, v_ctx, q_cos_sin, bool_attn_mask).view(batch, num_anchors, block_size, -1)

@@ -25,7 +25,8 @@ def length_split(files, out_dir: Path, cut: int = 8192):
     for i, f in enumerate(files):
         meta, t = st.decode_record(Path(f).read_bytes())
         meta = dict(meta)
-        meta["domains"] = [("len>=8k" if int(n) >= cut else "len<8k") for n in t["lengths"].tolist()]
+        meta["domains"] = [("<2K" if int(n) < 2048 else "2-8K" if int(n) < 8192 else "8-32K" if int(n) < 32768 else ">32K")
+                           for n in t["lengths"].tolist()]
         p = out_dir / f"rec-{i:010d}.ttr"
         p.write_bytes(st.encode_record(t, meta))
         paths.append(p)
@@ -38,6 +39,7 @@ def main():
     ap.add_argument("--val", required=True)
     ap.add_argument("--frozen", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--zero-rows", type=int, default=0, help="validate the zero-one-reader runs on the first N records only")
     args = ap.parse_args()
     dev = torch.device("cuda")
     fz = load_file(args.frozen, device="cuda")
@@ -65,16 +67,23 @@ def main():
         return {"overall": v["overall_expected_tokens_per_cycle"],
                 **{d: x["expected_tokens_per_cycle"] for d, x in v["by_domain"].items()}}
 
-    res = {"layers": layers, "full": {**ev(files), **ev(lfiles)}}
+    full = stu.evaluate_records(model, files, cfg, dev, emb, head, attn_kwargs=akw)
+    res = {"layers": layers, "full": {**ev(files), **ev(lfiles)}, "full_detail": full}
     print("full", json.dumps(res["full"]), flush=True)
+    zfiles = files[: args.zero_rows] if args.zero_rows else files
+    if args.zero_rows:
+        res["full_on_zero_subset"] = ev(zfiles)["overall"]
+    if cfg.no_read:
+        Path(args.out).write_text(json.dumps(res, indent=1))
+        return
     for i, l in enumerate(layers):
         zero({i})
-        r = {**ev(files), **ev(lfiles)}
+        r = ev(zfiles) if args.zero_rows else {**ev(files), **ev(lfiles)}
         zero(set())
         res[f"zero_{l}"] = r
         print(f"zero {l}", json.dumps(r), flush=True)
         Path(args.out).write_text(json.dumps(res, indent=1))
-    base = res["full"]
+    base = {"overall": res.get("full_on_zero_subset", res["full"]["overall"])}
     rank = sorted(((base["overall"] - res[f"zero_{l}"]["overall"], l) for l in layers), reverse=True)
     res["rank_by_drop"] = [[l, round(d, 4)] for d, l in rank]
     Path(args.out).write_text(json.dumps(res, indent=1))
