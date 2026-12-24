@@ -437,7 +437,10 @@ class Qwen4TetherConfig:
     # target layer's own read op with the Tether's own projections).
     cross_reader: str = "tether"
     qk_scale_factor: float = 0.0
-    reader_post_norm_eps: float = 1e-8
+    # Glimmer's own post-attention norm uses 1e-8; a trained reader whose gate closes drives the norm input to ~0,
+    # where 1e-8 gives non-finite gradients in bf16 (phase-1 blocks 5, 7, g13). 1e-5 in fp32 keeps the forward at
+    # cos >= 0.9999 against the target layer (tools/tether/glimmer_reader_check.py).
+    reader_post_norm_eps: float = 1e-5
     # Per target KV layer: the window the read covers (0: the whole context up to the anchor). Empty: the
     # global kv_window_size / kv_sink_tokens window for every layer.
     target_kv_windows: tuple[int, ...] = ()
@@ -1079,7 +1082,8 @@ class GlimmerKvRead(nn.Module):
         att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.head_dim ** -0.5)
         att = att.transpose(1, 2).reshape(b, ql, -1)
         att = att * torch.sigmoid(self.gate_proj(x))
-        return self.post_norm(self.o_proj(att))
+        o = self.o_proj(att)
+        return self.post_norm(o.float()).to(o.dtype)
 
     def forward(self, h, k_ctx, v_ctx, q_cos_sin, *, bool_attn_mask=None, flex_block_mask=None, flex_fn=None):
         if self.no_read:
@@ -1283,7 +1287,7 @@ class TokenFeedbackCell(nn.Module):
         t_feat = self.tok_proj(prev_tok_normed_emb)
         if self.use_ple and self.ple_norm is not None and self.ple_proj is not None and ple_emb is not None:
             t_feat = t_feat + self.ple_proj(self.ple_norm(ple_emb.to(u_feat_slot.dtype)))
-        s_in = state if self.clamp_gate else self.state_norm(state)
+        s_in = self.state_norm(state)  # a raw state feeds back quadratically and overflows bf16 (phase-1 NaN)
         g, up = self.gate_up(torch.cat((u_feat_slot, t_feat, s_in), dim=-1)).chunk(2, dim=-1)
         next_state = state + self.state_proj(F.silu(g) * up)
         delta = self.out_proj(self.state_norm(next_state)) * self._effective_gate(u_feat_slot.dtype)
@@ -1313,7 +1317,7 @@ class TokenFeedbackCell(nn.Module):
         gate = self._effective_gate(u_slots.dtype)
         deltas: list[torch.Tensor] = []
         for slot_offset in range(n_steps):
-            s_in = state if self.clamp_gate else self.state_norm(state)
+            s_in = self.state_norm(state)  # a raw state feeds back quadratically and overflows bf16 (phase-1 NaN)
             g, up = self.gate_up(
                 torch.cat((u_feat[:, :, slot_offset, :], t_all[:, :, slot_offset, :], s_in), dim=-1)
             ).chunk(2, dim=-1)
