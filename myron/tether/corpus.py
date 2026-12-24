@@ -73,6 +73,8 @@ def main():
                     help="harvest/output jsonl files whose conversation shas are skipped (rows already generated)")
     ap.add_argument("--panel", action="append", default=[],
                     help="eval panel jsonl (file or dir): prompts sharing a 13-word shingle with it are skipped")
+    ap.add_argument("--continue-truncated", action="store_true",
+                    help="keep a turn cut at --max-new in the history and go on to the next user turn")
     ap.add_argument("--reasoning-parser", default="muse_glimmer", help="vLLM reasoning parser for history; '' keeps raw text")
     args = ap.parse_args()
 
@@ -166,7 +168,7 @@ def main():
                                          "prompt_ids": ids, "response_ids": list(c.token_ids),
                                          "finish": c.finish_reason, "teacher": args.model}) + "\n")
                     stats["written"] += 1
-                    if c.finish_reason != "stop":
+                    if c.finish_reason != "stop" and not args.continue_truncated:
                         break
                     reasoning, content = (parser.extract_reasoning(c.text, None) if parser else (None, c.text))
                     answer = {"role": "assistant", "content": content or ""}
