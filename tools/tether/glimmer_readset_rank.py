@@ -42,12 +42,16 @@ def main():
     ap.add_argument("--val", required=True)
     ap.add_argument("--frozen", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--block", type=int, default=0, help="draft block size to score at (0: the checkpoint's default)")
+    ap.add_argument("--no-zero", action="store_true", help="skip the zero-one-reader runs")
     ap.add_argument("--zero-rows", type=int, default=0, help="validate the zero-one-reader runs on the first N records only")
     args = ap.parse_args()
     dev = torch.device("cuda")
     fz = load_file(args.frozen, device="cuda")
     emb, head = fz["embed"], fz["lm_head"]
     cfg = Qwen4TetherConfig.from_pretrained(args.ckpt)
+    if args.block:
+        cfg.default_block_size = args.block
     model = Qwen4TetherModel(cfg).to(dev)
     model.load_state_dict(load_file(str(Path(args.ckpt) / "model.safetensors"), device="cuda"), strict=False)
     model.eval()
@@ -94,7 +98,8 @@ def main():
     zfiles = files[: args.zero_rows] if args.zero_rows else files
     if args.zero_rows:
         res["full_on_zero_subset"] = ev(zfiles)["overall"]
-    if cfg.no_read:
+    res["block"] = cfg.default_block_size
+    if cfg.no_read or args.no_zero:
         Path(args.out).write_text(json.dumps(res, indent=1))
         return
     for i, l in enumerate(tuple(cfg.target_kv_layer_ids)):

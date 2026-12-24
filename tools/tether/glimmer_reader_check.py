@@ -9,6 +9,7 @@ mirror path (whose layers 48-51 reproduce vLLM's final hidden at cos 0.99997). P
 
     python tools/tether/glimmer_reader_check.py --model-path q24-affine --records 'spool/val/rec-*.ttr' --n 8
 """
+import os
 import argparse
 import glob
 import json
@@ -25,7 +26,7 @@ from myron.tether.model import GlimmerKvRead, Qwen4PartialRotaryEmbedding, Qwen4
 
 def load_reader(ck, layer: int, nope: bool, device) -> GlimmerKvRead:
     cfg = Qwen4TetherConfig(d_draft=6656, target_num_kv_heads=2, target_head_dim=128, cross_num_q_heads=32,
-                            qk_scale_factor=3.87, rms_norm_eps=1e-5, reader_post_norm_eps=1e-8, cross_reader="glimmer")
+                            qk_scale_factor=3.87, rms_norm_eps=1e-5, reader_post_norm_eps=float(os.environ.get("READER_POST_EPS", "1e-5")), cross_reader="glimmer")
     r = GlimmerKvRead(cfg, nope=nope).to(device)
     p = f"{text_prefix(ck)}layers.{layer}."
     with torch.no_grad():
