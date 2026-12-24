@@ -169,6 +169,8 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None, teach
                 s["s1"] += m["slot1_acc"]
                 for j in range(4):
                     s[f"sl{j}"] = s.get(f"sl{j}", 0.0) + m.get(f"slot{j}_acc", 0.0)
+                ch = m.get("chain_slots") or []
+                s["chain"] = [a + b for a, b in zip(s.get("chain", [0.0] * len(ch)), ch)] if ch else s.get("chain", [])
     model.train()
     out = {"by_domain": {}}
     n_all = sum(s["n"] for s in dom.values())
@@ -179,6 +181,15 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None, teach
                                "alpha": round(s["alpha"] / n, 4)}
     out["overall_expected_tokens_per_cycle"] = round(sum(s["exp_tok"] for s in dom.values()) / max(1, n_all), 3)
     out["overall_slot_acc_0_3"] = [round(sum(s.get(f"sl{j}", 0.0) for s in dom.values()) / max(1, n_all), 4) for j in range(4)]
+    chain = [0.0] * max((len(s.get("chain", [])) for s in dom.values()), default=0)
+    for s in dom.values():
+        for j, v in enumerate(s.get("chain", [])):
+            chain[j] += v
+    chain = [c / max(1, n_all) for c in chain]
+    # greedy chain: P(slots 0..d all match the teacher's greedy token); conditional: P(d matches | 0..d-1 matched)
+    out["overall_chain_slots"] = [round(c, 4) for c in chain]
+    out["overall_conditional_acceptance"] = [round(chain[0], 4)] + [round(chain[j] / chain[j - 1], 4) if chain[j - 1] > 0 else 0.0
+                                                                   for j in range(1, len(chain))]
     out["overall_loss"] = round(sum(s["loss"] for s in dom.values()) / max(1, n_all), 4)
     # Mean over draft positions of sum min(p, q) on the teacher's top-k: the sampled-acceptance view.
     out["overall_alpha"] = round(sum(s["alpha"] for s in dom.values()) / max(1, n_all), 4)
