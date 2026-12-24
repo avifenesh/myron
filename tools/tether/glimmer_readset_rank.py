@@ -55,6 +55,8 @@ def main():
     model = Qwen4TetherModel(cfg).to(dev)
     model.load_state_dict(load_file(str(Path(args.ckpt) / "model.safetensors"), device="cuda"), strict=False)
     model.eval()
+    # the target's served distribution (Glimmer: tanh(z*0.196/20)*20), as the student was trained on and the engine samples
+    TLOG = (float(cfg.logit_multiplier), float(cfg.logit_softcap))
     layers = tuple(cfg.target_kv_layer_ids) + tuple(cfg.aux_kv_layer_ids)
     stu._CONVERT = lambda t: ext_tether_record(t, layers) if "ek_local_layers" in t else (
         native_tether_record(t, layers) if "gn_q_cnt" in t else t)
@@ -86,13 +88,13 @@ def main():
         if isinstance(files_, _ByLength):
             st.decode_record = _decode_by_length
         try:
-            v = stu.evaluate_records(model, list(files_), cfg, dev, emb, head, attn_kwargs=akw)
+            v = stu.evaluate_records(model, list(files_), cfg, dev, emb, head, attn_kwargs=akw, teacher_logit=TLOG)
         finally:
             st.decode_record = _decode
         return {"overall": v["overall_expected_tokens_per_cycle"],
                 **{d: x["expected_tokens_per_cycle"] for d, x in v["by_domain"].items()}}
 
-    full = stu.evaluate_records(model, files, cfg, dev, emb, head, attn_kwargs=akw)
+    full = stu.evaluate_records(model, files, cfg, dev, emb, head, attn_kwargs=akw, teacher_logit=TLOG)
     res = {"layers": layers, "full": {**ev(files), **ev(lfiles)}, "full_detail": full}
     print("full", json.dumps(res["full"]), flush=True)
     zfiles = files[: args.zero_rows] if args.zero_rows else files
