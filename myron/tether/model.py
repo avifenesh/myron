@@ -1070,6 +1070,12 @@ class GlimmerKvRead(nn.Module):
         rep = self.num_q_heads // self.num_kv_heads
         k = k_ctx.to(q.dtype).repeat_interleave(rep, dim=1)
         v = v_ctx.to(q.dtype).repeat_interleave(rep, dim=1)
+        if mask is not None and mask.dtype == torch.bool:
+            # a query with no visible key (a padded anchor) would give NaN; let it see key 0 (its loss is masked)
+            empty = ~mask.any(-1, keepdim=True)
+            if bool(empty.any()):
+                mask = mask.clone()
+                mask[..., :1] |= empty
         att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.head_dim ** -0.5)
         att = att.transpose(1, 2).reshape(b, ql, -1)
         att = att * torch.sigmoid(self.gate_proj(x))

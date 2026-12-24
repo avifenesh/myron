@@ -606,7 +606,12 @@ def main() -> None:
             continue
         micro = 0
         gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
-        optimizer.step()
+        if math.isfinite(gnorm):
+            optimizer.step()
+        else:
+            n_skipped = globals().setdefault("_NONFINITE_SKIPS", [0])
+            n_skipped[0] += 1
+            print(f"[student] non-finite grad norm: update skipped ({n_skipped[0]} so far)", flush=True)
         optimizer.zero_grad(set_to_none=True)
         scheduler.step()
         step += 1
