@@ -192,7 +192,7 @@ def evaluate_records(model, val, cfg, device, emb, head, attn_kwargs=None, teach
     chain = [c / max(1, n_all) for c in chain]
     # greedy chain: P(slots 0..d all match the teacher's greedy token); conditional: P(d matches | 0..d-1 matched)
     out["overall_chain_slots"] = [round(c, 4) for c in chain]
-    out["overall_conditional_acceptance"] = [round(chain[0], 4)] + [round(chain[j] / chain[j - 1], 4) if chain[j - 1] > 0 else 0.0
+    out["overall_conditional_acceptance"] = [] if not chain else [round(chain[0], 4)] + [round(chain[j] / chain[j - 1], 4) if chain[j - 1] > 0 else 0.0
                                                                    for j in range(1, len(chain))]
     t1c = [0.0] * max((len(s.get("t1chain", [])) for s in dom.values()), default=0)
     for s in dom.values():
