@@ -334,6 +334,12 @@ def main() -> None:
                     new_sd[f"layers.{keep_idx.index(i)}.{m.group(2)}"] = v
             else:
                 new_sd[k] = v
+        _own = model.state_dict()
+        _mis = [k for k, v in new_sd.items() if k in _own and tuple(v.shape) != tuple(_own[k].shape)]
+        for k in _mis:  # a changed shape (e.g. fewer reader query heads) starts from this model's init
+            new_sd.pop(k)
+        if _mis:
+            print(f"[student] init: {len(_mis)} tensors differ in shape and keep their fresh init (e.g. {_mis[:3]})", flush=True)
         res = model.load_state_dict(new_sd, strict=False)
         print(f"[student] init from {src_dir}: kept draft layers {keep_idx}; missing {len(res.missing_keys)} "
               f"(e.g. {res.missing_keys[:3]}), unexpected {len(res.unexpected_keys)}", flush=True)
@@ -353,6 +359,12 @@ def main() -> None:
                     new_sd[f"layers.{i - drop}.{m.group(2)}"] = v
             else:
                 new_sd[k] = v
+        _own = model.state_dict()
+        _mis = [k for k, v in new_sd.items() if k in _own and tuple(v.shape) != tuple(_own[k].shape)]
+        for k in _mis:  # a changed shape (e.g. fewer reader query heads) starts from this model's init
+            new_sd.pop(k)
+        if _mis:
+            print(f"[student] init: {len(_mis)} tensors differ in shape and keep their fresh init (e.g. {_mis[:3]})", flush=True)
         res = model.load_state_dict(new_sd, strict=False)
         print(f"[student] init from {src_dir}: kept layers {drop}..{n_src - 1} of {n_src}; missing {len(res.missing_keys)} "
               f"(e.g. {res.missing_keys[:3]}), unexpected {len(res.unexpected_keys)}", flush=True)
