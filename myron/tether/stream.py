@@ -407,7 +407,7 @@ def assemble_batch(
     mixed_pad = mixed_flat.view(bsz, max_l, hid_c)
 
     anchors_t = t["anchors"].to(device=device, dtype=torch.long)
-    valid_mask_t = t["valid"].to(device=device, dtype=torch.bool)
+    valid_mask_t = t["valid"].to(device=device, dtype=torch.bool)[..., :block_size]
     num_anchors = anchors_t.shape[1]
     emb_w = embed_weight if embed_weight.device == device else embed_weight.to(device)
     head_w = lm_head_weight if lm_head_weight.device == device else lm_head_weight.to(device)

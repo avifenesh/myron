@@ -48,7 +48,7 @@ def main():
     model = Qwen4TetherModel(cfg).to(dev)
     model.load_state_dict(load_file(str(Path(args.ckpt) / "model.safetensors"), device="cuda"), strict=False)
     model.eval()
-    layers = tuple(cfg.target_kv_layer_ids)
+    layers = tuple(cfg.target_kv_layer_ids) + tuple(cfg.aux_kv_layer_ids)
     stu._CONVERT = lambda t: ext_tether_record(t, layers) if "ek_local_layers" in t else (
         native_tether_record(t, layers) if "gn_q_cnt" in t else t)
     akw = lambda b: {"bool_attn_mask": model.build_layer_masks(b["anchors"], b["max_l"], cfg.default_block_size,  # noqa: E731
@@ -76,7 +76,7 @@ def main():
     if cfg.no_read:
         Path(args.out).write_text(json.dumps(res, indent=1))
         return
-    for i, l in enumerate(layers):
+    for i, l in enumerate(tuple(cfg.target_kv_layer_ids)):
         zero({i})
         r = ev(zfiles) if args.zero_rows else {**ev(files), **ev(lfiles)}
         zero(set())
@@ -84,7 +84,7 @@ def main():
         print(f"zero {l}", json.dumps(r), flush=True)
         Path(args.out).write_text(json.dumps(res, indent=1))
     base = {"overall": res.get("full_on_zero_subset", res["full"]["overall"])}
-    rank = sorted(((base["overall"] - res[f"zero_{l}"]["overall"], l) for l in layers), reverse=True)
+    rank = sorted(((base["overall"] - res[f"zero_{l}"]["overall"], l) for l in cfg.target_kv_layer_ids), reverse=True)
     res["rank_by_drop"] = [[l, round(d, 4)] for d, l in rank]
     Path(args.out).write_text(json.dumps(res, indent=1))
     print("rank", res["rank_by_drop"], flush=True)

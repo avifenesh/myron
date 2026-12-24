@@ -90,6 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-steps", default="",
                     help="piecewise-constant peak LRs 'steps:lr,steps:lr' after the warmup (e.g. 550:5.5e-4,1650:2.8e-4); "
                          "replaces the cosine schedule")
+    ap.add_argument("--row-anchors", type=int, default=0, help="random anchors per row per pass (0: all the record's)")
+    ap.add_argument("--record-repeats", type=int, default=1, help="passes over each fetched record (fresh anchors each)")
+    ap.add_argument("--hidden-l1", type=float, default=0.04, help="hidden-state L1 weight (0: output distribution only)")
     ap.add_argument("--profile-micro", type=int, default=0, help="profile 6 micro-batches after this many and print the top ops")
     ap.add_argument("--hard-labels", action="store_true",
                     help="SFT on the observed (target-generated) tokens: one-hot targets, no hidden matching")
@@ -288,10 +291,11 @@ def main() -> None:
         from myron.tether.glimmer_native import ext_tether_record
 
         def _conv(t):
+            lay = tuple(cfg.target_kv_layer_ids) + tuple(cfg.aux_kv_layer_ids)
             if "ek_local_layers" in t:
-                return ext_tether_record(t, tuple(cfg.target_kv_layer_ids))
+                return ext_tether_record(t, lay)
             if "gn_q_cnt" in t:
-                return native_tether_record(t, tuple(cfg.target_kv_layer_ids))
+                return native_tether_record(t, lay)
             return t
 
         _CONVERT = _conv
@@ -524,6 +528,15 @@ def main() -> None:
                 n = int(p["lengths"].numel())
                 doms = meta["domains"][row0 : row0 + n]
                 row0 += n
+                if args.row_anchors:
+                    # each pass: a fresh random subset of each row's anchors (the owner's 112 anchors per row)
+                    m_all = int(p["anchors"].shape[1])
+                    for rep in range(max(1, args.record_repeats)):
+                        sel = torch.randperm(m_all)[: min(args.row_anchors, m_all)].sort().values
+                        q = {**p, "anchors": p["anchors"][:, sel], "valid": p["valid"][:, sel]}
+                        buf.append((key, doms, q, rep == 0))
+                        n_pieces += 1
+                    continue
                 for jj, q in enumerate(split_anchors(p, args.student_anchors)):
                     buf.append((key, doms, q, jj == 0))
                     n_pieces += 1
@@ -577,7 +590,7 @@ def main() -> None:
             shortlist_k=cfg.shortlist_k, base_loss_share=cfg.base_loss_share, survival_floor=cfg.dpace_survival_floor,
             feedback_from_slot0=cfg.feedback_from_slot0, slot0_weight_boost=cfg.slot0_weight_boost, inject_missing_gt=True,
             logit_chunk_anchors=args.logit_chunk_anchors, lk_eta=args.lk_eta, lk_alpha=lk_alpha,
-            student_logit=ST, teacher_logit=TR, hidden_l1_weight=0.0 if args.hard_labels else 0.04)
+            student_logit=ST, teacher_logit=TR, hidden_l1_weight=0.0 if args.hard_labels else args.hidden_l1)
         a_now = torch.tensor(metrics["alpha_slots"])
         lk_alpha = a_now if lk_alpha is None else 0.9 * lk_alpha + 0.1 * a_now
         (loss / float(grad_accum)).backward()

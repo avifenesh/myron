@@ -446,6 +446,12 @@ class Qwen4TetherConfig:
     use_token_feedback: bool = True
     # Baseline for read-set studies: every reader returns zero (the drafter sees only the final state and token).
     no_read: bool = False
+    # Second reader per draft layer (Nemotron stage-A "SSM reader" analog): aux_kv_layer_ids[i] is read by draft
+    # layer i before its main reader, with the local window aux_kv_windows[i]. Dropped at the stage conversion.
+    aux_kv_layer_ids: tuple[int, ...] = ()
+    aux_kv_windows: tuple[int, ...] = ()
+    # Nemotron dual-state output: pre_head_norm(anchor_hidden + out_proj(...)) when use_anchor_residual.
+    residual_output_norm: bool = False
 
     @classmethod
     def v1_compat_defaults(cls) -> dict[str, Any]:
@@ -638,6 +644,9 @@ class Qwen4TetherConfig:
             merged["target_gdn_layer_ids"] = tuple(int(x) for x in merged["target_gdn_layer_ids"])
         if "target_kv_nope" in merged:
             merged["target_kv_nope"] = tuple(bool(x) for x in merged["target_kv_nope"])
+        for key in ("aux_kv_layer_ids", "aux_kv_windows"):
+            if key in merged:
+                merged[key] = tuple(int(x) for x in merged[key])
         if "target_kv_windows" in merged:
             merged["target_kv_windows"] = tuple(int(x) for x in merged["target_kv_windows"])
         return cls(**merged)
@@ -1548,6 +1557,7 @@ class Qwen4TetherLayer(nn.Module):
         super().__init__()
         nope = bool(cfg.target_kv_nope[index]) if index < len(cfg.target_kv_nope) else False
         self.ctx_attn = GlimmerKvRead(cfg, nope=nope) if cfg.cross_reader == "glimmer" else TargetKvCrossAttention(cfg, nope=nope)
+        self.aux_attn = GlimmerKvRead(cfg, nope=False) if index < len(cfg.aux_kv_layer_ids) else None
         self.gdn_attn = TargetGdnStateReadout(cfg) if cfg.use_gdn_state_readout else None
         self.attention_conv = (
             GroupedDynamicCausalConv(cfg.d_draft, cfg.conv_kernel_size, cfg.conv_group_size)
@@ -1581,7 +1591,11 @@ class Qwen4TetherLayer(nn.Module):
         bool_attn_mask: torch.Tensor | None = None,
         flex_block_mask: Any | None = None,
         flex_fn: Callable[..., torch.Tensor] | None = None,
+        aux_kv_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+        aux_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.aux_attn is not None and aux_kv_pair is not None:
+            h = h + self.aux_attn(h, aux_kv_pair[0], aux_kv_pair[1], q_cos_sin, bool_attn_mask=aux_mask)
         if (
             _HAS_TRITON
             and not self.training
@@ -1670,7 +1684,7 @@ class Qwen4TetherModel(nn.Module):
         self.layers = nn.ModuleList([Qwen4TetherLayer(config, i) for i in range(config.num_draft_layers)])
         self.final_norm = Qwen4ZeroCenteredRMSNorm(config.d_draft, eps=config.rms_norm_eps)
         self.out_proj = nn.Linear(config.d_draft, config.hidden_size, bias=False)
-        if not config.use_anchor_residual:
+        if not config.use_anchor_residual or config.residual_output_norm:
             self.pre_head_norm = Qwen4ZeroCenteredRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         if config.use_trilinear_selector:
@@ -1804,8 +1818,10 @@ class Qwen4TetherModel(nn.Module):
         if ctx_valid_mask is not None:
             base = base & ctx_valid_mask.view(ctx_valid_mask.shape[0], 1, 1, -1)
         out, cache = [], {}
-        for i in range(len(cfg.target_kv_layer_ids)):
-            w = int(cfg.target_kv_windows[i]) if i < len(cfg.target_kv_windows) else int(cfg.kv_window_size)
+        wins = [int(cfg.target_kv_windows[i]) if i < len(cfg.target_kv_windows) else int(cfg.kv_window_size)
+                for i in range(len(cfg.target_kv_layer_ids))]
+        wins += [int(cfg.aux_kv_windows[i]) if i < len(cfg.aux_kv_windows) else 2048 for i in range(len(cfg.aux_kv_layer_ids))]
+        for i, w in enumerate(wins):
             if w not in cache:
                 if w > 0:
                     m = base & (kv_pos > qpos - w)
@@ -1926,6 +1942,7 @@ class Qwen4TetherModel(nn.Module):
         win_sz = int(self.config.kv_window_size)
         sink_sz = min(int(self.config.kv_sink_tokens), max(0, win_sz - 1))
 
+        n_main = len(self.config.target_kv_layer_ids)
         for idx, layer in enumerate(self.layers):
             kv_p = kv_pairs[idx] if (kv_pairs is not None and idx < len(kv_pairs)) else None
             g_st = gdn_states[idx] if (gdn_states is not None and idx < len(gdn_states)) else None
@@ -1950,11 +1967,17 @@ class Qwen4TetherModel(nn.Module):
                 bool_attn_mask=bool_attn_mask[idx] if isinstance(bool_attn_mask, (list, tuple)) else bool_attn_mask,
                 flex_block_mask=flex_block_mask,
                 flex_fn=flex_fn,
+                aux_kv_pair=(kv_pairs[n_main + idx] if (layer.aux_attn is not None and kv_pairs is not None
+                                                         and n_main + idx < len(kv_pairs)) else None),
+                aux_mask=(bool_attn_mask[n_main + idx] if (layer.aux_attn is not None and isinstance(bool_attn_mask, (list, tuple))
+                                                           and n_main + idx < len(bool_attn_mask)) else None),
             )
         u_normed = self.final_norm(h)
         projected = self.out_proj(u_normed)
         if self.config.use_anchor_residual and repeated_hidden is not None:
             base_hidden = repeated_hidden + projected
+            if self.config.residual_output_norm:
+                base_hidden = self.pre_head_norm(base_hidden)
         else:
             base_hidden = self.pre_head_norm(projected)
         u_out = u_normed if self.config.use_trilinear_selector else h
