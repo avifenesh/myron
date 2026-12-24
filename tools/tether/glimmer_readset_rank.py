@@ -4,6 +4,9 @@ length (rows >= 8K tokens vs shorter).
 
     python tools/tether/glimmer_readset_rank.py --ckpt DIR/last --val DIR --frozen spool/frozen.safetensors
 """
+import atexit
+import os
+import shutil
 import argparse
 import glob
 import json
@@ -54,7 +57,9 @@ def main():
     akw = lambda b: {"bool_attn_mask": model.build_layer_masks(b["anchors"], b["max_l"], cfg.default_block_size,  # noqa: E731
                                                                ctx_valid_mask=b["ctx_valid"])}
     files = sorted(glob.glob(str(Path(args.val) / "rec-*.ttr")))
-    lfiles = length_split(files, Path(tempfile.mkdtemp(dir="/data/workspace/gn")))
+    split_dir = Path(tempfile.mkdtemp(dir=os.environ.get("RANK_TMP", str(Path(args.out).parent))))
+    atexit.register(shutil.rmtree, split_dir, True)  # the split copies are as large as the val set
+    lfiles = length_split(files, split_dir)
     readers = [l.ctx_attn for l in model.layers]
     orig = [r.forward for r in readers]
 
