@@ -19,6 +19,7 @@ Architectural progression (all 0.00 bytes draft KV cache at any sequence length 
 
 from __future__ import annotations
 
+import warnings
 import dataclasses
 import json
 import math
@@ -643,6 +644,13 @@ class Qwen4TetherConfig:
         for k, v in d.items():
             if k in valid:
                 merged[k] = v
+        if "feedback_norm_state_input" not in d and d.get("use_token_feedback", True):
+            # Before the flag existed the cell read the raw state exactly when the gate was clamped (dual_state).
+            # Infer that, and say so: a runtime must not guess this differently.
+            inferred = not bool(merged.get("clamp_feedback_gate", False))
+            warnings.warn(f"tether config has token feedback but no feedback_norm_state_input; inferred {inferred} "
+                          "from clamp_feedback_gate (write the flag into config.json)", stacklevel=2)
+            merged["feedback_norm_state_input"] = inferred
         if "target_kv_layer_ids" in merged:
             merged["target_kv_layer_ids"] = tuple(int(x) for x in merged["target_kv_layer_ids"])
         if "target_gdn_layer_ids" in merged:
