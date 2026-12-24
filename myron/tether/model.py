@@ -455,6 +455,8 @@ class Qwen4TetherConfig:
     aux_kv_windows: tuple[int, ...] = ()
     # Nemotron dual-state output: pre_head_norm(anchor_hidden + out_proj(...)) when use_anchor_residual.
     residual_output_norm: bool = False
+    # Token-feedback cell input: state_norm(state) (True) or the raw state as in dual_state (False; overflows bf16)
+    feedback_norm_state_input: bool = True
 
     @classmethod
     def v1_compat_defaults(cls) -> dict[str, Any]:
@@ -1261,6 +1263,7 @@ class TokenFeedbackCell(nn.Module):
         self.gate_up = nn.Linear(3 * self.eff_dim, 2 * self.eff_dim, bias=False)
         self.state_proj = nn.Linear(self.eff_dim, self.eff_dim, bias=False)
         self.state_norm = Qwen4ZeroCenteredRMSNorm(self.eff_dim, eps=cfg.rms_norm_eps)
+        self.norm_state_input = bool(getattr(cfg, "feedback_norm_state_input", True))
         self.out_proj = nn.Linear(self.eff_dim, cfg.hidden_size, bias=False)
         init_g = 0.25 if cfg.clamp_feedback_gate else 0.50
         self.gate = nn.Parameter(torch.full((cfg.hidden_size,), init_g))
@@ -1287,7 +1290,7 @@ class TokenFeedbackCell(nn.Module):
         t_feat = self.tok_proj(prev_tok_normed_emb)
         if self.use_ple and self.ple_norm is not None and self.ple_proj is not None and ple_emb is not None:
             t_feat = t_feat + self.ple_proj(self.ple_norm(ple_emb.to(u_feat_slot.dtype)))
-        s_in = self.state_norm(state)  # a raw state feeds back quadratically and overflows bf16 (phase-1 NaN)
+        s_in = self.state_norm(state) if self.norm_state_input else state  # raw: quadratic feedback, bf16 overflow
         g, up = self.gate_up(torch.cat((u_feat_slot, t_feat, s_in), dim=-1)).chunk(2, dim=-1)
         next_state = state + self.state_proj(F.silu(g) * up)
         delta = self.out_proj(self.state_norm(next_state)) * self._effective_gate(u_feat_slot.dtype)
@@ -1317,7 +1320,7 @@ class TokenFeedbackCell(nn.Module):
         gate = self._effective_gate(u_slots.dtype)
         deltas: list[torch.Tensor] = []
         for slot_offset in range(n_steps):
-            s_in = self.state_norm(state)  # a raw state feeds back quadratically and overflows bf16 (phase-1 NaN)
+            s_in = self.state_norm(state) if self.norm_state_input else state  # raw: quadratic feedback, bf16 overflow
             g, up = self.gate_up(
                 torch.cat((u_feat[:, :, slot_offset, :], t_all[:, :, slot_offset, :], s_in), dim=-1)
             ).chunk(2, dim=-1)
