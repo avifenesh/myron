@@ -627,6 +627,10 @@ def main() -> None:
             n_skipped = globals().setdefault("_NONFINITE_SKIPS", [0])
             n_skipped[0] += 1
             print(f"[student] non-finite grad norm: update skipped ({n_skipped[0]} so far)", flush=True)
+            if os.environ.get("TETHER_NAN_HOOKS") and n_skipped[0] == 1:
+                badp = [n for n, p in model.named_parameters() if p.grad is not None and not bool(torch.isfinite(p.grad).all())]
+                print(f"[nan] params with non-finite grads ({len(badp)}): {badp[:40]}", flush=True)
+                torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, os.environ["TETHER_NAN_HOOKS"])
         optimizer.zero_grad(set_to_none=True)
         scheduler.step()
         step += 1
