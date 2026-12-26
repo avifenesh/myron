@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from myron.contracts.val_delta import ValDeltaGate
+from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, primary_score
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 
 
@@ -92,10 +92,14 @@ class MlxEngineRunner:
                 learning_rate=self.cfg.lr,
                 weight_decay=self.cfg.weight_decay,
                 betas=[0.9, 0.95],
+                # MLX defaults to no bias correction; torch.optim.AdamW (the CUDA runner) corrects.
+                bias_correction=True,
             )
             state.optimizer = opt
 
             train_stream, eval_streams = recipe.build_data(self.cfg)
+            if eval_streams:
+                check_primary_metric(self.cfg.primary_metric, eval_streams.keys())
             ckpt_dir = self.cfg.run_dir / "ckpt"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             state_json = ckpt_dir / "state.json"
@@ -145,11 +149,7 @@ class MlxEngineRunner:
                 res: dict[str, SliceMetric] = {}
                 for s_name, s_batches in eval_streams.items():
                     res[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
-                if self.cfg.primary_metric in res:
-                    pri = res[self.cfg.primary_metric].score
-                else:
-                    tot_n = sum(max(1, m.count) for m in res.values())
-                    pri = sum(m.score * max(1, m.count) for m in res.values()) / max(1, tot_n)
+                pri = primary_score(res, self.cfg.primary_metric)
                 dec = self.gate.evaluate(SliceScores(step=step, primary=pri, slices=res))
                 if dec.promote_best:
                     best_d = self.cfg.run_dir / "best"
