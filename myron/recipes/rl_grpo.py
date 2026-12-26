@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import dataclasses
 import inspect
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from myron.backends.torch_cuda.rollout_sync import AdapterDeltaSyncManager
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.hf import extract_model_logit_softcap
 from myron.protocol import ParityReport, RunConfig, SliceMetric
-from myron.recipes.sft_pref import SftBatch
+from myron.recipes.sft_pref import FrozenReference, SftBatch
 
 PolicyMode = Literal["grpo", "dapo", "dr_grpo", "gspo"]
 
@@ -118,48 +117,6 @@ def _backbone_accepts(fn: Callable[..., Tensor]) -> tuple[bool, bool]:
         return False, False
     var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     return ("attention_mask" in params or var_kw), ("position_ids" in params or var_kw)
-
-
-class _BackboneCall(nn.Module):
-    """Runs a builder's `backbone_fn` with `policy` as a submodule, so `functional_call` can swap its tensors."""
-
-    def __init__(self, policy: nn.Module, backbone_fn: Callable[..., Tensor]) -> None:
-        super().__init__()
-        self.policy = policy
-        self.backbone_fn = backbone_fn
-
-    def forward(self, *args: object, **kwargs: object) -> Tensor:
-        return self.backbone_fn(*args, **kwargs)
-
-
-def _frozen_reference(
-    model: nn.Module, backbone_fn: Callable[..., Tensor], lm_head_weight: Tensor
-) -> tuple[nn.Module, Callable[..., Tensor], Tensor]:
-    """A frozen deep copy of the initial policy and a backbone / head pair that score with the copy.
-
-    `backbone_fn` usually closes over the policy's own submodules (`wrap_hf_causal_lm`, a bound method),
-    so it cannot simply be pointed at a copy. The reference backbone runs the same function with every
-    parameter and buffer of the policy swapped for the copy's (`torch.func.functional_call`), which works
-    for any builder whose `backbone_fn` computes from `model`'s parameters. The policy's tensors are
-    restored when the call returns.
-    """
-    ref_model = copy.deepcopy(model)
-    ref_model.requires_grad_(False)
-    ref_model.eval()
-    ref_tensors = {f"policy.{n}": t for n, t in ref_model.named_parameters()}
-    ref_tensors.update({f"policy.{n}": t for n, t in ref_model.named_buffers()})
-    caller = _BackboneCall(model, backbone_fn)
-
-    def ref_backbone_fn(*args: object, **kwargs: object) -> Tensor:
-        return torch.func.functional_call(caller, ref_tensors, args, kwargs, strict=True)
-
-    ref_by_name = dict(ref_model.named_parameters(remove_duplicate=False))
-    head_name = next((n for n, p in model.named_parameters(remove_duplicate=False) if p is lm_head_weight), None)
-    if head_name is not None:
-        ref_head = ref_by_name[head_name]
-    else:  # a head tensor the builder keeps outside `model`
-        ref_head = lm_head_weight.detach().clone()
-    return ref_model, ref_backbone_fn, ref_head
 
 
 def compute_group_advantages(
@@ -448,8 +405,10 @@ class OnlineGrpoRecipe:
       mask (and position ids when `backbone_fn` accepts them), matching how they were sampled.
     - Dropout is off in every scoring forward, so the on-policy importance ratio is exactly 1.
     - With kl_beta > 0 the reference is the adapter-disabled base when every trainable parameter is an
-      adapter's; otherwise (full fine-tune) `build_state` keeps a frozen deep copy of the initial model
-      (twice the weight memory, as in TRL) and scores it by running `backbone_fn` on the copy's tensors.
+      adapter's; otherwise (full fine-tune) `build_state` snapshots every non-adapter trainable weight
+      (`FrozenReference`, one extra copy of those weights) and the reference pass swaps the snapshot in by
+      pointer with adapters disabled, so any `backbone_fn` (a closure, a module, aliased submodules) scores
+      the initial model; the live weights are restored when the pass ends or raises.
     - `filter_zero_variance_groups=True` is DAPO dynamic sampling: flat groups are dropped from the loss and
       its normaliser, and replaced by active groups resampled from the prompt pool, for at most
       `max_resample_rounds` extra generations (metrics `kept_groups` / `target_groups` show any shortfall).
@@ -591,16 +550,9 @@ class OnlineGrpoRecipe:
         }
         if self.kl_beta > 0.0 and not _adapters_hold_all_trainable(model):
             # Full fine-tune (or trainable weights outside the adapters): disabling adapters would not give
-            # the initial policy, so keep a frozen copy of it as the KL reference (TRL create_reference_model).
+            # the initial policy, so keep a frozen snapshot of it as the KL reference (TRL keeps a frozen copy).
             # Taken before any checkpoint is loaded, so a resumed run keeps the step-0 reference.
-            ref_model, ref_backbone_fn, ref_lm_head = _frozen_reference(model, backbone_fn, lm_head_weight)
-            extra.update(
-                ref_model=ref_model,
-                ref_backbone_fn=ref_backbone_fn,
-                ref_lm_head_weight=ref_lm_head,
-                ref_backbone_takes_mask=takes_mask,
-                ref_backbone_takes_positions=takes_pos,
-            )
+            extra["frozen_ref"] = FrozenReference(model, extra=(lm_head_weight,))
         return TorchTrainState(model=model, extra=extra)
 
     def build_data(
@@ -619,14 +571,14 @@ class OnlineGrpoRecipe:
         )
 
     def _run_backbone(
-        self, state: TorchTrainState, ids: Tensor, attn_mask: Tensor | None, prefix: str = ""
+        self, state: TorchTrainState, ids: Tensor, attn_mask: Tensor | None
     ) -> Tensor:
         assert state.extra is not None
-        backbone_fn = state.extra[f"{prefix}backbone_fn"]
+        backbone_fn = state.extra["backbone_fn"]
         if attn_mask is None:
             return backbone_fn(ids)
-        takes_mask = state.extra.get(f"{prefix}backbone_takes_mask")
-        takes_pos = state.extra.get(f"{prefix}backbone_takes_positions")
+        takes_mask = state.extra.get("backbone_takes_mask")
+        takes_pos = state.extra.get("backbone_takes_positions")
         if takes_mask is None:
             takes_mask, takes_pos = _backbone_accepts(backbone_fn)
         if not takes_mask:
@@ -644,15 +596,14 @@ class OnlineGrpoRecipe:
         state: TorchTrainState,
         traj: RolloutTrajectoryGroup,
         shift_labels: Tensor,
-        prefix: str = "",
     ) -> Tensor:
-        """Per-token logprobs under the policy, or under the frozen reference copy with prefix="ref_"."""
+        """Per-token logprobs under the policy (under the frozen reference when called inside its `active()`)."""
         assert state.extra is not None
         mask = traj.attention_mask[:, :-1] if traj.attention_mask is not None else None
-        h = self._run_backbone(state, traj.full_ids[:, :-1], mask, prefix)
+        h = self._run_backbone(state, traj.full_ids[:, :-1], mask)
         return chunked_token_logprobs(
             h,
-            state.extra[f"{prefix}lm_head_weight"],
+            state.extra["lm_head_weight"],
             shift_labels,
             ignore_index=-100,
             chunk_size=self.chunk_size,
@@ -903,9 +854,9 @@ class OnlineGrpoRecipe:
                 # Reference: the frozen initial copy for a full fine-tune, else the adapter-disabled base.
                 ref_lp: Tensor | None = None
                 if self.kl_beta > 0.0:
-                    if "ref_model" in state.extra:
-                        with torch.no_grad():
-                            ref_lp = self._score(state, traj, shift_labels, prefix="ref_")
+                    if "frozen_ref" in state.extra:
+                        with state.extra["frozen_ref"].active():
+                            ref_lp = self._score(state, traj, shift_labels)
                     else:
                         with torch.no_grad(), disable_adapters(state.model):
                             ref_lp = self._score(state, traj, shift_labels)

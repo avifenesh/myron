@@ -305,3 +305,169 @@ def test_pr14_rl_empty_slice_is_not_a_pass() -> None:
     gate.evaluate(SliceScores(step=0, primary=m_full.score, slices={"s": m_full}))
     dec = gate.evaluate(SliceScores(step=1, primary=m_full.score, slices={"s": m_empty}))
     assert [b[0] for b in dec.breaches] == ["s"]
+
+
+# --------------------------------------------------------------------------------------------
+# PR 14 round 3: the GRPO reference must score the initial model for any backbone_fn shape
+# --------------------------------------------------------------------------------------------
+
+
+class _Trunk(nn.Module):
+    def __init__(self, vocab: int = 16, d_model: int = 24) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab, d_model)
+        self.proj = nn.Linear(d_model, d_model)
+
+    def forward(self, ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        e = self.emb(ids)
+        steps = torch.arange(1, ids.shape[1] + 1, dtype=e.dtype).view(1, -1, 1)
+        return self.proj(e + e.cumsum(dim=1) / steps)
+
+
+class _TrunkLM(nn.Module):
+    def __init__(self, alias: bool) -> None:
+        super().__init__()
+        self.trunk = _Trunk()
+        self.head = nn.Linear(24, 16, bias=False)
+        if alias:
+            self.alias = self.trunk  # one submodule registered under two names
+
+    def backbone(self, ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        return self.trunk(ids)
+
+
+class _ClosureLM(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.e = nn.Embedding(16, 24)
+        self.l = nn.Linear(24, 24, bias=False)
+        self.head = nn.Linear(24, 16, bias=False)
+
+
+def _full_ft_builder(kind: str):
+    """A builder that returns the same full fine-tune model on every call (as WrappedCausalLM.as_builder)."""
+    torch.manual_seed(7)
+    if kind == "module_backbone":  # backbone_fn is a module inside the policy
+        m = _TrunkLM(alias=False)
+        out = (m, m.trunk, m.head.weight)
+    elif kind == "aliased_submodule":
+        m = _TrunkLM(alias=True)
+        out = (m, m.backbone, m.head.weight)
+    else:  # a closure that holds a Parameter directly
+        m = _ClosureLM()
+        w = m.l.weight
+
+        def bb(ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+            return m.e(ids) @ w
+
+        out = (m, bb, m.head.weight)
+    return lambda: out
+
+
+def _full_ft_trajs(build, batches):
+    import copy
+
+    model, bb, head = build()
+    trajs = {}
+    for i, b in enumerate(batches):
+        g = torch.Generator().manual_seed(30 + i)
+        full = torch.randint(0, 16, (2, 8), generator=g)
+        labels = full.clone()
+        labels[:, :2] = -100
+        with torch.no_grad():
+            old = _token_lp(bb, head, full, labels)
+        trajs[id(b)] = RolloutTrajectoryGroup(full, labels, old, torch.tensor([[1.0, 0.0]]))
+    init = copy.deepcopy(model)
+    return trajs, init
+
+
+def _init_lp(kind: str, init: nn.Module, full: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    if kind == "module_backbone":
+        bb = init.trunk
+    elif kind == "aliased_submodule":
+        bb = init.backbone
+    else:
+
+        def bb(ids: torch.Tensor) -> torch.Tensor:
+            return init.e(ids) @ init.l.weight
+
+    return _token_lp(bb, init.head.weight, full, labels)
+
+
+@pytest.mark.parametrize("kind", ["module_backbone", "aliased_submodule", "closure_parameter"])
+def test_pr14_rl_full_finetune_reference_any_backbone_shape(tmp_path, kind: str, monkeypatch) -> None:
+    """ddff29a: functional_call swapped a module reachable under two names twice, so the restore left the frozen
+    copy inside the policy and the trunk stopped training; a closure holding a Parameter scored it live. Through
+    the real runner: every trainable weight moves, and the reference the loss sees is the initial model."""
+    import myron.recipes.rl_grpo as rl
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+    from myron.protocol import RunConfig
+
+    build = _full_ft_builder(kind)
+    batches = [GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,))]
+    trajs, init = _full_ft_trajs(build, batches)
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+    real = rl.compute_rl_policy_loss
+
+    def capture(**kw):
+        if kw.get("ref_token_logprobs") is not None:
+            seen.append((kw["ref_token_logprobs"].detach().clone(), kw["valid_mask"].detach().clone()))
+        return real(**kw)
+
+    monkeypatch.setattr(rl, "compute_rl_policy_loss", capture)
+    recipe = OnlineGrpoRecipe(
+        model_builder=build, prompt_batches=batches, eval_slices={}, reward_verifier=lambda c, m: 0.0,
+        group_size=2, gen_len=6, rollout_temperature=1.0, mode="grpo", kl_beta=0.1, chunk_size=8,
+    )
+    recipe._generate_group_rollouts = lambda st, b, **k: trajs[id(b)]  # type: ignore[method-assign]
+    cfg = RunConfig(run_dir=tmp_path / "run", total_steps=6, lr=5e-2, warmup_steps=0, grad_accum=1,
+                    eval_every=0, ckpt_every=0, max_grad_norm=0.0, weight_decay=0.0)
+    CudaEngineRunner(cfg).run(recipe)
+
+    model = build()[0]
+    stuck = [n for (n, p), (_, q) in zip(model.named_parameters(), init.named_parameters()) if torch.equal(p, q)]
+    assert not stuck, f"trainable weights that never moved: {stuck}"
+    assert all(p.requires_grad for p in model.parameters())
+    traj = trajs[id(batches[0])]
+    want = _init_lp(kind, init, traj.full_ids, traj.response_labels)
+    assert len(seen) == 6
+    for ref_lp, mask in seen:
+        torch.testing.assert_close(ref_lp * mask, want * mask, rtol=1e-5, atol=1e-6)
+
+
+def test_pr14_rl_reference_pass_that_raises_restores_the_policy(tmp_path) -> None:
+    """If the reference pass raises inside the backbone, the policy keeps its live weights (aliased submodule)."""
+    from myron.protocol import RunConfig
+
+    m, bb, head = _full_ft_builder("aliased_submodule")()
+    armed = {"on": False}
+
+    def raising_bb(ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        if armed["on"]:
+            armed["on"] = False  # the first scoring call after arming is the reference pass
+            raise RuntimeError("reference pass failed")
+        return bb(ids)
+
+    def build():
+        return m, raising_bb, head
+
+    batches = [GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,))]
+    trajs, _ = _full_ft_trajs(build, batches)
+    recipe = OnlineGrpoRecipe(
+        model_builder=build, prompt_batches=batches, eval_slices={}, reward_verifier=lambda c, m_: 0.0,
+        group_size=2, gen_len=6, rollout_temperature=1.0, mode="grpo", kl_beta=0.1, chunk_size=8,
+    )
+    recipe._generate_group_rollouts = lambda st, b, **k: trajs[id(b)]  # type: ignore[method-assign]
+    state = recipe.build_state(RunConfig(run_dir=tmp_path / "run", total_steps=1))
+    with torch.no_grad():
+        for p in m.parameters():
+            p.add_(0.25)  # the live policy now differs from the step-0 snapshot
+    live = {n: (p.data_ptr(), p.detach().clone()) for n, p in m.named_parameters()}
+    armed["on"] = True
+    with pytest.raises(RuntimeError, match="reference pass failed"):
+        recipe.forward_and_loss(state, batches[0])
+    for n, p in m.named_parameters():
+        assert p.data_ptr() == live[n][0], n
+        torch.testing.assert_close(p.detach(), live[n][1], rtol=0, atol=0)
+    loss, _ = recipe.forward_and_loss(state, batches[0])  # and the next pass works
+    assert torch.isfinite(loss)

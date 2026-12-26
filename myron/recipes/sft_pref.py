@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import contextlib
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, Mapping
@@ -64,13 +66,15 @@ class FrozenReference:
     Run the pass before the policy forward of the same micro-batch.
     """
 
-    def __init__(self, model: nn.Module) -> None:
+    def __init__(self, model: nn.Module, extra: Sequence[Tensor] = ()) -> None:
         self.model = model
         adapter_ids = _adapter_param_ids(model)
+        params = [p for p in model.parameters() if p.requires_grad and id(p) not in adapter_ids]
+        seen = {id(p) for p in model.parameters()}
+        # A trainable tensor the builder keeps outside the model (for example a separate head) is snapshotted too.
+        params += [t for t in extra if t.requires_grad and id(t) not in seen and id(t) not in adapter_ids]
         with torch.no_grad():
-            self.snapshot: list[tuple[nn.Parameter, Tensor]] = [
-                (p, p.detach().clone()) for p in model.parameters() if p.requires_grad and id(p) not in adapter_ids
-            ]
+            self.snapshot: list[tuple[Tensor, Tensor]] = [(p, p.detach().clone()) for p in params]
 
     @contextlib.contextmanager
     def active(self) -> Iterator[None]:
