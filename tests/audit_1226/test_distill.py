@@ -569,6 +569,6 @@ def test_fix_offline_kd_loss_item_count_gives_one_big_batch() -> None:
     assert math.isclose(na + nb, n_big, rel_tol=1e-6)
     g_acc = torch.autograd.grad(accumulated, (h, head))
     g_big = torch.autograd.grad(big, (h, head))
-    assert math.isclose(float(accumulated), float(big), rel_tol=1e-5)
+    assert math.isclose(float(accumulated.detach()), float(big.detach()), rel_tol=1e-5)
     for a, b in zip(g_acc, g_big):
         torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)
