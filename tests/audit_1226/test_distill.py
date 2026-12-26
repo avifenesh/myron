@@ -1,0 +1,371 @@
+"""Audit 2026-12-26, area `distill`: white-box distillation (offline top-K shards, online GKD/OPD, ULD).
+
+References:
+- Hinton et al. 2015 KD: KL(softmax(z_t/T) || softmax(z_s/T)) * T^2, both sides tempered.
+- TRL 1.20 `GKDTrainer.generalized_jsd_loss` (beta=0 -> forward KL(teacher||student)) and
+  `DistillationTrainer` (completion_mask covers tokens up to and including the first EOS).
+- Agarwal et al. 2024 (GKD), Thinking Machines "On-Policy Distillation" (2025).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from myron.backends.torch_cuda.kernels.shortlist_kl import fused_shortlist_topk_kl
+from myron.backends.torch_cuda.kernels.uld_loss import align_token_byte_spans
+from myron.backends.torch_cuda.runner import TorchTrainState
+from myron.contracts.shard_format import (
+    decode_u24,
+    encode_u24,
+    load_topk_shard,
+    pack_topk_logits,
+    save_topk_shard,
+    unpack_topk_logits,
+)
+from myron.recipes.distill_offline import (
+    OfflineTopKBatch,
+    OfflineTopKDistillRecipe,
+    shard_to_offline_batch,
+)
+from myron.recipes.distill_online import OnlineOnPolicyDistillRecipe, OnPolicyDistillBatch
+
+
+def _bucket_kl(p_lp: torch.Tensor, p_tail: torch.Tensor, ids: torch.Tensor, logq_full: torch.Tensor) -> torch.Tensor:
+    """Dense reference: KL over (top-K support + one tail bucket), forward direction teacher||student."""
+    logq_k = logq_full.gather(-1, ids)
+    q_tail = (1.0 - logq_k.exp().sum(-1)).clamp(min=1e-7)
+    p_k = p_lp.exp()
+    kl = (p_k * (p_lp - logq_k)).sum(-1)
+    tail = torch.where(p_tail > 1e-8, p_tail * (p_tail.clamp(min=1e-12).log() - q_tail.log()), torch.zeros_like(p_tail))
+    return kl + tail
+
+
+def _state(model: nn.Module, backbone_fn, head_w: torch.Tensor) -> TorchTrainState:
+    return TorchTrainState(model=model, extra={"backbone_fn": backbone_fn, "lm_head_weight": head_w, "logit_softcap": None})
+
+
+# ---------------------------------------------------------------------------------------------
+# FINDING distill-1: cross-tokenizer ULD reads the distributions one row too late.
+# Spans from `align_token_byte_spans` are in token coordinates: teacher token t_start and student
+# token s_start begin at the same byte. The distributions conditioned on the same byte prefix are
+# the ones that PREDICT those tokens: teacher row t_start-1 and student row s_start-1 (row r of
+# `backbone(ids[:, :-1])` predicts token r+1). The recipe/kernel use rows t_start and s_start, whose
+# prefixes end after tokens of different byte length, so the matched-KL compares distributions over
+# different contexts.
+# ---------------------------------------------------------------------------------------------
+def test_distill1_uld_span_rows_share_byte_prefix() -> None:
+    torch.manual_seed(0)
+    vocab = 32
+    t_lens = [2, 6, 4, 8, 4, 1]  # "un|believ|able| perform|ance|!"
+    s_lens = [5, 7, 4, 4, 5]  # "unbel|ievable| per|form|ance!"
+    spans = align_token_byte_spans(t_lens, s_lens)
+    total = sum(t_lens)
+    # Oracle "byte-level" model: the next-token distribution is a function of the byte prefix length only.
+    f = F.log_softmax(torch.randn(total + 1, vocab) * 2.0, dim=-1)
+    t_end = np.cumsum(t_lens)  # byte end of teacher token r (prefix seen by row r)
+    s_end = np.cumsum(s_lens)
+
+    lt, ls = len(t_lens), len(s_lens)
+    t_rows = torch.stack([f[int(t_end[r])] for r in range(lt - 1)])  # teacher rows 0..lt-2
+    s_rows = torch.stack([f[int(s_end[r])] for r in range(ls - 1)])  # student rows 0..ls-2
+
+    ids_full = torch.arange(vocab).expand(lt - 1, vocab)
+    batch = OfflineTopKBatch(
+        input_ids=torch.randint(0, vocab, (1, ls)),
+        labels=torch.randint(0, vocab, (1, ls)),
+        topk_ids=ids_full.unsqueeze(0).clone(),
+        topk_logprobs=t_rows.unsqueeze(0).clone(),
+        tail_prob=torch.zeros(1, lt - 1),
+        aligned_spans=tuple(spans),
+    )
+    head = torch.eye(vocab)
+
+    def backbone(ids: torch.Tensor) -> torch.Tensor:
+        return s_rows[: ids.shape[1]].unsqueeze(0)
+
+    recipe = OfflineTopKDistillRecipe(
+        model_builder=lambda: (nn.Linear(1, 1), backbone, head),
+        train_batches=[],
+        eval_slices={},
+        alpha_kl=1.0,
+        t2s_vocab_map=torch.arange(vocab),
+    )
+    _, metrics = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch)
+    # Student == teacher on every shared byte prefix, so a correctly aligned ULD is exactly 0.
+    assert metrics["matched_kl"] < 1e-5, f"matched_kl={metrics['matched_kl']:.4f} on identical byte-level models"
+    assert metrics["ot_l1"] < 1e-5, f"ot_l1={metrics['ot_l1']:.4f} on identical byte-level models"
+
+
+# ---------------------------------------------------------------------------------------------
+# FINDING distill-2: offline recipe tempers only the student when temperature != 1.
+# Shards hold T=1 teacher log-probs (capture_topk_shards has no temperature), but
+# fused_shortlist_topk_kl divides only the student logits by T and multiplies by T^2.
+# Hinton KD tempers both. With K = V (exact support) the recipe must equal the dense reference.
+# ---------------------------------------------------------------------------------------------
+def test_distill2_offline_temperature_tempers_teacher_too() -> None:
+    torch.manual_seed(1)
+    vocab, d, length, temp = 40, 16, 9, 2.0
+    z_t = torch.randn(1, length - 1, vocab) * 3.0
+    t_lp = F.log_softmax(z_t, dim=-1)  # what a T=1 shard stores
+    ids = torch.arange(vocab).expand(1, length - 1, vocab).clone()
+    h = torch.randn(1, length - 1, d)
+    head = torch.randn(vocab, d) * 0.5
+    in_ids = torch.randint(0, vocab, (1, length))
+    labels = in_ids.clone()
+    labels[:, :3] = -100
+    batch = OfflineTopKBatch(input_ids=in_ids, labels=labels, topk_ids=ids, topk_logprobs=t_lp, tail_prob=torch.zeros(1, length - 1))
+
+    def backbone(x: torch.Tensor) -> torch.Tensor:
+        return h[:, : x.shape[1]]
+
+    recipe = OfflineTopKDistillRecipe(lambda: (nn.Linear(1, 1), backbone, head), [], {}, alpha_kl=1.0, temperature=temp)
+    loss, metrics = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch)
+
+    z_s = h @ head.t()
+    valid = labels[:, 1:] != -100
+    p_T = F.log_softmax(z_t / temp, dim=-1)
+    q_T = F.log_softmax(z_s / temp, dim=-1)
+    ref = ((p_T.exp() * (p_T - q_T)).sum(-1) * temp * temp)[valid].mean()
+    assert math.isclose(float(loss), float(ref), rel_tol=1e-3), f"recipe={float(loss):.5f} hinton_ref={float(ref):.5f}"
+
+
+# ---------------------------------------------------------------------------------------------
+# FINDING distill-3: on-policy rollouts are trained past EOS.
+# greedy_or_sampled_rollout always generates `static_completion_ids.shape[1]` tokens and the recipe
+# puts KD on every one of them. TRL DistillationTrainer/GKDTrainer mask completion tokens after the
+# first EOS (completion_mask = idx <= first_eos_idx). Here the student emits EOS first, so only that
+# one position should carry loss.
+# ---------------------------------------------------------------------------------------------
+def test_distill3_online_on_policy_masks_after_eos() -> None:
+    torch.manual_seed(2)
+    vocab, eos, comp_len = 16, 3, 4
+    nxt = {2: eos, eos: 7, 7: 7}
+
+    emb = nn.Embedding(vocab, vocab)
+    with torch.no_grad():
+        emb.weight.fill_(-10.0)
+        for a, b in nxt.items():
+            emb.weight[a, b] = 10.0
+    head = torch.eye(vocab)
+
+    def backbone(ids: torch.Tensor) -> torch.Tensor:
+        return emb(ids)
+
+    t_lp_fixed = F.log_softmax(torch.randn(1, comp_len, vocab) * 2.0, dim=-1)
+
+    def teacher_scorer(full_ids: torch.Tensor, c_len: int):
+        return torch.arange(vocab).expand(1, c_len, vocab).clone(), t_lp_fixed[:, :c_len], torch.zeros(1, c_len)
+
+    kwargs = dict(
+        model_builder=lambda: (emb, backbone, head),
+        train_batches=[],
+        eval_slices={},
+        teacher_scorer=teacher_scorer,
+        lmbda_on_policy=1.0,
+        rollout_temperature=0.0,
+    )
+    try:
+        recipe = OnlineOnPolicyDistillRecipe(**kwargs, eos_token_id=eos)  # type: ignore[arg-type]
+    except TypeError:
+        recipe = OnlineOnPolicyDistillRecipe(**kwargs)  # type: ignore[arg-type]
+    batch = OnPolicyDistillBatch(prompt_ids=torch.tensor([[1, 2]]), static_completion_ids=torch.zeros(1, comp_len, dtype=torch.long))
+    loss, _ = recipe.forward_and_loss(_state(emb, backbone, head), batch)
+
+    rollout = torch.tensor([[eos, 7, 7, 7]])
+    h_comp = backbone(torch.cat([batch.prompt_ids, rollout], 1)[:, :-1])[:, 1:]
+    masked = rollout.clone()
+    masked[:, 1:] = -100  # TRL: tokens after the first EOS carry no loss
+    ref = fused_shortlist_topk_kl(h_comp, head, masked, torch.arange(vocab).expand(1, comp_len, vocab), t_lp_fixed, torch.zeros(1, comp_len), alpha_kl=1.0)
+    assert math.isclose(float(loss), float(ref.total_loss), rel_tol=1e-4), (
+        f"recipe={float(loss):.4f} (KD on 4 tokens incl. 3 post-EOS) vs eos-masked ref={float(ref.total_loss):.4f}"
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# FINDING distill-4: two incompatible meanings of TopKShard.asst_mask / tokens.
+# capture_topk_shards (the only engine writer, CLI `capture-topk`) stores tokens = ids[:-1] and
+# asst_mask[t] = (labels[t+1] != -100), i.e. the mask is already shifted onto the target. The
+# public decoder `shard_to_offline_batch` treats asst_mask as token-aligned and shifts again, so a
+# capture shard decoded through it drops KD/CE on the first assistant token and adds one past the end.
+# ---------------------------------------------------------------------------------------------
+def test_distill4_shard_to_offline_batch_matches_capture_convention(tmp_path: Path) -> None:
+    ids = torch.tensor([[10, 11, 12, 13, 14, 15, 16, 17]])
+    labels = torch.tensor([[-100, -100, -100, 13, 14, 15, -100, -100]])
+    rows = ids.shape[1] - 1
+    k = 4
+    topk_ids = np.tile(np.arange(k, dtype=np.int32), (rows, 1))
+    topk_lp = np.log(np.full((rows, k), 0.2, dtype=np.float32))
+    # Exactly what capture_topk_shards writes for one row:
+    flat_toks = ids[:, :-1].reshape(-1).numpy().astype(np.int32)
+    flat_mask = (labels[:, 1:].reshape(-1).numpy() != -100).astype(np.uint8)
+    p = tmp_path / "batch_0000.safetensors"
+    save_topk_shard(pack_topk_logits(flat_toks, flat_mask, topk_ids, topk_lp), p)
+    b = shard_to_offline_batch(p)
+    got_targets = b.labels[:, 1:][b.labels[:, 1:] != -100].tolist()
+    want_targets = labels[:, 1:][labels[:, 1:] != -100].tolist()
+    assert got_targets == want_targets, f"decoded KD targets {got_targets} != capture targets {want_targets}"
+
+
+# =============================================================================================
+# coverage: correct
+# The tests below check behaviour found CORRECT; keep or drop.
+# =============================================================================================
+
+# coverage: correct -- shard round trip: uint24 ids, int8 error-diffused logprobs, fp16 tail.
+def test_cov_shard_roundtrip_error_and_tail_mass(tmp_path: Path) -> None:
+    rng = np.random.default_rng(3)
+    vocab, rows, k = 151_936, 64, 128
+    ids_ok = rng.integers(0, 1 << 24, size=(rows, k))
+    assert np.array_equal(decode_u24(encode_u24(ids_ok)), ids_ok)
+    z = torch.from_numpy(rng.standard_normal((rows, vocab)).astype(np.float32)) * 4.0
+    z[:, :5] += 12.0  # peaked rows like an LLM teacher
+    lp = F.log_softmax(z, -1)
+    top_lp, top_id = torch.topk(lp, k, dim=-1)
+    toks = rng.integers(0, vocab, size=rows).astype(np.int32)
+    p = tmp_path / "s.safetensors"
+    save_topk_shard(pack_topk_logits(toks, np.ones(rows, np.uint8), top_id.numpy(), top_lp.numpy()), p)
+    r_ids, r_lp, r_tail = unpack_topk_logits(load_topk_shard(p))
+    assert np.array_equal(r_ids, top_id.numpy())
+    true_tail = (1.0 - top_lp.exp().sum(-1)).numpy()
+    np.testing.assert_allclose(np.exp(r_lp).sum(-1) + r_tail, 1.0, atol=1e-5)
+    assert np.max(np.abs(r_tail - true_tail)) < 1e-3
+    # Quantization error on entries within 18 nats of top-1 (step 18/255 = 0.0706 nats).
+    within = (top_lp[:, :1] - top_lp).numpy() < 18.0
+    err = np.abs(r_lp - top_lp.numpy())[within]
+    assert err.max() < 0.08, err.max()
+    # KL on the bucketed support from quantization stays small.
+    p_true = np.concatenate([top_lp.exp().numpy(), true_tail[:, None]], -1)
+    p_rec = np.concatenate([np.exp(r_lp), r_tail[:, None]], -1)
+    kl = (p_true * (np.log(np.maximum(p_true, 1e-30)) - np.log(np.maximum(p_rec, 1e-30)))).sum(-1)
+    assert kl.max() < 2e-3, kl.max()
+
+
+# coverage: correct -- offline recipe == dense top-K+tail forward KL, CE mix, per-token alpha & weights,
+# normalization over valid (weighted) completion tokens, and gradient parity with autograd.
+def test_cov_offline_recipe_matches_dense_bucket_kl() -> None:
+    torch.manual_seed(4)
+    vocab, d, length, k = 60, 12, 11, 8
+    z_t = torch.randn(1, length - 1, vocab) * 2.5
+    lp_full = F.log_softmax(z_t, -1)
+    t_lp, t_ids = torch.topk(lp_full, k, -1)
+    t_tail = (1.0 - t_lp.exp().sum(-1)).clamp(min=0.0)
+    in_ids = torch.randint(0, vocab, (1, length))
+    labels = in_ids.clone()
+    labels[:, :4] = -100
+    tok_w = torch.rand(1, length) + 0.5
+    tok_a = torch.rand(1, length)
+    h = torch.randn(1, length - 1, d, requires_grad=True)
+    head = (torch.randn(vocab, d) * 0.4).requires_grad_(True)
+
+    def backbone(x: torch.Tensor) -> torch.Tensor:
+        return h[:, : x.shape[1]]
+
+    batch = OfflineTopKBatch(in_ids, labels, t_ids, t_lp, t_tail, token_weights=tok_w, token_alpha_kl=tok_a)
+    recipe = OfflineTopKDistillRecipe(lambda: (nn.Linear(1, 1), backbone, head), [], {}, alpha_kl=0.3)
+    loss, _ = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch)
+    g_h, g_w = torch.autograd.grad(loss, (h, head))
+
+    z_s = h @ head.t()
+    logq = F.log_softmax(z_s, -1)
+    tgt = labels[:, 1:]
+    valid = tgt != -100
+    ce = -logq.gather(-1, tgt.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    kl = _bucket_kl(t_lp, t_tail, t_ids, logq)
+    a = tok_a[:, 1:]
+    w = tok_w[:, 1:] * valid
+    ref = (((1 - a) * ce + a * kl) * w).sum() / w.sum()
+    r_h, r_w = torch.autograd.grad(ref, (h, head))
+    assert math.isclose(float(loss), float(ref), rel_tol=1e-5)
+    torch.testing.assert_close(g_h, r_h, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(g_w, r_w, rtol=1e-4, atol=1e-6)
+
+
+# coverage: correct -- online static path with alpha_kl=1, T=1, K=V equals TRL GKD generalized_jsd_loss(beta=0)
+# (forward KL), teacher scored on the same token ids, no gradient into the teacher.
+def test_cov_online_offpolicy_equals_trl_gkd_beta0() -> None:
+    trl_gkd = pytest.importorskip("trl.experimental.gkd.gkd_trainer")
+    torch.manual_seed(5)
+    vocab, d, p_len, c_len = 24, 8, 3, 5
+    student = nn.Embedding(vocab, d)
+    s_head = nn.Parameter(torch.randn(vocab, d) * 0.5)
+    teacher = nn.Embedding(vocab, d)
+    t_head = nn.Parameter(torch.randn(vocab, d) * 0.5)
+    seen: dict[str, torch.Tensor] = {}
+
+    def teacher_scorer(full_ids: torch.Tensor, cl: int):
+        seen["ids"] = full_ids.clone()
+        with torch.no_grad():
+            lp = F.log_softmax(teacher(full_ids[:, :-1])[:, -cl:] @ t_head.t(), -1)
+        return torch.arange(vocab).expand(1, cl, vocab).clone(), lp, torch.zeros(1, cl)
+
+    recipe = OnlineOnPolicyDistillRecipe(lambda: (student, student, s_head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=1.0)
+    prompt = torch.randint(0, vocab, (1, p_len))
+    comp = torch.randint(0, vocab, (1, c_len))
+    loss, _ = recipe.forward_and_loss(_state(student, student, s_head), OnPolicyDistillBatch(prompt, comp))
+    loss.backward()
+    assert torch.equal(seen["ids"], torch.cat([prompt, comp], 1))
+    assert teacher.weight.grad is None and t_head.grad is None
+
+    full = torch.cat([prompt, comp], 1)
+    s_logits = (student(full[:, :-1]) @ s_head.t())[:, p_len - 1 :]
+    t_logits = (teacher(full[:, :-1]) @ t_head.t())[:, p_len - 1 :]
+    ref = trl_gkd.GKDTrainer.generalized_jsd_loss(s_logits, t_logits, labels=comp, beta=0.0, temperature=1.0)
+    assert math.isclose(float(loss), float(ref), rel_tol=1e-4), (float(loss), float(ref))
+
+
+# coverage: correct -- end-to-end capture_topk_shards -> load_offline_topk_batches -> recipe on real Qwen3
+# (teacher 1.7B, student 0.6B): row t of the shard is the teacher distribution predicting token t+1 (same row as
+# the student's logits), KD only on assistant tokens, and the recipe KL equals the dense bucketed KL. Also measures
+# teacher mass on padded vocab rows (151,669..151,935).
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cov_capture_e2e_alignment_qwen3(tmp_path: Path) -> None:
+    transformers = pytest.importorskip("transformers")
+    from myron.data import capture_topk_shards, load_offline_topk_batches
+
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+        teacher = transformers.AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-1.7B", dtype=torch.float32).cuda().eval()
+        student = transformers.AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", dtype=torch.float32).cuda().eval()
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"Qwen3 weights unavailable: {exc}")
+    rows = [
+        {"messages": [{"role": "user", "content": "What is 17 + 25?"}, {"role": "assistant", "content": "<think>\n17 + 25 = 42.\n</think>\n\nThe answer is 42."}]},
+        {"messages": [{"role": "user", "content": "Name a prime above 10."}, {"role": "assistant", "content": "<think>\n11 is prime.\n</think>\n\n11."}]},
+    ]
+    k = 64
+    sdir = tmp_path / "shards"
+    capture_topk_shards(teacher, tok, rows, sdir, top_k=k, batch_size=2, device="cuda", dtype=torch.float32)
+    batches = load_offline_topk_batches(sdir, tokenizer=tok)
+    assert len(batches) == 1
+    b = batches[0]
+    with torch.no_grad():
+        ids = b.input_ids.cuda()
+        t_logits = teacher(input_ids=ids[:, :-1]).logits.float()
+        t_lp = F.log_softmax(t_logits, -1)
+    valid = (b.labels[:, 1:] != -100).cuda()
+    # Alignment: shard row t top-1 == teacher argmax at position t (predicting token t+1).
+    assert torch.equal(b.topk_ids.cuda()[..., 0][valid], t_lp.argmax(-1)[valid])
+    pad_mass = t_lp[..., len(tok):].exp().sum(-1)[valid].max().item()
+    print(f"teacher max mass on padded vocab rows: {pad_mass:.3e}")
+    assert pad_mass < 1e-6
+
+    backbone = lambda x: student.model(input_ids=x).last_hidden_state  # noqa: E731
+    head = student.lm_head.weight
+    recipe = OfflineTopKDistillRecipe(lambda: (student, backbone, head), [], {}, alpha_kl=1.0)
+    with torch.no_grad():
+        cb = OfflineTopKBatch(b.input_ids.cuda(), b.labels.cuda(), b.topk_ids.cuda(), b.topk_logprobs.cuda(), b.tail_prob.cuda())
+        loss, _ = recipe.forward_and_loss(_state(student, backbone, head), cb)
+        logq = F.log_softmax(student(input_ids=ids[:, :-1]).logits.float(), -1)
+        d_lp, d_ids = torch.topk(t_lp, k, -1)
+        d_tail = (1.0 - d_lp.exp().sum(-1)).clamp(min=0.0)
+        ref = _bucket_kl(d_lp, d_tail, d_ids, logq)[valid].mean()
+    print(f"e2e recipe KL={float(loss):.5f} dense ref={float(ref):.5f}")
+    assert math.isclose(float(loss), float(ref), rel_tol=2e-2)
