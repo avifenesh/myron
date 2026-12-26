@@ -22,6 +22,24 @@ from myron.protocol import ParityReport, RunConfig, SliceMetric
 from myron.recipes.sft_pref import SftBatch
 
 
+_COMPLETION_CACHE_ATTR = "_myron_opd_completion_queue"
+
+
+def resolve_eos_token_id(model: nn.Module) -> int | tuple[int, ...] | None:
+    """EOS id(s) from `generation_config`, else `config` (or a VLM's `text_config`), else None."""
+    cfg = getattr(model, "config", None)
+    for obj in (getattr(model, "generation_config", None), cfg, getattr(cfg, "text_config", None)):
+        eos = getattr(obj, "eos_token_id", None) if obj is not None else None
+        if eos is None:
+            continue
+        if isinstance(eos, int):
+            return int(eos)
+        ids = tuple(int(x) for x in eos)
+        if ids:
+            return ids
+    return None
+
+
 @dataclass(frozen=True)
 class OnPolicyDistillBatch:
     prompt_ids: Tensor  # int64[B, P]
@@ -203,13 +221,15 @@ def topk_tail_generalized_jsd(
         u = z / temperature if temperature != 1.0 else z
         lse = torch.logsumexp(u, -1, keepdim=True)
         logq_k = u.gather(1, ids_c) - lse
-        # Exact student tail mass: logsumexp over the non-top-K logits (empty, so -inf, when K = V).
         if ids_c.shape[1] >= u.shape[1]:
-            logq_tail = torch.full_like(lse, float("-inf"))
+            # K = V: the top-K is the whole vocabulary, so there is no tail bucket on either side (the
+            # teacher's 1 - sum(p_k) is rounding error, and against an empty student tail it gives inf).
+            log_q, log_p = logq_k, lp_c
         else:
+            # Exact student tail mass: logsumexp over the non-top-K logits.
             logq_tail = torch.logsumexp(u.scatter(1, ids_c, float("-inf")), -1, keepdim=True) - lse
-        log_q = torch.cat([logq_k, logq_tail], -1)
-        log_p = torch.cat([lp_c, torch.log(tail_c).unsqueeze(1)], -1)
+            log_q = torch.cat([logq_k, logq_tail], -1)
+            log_p = torch.cat([lp_c, torch.log(tail_c).unsqueeze(1)], -1)
         if beta == 0.0:
             jsd = _kl_logspace(log_p, log_q)
         elif beta == 1.0:
@@ -249,9 +269,14 @@ class OnlineOnPolicyDistillRecipe:
     `lmbda_on_policy=1`), in between the generalized JSD. All are computed over the teacher's top-K
     + tail buckets at temperature T and scaled by T^2. Rollouts are sampled at `rollout_temperature`,
     which defaults to `temperature` so the student samples the distribution it is scored on.
-    With `eos_token_id` set, completion tokens after the first EOS carry no loss (the EOS itself is
-    trained); static completions can also carry a `completion_mask`. A `teacher_scorer` must
-    return log-probs at `temperature` with the teacher's own logit softcap applied.
+    Completion tokens after the first EOS carry no loss (the EOS itself is trained), on rollouts and
+    static completions alike; static completions can also carry a `completion_mask`. The EOS ids
+    come from `eos_token_id`, else the model's `generation_config` / `config`; `build_state` raises
+    when none is found and `mask_after_eos` is on. A `teacher_scorer` must return log-probs at
+    `temperature` with the teacher's own logit softcap applied.
+
+    `loss_item_count` returns the trained completion tokens (the loss is their mean). It draws the
+    on-policy coin and generates the rollout, caching both on the batch for `forward_and_loss`.
     """
 
     def __init__(
@@ -269,6 +294,7 @@ class OnlineOnPolicyDistillRecipe:
         beta: float = 0.0,
         eos_token_id: int | Sequence[int] | None = None,
         logit_softcap: float | None = None,
+        mask_after_eos: bool = True,
     ) -> None:
         if not 0.0 <= beta <= 1.0:
             raise ValueError(f"beta must be in [0, 1], got {beta}")
@@ -285,13 +311,25 @@ class OnlineOnPolicyDistillRecipe:
         self.beta = float(beta)
         self.eos_token_id = eos_token_id
         self.logit_softcap = logit_softcap
+        self.mask_after_eos = mask_after_eos
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
         eff_softcap = self.logit_softcap if self.logit_softcap is not None else extract_model_logit_softcap(model)
+        eos = self.eos_token_id if self.eos_token_id is not None else resolve_eos_token_id(model)
+        if self.mask_after_eos and eos is None:
+            raise ValueError(
+                "OnlineOnPolicyDistillRecipe: no EOS id (eos_token_id unset and the model has no "
+                "generation_config/config eos_token_id); pass eos_token_id or mask_after_eos=False"
+            )
         return TorchTrainState(
             model=model,
-            extra={"backbone_fn": backbone_fn, "lm_head_weight": lm_head_weight, "logit_softcap": eff_softcap},
+            extra={
+                "backbone_fn": backbone_fn,
+                "lm_head_weight": lm_head_weight,
+                "logit_softcap": eff_softcap,
+                "eos_token_id": eos,
+            },
         )
 
     def build_data(
@@ -309,27 +347,33 @@ class OnlineOnPolicyDistillRecipe:
             detail="OK",
         )
 
-    def forward_and_loss(
-        self, state: TorchTrainState, batch: OnPolicyDistillBatch
-    ) -> tuple[Tensor, Mapping[str, float]]:
+    def _eos(self, state: TorchTrainState) -> int | Sequence[int] | None:
         assert state.extra is not None
-        backbone_fn = state.extra["backbone_fn"]
-        lm_head_w = state.extra["lm_head_weight"]
-        softcap = state.extra.get("logit_softcap")
-        comp_len = batch.static_completion_ids.shape[1]
+        eos = state.extra.get("eos_token_id", self.eos_token_id)
+        if not self.mask_after_eos:
+            return None
+        if eos is None:
+            raise ValueError("OnlineOnPolicyDistillRecipe: mask_after_eos is on but no EOS id is known")
+        return eos
 
+    def _prepare_completion(
+        self, state: TorchTrainState, batch: OnPolicyDistillBatch
+    ) -> tuple[bool, Tensor, Tensor]:
+        """Draw the on-policy coin, roll out if on-policy, and return (on_policy, comp_ids, comp_mask)."""
+        assert state.extra is not None
+        eos = self._eos(state)
         use_on_policy = random.random() < self.lmbda_on_policy
         if use_on_policy:
             was_train = state.model.training
             state.model.eval()
             comp_ids = greedy_or_sampled_rollout(
-                backbone_fn,
-                lm_head_w,
+                state.extra["backbone_fn"],
+                state.extra["lm_head_weight"],
                 batch.prompt_ids,
-                gen_len=comp_len,
+                gen_len=batch.static_completion_ids.shape[1],
                 temperature=self.rollout_temperature,
-                logit_softcap=softcap,
-                eos_token_id=self.eos_token_id,
+                logit_softcap=state.extra.get("logit_softcap"),
+                eos_token_id=eos,
             )
             if was_train:
                 state.model.train()
@@ -341,7 +385,32 @@ class OnlineOnPolicyDistillRecipe:
                 if batch.completion_mask is not None
                 else torch.ones_like(comp_ids, dtype=torch.bool)
             )
-        comp_mask = comp_mask & mask_after_first_eos(comp_ids, self.eos_token_id)
+        return use_on_policy, comp_ids, comp_mask & mask_after_first_eos(comp_ids, eos)
+
+    def loss_item_count(self, state: TorchTrainState, batch: OnPolicyDistillBatch) -> float:
+        """Trained completion tokens of this micro-batch; caches the coin and rollout for forward_and_loss."""
+        prepared = self._prepare_completion(state, batch)
+        count = float(prepared[2].sum().item())
+        # The runner skips forward_and_loss for a zero count, so only cache what will be consumed.
+        if count > 0:
+            queue = getattr(batch, _COMPLETION_CACHE_ATTR, None)
+            if queue is None:
+                queue = []
+                object.__setattr__(batch, _COMPLETION_CACHE_ATTR, queue)
+            queue.append(prepared)
+        return count
+
+    def forward_and_loss(
+        self, state: TorchTrainState, batch: OnPolicyDistillBatch
+    ) -> tuple[Tensor, Mapping[str, float]]:
+        assert state.extra is not None
+        backbone_fn = state.extra["backbone_fn"]
+        lm_head_w = state.extra["lm_head_weight"]
+        softcap = state.extra.get("logit_softcap")
+        comp_len = batch.static_completion_ids.shape[1]
+
+        queue = getattr(batch, _COMPLETION_CACHE_ATTR, None)
+        use_on_policy, comp_ids, comp_mask = queue.pop(0) if queue else self._prepare_completion(state, batch)
         targets = torch.where(comp_mask, comp_ids, torch.full_like(comp_ids, -100))
 
         student_full = torch.cat([batch.prompt_ids, comp_ids], dim=1)  # [B, P + C]

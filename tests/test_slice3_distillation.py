@@ -230,6 +230,7 @@ def test_online_zero_vram_self_distillation_and_mid_cot_surgical_nudge(tmp_path:
         opd_batches,
         {"core": val_b},
         teacher_scorer=None,  # Uses disable_adapters() 0-GiB self-distill!
+        eos_token_id=1,  # TinyStudent has no config; completion tokens after id 1 carry no loss
         lmbda_on_policy=0.5,
         k_top=12,
         chunk_size=16,
