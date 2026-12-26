@@ -19,7 +19,8 @@ class RunConfig:
     lr: float = 3e-5
     warmup_steps: int = 50
     min_lr_ratio: float = 0.10
-    weight_decay: float = 0.01
+    weight_decay: float = 0.01  # Not applied to biases or normalization weights (HF Trainer rule).
+    adam_betas: tuple[float, float] = (0.9, 0.95)
     grad_accum: int = 1
     max_grad_norm: float = 1.0
     eval_every: int = 100
