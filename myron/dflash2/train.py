@@ -38,17 +38,42 @@ THINK = (1.0, 0.95, 20)
 NOTHINK = (0.7, 0.8, 20)
 
 
-def load_rows(pattern: str, max_len: int) -> list[dict]:
+def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tuple[list[dict], dict[str, int]]:
+    """Load regen shards. Returns (rows, counts) where counts says what was dropped and why.
+
+    Rows whose generation stopped at the regen cap (finish == "length") are truncated samples of the
+    target and are excluded unless keep_length_cut. Rows longer than max_len are dropped, not cut.
+    """
     rows = []
+    counts = {"read": 0, "kept": 0, "finish_length": 0, "dropped_length_cut": 0,
+              "dropped_over_max_len": 0, "dropped_short": 0, "finish_missing": 0}
     for f in sorted(glob.glob(pattern)):
         with open(f) as fh:
             for line in fh:
+                if not line.strip():
+                    continue
                 r = json.loads(line)
+                counts["read"] += 1
+                finish = r.get("finish")
+                if finish is None:
+                    counts["finish_missing"] += 1
+                cut = finish == "length"
+                counts["finish_length"] += cut
                 ids = r["prompt_ids"] + r["response_ids"]
-                if len(r["response_ids"]) < 16 or len(ids) > max_len:
+                if len(r["response_ids"]) < 16:
+                    counts["dropped_short"] += 1
+                    continue
+                if cut and not keep_length_cut:
+                    counts["dropped_length_cut"] += 1
+                    continue
+                if len(ids) > max_len:
+                    counts["dropped_over_max_len"] += 1
                     continue
                 rows.append({"ids": ids, "p0": len(r["prompt_ids"]), "thinking": bool(r["thinking"])})
-    return rows
+    counts["kept"] = len(rows)
+    if counts["read"] == 0:
+        raise FileNotFoundError(f"no regen rows matched --data {pattern!r}")
+    return rows, counts
 
 
 def pack(rows: list[dict], budget: int) -> list[list[dict]]:
@@ -363,7 +388,10 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=60)
     ap.add_argument("--epochs", type=float, default=1.0)
     ap.add_argument("--budget", type=int, default=32768)
-    ap.add_argument("--max-len", type=int, default=8192)
+    ap.add_argument("--max-len", type=int, default=8192,
+                    help="rows longer than this are dropped (counted in the startup log)")
+    ap.add_argument("--keep-length-cut", action="store_true",
+                    help="train on regen rows that stopped at the output cap (finish=length); excluded by default")
     ap.add_argument("--anchors", type=int, default=512)
     ap.add_argument("--gamma", type=float, default=7.0)
     ap.add_argument("--sel-coef", type=float, default=1.0)
@@ -389,7 +417,9 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     cfg = D2Config.from_json(Path(args.init) / "config.json")
-    rows = load_rows(args.data, args.max_len)
+    rows, row_counts = load_rows(args.data, args.max_len, args.keep_length_cut)
+    print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
+          flush=True)
     rng = random.Random(args.seed)
     rng.shuffle(rows)
     held, rows = rows[: args.eval_rows], rows[args.eval_rows:]
@@ -434,12 +464,20 @@ def main() -> None:
                                args.anchors, args.gamma, rng, args.sel_coef, args.q_top_p, True, args.hard, args.unary_coef, args.sel_loss)
                 if res is None:
                     continue
-                loss = res[0] / len(batch)
-                loss.backward()
-                lsum += float(loss) * len(batch)
+                res[0].backward()
+                lsum += float(res[0])
                 nseq += 1
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            if nseq:
+                # Mean over the sequences that produced a loss; skipped ones (res None) do not dilute it.
+                # Which sequences count is known only after seq_loss, so scale the summed grads here.
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.div_(nseq)
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+            else:
+                gn = torch.zeros(())
+                print(f"[d2] step {step + 1}: no sequence in the batch produced a loss; update skipped", flush=True)
             sched.step()
             step += 1
             if step % 10 == 0:

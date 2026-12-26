@@ -6,6 +6,10 @@ the provider's settings, so the responses here are samples too, not greedy:
   thinking (default):  temperature 1.0, top_p 0.95, top_k 20
   non-thinking:        temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5
 
+Output cap: --max-new defaults to 32768 tokens, the output length the Qwen3 model cards recommend
+(thinking traces cut before </think> would teach the drafter only the reasoning distribution).
+Rows that stop at the cap keep finish == "length" and the trainer excludes them by default.
+
 Writes token ids (prompt rendered by the model's chat template, response as generated), so the
 trainer never re-tokenizes. One JSON object per line:
   {"sha", "domain", "thinking", "prompt_ids", "response_ids", "finish"}
@@ -51,7 +55,10 @@ def main() -> None:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--max-prompt", type=int, default=3072)
-    ap.add_argument("--max-new", type=int, default=4096)
+    ap.add_argument(
+        "--max-new", type=int, default=32768,
+        help="Output token cap per response (Qwen3 recommends 32768); max_model_len is sized to max-prompt + max-new",
+    )
     ap.add_argument("--nothink-frac", type=float, default=0.15)
     ap.add_argument("--shard", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=20261220)
@@ -114,11 +121,13 @@ def main() -> None:
         t0 = time.time()
         outs = llm.generate(reqs, params, use_tqdm=False)
         n_tok = 0
+        n_len = 0
         path = os.path.join(args.out_dir, f"shard_{shard_no:04d}.jsonl")
         with open(path + ".tmp", "w") as f:
             for (p, thinking, ids), o in zip(metas, outs):
                 c = o.outputs[0]
                 n_tok += len(c.token_ids)
+                n_len += c.finish_reason == "length"
                 f.write(json.dumps({
                     "sha": p["sha"], "domain": p["domain"], "thinking": thinking,
                     "prompt_ids": ids, "response_ids": list(map(int, c.token_ids)),
@@ -126,7 +135,11 @@ def main() -> None:
                 }) + "\n")
         os.replace(path + ".tmp", path)
         dt = time.time() - t0
-        print(f"shard {shard_no}: {len(outs)} rows, {n_tok} tokens, {n_tok / dt:.0f} tok/s, {dt:.0f} s", flush=True)
+        print(
+            f"shard {shard_no}: {len(outs)} rows, {n_tok} tokens, {n_tok / dt:.0f} tok/s, {dt:.0f} s, "
+            f"{n_len} cut at max_new={args.max_new} (finish=length)",
+            flush=True,
+        )
         shard_no += 1
 
 
