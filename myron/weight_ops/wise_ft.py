@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Callable, Iterable, Mapping
 
 import torch
@@ -41,6 +42,12 @@ def layerwise_wise_ft(
     return merged
 
 
+# lora_B in every naming Myron and PEFT use: Myron `...lora_b`, PEFT saved `...lora_B.weight` / `...lora_B.bias`
+# (lora_bias) and PEFT in-memory `...lora_B.<adapter>.weight` / `.bias`.
+_LORA_B_KEY = re.compile(r"(^|\.)(lora_b|lora_B(\.[^.]+)?\.(weight|bias))$")
+_DORA_MAGNITUDE_KEY = re.compile(r"(^|\.)(dora_m|lora_magnitude_vector)(\.|$)")
+
+
 @torch.no_grad()
 def lora_wise_ft(
     lora_sd: Mapping[str, Tensor],
@@ -50,9 +57,16 @@ def lora_wise_ft(
 ) -> dict[str, Tensor]:
     """Exact linear WiSE-FT in effective weight space `(1 - alpha) W_0 + alpha (W_0 + s B A) = W_0 + s (alpha B) A`.
 
-    Scales only `lora_b` (keeping `lora_a` unscaled) to avoid the quadratic `alpha^2` attenuation bug
-    that occurs when naively interpolating both `lora_a` and `lora_b` toward zero.
+    Scales only `lora_B` (and its `lora_bias`), keeping `lora_A` unscaled, to avoid the quadratic `alpha^2`
+    attenuation of interpolating both factors toward zero. DoRA state dicts are refused: their interpolation is
+    not linear in `B` and needs the base weights (`myron.hf.merge_peft_wise_ft(..., base=...)`).
     """
+    dora_keys = [k for k in lora_sd if _DORA_MAGNITUDE_KEY.search(k)]
+    if dora_keys:
+        raise ValueError(
+            f"lora_wise_ft cannot interpolate DoRA adapters (magnitude key {dora_keys[0]!r}): scaling lora_B does "
+            "not give (1 - alpha) W_0 + alpha W_DoRA. Use myron.hf.merge_peft_wise_ft(..., base=<base model>)."
+        )
     merged: dict[str, Tensor] = {}
     for k, v in lora_sd.items():
         if not v.is_floating_point():
@@ -60,7 +74,7 @@ def lora_wise_ft(
             continue
         dt = out_dtype if out_dtype is not None else v.dtype
         v_f = v.detach().to(device="cpu", dtype=torch.float32)
-        if k.endswith("lora_b") or ".lora_b." in k or k.endswith("lora_B.weight"):
+        if _LORA_B_KEY.search(k):
             grp = group_classifier(k)
             if grp not in group_alphas:
                 raise KeyError(f"No WiSE-FT alpha provided for parameter group '{grp}' (key '{k}')")
