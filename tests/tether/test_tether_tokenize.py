@@ -186,3 +186,48 @@ def test_cut_turn_inside_content_keeps_generated_think_end(q4tok):
     assert sup1 == gen1[: len(sup1)] and think_end in sup1
     assert q4tok.decode([t for t, m in zip(region, rmask) if not m]).endswith("<|im_end|>\n")
     assert q4tok.convert_tokens_to_ids("<|im_end|>") not in sup1
+
+
+def test_pool_worker_returns_errors_instead_of_raising(monkeypatch):
+    from myron.tether import train as tt
+
+    def boom(tok, rec, max_seq_len):
+        raise ValueError("row 'x': assistant header not found")
+
+    monkeypatch.setattr(tt, "tokenize_conversation_with_assistant_mask", boom)
+    out = tt._run_mp_tok_worker({"id": "x", "turns": []})
+    assert out[0] == "__error__" and out[1] == "x"
+    good = ([1, 2], [False, True], "prose", 1)
+    logs = []
+    tokenized, errors = tt.collect_tokenized([good, out, None], 3, log=logs.append)
+    assert tokenized == [good] and errors == [("x", out[2])]
+    assert any("skipped 1/3" in m for m in logs)
+
+
+def test_tok_cache_key_tracks_version_and_chat_template(monkeypatch):
+    from myron.tether import train as tt
+
+    class T:
+        chat_template = "A"
+
+    rows = [{"id": "r1"}, {"id": "r2"}]
+    k = tt.tok_cache_key(T(), rows, 2048)
+    t2 = T()
+    t2.chat_template = "B"
+    assert tt.tok_cache_key(t2, rows, 2048) != k
+    assert tt.tok_cache_key(T(), rows, 4096) != k
+    monkeypatch.setattr(tt, "TOK_CACHE_VERSION", tt.TOK_CACHE_VERSION + "-next")
+    assert tt.tok_cache_key(T(), rows, 2048) != k
+
+
+def test_resume_signature_covers_val_size_and_tok_cache():
+    from types import SimpleNamespace
+
+    from myron.tether import train as tt
+
+    args = SimpleNamespace(
+        dp_world_size=1, batch_size=6, max_batch_tokens=0, max_seq_len=2048, epochs=2, harvest_glob="g",
+        val_size=360, prose_upsample=0.0, deep_turn_upsample=0.0, long_ctx_upsample=0.0,
+    )
+    sig = tt.tether_resume_signature(args, grad_accum=1, total_steps=10, tok_cache_id="abc")
+    assert sig["val_size"] == 360 and sig["tok_cache_id"] == "abc"
