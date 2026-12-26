@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from torch import Tensor
 
-from myron.adapters.lora import LoRALinear, inject_lora, matches_lora_target, merged_lora
+from myron.adapters.lora import LoRALinear, inject_lora, matches_lora_target, merged_lora, pattern_value
 from myron.adapters.sidecars import DeltaSidecar
 
 DEFAULT_LORA_TARGETS: tuple[str, ...] = (
@@ -73,6 +74,9 @@ class WrappedCausalLM:
 
     def load_peft_pretrained(self, adapter_dir: str | Path) -> int:
         loaded = load_peft_pretrained(self.model, adapter_dir=adapter_dir, trunk=self.trunk)
+        # A `modules_to_save` lm_head gets its own trainable weight; keep the split head pointing at the live one.
+        _, head_linear = discover_hf_trunk_and_head(self.model)
+        self.lm_head_weight = head_linear.weight
         self.trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
         return loaded
 
@@ -399,11 +403,12 @@ def save_peft_pretrained(
     use_dora = False
     dropout_p = 0.0
     targets: list[str] = []
+    modules_to_save: list[str] = []
+    per_module_rank_alpha: dict[str, tuple[int, float]] = {}
 
     for mod_name, mod in model.named_modules():
         if isinstance(mod, LoRALinear):
-            rank = mod.rank
-            alpha = mod.alpha
+            per_module_rank_alpha[mod_name] = (int(mod.rank), float(mod.alpha))
             use_rslora = mod.use_rslora
             use_dora = mod.use_dora
             if isinstance(mod.drop, nn.Dropout):
@@ -422,7 +427,14 @@ def save_peft_pretrained(
                 peft_tensors[f"{prefix}.lora_magnitude_vector"] = (
                     mod.dora_m.detach().to(device="cpu", dtype=save_dtype).contiguous()
                 )
-        elif isinstance(mod, DeltaSidecar):
+        if getattr(mod, "_myron_mts_orig", None) is not None:
+            # `modules_to_save` copy loaded from a PEFT adapter: export in PEFT's saved layout `<module>.<param>`.
+            modules_to_save.append(mod_name.rpartition(".")[2])
+            for pname, p in mod.named_parameters(recurse=False):
+                peft_tensors[f"base_model.model.{mod_name}.{pname}"] = (
+                    p.detach().to(device="cpu", dtype=save_dtype).contiguous()
+                )
+        if isinstance(mod, DeltaSidecar):
             for sc_k, sc_p in mod.named_parameters():
                 if sc_p.requires_grad:
                     sidecar_tensors[f"{mod_name}.{sc_k}"] = (
@@ -440,6 +452,21 @@ def save_peft_pretrained(
 
     if peft_tensors and sidecar_tensors:
         save_file(sidecar_tensors, str(tmp_dir / "myron_sidecars.safetensors"))
+
+    # Most common (rank, alpha) becomes `r` / `lora_alpha`; other modules go to PEFT `rank_pattern` /
+    # `alpha_pattern` keyed by their full module path (an adapter loaded with patterns round-trips exactly).
+    rank_pattern: dict[str, int] = {}
+    alpha_pattern: dict[str, float] = {}
+    if per_module_rank_alpha:
+        counts: dict[tuple[int, float], int] = {}
+        for ra in per_module_rank_alpha.values():
+            counts[ra] = counts.get(ra, 0) + 1
+        rank, alpha = max(counts, key=lambda ra: counts[ra])
+        for mod_name, (r_m, a_m) in per_module_rank_alpha.items():
+            if r_m != rank:
+                rank_pattern[f"^{re.escape(mod_name)}"] = r_m
+            if a_m != alpha:
+                alpha_pattern[f"^{re.escape(mod_name)}"] = a_m
 
     # Detect un-adapted linear layers matching `targets` (e.g. VLM `vision_tower` / `multi_modal_projector`)
     # so `peft.PeftModel.from_pretrained` excludes them cleanly with zero missing-key warnings.
@@ -467,6 +494,12 @@ def save_peft_pretrained(
     }
     if excluded_paths:
         adapter_cfg["exclude_modules"] = excluded_paths
+    if rank_pattern:
+        adapter_cfg["rank_pattern"] = rank_pattern
+    if alpha_pattern:
+        adapter_cfg["alpha_pattern"] = alpha_pattern
+    if modules_to_save:
+        adapter_cfg["modules_to_save"] = sorted(set(modules_to_save))
     (tmp_dir / "adapter_config.json").write_text(
         json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8"
     )
@@ -481,13 +514,182 @@ def save_peft_pretrained(
     return final_dir
 
 
+# Adapter config fields whose semantics Myron's loader does not implement; a truthy value is refused.
+_UNSUPPORTED_LORA_CFG_FIELDS = (
+    "fan_in_fan_out",
+    "layers_to_transform",
+    "layers_pattern",
+    "layer_replication",
+    "target_parameters",
+    "trainable_token_indices",
+    "alora_invocation_tokens",
+    "use_qalora",
+    "use_bdlora",
+    "lora_bias",
+)
+
+_LORA_KEY_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".lora_A.default.weight", "lora_a"),
+    (".lora_A.weight", "lora_a"),
+    (".lora_a", "lora_a"),
+    (".lora_B.default.weight", "lora_b"),
+    (".lora_B.weight", "lora_b"),
+    (".lora_b", "lora_b"),
+    (".lora_magnitude_vector.default.weight", "dora_m"),
+    (".lora_magnitude_vector.weight", "dora_m"),
+    (".lora_magnitude_vector", "dora_m"),
+    (".dora_m", "dora_m"),
+)
+
+
+def _check_supported_lora_cfg(cfg: Mapping[str, Any], adir: Path) -> None:
+    peft_type = cfg.get("peft_type", "LORA")
+    if str(peft_type).upper() != "LORA":
+        raise ValueError(f"{adir}: peft_type={peft_type!r} is not a LoRA adapter")
+    bad = [f for f in _UNSUPPORTED_LORA_CFG_FIELDS if cfg.get(f)]
+    if str(cfg.get("bias", "none")) != "none":
+        bad.append(f"bias={cfg.get('bias')!r}")
+    if bad:
+        raise ValueError(f"{adir}: adapter_config.json uses settings Myron's LoRA loader does not implement: {bad}")
+
+
+def _full_module_name(prefix: str, name: str) -> str:
+    if prefix and name:
+        return f"{prefix}.{name}"
+    return prefix or name
+
+
+def _restore_modules_to_save(model: nn.Module) -> None:
+    """Put back the original parameters of modules a previous adapter load replaced (`modules_to_save`)."""
+    for mod in model.modules():
+        orig = getattr(mod, "_myron_mts_orig", None)
+        if orig is None:
+            continue
+        for pname, p_orig in orig.items():
+            setattr(mod, pname, p_orig)
+        del mod._myron_mts_orig
+
+
+def _reconcile_lora_modules(model: nn.Module, text_root: nn.Module, cfg: Mapping[str, Any]) -> dict[str, LoRALinear]:
+    """Make the model's LoRALinear set exactly the adapter's: targeted modules wrapped with the adapter's per-module
+    rank / alpha (PEFT `rank_pattern` / `alpha_pattern`), dropout and DoRA setting; LoRA modules it lacks unwrapped."""
+    root_prefix = next((n for n, m in model.named_modules() if m is text_root), "")
+    raw_targets = cfg.get("target_modules", DEFAULT_LORA_TARGETS)
+    if raw_targets == "all-linear":
+        targets: Sequence[str] | str = _discover_all_linear_leaf_names(text_root)
+    elif isinstance(raw_targets, str):
+        targets = raw_targets
+    else:
+        targets = tuple(raw_targets or ())
+    raw_excl = cfg.get("exclude_modules", ())
+    excl: Sequence[str] = (raw_excl,) if isinstance(raw_excl, str) else tuple(raw_excl or ())
+    r_default = int(cfg["r"])
+    alpha_default = float(cfg["lora_alpha"])
+    rank_pattern = dict(cfg.get("rank_pattern") or {})
+    alpha_pattern = dict(cfg.get("alpha_pattern") or {})
+    dropout = float(cfg.get("lora_dropout", 0.0))
+    use_rslora = bool(cfg.get("use_rslora", False))
+    use_dora = bool(cfg.get("use_dora", False))
+
+    def _matches(full: str, pats: Sequence[str] | str) -> bool:
+        if isinstance(pats, str):
+            return re.fullmatch(pats, full) is not None
+        return matches_lora_target(full, pats)
+
+    wanted: dict[str, tuple[nn.Module, str, nn.Module]] = {}
+    skip_prefixes: list[str] = []
+    for name, mod in text_root.named_modules():
+        if any(name.startswith(p) for p in skip_prefixes):
+            continue
+        if isinstance(mod, LoRALinear):
+            skip_prefixes.append(f"{name}.")
+        elif not isinstance(mod, nn.Linear):
+            continue
+        full = _full_module_name(root_prefix, name)
+        if not _matches(full, targets) or (excl and _matches(full, excl)):
+            continue
+        parent_path, _, attr = name.rpartition(".")
+        wanted[full] = (text_root.get_submodule(parent_path) if parent_path else text_root, attr, mod)
+
+    # Unwrap LoRA modules the new adapter does not target (anywhere in the model).
+    for name, mod in list(model.named_modules()):
+        if isinstance(mod, LoRALinear) and name not in wanted:
+            parent_path, _, attr = name.rpartition(".")
+            setattr(model.get_submodule(parent_path) if parent_path else model, attr, mod.base)
+
+    out: dict[str, LoRALinear] = {}
+    for full, (parent, attr, mod) in wanted.items():
+        r_i = int(pattern_value(rank_pattern, full, r_default))
+        a_i = float(pattern_value(alpha_pattern, full, alpha_default))
+        if isinstance(mod, LoRALinear) and mod.rank == r_i:
+            mod.reset_adapter(alpha=a_i, dropout=dropout, use_rslora=use_rslora, use_dora=use_dora)
+            new_mod = mod
+        else:
+            base_lin = mod.base if isinstance(mod, LoRALinear) else mod
+            for p in base_lin.parameters():
+                p.requires_grad_(False)
+            new_mod = LoRALinear(
+                base_lin, rank=r_i, alpha=a_i, dropout=dropout, use_rslora=use_rslora, use_dora=use_dora
+            )
+            new_mod.train(mod.training)
+            setattr(parent, attr, new_mod)
+        out[full] = new_mod
+    return out
+
+
+def _load_modules_to_save(model: nn.Module, tensors: Mapping[str, Tensor], names: Sequence[str]) -> set[str]:
+    """Load PEFT `modules_to_save` tensors (saved as `<module>.<param>`) into private trainable copies of the
+    matching modules, like PEFT's ModulesToSaveWrapper: the original parameters stay untouched (a tied embedding
+    keeps its weight) and are restored by the next adapter load. Returns the consumed keys."""
+    modules = dict(model.named_modules())
+    consumed: set[str] = set()
+    targets: dict[str, nn.Module] = {
+        mname: m
+        for mname, m in modules.items()
+        if mname and any(mname == t or mname.endswith(f".{t}") for t in names)
+    }
+    if not targets:
+        raise ValueError(f"modules_to_save={list(names)} matched no module of {type(model).__name__}")
+    for mname, mod in targets.items():
+        own = dict(mod.named_parameters(recurse=False))
+        if not own:
+            raise ValueError(f"modules_to_save module {mname!r} has no parameters of its own")
+        new_vals: dict[str, Tensor] = {}
+        for pname in own:
+            hits = [k for k in (f"{mname}.{pname}", f"model.{mname}.{pname}") if k in tensors]
+            if mname.startswith("model.") and f"{mname[len('model.'):]}.{pname}" in tensors:
+                hits.append(f"{mname[len('model.'):]}.{pname}")
+            if not hits:
+                raise KeyError(f"modules_to_save module {mname!r}: adapter has no tensor for parameter {pname!r}")
+            new_vals[pname] = tensors[hits[0]]
+            consumed.add(hits[0])
+        mod._myron_mts_orig = dict(own)
+        for pname, p_old in own.items():
+            src = new_vals[pname]
+            if tuple(src.shape) != tuple(p_old.shape):
+                raise ValueError(f"modules_to_save {mname}.{pname}: shape {tuple(src.shape)} != {tuple(p_old.shape)}")
+            setattr(
+                mod,
+                pname,
+                nn.Parameter(src.detach().to(device=p_old.device, dtype=p_old.dtype).clone(), requires_grad=True),
+            )
+    return consumed
+
+
 def load_peft_pretrained(
     model: nn.Module,
     adapter_dir: str | Path,
     *,
     trunk: nn.Module | None = None,
 ) -> int:
-    """Load any HuggingFace PEFT or Myron `adapter_model.safetensors` directory into `model` (injecting `LoRALinear` if not yet injected)."""
+    """Load a HuggingFace PEFT LoRA / RsLoRA / DoRA directory (or a Myron export) into `model`, exactly.
+
+    The model ends up carrying exactly this adapter, whether or not it already had LoRA modules: targeted linears
+    get `LoRALinear` with the adapter's per-module rank and alpha (`rank_pattern` / `alpha_pattern`), dropout and
+    DoRA setting; LoRA modules the adapter does not target are unwrapped; `modules_to_save` tensors are loaded into
+    trainable copies of their modules. Every adapter tensor must be consumed and every targeted module must receive
+    its A, B (and DoRA magnitude) tensors, otherwise this raises.
+    """
     adir = Path(adapter_dir)
     cfg_path = adir / "adapter_config.json"
     st_path = adir / "adapter_model.safetensors"
@@ -495,85 +697,88 @@ def load_peft_pretrained(
         raise FileNotFoundError(f"Expected adapter_config.json and adapter_model.safetensors in {adir}")
 
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    has_lora = any(isinstance(m, LoRALinear) for m in model.modules())
-    if not has_lora:
-        target_root = trunk
-        if target_root is None:
-            try:
-                target_root, _ = discover_hf_trunk_and_head(model)
-            except ValueError:
-                target_root = model
-        target_root = _resolve_lora_text_root(target_root)
-        raw_targets = cfg.get("target_modules", DEFAULT_LORA_TARGETS)
-        parsed_targets: Sequence[str] | str = (
-            raw_targets if isinstance(raw_targets, str) else tuple(raw_targets)
-        )
-        raw_excl = cfg.get("exclude_modules", ())
-        parsed_excl: Sequence[str] = (raw_excl,) if isinstance(raw_excl, str) else tuple(raw_excl or ())
-        inject_lora(
-            target_root,
-            target_suffixes=parsed_targets,
-            rank=int(cfg["r"]),
-            alpha=float(cfg["lora_alpha"]),
-            dropout=float(cfg.get("lora_dropout", 0.0)),
-            use_rslora=bool(cfg.get("use_rslora", False)),
-            use_dora=bool(cfg.get("use_dora", False)),
-            exclude_modules=parsed_excl,
-        )
+    _check_supported_lora_cfg(cfg, adir)
+    target_root = trunk
+    if target_root is None:
+        try:
+            target_root, _ = discover_hf_trunk_and_head(model)
+        except ValueError:
+            target_root = model
+    text_root = _resolve_lora_text_root(target_root)
+
+    _restore_modules_to_save(model)
+    if not any(isinstance(m, LoRALinear) for m in model.modules()):
+        # First adapter on a plain model: freeze the text trunk like inject_lora / PEFT do.
+        for p in text_root.parameters():
+            p.requires_grad_(False)
+    lora_mods = _reconcile_lora_modules(model, text_root, cfg)
 
     raw_sd = load_file(str(st_path))
-    lora_mods: dict[str, LoRALinear] = {
-        name: mod for name, mod in model.named_modules() if isinstance(mod, LoRALinear)
-    }
-    if has_lora and lora_mods:
-        new_alpha = float(cfg.get("lora_alpha", 32.0))
-        new_rslora = bool(cfg.get("use_rslora", False))
-        for mod in lora_mods.values():
-            if "r" in cfg and int(cfg["r"]) != mod.rank:
-                raise ValueError(f"Cannot hot-load rank-{cfg['r']} adapter into rank-{mod.rank} LoRALinear")
-            mod.alpha = new_alpha
-            mod.use_rslora = new_rslora
-            mod.scaling = mod.alpha / (math.sqrt(mod.rank) if mod.use_rslora else float(mod.rank))
+    sd: dict[str, Tensor] = {}
+    for raw_k, tensor in raw_sd.items():
+        k = raw_k[len("base_model.model.") :] if raw_k.startswith("base_model.model.") else raw_k
+        sd[k] = tensor
 
     loaded_tensors = 0
+    consumed: set[str] = set()
+    filled: dict[str, set[str]] = {name: set() for name in lora_mods}
     with torch.no_grad():
-        for raw_k, tensor in raw_sd.items():
-            k = raw_k
-            if k.startswith("base_model.model."):
-                k = k[len("base_model.model.") :]
-            # Support both `.lora_A.weight` and `.lora_A.default.weight`
-            for suf, attr in (
-                (".lora_A.default.weight", "lora_a"),
-                (".lora_A.weight", "lora_a"),
-                (".lora_a", "lora_a"),
-                (".lora_B.default.weight", "lora_b"),
-                (".lora_B.weight", "lora_b"),
-                (".lora_b", "lora_b"),
-                (".lora_magnitude_vector.default.weight", "dora_m"),
-                (".lora_magnitude_vector.weight", "dora_m"),
-                (".lora_magnitude_vector", "dora_m"),
-                (".dora_m", "dora_m"),
-            ):
-                if k.endswith(suf):
-                    mod_path = k[: -len(suf)]
-                    if mod_path not in lora_mods and f"model.{mod_path}" in lora_mods:
-                        mod_path = f"model.{mod_path}"
-                    if mod_path in lora_mods:
-                        dst = getattr(lora_mods[mod_path], attr)
-                        if dst is not None:
-                            dst.copy_(tensor.to(device=dst.device, dtype=dst.dtype).view_as(dst))
-                            loaded_tensors += 1
-                    break
+        for k, tensor in sd.items():
+            for suf, attr in _LORA_KEY_SUFFIXES:
+                if not k.endswith(suf):
+                    continue
+                mod_path = k[: -len(suf)]
+                if mod_path not in lora_mods and f"model.{mod_path}" in lora_mods:
+                    mod_path = f"model.{mod_path}"
+                if mod_path not in lora_mods:
+                    raise KeyError(f"{adir}: adapter tensor {k!r} has no matching LoRA module in the model")
+                dst = getattr(lora_mods[mod_path], attr)
+                if dst is None:
+                    raise ValueError(f"{adir}: DoRA magnitude {k!r} in an adapter with use_dora=False")
+                if tuple(tensor.shape) != tuple(dst.shape):
+                    raise ValueError(f"{adir}: {k!r} has shape {tuple(tensor.shape)}, module expects {tuple(dst.shape)}")
+                dst.copy_(tensor.to(device=dst.device, dtype=dst.dtype))
+                filled[mod_path].add(attr)
+                consumed.add(k)
+                loaded_tensors += 1
+                break
 
+    for name, mod in lora_mods.items():
+        need = {"lora_a", "lora_b"} | ({"dora_m"} if mod.use_dora else set())
+        missing = need - filled[name]
+        if missing:
+            raise KeyError(f"{adir}: adapter has no {sorted(missing)} tensor for targeted module {name!r}")
+
+    rest = {k: v for k, v in sd.items() if k not in consumed}
+    mts = cfg.get("modules_to_save") or ()
+    if rest and mts:
+        mts_keys = _load_modules_to_save(model, rest, (mts,) if isinstance(mts, str) else tuple(mts))
+        loaded_tensors += len(mts_keys)
+        rest = {k: v for k, v in rest.items() if k not in mts_keys}
+    elif mts:
+        raise KeyError(f"{adir}: modules_to_save={mts} but the adapter carries no tensors for them")
+
+    # Myron exports a sidecar-only adapter (no LoRA) as raw `<module>.<param>` DeltaSidecar tensors.
+    sidecar_params = {
+        f"{mname}.{pname}": p
+        for mname, m in model.named_modules()
+        if isinstance(m, DeltaSidecar)
+        for pname, p in m.named_parameters()
+    }
     sc_path = adir / "myron_sidecars.safetensors"
-    if sc_path.exists():
-        sc_sd = load_file(str(sc_path))
-        params = dict(model.named_parameters())
-        with torch.no_grad():
-            for sc_k, sc_v in sc_sd.items():
-                if sc_k in params:
-                    params[sc_k].copy_(sc_v.to(device=params[sc_k].device, dtype=params[sc_k].dtype))
-                    loaded_tensors += 1
+    sc_sd = dict(load_file(str(sc_path))) if sc_path.exists() else {}
+    for k in list(rest):
+        if k in sidecar_params:
+            sc_sd[k] = rest.pop(k)
+    if rest:
+        raise KeyError(f"{adir}: adapter tensors not consumed by any LoRA, modules_to_save or sidecar: {sorted(rest)[:8]}")
+    with torch.no_grad():
+        for sc_k, sc_v in sc_sd.items():
+            if sc_k not in sidecar_params:
+                raise KeyError(f"{sc_path}: sidecar tensor {sc_k!r} has no matching DeltaSidecar parameter")
+            dst = sidecar_params[sc_k]
+            dst.copy_(sc_v.to(device=dst.device, dtype=dst.dtype))
+            loaded_tensors += 1
 
     if loaded_tensors == 0:
         raise RuntimeError(f"load_peft_pretrained matched 0 adapter tensors from {adir}")
@@ -611,11 +816,16 @@ def merge_and_save_pretrained(
     return dest
 
 
-def _lora_cfg_scaling(cfg: Mapping[str, Any]) -> float:
-    r = max(1, int(cfg.get("r", 16)))
-    alpha = float(cfg.get("lora_alpha", 32.0))
+def _lora_cfg_scaling(cfg: Mapping[str, Any], module_path: str = "") -> float:
+    """PEFT scaling of one module: alpha / r (or / sqrt(r) for RsLoRA) after `rank_pattern` / `alpha_pattern`."""
+    r = max(1, int(pattern_value(cfg.get("rank_pattern") or {}, module_path, int(cfg.get("r", 16)))))
+    alpha = float(pattern_value(cfg.get("alpha_pattern") or {}, module_path, float(cfg.get("lora_alpha", 32.0))))
     use_rslora = bool(cfg.get("use_rslora", False))
     return alpha / (math.sqrt(r) if use_rslora else float(r))
+
+
+def _lora_cfg_rank(cfg: Mapping[str, Any], module_path: str) -> int:
+    return int(pattern_value(cfg.get("rank_pattern") or {}, module_path, int(cfg.get("r", 16))))
 
 
 def _thin_qr_svd_project_lora(
@@ -679,6 +889,85 @@ def _thin_qr_svd_project_lora(
     )
 
 
+def _wise_ft_base_lookup(base: str | Path | nn.Module | Mapping[str, Tensor]) -> Callable[[str], Tensor | None]:
+    """Return `get(param_key) -> fp64 CPU tensor | None` over the base model's weights.
+
+    `base` is the base model module (LoRA-injected or not: `LoRALinear.base` and dequantized 4-bit weights are
+    used), a state dict, a local HF model directory, or a Hub id (safetensors read lazily, only the keys needed).
+    """
+    if isinstance(base, nn.Module):
+        modules = dict(base.named_modules())
+
+        def _get_module(key: str) -> Tensor | None:
+            mod_path, _, pname = key.rpartition(".")
+            mod = modules.get(mod_path)
+            if mod is None:
+                return None
+            if isinstance(mod, LoRALinear):
+                mod = mod.base
+            orig = getattr(mod, "_myron_mts_orig", None)
+            if orig is not None and pname in orig:
+                return orig[pname].detach().to(device="cpu", dtype=torch.float64)
+            if pname == "weight" and (
+                callable(getattr(mod, "dequantize_weight", None))
+                or getattr(getattr(mod, "weight", None), "quant_state", None) is not None
+            ):
+                from myron.adapters.lora import _materialize_base_weight_fp32
+
+                return _materialize_base_weight_fp32(mod).to(device="cpu", dtype=torch.float64)
+            t = getattr(mod, pname, None)
+            return t.detach().to(device="cpu", dtype=torch.float64) if isinstance(t, Tensor) else None
+
+        raw_get: Callable[[str], Tensor | None] = _get_module
+    elif isinstance(base, Mapping):
+
+        def _get_map(key: str) -> Tensor | None:
+            t = base.get(key)
+            return t.detach().to(device="cpu", dtype=torch.float64) if t is not None else None
+
+        raw_get = _get_map
+    else:
+        from safetensors import safe_open
+
+        base_dir = Path(base)
+        if not base_dir.is_dir():
+            from huggingface_hub import snapshot_download
+
+            base_dir = Path(snapshot_download(str(base), allow_patterns=["*.safetensors", "*.json"]))
+        files = sorted(base_dir.glob("*.safetensors"))
+        if not files:
+            raise FileNotFoundError(f"merge_peft_wise_ft base {base!r}: no *.safetensors weights in {base_dir}")
+        key_file: dict[str, Path] = {}
+        for f in files:
+            with safe_open(str(f), framework="pt") as fh:
+                for k in fh.keys():
+                    key_file[k] = f
+
+        def _get_file(key: str) -> Tensor | None:
+            f = key_file.get(key)
+            if f is None:
+                return None
+            with safe_open(str(f), framework="pt") as fh:
+                t = fh.get_tensor(key)
+            if not t.is_floating_point():
+                raise ValueError(f"merge_peft_wise_ft base {base!r}: {key} is {t.dtype} (quantized checkpoint?)")
+            return t.to(dtype=torch.float64)
+
+        raw_get = _get_file
+
+    def get(key: str) -> Tensor | None:
+        cands = [key, f"model.{key}"]
+        if key.startswith("model."):
+            cands.append(key[len("model.") :])
+        for c in cands:
+            t = raw_get(c)
+            if t is not None:
+                return t
+        return None
+
+    return get
+
+
 def merge_peft_wise_ft(
     adapter_dirs: Sequence[str | Path],
     out_dir: str | Path,
@@ -688,13 +977,20 @@ def merge_peft_wise_ft(
     anchor_dir: str | Path | None = None,
     adapter_weights: Sequence[float] | None = None,
     attn_tokens: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "c_attn", "query_key_value"),
+    base: str | Path | nn.Module | Mapping[str, Tensor] | None = None,
 ) -> Path:
-    """Merge 1+ PEFT adapters in exact effective weight space (`ΔW = (1 - alpha_g) ΔW_anchor + alpha_g sum_i w_i ΔW_i`).
+    """Merge 1+ PEFT adapters in exact effective weight space: `W = (1 - alpha_g) W_anchor + alpha_g sum_i w_i W_i`,
+    with `W_anchor = W_0` (the base) when `anchor_dir` is None.
 
-    - For 1 adapter with `anchor_dir=None` (`ΔW_anchor = 0`), scales `lora_B` by `alpha_g` linearly.
-    - For 2+ adapters (SWA soup) or stage-anchored WiSE-FT (`anchor_dir` set, e.g. Stage-A KD anchor), projects the
-      exact effective weight-space combination back to rank `r` via Thin-QR + `[R, R]` core SVD, eliminating the
-      bilinear `(mean B)(mean A)` cross-term attenuation bug with zero `[D_out, D_in]` memory allocation.
+    - LoRA, 1 adapter, no anchor: scales `lora_B` by `alpha_g` (exact, no base needed).
+    - LoRA, 2+ adapters (SWA soup) or stage-anchored: projects the exact weight-space delta back to rank `r` via
+      Thin-QR + `[R, R]` core SVD (Eckart-Young optimal, no `[D_out, D_in]` allocation).
+    - DoRA (any input with `use_dora`): needs `base` (the base model module, a state dict, a model directory or Hub
+      id). Each DoRA input is `W_j = diag(c_j) (W_0 + s_j B_j A_j)` with `c_j = m_j / ||W_0 + s_j B_j A_j||`, so
+      the combination is `diag(k) (W_0 + s sum_j B'_j A_j)` with `k = sum_j coef_j c_j` and
+      `B'_j = diag(coef_j c_j / k) (s_j / s) B_j`. The inner delta is rank-projected as above (exact for one
+      adapter) and the magnitude is `m' = k ||W_0 + s B' A'||`, so alpha=0 gives the base exactly.
+    - Other tensors (e.g. `modules_to_save`) are interpolated the same way; with no anchor they need `base`.
     """
     if not adapter_dirs:
         raise ValueError("adapter_dirs must contain at least one PEFT directory")
@@ -702,8 +998,6 @@ def merge_peft_wise_ft(
     dirs = [Path(p) for p in adapter_dirs]
     cfgs = [json.loads((d / "adapter_config.json").read_text(encoding="utf-8")) for d in dirs]
     base_cfg = dict(cfgs[0])
-    rank_out = int(base_cfg.get("r", 16))
-    s_out = _lora_cfg_scaling(base_cfg)
     sds = [load_file(str(d / "adapter_model.safetensors")) for d in dirs]
 
     if adapter_weights is not None:
@@ -723,72 +1017,161 @@ def merge_peft_wise_ft(
         else None
     )
     anc_sd = load_file(str(anc_path / "adapter_model.safetensors")) if anc_path is not None else None
-    s_anc = _lora_cfg_scaling(anc_cfg) if anc_cfg is not None else s_out
+
+    all_cfgs = cfgs + ([anc_cfg] if anc_cfg is not None else [])
+    for c in all_cfgs:
+        if c.get("lora_bias") or c.get("fan_in_fan_out"):
+            raise ValueError("merge_peft_wise_ft does not support lora_bias or fan_in_fan_out adapters")
+    any_dora = any(bool(c.get("use_dora", False)) for c in all_cfgs)
+    if any_dora and base is None:
+        raise ValueError(
+            "merge_peft_wise_ft: DoRA adapters need the base weights for an exact WiSE-FT merge "
+            "(W(alpha) = (1 - alpha) W_0 + alpha W_DoRA is not reachable by scaling lora_B). Pass base=<base model "
+            "module, state dict, model directory or Hub id>."
+        )
+    base_get = _wise_ft_base_lookup(base) if base is not None else None
+    if any_dora:
+        base_cfg["use_dora"] = True
+
+    def _alpha_for(key: str) -> float:
+        return float(attn_alpha if any(tok in key for tok in attn_tokens) else mlp_alpha)
+
+    def _module_path(stem: str) -> str:
+        return stem[len("base_model.model.") :] if stem.startswith("base_model.model.") else stem
+
+    pair_suffixes = (
+        (".lora_B.weight", ".lora_A.weight"),
+        (".lora_B.default.weight", ".lora_A.default.weight"),
+        (".lora_b", ".lora_a"),
+    )
+    mag_suffixes = (".lora_magnitude_vector", ".lora_magnitude_vector.weight", ".lora_magnitude_vector.default.weight", ".dora_m")
+
+    def _mag(sd: Mapping[str, Tensor], stem: str) -> tuple[str, Tensor] | None:
+        for suf in mag_suffixes:
+            if stem + suf in sd:
+                return stem + suf, sd[stem + suf]
+        return None
 
     merged: dict[str, Tensor] = {}
     retained_energies: list[float] = []
     use_svd = len(sds) > 1 or anc_sd is not None
+    handled_keys: set[str] = set()
 
-    if not use_svd:
-        for key, t0 in sds[0].items():
-            orig_dtype = t0.dtype
-            acc = t0.float().clone()
-            if ".lora_B." in key or key.endswith(".lora_b"):
-                is_attn = any(tok in key for tok in attn_tokens)
-                alpha_g = float(attn_alpha if is_attn else mlp_alpha)
-                acc.mul_(alpha_g)
-            merged[key] = acc.to(dtype=orig_dtype).contiguous()
-    else:
-        handled_keys: set[str] = set()
-        for key in sds[0]:
-            if key in handled_keys:
+    for key in sds[0]:
+        if key in handled_keys:
+            continue
+        b_suf = a_suf = None
+        for cand_b, cand_a in pair_suffixes:
+            if key.endswith(cand_b) and (key[: -len(cand_b)] + cand_a) in sds[0]:
+                b_suf, a_suf = cand_b, cand_a
+                break
+        if b_suf is None or a_suf is None:
+            continue
+        stem = key[: -len(b_suf)]
+        key_b, key_a = stem + b_suf, stem + a_suf
+        handled_keys.update((key_b, key_a))
+        mpath = _module_path(stem)
+        alpha_g = _alpha_for(stem)
+        orig_dtype = sds[0][key_b].dtype
+        rank_out = _lora_cfg_rank(base_cfg, mpath)
+        s_out = _lora_cfg_scaling(base_cfg, mpath)
+
+        # Components (coef, cfg, sd) of W = sum coef_j W_j; the base W_0 itself is a component with no delta.
+        comps: list[tuple[float, Mapping[str, Any], Mapping[str, Tensor] | None]] = [
+            (alpha_g * norm_weights[i], cfgs[i], sd) for i, sd in enumerate(sds)
+        ]
+        comps.append((1.0 - alpha_g, anc_cfg, anc_sd) if anc_sd is not None else (1.0 - alpha_g, base_cfg, None))
+        for coef, c_cfg, c_sd in comps:
+            if c_sd is not None and (key_b not in c_sd or key_a not in c_sd):
+                raise KeyError(f"merge_peft_wise_ft: {key_b} / {key_a} missing from one of the adapters")
+
+        if not any_dora:
+            if not use_svd:
+                merged[key_b] = (sds[0][key_b].float() * alpha_g).to(dtype=orig_dtype).contiguous()
+                merged[key_a] = sds[0][key_a].clone().contiguous()
                 continue
-            b_suf: str | None = None
-            a_suf: str | None = None
-            for cand_b, cand_a in (
-                (".lora_B.weight", ".lora_A.weight"),
-                (".lora_B.default.weight", ".lora_A.default.weight"),
-                (".lora_b", ".lora_a"),
-            ):
-                if key.endswith(cand_b) and (key[: -len(cand_b)] + cand_a) in sds[0]:
-                    b_suf, a_suf = cand_b, cand_a
-                    break
+            factors = [
+                (coef * (_lora_cfg_scaling(c_cfg, mpath) / s_out), c_sd[key_b], c_sd[key_a])
+                for coef, c_cfg, c_sd in comps
+                if c_sd is not None
+            ]
+            b_out, a_out, e_ret = _thin_qr_svd_project_lora(factors, rank_out=rank_out, out_dtype=orig_dtype)
+            merged[key_b], merged[key_a] = b_out, a_out
+            retained_energies.append(e_ret)
+            continue
 
-            if b_suf is not None and a_suf is not None:
-                stem = key[: -len(b_suf)]
-                key_b = stem + b_suf
-                key_a = stem + a_suf
-                handled_keys.add(key_b)
-                handled_keys.add(key_a)
-
-                is_attn = any(tok in stem for tok in attn_tokens)
-                alpha_g = float(attn_alpha if is_attn else mlp_alpha)
-                orig_dtype = sds[0][key_b].dtype
-
-                factors: list[tuple[float, Tensor, Tensor]] = []
-                for idx, sd in enumerate(sds):
-                    s_i = _lora_cfg_scaling(cfgs[idx])
-                    coef_i = alpha_g * norm_weights[idx] * (s_i / s_out)
-                    factors.append((coef_i, sd[key_b], sd[key_a]))
-                if anc_sd is not None and key_b in anc_sd and key_a in anc_sd:
-                    coef_anc = (1.0 - alpha_g) * (s_anc / s_out)
-                    factors.append((coef_anc, anc_sd[key_b], anc_sd[key_a]))
-
-                b_out, a_out, e_ret = _thin_qr_svd_project_lora(factors, rank_out=rank_out, out_dtype=orig_dtype)
-                merged[key_b] = b_out
-                merged[key_a] = a_out
-                retained_energies.append(e_ret)
+        w0 = base_get(f"{mpath}.weight") if base_get is not None else None
+        if w0 is None:
+            raise KeyError(f"merge_peft_wise_ft: base weights have no tensor for {mpath}.weight")
+        k_rows = torch.zeros(w0.shape[0], dtype=torch.float64)
+        scaled: list[tuple[Tensor, float, Tensor, Tensor]] = []  # (c_j, coef_j, s_j/s_out * B_j, A_j)
+        mag_key: str | None = None
+        for coef, c_cfg, c_sd in comps:
+            if c_sd is None:
+                k_rows += coef
+                continue
+            s_j = _lora_cfg_scaling(c_cfg, mpath)
+            b_j = c_sd[key_b].to(dtype=torch.float64)
+            a_j = c_sd[key_a].to(dtype=torch.float64)
+            mag = _mag(c_sd, stem) if c_cfg.get("use_dora", False) else None
+            if c_cfg.get("use_dora", False) and mag is None:
+                raise KeyError(f"merge_peft_wise_ft: DoRA adapter has no magnitude vector for {stem}")
+            if mag is not None:
+                mag_key = mag_key or (mag[0] if c_sd is sds[0] else None)
+                n_j = (w0 + s_j * (b_j @ a_j)).norm(p=2, dim=1).clamp(min=1e-30)
+                c_j = mag[1].to(dtype=torch.float64) / n_j
             else:
-                orig_dtype = sds[0][key].dtype
-                acc = torch.zeros_like(sds[0][key], dtype=torch.float32)
-                for idx, sd in enumerate(sds):
-                    acc.add_(sd[key].float(), alpha=norm_weights[idx])
-                if anc_sd is not None and key in anc_sd:
-                    is_attn = any(tok in key for tok in attn_tokens)
-                    alpha_g = float(attn_alpha if is_attn else mlp_alpha)
-                    acc = (1.0 - alpha_g) * anc_sd[key].float() + alpha_g * acc
-                merged[key] = acc.to(dtype=orig_dtype).contiguous()
-                handled_keys.add(key)
+                c_j = torch.ones(w0.shape[0], dtype=torch.float64)
+            k_rows += coef * c_j
+            scaled.append((c_j, coef, (s_j / s_out) * b_j, a_j))
+        # k = 0 makes a row a pure LoRA delta with no W_0 component: not expressible as a DoRA row.
+        if bool((k_rows.abs() < 1e-12).any()):
+            raise ValueError(f"merge_peft_wise_ft: DoRA row scale k = 0 for {stem}; the merge is not a DoRA adapter")
+        factors = [
+            (1.0, ((coef * c_j) / k_rows).unsqueeze(1) * b_sc, a_j) for c_j, coef, b_sc, a_j in scaled
+        ]
+        b_out, a_out, e_ret = _thin_qr_svd_project_lora(factors, rank_out=rank_out, out_dtype=torch.float64)
+        retained_energies.append(e_ret)
+        m_out = k_rows * (w0 + s_out * (b_out @ a_out)).norm(p=2, dim=1)
+        mag_key = mag_key or f"{stem}.lora_magnitude_vector"
+        mag_dtype = sds[0][mag_key].dtype if mag_key in sds[0] else orig_dtype
+        merged[key_b] = b_out.to(dtype=orig_dtype).contiguous()
+        merged[key_a] = a_out.to(dtype=orig_dtype).contiguous()
+        merged[mag_key] = m_out.to(dtype=mag_dtype).contiguous()
+        m0 = _mag(sds[0], stem)
+        if m0 is not None:
+            handled_keys.add(m0[0])
+
+    # Every remaining tensor (modules_to_save copies) interpolates in weight space toward the anchor or the base.
+    for key in sds[0]:
+        if key in handled_keys:
+            continue
+        if any(key.endswith(suf) for suf in mag_suffixes):
+            if not any_dora:
+                raise ValueError(f"merge_peft_wise_ft: magnitude {key} in an adapter without use_dora")
+            continue
+        alpha_g = _alpha_for(key)
+        orig_dtype = sds[0][key].dtype
+        soup = torch.zeros_like(sds[0][key], dtype=torch.float64)
+        for idx, sd in enumerate(sds):
+            soup.add_(sd[key].to(dtype=torch.float64), alpha=norm_weights[idx])
+        if alpha_g == 1.0:
+            out_t = soup
+        else:
+            if anc_sd is not None:
+                if key not in anc_sd:
+                    raise KeyError(f"merge_peft_wise_ft: anchor adapter has no tensor {key}")
+                ref = anc_sd[key].to(dtype=torch.float64)
+            else:
+                ref = base_get(_module_path(key)) if base_get is not None else None
+                if ref is None:
+                    raise ValueError(
+                        f"merge_peft_wise_ft: {key} is a full tensor (modules_to_save); interpolating it toward the "
+                        "base needs base=<base model> or anchor_dir"
+                    )
+            out_t = (1.0 - alpha_g) * ref + alpha_g * soup
+        merged[key] = out_t.to(dtype=orig_dtype).contiguous()
+        handled_keys.add(key)
 
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
@@ -797,6 +1180,10 @@ def merge_peft_wise_ft(
         json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8"
     )
     mean_ret = (sum(retained_energies) / len(retained_energies)) if retained_energies else 1.0
+    if any_dora:
+        method = "dora_exact_weight_space" if not use_svd else "dora_thin_qr_svd_weight_space"
+    else:
+        method = "thin_qr_svd_weight_space" if use_svd else "exact_linear_scale"
     (dest / "myron_meta.json").write_text(
         json.dumps(
             {
@@ -805,7 +1192,7 @@ def merge_peft_wise_ft(
                 "swa_count": len(dirs),
                 "attn_alpha": attn_alpha,
                 "mlp_alpha": mlp_alpha,
-                "merge_method": "thin_qr_svd_weight_space" if use_svd else "exact_linear_scale",
+                "merge_method": method,
                 "mean_svd_retained_energy": round(mean_ret, 6),
             },
             indent=2,

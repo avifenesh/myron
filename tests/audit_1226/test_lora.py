@@ -484,7 +484,8 @@ def test_lora01_wise_ft_dora_alpha0_does_not_recover_base(tmp_path):
     w = _myron_wrap(base, lora_r=4, lora_alpha=8.0, use_dora=True)
     _randomize_adapters(w.model)
     raw = save_peft_pretrained(w.model, tmp_path / "raw")
-    merged = merge_peft_wise_ft([raw], tmp_path / "wise0", attn_alpha=0.0, mlp_alpha=0.0)
+    # The exact DoRA interpolation needs the base weights (fix plumbing: `base=`).
+    merged = merge_peft_wise_ft([raw], tmp_path / "wise0", attn_alpha=0.0, mlp_alpha=0.0, base=ref_base)
     pm = PeftModel.from_pretrained(copy.deepcopy(ref_base), str(merged)).eval()
     ids = _ids()
     with torch.no_grad():
@@ -587,3 +588,168 @@ def test_lora05_lora_wise_ft_skips_peft_default_keys():
     }
     out = lora_wise_ft(sd, {"attn": 0.0}, lambda k: "attn")
     assert torch.count_nonzero(out["m.q_proj.lora_B.default.weight"]) == 0
+
+
+# =====================================================================================
+# Fix coverage (lora group)
+# =====================================================================================
+
+
+def _peft_merged_weights(base_model, adapter_dir):
+    from peft import PeftModel
+
+    merged = PeftModel.from_pretrained(copy.deepcopy(base_model), str(adapter_dir)).merge_and_unload()
+    return {n: m.weight.detach().double() for n, m in merged.named_modules() if isinstance(m, nn.Linear)}
+
+
+def test_fix_lora01_dora_wise_ft_exact_interior_and_endpoints(tmp_path):
+    base = _tiny_qwen3()
+    ref_base = copy.deepcopy(base)
+    w = _myron_wrap(base, lora_r=4, lora_alpha=8.0, use_dora=True)
+    _randomize_adapters(w.model)
+    raw = save_peft_pretrained(w.model, tmp_path / "raw")
+    w0 = {n: m.weight.detach().double() for n, m in ref_base.named_modules() if isinstance(m, nn.Linear)}
+    w1 = _peft_merged_weights(ref_base, raw)
+    for a_at, a_ml, src in ((0.3, 0.7, ref_base), (1.0, 1.0, w.model), (0.5, 0.5, w.model)):
+        out = merge_peft_wise_ft([raw], tmp_path / f"m{a_at}{a_ml}", attn_alpha=a_at, mlp_alpha=a_ml, base=src)
+        got = _peft_merged_weights(ref_base, out)
+        n_chk = 0
+        for n in w1:
+            if n == "lm_head" or torch.equal(w1[n], w0[n]):
+                continue
+            a = a_at if any(t in n for t in ("q_proj", "k_proj", "v_proj", "o_proj")) else a_ml
+            exp = (1 - a) * w0[n] + a * w1[n]
+            assert torch.allclose(got[n], exp, atol=2e-6, rtol=0), (n, (got[n] - exp).abs().max())
+            n_chk += 1
+        assert n_chk > 0
+    with pytest.raises(ValueError, match="base"):
+        merge_peft_wise_ft([raw], tmp_path / "nobase", attn_alpha=0.5, mlp_alpha=0.5)
+
+
+def test_fix_lora01_dora_anchor_endpoints(tmp_path):
+    base = _tiny_qwen3()
+    ref_base = copy.deepcopy(base)
+    dirs = []
+    for seed in (1, 2):
+        w = _myron_wrap(copy.deepcopy(base), lora_r=4, lora_alpha=8.0, use_dora=True)
+        _randomize_adapters(w.model, seed=seed)
+        with torch.no_grad():
+            for m in w.model.modules():
+                if isinstance(m, LoRALinear):
+                    m.lora_a.normal_(0, 0.1, generator=torch.Generator().manual_seed(seed + 10))
+        dirs.append(save_peft_pretrained(w.model, tmp_path / f"ad{seed}"))
+    for a, exp_dir in ((1.0, dirs[0]), (0.0, dirs[1])):
+        out = merge_peft_wise_ft([dirs[0]], tmp_path / f"x{a}", attn_alpha=a, mlp_alpha=a, anchor_dir=dirs[1],
+                                 base=ref_base)
+        got = _peft_merged_weights(ref_base, out)
+        exp = _peft_merged_weights(ref_base, exp_dir)
+        for n in exp:
+            assert torch.allclose(got[n], exp[n], atol=2e-6, rtol=0), (n, (got[n] - exp[n]).abs().max())
+    with pytest.raises(ValueError, match="base"):
+        merge_peft_wise_ft(dirs, tmp_path / "soup_nobase", attn_alpha=0.5, mlp_alpha=0.5)
+
+
+def test_fix_lora02_rank_pattern_loads(tmp_path):
+    from peft import LoraConfig, get_peft_model
+
+    base = _tiny_qwen3()
+    pm = get_peft_model(
+        copy.deepcopy(base),
+        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "down_proj"],
+                   rank_pattern={"v_proj": 2, r"layers\.1\.mlp\.down_proj": 6}, alpha_pattern={"down_proj": 3},
+                   init_lora_weights=False),
+    ).eval()
+    pm.save_pretrained(str(tmp_path / "ad"))
+    w = _myron_wrap(copy.deepcopy(base), lora_r=0)
+    w.load_peft_pretrained(tmp_path / "ad")
+    ids = _ids()
+    with torch.no_grad():
+        err = float((w.model(ids).logits - pm(input_ids=ids).logits).abs().max())
+    assert err < 1e-5, err
+    # Myron's export round-trips the per-module ranks and alphas through rank_pattern / alpha_pattern.
+    from peft import PeftModel
+
+    out = save_peft_pretrained(w.model, tmp_path / "rt")
+    pm2 = PeftModel.from_pretrained(copy.deepcopy(base), str(out)).eval()
+    with torch.no_grad():
+        err2 = float((pm2(input_ids=ids).logits - pm(input_ids=ids).logits).abs().max())
+    assert err2 < 1e-5, err2
+
+
+def test_fix_lora03_modules_to_save_tied_and_roundtrip(tmp_path):
+    from peft import LoraConfig, PeftModel, get_peft_model
+
+    base = _tiny_qwen3(tied=True)
+    pm = get_peft_model(
+        copy.deepcopy(base),
+        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"], modules_to_save=["lm_head"], init_lora_weights=False),
+    ).eval()
+    with torch.no_grad():
+        pm.base_model.model.lm_head.modules_to_save["default"].weight.add_(0.5)
+    pm.save_pretrained(str(tmp_path / "ad"))
+    w = _myron_wrap(copy.deepcopy(base), lora_r=0)
+    emb_before = w.model.model.embed_tokens.weight.detach().clone()
+    w.load_peft_pretrained(tmp_path / "ad")
+    assert torch.equal(w.model.model.embed_tokens.weight, emb_before)  # tied embedding untouched, as in PEFT
+    assert w.lm_head_weight is w.model.lm_head.weight and w.lm_head_weight.requires_grad
+    ids = _ids()
+    with torch.no_grad():
+        ref = pm(input_ids=ids).logits
+        assert float((w.model(ids).logits - ref).abs().max()) < 1e-5
+    out = save_peft_pretrained(w.model, tmp_path / "rt")
+    pm2 = PeftModel.from_pretrained(copy.deepcopy(base), str(out)).eval()
+    with torch.no_grad():
+        assert float((pm2(input_ids=ids).logits - ref).abs().max()) < 1e-5
+
+
+def test_fix_lora03_unconsumed_key_raises(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    base = _tiny_qwen3()
+    w = _myron_wrap(copy.deepcopy(base), lora_r=4, lora_alpha=8.0)
+    out = save_peft_pretrained(w.model, tmp_path / "ad")
+    sd = load_file(str(out / "adapter_model.safetensors"))
+    sd["base_model.model.model.layers.0.self_attn.q_proj.lora_B.bias"] = torch.zeros(64)
+    save_file(sd, str(out / "adapter_model.safetensors"))
+    w2 = _myron_wrap(copy.deepcopy(base), lora_r=0)
+    with pytest.raises(KeyError, match="not consumed"):
+        w2.load_peft_pretrained(out)
+
+
+def test_fix_hot_load_gives_exactly_new_adapter(tmp_path):
+    from peft import LoraConfig, get_peft_model
+
+    base = _tiny_qwen3()
+    pm = get_peft_model(
+        copy.deepcopy(base),
+        LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj", "v_proj"], init_lora_weights=False),
+    ).eval()
+    pm.save_pretrained(str(tmp_path / "lora"))
+    # Already injected: DoRA, rank 4, all-linear, randomized. The hot load must leave only the new LoRA.
+    w = _myron_wrap(copy.deepcopy(base), lora_r=4, lora_alpha=8.0, use_dora=True)
+    _randomize_adapters(w.model)
+    w.load_peft_pretrained(tmp_path / "lora")
+    mods = {n: m for n, m in w.model.named_modules() if isinstance(m, LoRALinear)}
+    assert mods and all(n.endswith(("q_proj", "v_proj")) for n in mods)
+    assert all(not m.use_dora and m.dora_m is None and m.rank == 2 for m in mods.values())
+    ids = _ids()
+    with torch.no_grad():
+        err = float((w.model(ids).logits - pm(input_ids=ids).logits).abs().max())
+    assert err < 1e-5, err
+    # And back to a DoRA adapter on the same model.
+    w_d = _myron_wrap(copy.deepcopy(base), lora_r=4, lora_alpha=8.0, use_dora=True)
+    _randomize_adapters(w_d.model, seed=5)
+    d_dir = save_peft_pretrained(w_d.model, tmp_path / "dora")
+    w.load_peft_pretrained(d_dir)
+    with torch.no_grad():
+        err = float((w.model(ids).logits - w_d.model(ids).logits).abs().max())
+    assert err < 1e-5, err
+
+
+def test_fix_lora05_lora_wise_ft_refuses_dora_and_scales_bias():
+    sd = {"m.q_proj.lora_B.default.bias": torch.ones(4), "m.q_proj.lora_A.default.weight": torch.ones(2, 3)}
+    out = lora_wise_ft(sd, {"attn": 0.25}, lambda k: "attn")
+    assert torch.equal(out["m.q_proj.lora_B.default.bias"], torch.full((4,), 0.25))
+    assert torch.equal(out["m.q_proj.lora_A.default.weight"], torch.ones(2, 3))
+    with pytest.raises(ValueError, match="DoRA"):
+        lora_wise_ft({"m.q_proj.lora_magnitude_vector": torch.ones(4)}, {"attn": 0.5}, lambda k: "attn")
