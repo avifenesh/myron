@@ -147,3 +147,95 @@ def test_pr14_distill_one_kind_per_step_still_trains(tmp_path) -> None:
     cfg = RunConfig(run_dir=tmp_path / "alt", total_steps=2, lr=1e-3, warmup_steps=0, grad_accum=2, eval_every=100, ckpt_every=100)
     rec = CudaEngineRunner(cfg).run(recipe)
     assert rec.completed_steps == 2
+
+
+# Item 5a: DPO with a full fine-tune scored the reference with the policy itself (loss pinned at ln 2).
+def _sum_logps(model: nn.Module, ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    logits = model.head(model.proj(model.emb(ids[:, :-1]))).float()
+    lab = labels[:, 1:]
+    lp = F.log_softmax(logits, -1).gather(-1, lab.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    return (lp * (lab != -100)).sum(-1)
+
+
+def test_pr14_distill_full_finetune_dpo_uses_frozen_initial_reference() -> None:
+    import copy
+
+    from myron.recipes.sft_pref import SftPreferenceRecipe
+
+    recipe = SftPreferenceRecipe(_pref_toy_builder(seed=1), [], {}, chunk_size=8, use_ref_dpo=True)
+    state = recipe.build_state(None)  # type: ignore[arg-type]
+    assert all(p.requires_grad for p in state.model.parameters())  # full fine-tune, no adapters
+    initial = copy.deepcopy(state.model)
+    batch = _pref_batch()
+    opt = torch.optim.SGD(state.model.parameters(), lr=0.5)
+    losses = []
+    for _ in range(3):
+        opt.zero_grad()
+        loss, _ = recipe.forward_and_loss(state, batch)
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.detach()))
+    assert losses[0] == pytest.approx(math.log(2.0), abs=1e-6)  # policy == reference at step 0
+    loss, _ = recipe.forward_and_loss(state, batch)
+    loss = loss.detach()
+    assert abs(float(loss) - math.log(2.0)) > 1e-3, f"DPO loss stuck at ln 2: {losses + [float(loss)]}"
+
+    # TRL sigmoid DPO against the frozen step-0 copy (DPOTrainer without PEFT).
+    with torch.no_grad():
+        m = state.model
+        pc, pr = _sum_logps(m, batch.chosen_ids, batch.chosen_labels), _sum_logps(m, batch.rejected_ids, batch.rejected_labels)
+        rc = _sum_logps(initial, batch.chosen_ids, batch.chosen_labels)
+        rr = _sum_logps(initial, batch.rejected_ids, batch.rejected_labels)
+        ref = -F.logsigmoid(0.1 * ((pc - rc) - (pr - rr))).mean()
+    torch.testing.assert_close(loss, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_pr14_distill_dpo_model_reference_refuses_full_finetune() -> None:
+    from myron.recipes.sft_pref import compute_smpo_loss
+
+    model, bb, w = _pref_toy_builder()()
+    with pytest.raises(ValueError, match="outside adapters"):
+        compute_smpo_loss(bb, w, _pref_batch(), model_for_ref_dpo=model, chunk_size=8)
+
+
+# Item 5b: online self-distillation with a full fine-tune used the live policy as its teacher.
+def test_pr14_distill_full_finetune_self_distill_teacher_is_frozen_initial_model() -> None:
+    import copy
+
+    from myron.recipes.distill_online import OnlineOnPolicyDistillRecipe, OnPolicyDistillBatch, extract_topk_from_model
+
+    recipe = OnlineOnPolicyDistillRecipe(
+        _pref_toy_builder(seed=2), [], {}, lmbda_on_policy=0.0, alpha_kl=1.0, k_top=16, chunk_size=8, mask_after_eos=False
+    )
+    state = recipe.build_state(None)  # type: ignore[arg-type]
+    initial = copy.deepcopy(state.model)
+    g = torch.Generator().manual_seed(9)
+    batch = OnPolicyDistillBatch(
+        prompt_ids=torch.randint(1, 16, (2, 5), generator=g),
+        static_completion_ids=torch.randint(1, 16, (2, 6), generator=g),
+    )
+    _, met0 = recipe.forward_and_loss(state, batch)
+    assert met0["kl_loss"] == pytest.approx(0.0, abs=1e-5)  # student == teacher at step 0
+    before = {n: p.detach().clone() for n, p in state.model.named_parameters()}
+    with torch.no_grad():  # a training update moves the student away from the step-0 teacher
+        for p in state.model.parameters():
+            p.add_(0.3 * torch.randn(p.shape, generator=g))
+        after = {n: p.detach().clone() for n, p in state.model.named_parameters()}
+    loss, met = recipe.forward_and_loss(state, batch)
+    assert met["kl_loss"] > 1e-3, f"teacher followed the policy: kl={met['kl_loss']}"
+    for n, p in state.model.named_parameters():  # the teacher pass leaves the live weights in place
+        assert torch.equal(p.detach(), after[n]) and not torch.equal(p.detach(), before[n])
+
+    def initial_teacher(full_ids, comp_len):
+        return extract_topk_from_model(
+            lambda ids: initial.proj(initial.emb(ids)), initial.head.weight, full_ids, completion_len=comp_len, k_top=16, chunk_size=8
+        )
+
+    ref_recipe = OnlineOnPolicyDistillRecipe(
+        _pref_toy_builder(seed=2), [], {}, teacher_scorer=initial_teacher,
+        lmbda_on_policy=0.0, alpha_kl=1.0, k_top=16, chunk_size=8, mask_after_eos=False,
+    )
+    ref_loss, _ = ref_recipe.forward_and_loss(state, batch)
+    torch.testing.assert_close(loss.detach(), ref_loss.detach(), atol=1e-6, rtol=1e-6)
+    loss.backward()
+    assert all(p.grad is not None for p in state.model.parameters())

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Iterator, Mapping
 
 import torch
 import torch.nn as nn
@@ -38,6 +39,51 @@ SMPO_SFT_ANCHOR = 0.10
 # Reference DPO: TRL DPOConfig defaults (loss_type="sigmoid", beta=0.1, rpo_alpha=None).
 DPO_BETA = 0.1
 DPO_SFT_ANCHOR = 0.0
+
+
+def _adapter_param_ids(model: nn.Module) -> set[int]:
+    """Ids of the parameters adapter modules own (modules with `adapter_enabled`), their frozen base excluded."""
+    covered: set[int] = set()
+    for mod in model.modules():
+        if hasattr(mod, "adapter_enabled"):
+            base = getattr(mod, "base", None)
+            base_ids = {id(p) for p in base.parameters()} if isinstance(base, nn.Module) else set()
+            covered.update(id(p) for p in mod.parameters() if id(p) not in base_ids)
+    return covered
+
+
+class FrozenReference:
+    """The initial model, for a DPO reference or a self-distillation teacher pass.
+
+    Adapters are disabled for the pass. Every other trainable parameter (all of them in a full
+    fine-tune, `modules_to_save` heads next to adapters) is snapshotted at construction, and the
+    snapshot is swapped in by pointer under no_grad for the pass, so the live backbone_fn closure
+    computes the initial model without a second model object (TRL keeps a frozen reference copy
+    when there is no PEFT). Costs one copy of those parameters; adapter-only training costs nothing.
+    Build it before training and before any checkpoint is loaded, so it holds the step-0 weights.
+    Run the pass before the policy forward of the same micro-batch.
+    """
+
+    def __init__(self, model: nn.Module) -> None:
+        self.model = model
+        adapter_ids = _adapter_param_ids(model)
+        with torch.no_grad():
+            self.snapshot: list[tuple[nn.Parameter, Tensor]] = [
+                (p, p.detach().clone()) for p in model.parameters() if p.requires_grad and id(p) not in adapter_ids
+            ]
+
+    @contextlib.contextmanager
+    def active(self) -> Iterator[None]:
+        live: list[tuple[nn.Parameter, Tensor]] = []
+        with torch.no_grad(), disable_adapters(self.model):
+            try:
+                for p, frozen in self.snapshot:
+                    live.append((p, p.data))
+                    p.data = frozen
+                yield
+            finally:
+                for p, data in live:
+                    p.data = data
 
 
 def _sequence_logprob(
@@ -128,7 +174,7 @@ def compute_smpo_loss(
     beta: float | None = None,
     gamma_margin: float = 0.5,
     sft_anchor_weight: float | None = None,
-    model_for_ref_dpo: nn.Module | None = None,
+    model_for_ref_dpo: FrozenReference | nn.Module | None = None,
     chunk_size: int = 2048,
     logit_softcap: float | None = None,
 ) -> tuple[Tensor, dict[str, float]]:
@@ -137,15 +183,52 @@ def compute_smpo_loss(
     SMPO: -logsigmoid(beta * (mean_logp_chosen - mean_logp_rejected - gamma_margin)) with
     length-normalised log-probs, beta 2.0 and an SFT anchor of 0.10 * mean-token NLL of chosen.
     Reference DPO (TRL sigmoid DPO): -logsigmoid(beta * ((pc - rc) - (pr - rr))) with summed
-    completion log-probs, the reference being the model with adapters disabled, beta 0.1 and
-    no anchor. beta=None or sft_anchor_weight=None selects the mode's default. A nonzero anchor
-    in DPO mode is the mean-token NLL of chosen (TRL rpo_alpha).
+    completion log-probs, the reference being the initial model, beta 0.1 and no anchor.
+    beta=None or sft_anchor_weight=None selects the mode's default. A nonzero anchor in DPO mode
+    is the mean-token NLL of chosen (TRL rpo_alpha).
+
+    model_for_ref_dpo is a FrozenReference built before training, or the model itself when all
+    its trainable weights are adapters (the reference is then the model with adapters disabled).
+    A model with trainable weights outside adapters raises: disabling adapters would score the
+    reference with the policy itself and the loss would stay at ln 2.
     """
     ref_dpo = model_for_ref_dpo is not None
+    reference: FrozenReference | None = None
+    if isinstance(model_for_ref_dpo, FrozenReference):
+        reference = model_for_ref_dpo
+    elif model_for_ref_dpo is not None:
+        adapter_ids = _adapter_param_ids(model_for_ref_dpo)
+        outside = [n for n, p in model_for_ref_dpo.named_parameters() if p.requires_grad and id(p) not in adapter_ids]
+        if outside:
+            raise ValueError(
+                f"compute_smpo_loss: model_for_ref_dpo has trainable weights outside adapters ({outside[0]!r} "
+                f"and {len(outside) - 1} more), so disabling adapters does not give the reference model; pass "
+                "FrozenReference(model) built before training"
+            )
+        reference = FrozenReference(model_for_ref_dpo)
     if beta is None:
         beta = DPO_BETA if ref_dpo else SMPO_BETA
     if sft_anchor_weight is None:
         sft_anchor_weight = DPO_SFT_ANCHOR if ref_dpo else SMPO_SFT_ANCHOR
+    # The reference pass runs first, before the policy forward saves tensors for backward.
+    if reference is not None:
+        with reference.active():
+            _, ref_chosen_sum = _sequence_logprob(
+                backbone_fn,
+                lm_head_weight,
+                batch.chosen_ids,
+                batch.chosen_labels,
+                chunk_size=chunk_size,
+                logit_softcap=logit_softcap,
+            )
+            _, ref_rejected_sum = _sequence_logprob(
+                backbone_fn,
+                lm_head_weight,
+                batch.rejected_ids,
+                batch.rejected_labels,
+                chunk_size=chunk_size,
+                logit_softcap=logit_softcap,
+            )
     pi_chosen, pi_chosen_sum = _sequence_logprob(
         backbone_fn,
         lm_head_weight,
@@ -164,23 +247,6 @@ def compute_smpo_loss(
     )
 
     if ref_dpo:
-        with torch.no_grad(), disable_adapters(model_for_ref_dpo):
-            _, ref_chosen_sum = _sequence_logprob(
-                backbone_fn,
-                lm_head_weight,
-                batch.chosen_ids,
-                batch.chosen_labels,
-                chunk_size=chunk_size,
-                logit_softcap=logit_softcap,
-            )
-            _, ref_rejected_sum = _sequence_logprob(
-                backbone_fn,
-                lm_head_weight,
-                batch.rejected_ids,
-                batch.rejected_labels,
-                chunk_size=chunk_size,
-                logit_softcap=logit_softcap,
-            )
         chosen_reward = pi_chosen_sum - ref_chosen_sum
         rejected_reward = pi_rejected_sum - ref_rejected_sum
         logits = beta * (chosen_reward - rejected_reward)
@@ -238,14 +304,15 @@ class SftPreferenceRecipe:
             if self.logit_softcap is not None
             else extract_model_logit_softcap(model)
         )
-        return TorchTrainState(
-            model=model,
-            extra={
-                "backbone_fn": backbone_fn,
-                "lm_head_weight": lm_head_weight,
-                "logit_softcap": eff_softcap,
-            },
-        )
+        extra: dict[str, object] = {
+            "backbone_fn": backbone_fn,
+            "lm_head_weight": lm_head_weight,
+            "logit_softcap": eff_softcap,
+        }
+        if self.use_ref_dpo:
+            # The DPO reference is the step-0 model, also under a full fine-tune.
+            extra["dpo_reference"] = FrozenReference(model)
+        return TorchTrainState(model=model, extra=extra)
 
     def build_data(
         self, cfg: RunConfig
@@ -288,7 +355,7 @@ class SftPreferenceRecipe:
                 batch,
                 beta=self.beta,
                 sft_anchor_weight=self.sft_anchor_weight,
-                model_for_ref_dpo=state.model if self.use_ref_dpo else None,
+                model_for_ref_dpo=self._dpo_reference(state) if self.use_ref_dpo else None,
                 chunk_size=self.chunk_size,
                 logit_softcap=softcap,
             )
@@ -312,6 +379,14 @@ class SftPreferenceRecipe:
             logit_softcap=softcap,
         )
         return loss, {"ce_loss": float(loss.detach().item())}
+
+    @staticmethod
+    def _dpo_reference(state: TorchTrainState) -> FrozenReference:
+        assert state.extra is not None
+        ref = state.extra.get("dpo_reference")
+        if not isinstance(ref, FrozenReference):
+            raise ValueError("SftPreferenceRecipe: use_ref_dpo needs the frozen reference build_state() creates")
+        return ref
 
     def loss_item_count(self, state: TorchTrainState, batch: SftBatch | PreferenceBatch) -> float:
         """Items forward_and_loss averages over: pairs for preference batches; for SFT the
