@@ -38,15 +38,24 @@ THINK = (1.0, 0.95, 20)
 NOTHINK = (0.7, 0.8, 20)
 
 
-def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tuple[list[dict], dict[str, int]]:
-    """Load regen shards. Returns (rows, counts) where counts says what was dropped and why.
+MIN_RESPONSE_TOKENS = 16
 
-    Rows whose generation stopped at the regen cap (finish == "length") are truncated samples of the
-    target and are excluded unless keep_length_cut. Rows longer than max_len are dropped, not cut.
+
+def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tuple[list[dict], dict[str, int]]:
+    """Load regen shards. Returns (rows, counts) where counts says what was cut or dropped and why.
+
+    Rows longer than max_len keep the whole prompt and lose the end of the response. The teacher is
+    causal, so every kept position has the same features and next-token target as in the full row,
+    and seq_loss only places anchors and targets inside the row. A row is dropped when its prompt
+    leaves fewer than MIN_RESPONSE_TOKENS response tokens inside max_len.
+
+    A row whose generation stopped at the regen cap (finish == "length") is excluded unless
+    keep_length_cut, but only when that cut falls inside the kept window; a longer one is truncated
+    before the cut like any other long row.
     """
     rows = []
-    counts = {"read": 0, "kept": 0, "finish_length": 0, "dropped_length_cut": 0,
-              "dropped_over_max_len": 0, "dropped_short": 0, "finish_missing": 0}
+    counts = {"read": 0, "kept": 0, "truncated": 0, "finish_length": 0, "dropped_length_cut": 0,
+              "dropped_prompt_too_long": 0, "dropped_short": 0, "finish_missing": 0}
     for f in sorted(glob.glob(pattern)):
         with open(f) as fh:
             for line in fh:
@@ -59,17 +68,22 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
                     counts["finish_missing"] += 1
                 cut = finish == "length"
                 counts["finish_length"] += cut
-                ids = r["prompt_ids"] + r["response_ids"]
-                if len(r["response_ids"]) < 16:
+                p0 = len(r["prompt_ids"])
+                resp = r["response_ids"]
+                if len(resp) < MIN_RESPONSE_TOKENS:
                     counts["dropped_short"] += 1
                     continue
-                if cut and not keep_length_cut:
+                if max_len - p0 < MIN_RESPONSE_TOKENS:
+                    counts["dropped_prompt_too_long"] += 1
+                    continue
+                truncated = p0 + len(resp) > max_len
+                if cut and not truncated and not keep_length_cut:
                     counts["dropped_length_cut"] += 1
                     continue
-                if len(ids) > max_len:
-                    counts["dropped_over_max_len"] += 1
-                    continue
-                rows.append({"ids": ids, "p0": len(r["prompt_ids"]), "thinking": bool(r["thinking"])})
+                if truncated:
+                    resp = resp[: max_len - p0]
+                    counts["truncated"] += 1
+                rows.append({"ids": r["prompt_ids"] + resp, "p0": p0, "thinking": bool(r["thinking"])})
     counts["kept"] = len(rows)
     if counts["read"] == 0:
         raise FileNotFoundError(f"no regen rows matched --data {pattern!r}")
@@ -96,7 +110,8 @@ class Teacher:
 
         self.llm = LLM(
             model=model_path, trust_remote_code=True, gpu_memory_utilization=gpu_mem,
-            max_model_len=max_len, max_num_batched_tokens=budget, max_num_seqs=256,
+            # +1: rows now fill max_len exactly and run() samples one token after them.
+            max_model_len=max_len + 1, max_num_batched_tokens=budget, max_num_seqs=256,
             enforce_eager=True, enable_prefix_caching=False,
         )
         runner = self.llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
@@ -389,9 +404,10 @@ def main() -> None:
     ap.add_argument("--epochs", type=float, default=1.0)
     ap.add_argument("--budget", type=int, default=32768)
     ap.add_argument("--max-len", type=int, default=8192,
-                    help="rows longer than this are dropped (counted in the startup log)")
+                    help="rows longer than this keep the prompt and are cut at max-len (counted as truncated)")
     ap.add_argument("--keep-length-cut", action="store_true",
-                    help="train on regen rows that stopped at the output cap (finish=length); excluded by default")
+                    help="train on regen rows that stopped at the output cap (finish=length) inside max-len; "
+                         "excluded by default")
     ap.add_argument("--anchors", type=int, default=512)
     ap.add_argument("--gamma", type=float, default=7.0)
     ap.add_argument("--sel-coef", type=float, default=1.0)

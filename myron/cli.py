@@ -735,7 +735,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-turns", type=int, default=2,
         help="Verification turns per item; turn k samples at temperature min(1.0, 0.25*(k-1))",
     )
-    p_hv.add_argument("--thinking-budget", type=int, default=1200)
+    p_hv.add_argument(
+        "--thinking-budget", type=int, default=0,
+        help="Teacher thinking token cap; 0 (default) sends none and never cuts reasoning. "
+        "Replies whose reasoning the budget ended are rejected and counted",
+    )
     p_hv.add_argument(
         "--max-solve-tokens", type=int, default=32768,
         help="Output token cap per solve call (thinking budget is added on top). Calls that hit it are rejected and counted",
