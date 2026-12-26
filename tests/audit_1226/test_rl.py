@@ -589,3 +589,51 @@ def test_rl08_hf_rollout_generator_ignores_model_generation_config() -> None:
     with torch.no_grad():
         first = model(input_ids=prompt).logits[:, -1].float() / temp
     torch.testing.assert_close(scores[0].float(), first, atol=1e-4, rtol=1e-4)
+
+
+class _BackboneMethodLM(nn.Module):
+    """Custom model exposing `.backbone()` and `.head` (the `trunk is model` branch of wrap_hf_causal_lm)."""
+
+    def __init__(self, takes_mask: bool) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(16, 8)
+        self.q_proj = nn.Linear(8, 8)
+        self.head = nn.Linear(8, 16, bias=False)
+        self.seen_masks: list[torch.Tensor | None] = []
+        if takes_mask:
+            self.backbone = self._backbone_masked  # type: ignore[method-assign]
+        else:
+            self.backbone = self._backbone_plain  # type: ignore[method-assign]
+
+    def _backbone_masked(self, ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        self.seen_masks.append(attention_mask)
+        return self.q_proj(self.emb(ids))
+
+    def _backbone_plain(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.q_proj(self.emb(ids))
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.head(self.backbone(ids))
+
+
+def test_rl09_hf_backbone_method_passes_or_rejects_attention_mask() -> None:
+    """wrap_hf_causal_lm's backbone_fn accepted attention_mask and dropped it for `.backbone()` models,
+    so the RL recipe believed left padding was masked when it was not."""
+    from myron.hf import wrap_hf_causal_lm
+
+    ids = torch.tensor([[1, 2, 3, 4]])
+    padded = torch.tensor([[0, 1, 1, 1]])
+
+    m = _BackboneMethodLM(takes_mask=True)
+    w = wrap_hf_causal_lm(m, lora_r=4, lora_targets=("q_proj",), device="cpu", gradient_checkpointing=False,
+                          load_tokenizer=False)
+    m.seen_masks.clear()
+    w.backbone_fn(ids, attention_mask=padded)
+    assert len(m.seen_masks) == 1 and torch.equal(m.seen_masks[0], padded)
+
+    m2 = _BackboneMethodLM(takes_mask=False)
+    w2 = wrap_hf_causal_lm(m2, lora_r=4, lora_targets=("q_proj",), device="cpu", gradient_checkpointing=False,
+                           load_tokenizer=False)
+    w2.backbone_fn(ids, attention_mask=torch.ones_like(ids))  # nothing padded: fine
+    with pytest.raises(ValueError, match="attention_mask"):
+        w2.backbone_fn(ids, attention_mask=padded)
