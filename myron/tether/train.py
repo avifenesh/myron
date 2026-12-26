@@ -43,6 +43,12 @@ from myron.tether.model import (
 )
 
 
+def _drop_think_open(tok: Any, ids: list[int]) -> list[int]:
+    """Generated reasoning ids without a leading `<think>` token (the chat template renders its own)."""
+    think_start = tok.convert_tokens_to_ids("<think>")
+    return ids[1:] if ids and think_start is not None and ids[0] == think_start else ids
+
+
 def _turn_reasoning_and_content(tok: Any, turn: dict[str, Any], effort: str) -> tuple[str, str]:
     """Split a harvest turn into (reasoning, content) as the model generated them.
 
@@ -50,7 +56,9 @@ def _turn_reasoning_and_content(tok: Any, turn: dict[str, Any], effort: str) -> 
     skipped, so on thinking turns `</think>` is lost and `assistant_reasoning` holds reasoning and answer
     glued together with empty `assistant_content`. Without ids, `assistant_raw` is split at `</think>`,
     then the text fields are used as they are. Reasoning goes to the template's `reasoning_content`
-    field, never into content as raw `<think>` text.
+    field, never into content as raw `<think>` text. Both paths drop a generated `<think>` (templates
+    whose generation prompt does not prefill it, like Qwen3, have the model emit it; the template renders
+    its own) and the newlines between `</think>` and the answer, so they give the same render.
     """
     ids = [int(x) for x in (turn.get("token_ids") or [])]
     if ids:
@@ -64,10 +72,9 @@ def _turn_reasoning_and_content(tok: Any, turn: dict[str, Any], effort: str) -> 
         think_end = tok.convert_tokens_to_ids("</think>")
         if think_end in ids:
             cut = ids.index(think_end)
-            return _dec(ids[:cut]), _dec(ids[cut + 1 :])
-        text = _dec(ids)
+            return _dec(_drop_think_open(tok, ids[:cut])), _dec(ids[cut + 1 :]).lstrip("\n")
         # No `</think>`: off-effort turns are all answer, thinking turns stopped inside their reasoning.
-        return ("", text) if effort == "off" else (text, "")
+        return ("", _dec(ids)) if effort == "off" else (_dec(_drop_think_open(tok, ids)), "")
     content = str(turn.get("assistant_content") or "")
     raw = str(turn.get("assistant_raw") or "")
     reasoning = turn.get("assistant_reasoning")
@@ -225,7 +232,7 @@ def _init_mp_tok_worker(model_path: str, max_seq_len: int) -> None:
 
 
 # Bump when tokenize_conversation_with_assistant_mask changes what it produces.
-TOK_CACHE_VERSION = "tether-tok-v6-fullrender-reasoning-cutmask"
+TOK_CACHE_VERSION = "tether-tok-v7-generated-think-once"
 
 
 def _tokenizer_fingerprint(tok: Any) -> bytes:
