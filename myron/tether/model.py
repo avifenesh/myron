@@ -2394,9 +2394,19 @@ def compute_dpace_tether_loss(
     hidden_l1_weight: float = 0.04,
     inject_missing_gt: bool = True,
     logit_chunk_anchors: int = 256,
+    count_weighted: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact Inference-Matched Dual Distillation Loss supporting both v1/v2 `TokenFeedbackCell`
     and v3 `TrilinearCandidateSelector` (plus exact autoregressive unassisted `true_al` on val!).
+
+    Each term is a weighted mean: the base KL and hidden L1 divide by the survival-weight sum, the
+    shortlist term by its own weight sum. With `count_weighted=True` the returned loss is each term
+    multiplied by the weight sum it divides by (for the parameters it trains), i.e. the unnormalised sum, and metrics carry those
+    sums as `trunk_count` and `selector_count`. Gradient accumulation divides the accumulated trunk
+    and selector gradients by the window totals of those counts, which reproduces one big batch.
+    With the trilinear selector this is exact (the shortlist term trains only the selector); with the
+    feedback cell from slot 0 both terms share one denominator. The feedback cell from slot 1 has two
+    denominators on the same trunk parameters, which no per-group scaling can undo, so it is refused.
     """
     batch, num_anchors, k_blk, hidden_dim = base_hidden.shape
     use_selector = candidate_selector is not None
@@ -2578,6 +2588,21 @@ def compute_dpace_tether_loss(
                     cum_matches = torch.cumprod(matches, dim=1)
                     true_al = float((1.0 + cum_matches[valid_anc].sum(dim=1).mean()).item())
 
+    mean_loss = loss
+    counts: dict[str, float] = {}
+    if count_weighted:
+        if not use_selector and fb_start != 0:
+            raise ValueError(
+                "count_weighted needs the trilinear selector or feedback_from_slot0=True: with slot-1 feedback "
+                "the base and shortlist terms divide by different weight sums on the same trunk parameters"
+            )
+        if use_selector:
+            loss = (mean_base_kl + hidden_l1_weight * mean_hidden_l1) * denom_base + mean_shortlist_kl * denom_fb
+            counts = {"trunk_count": float(weights_all.sum().item()), "selector_count": float(fb_weights.sum().item())}
+        else:
+            loss = mean_loss * denom_base
+            counts = {"trunk_count": float(weights_all.sum().item())}
+
     safe_tot = slot_totals.clamp_min(1.0)
     cond_acc = (slot_cond_hits / safe_tot).tolist()
     base_acc = (slot_base_hits / safe_tot).tolist()
@@ -2590,7 +2615,8 @@ def compute_dpace_tether_loss(
     exp_cycle = true_al if true_al is not None else (1.0 + exp_draft)
     recall_k = float((shortlist_recall_hits / shortlist_recall_tot.clamp_min(1.0)).item())
     metrics = {
-        "loss": float(loss.detach().item()),
+        **counts,
+        "loss": float(mean_loss.detach().item()),
         "base_kl": float(mean_base_kl.detach().item()),
         "hidden_l1": float(mean_hidden_l1.detach().item()),
         "cond_kl": float(mean_shortlist_kl.detach().item()),

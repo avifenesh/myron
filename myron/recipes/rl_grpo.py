@@ -1,4 +1,4 @@
-"""Online RL (GRPO, Dr.GRPO, DAPO Clip-Higher, and Qwen3 GSPO) TaskRecipe with 0-GiB Ref-KL."""
+"""Online RL (GRPO, Dr.GRPO, DAPO Clip-Higher, and Qwen3 GSPO) TaskRecipe with a reference KL (0 GiB under adapters)."""
 
 from __future__ import annotations
 
@@ -94,6 +94,19 @@ def _dropout_disabled(model: nn.Module) -> Iterator[None]:
     finally:
         for m in drops:
             m.train()
+
+
+def _adapters_hold_all_trainable(model: nn.Module) -> bool:
+    """True when every trainable parameter belongs to an adapter module (one with `adapter_enabled`),
+    so `disable_adapters` turns the policy back into the frozen initial model."""
+    covered: set[int] = set()
+    for mod in model.modules():
+        if hasattr(mod, "adapter_enabled"):
+            base = getattr(mod, "base", None)
+            base_ids = {id(p) for p in base.parameters()} if isinstance(base, nn.Module) else set()
+            covered.update(id(p) for p in mod.parameters() if id(p) not in base_ids)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    return bool(covered) and all(id(p) in covered for p in trainable)
 
 
 def _backbone_accepts(fn: Callable[..., Tensor]) -> tuple[bool, bool]:
@@ -254,16 +267,23 @@ def apply_dapo_overlong_penalty(
     overlong_buffer: int = 256,
     max_penalty: float = 0.5,
 ) -> float:
-    """DAPO (Yu et al., 2025 Sec. 3.4) soft linear overlong buffer + unterminated-generation penalty."""
+    """DAPO (Yu et al., 2025 Sec. 3.4, eq. 13) soft overlong punishment, as TRL `get_soft_overlong_punishment`.
+
+    L_max = max_gen_tokens, L_cache = overlong_buffer: no penalty up to L_max - L_cache, then a linear
+    penalty reaching max_penalty at L_max; an unterminated generation gets the full max_penalty.
+    """
     if max_penalty <= 0.0 or max_gen_tokens <= 0:
         return raw_reward
+    if not 0 < overlong_buffer <= max_gen_tokens:
+        raise ValueError(
+            f"overlong_buffer={overlong_buffer} must be in [1, max_gen_tokens={max_gen_tokens}] (DAPO L_cache <= L_max)"
+        )
     if not hit_eos:
         return raw_reward - max_penalty
-    eff_buf = max(1, min(overlong_buffer, max_gen_tokens // 2))
-    soft_start = max_gen_tokens - eff_buf
+    soft_start = max_gen_tokens - overlong_buffer
     if active_gen_tokens <= soft_start:
         return raw_reward
-    frac = min(1.0, float(active_gen_tokens - soft_start) / float(eff_buf))
+    frac = min(1.0, float(active_gen_tokens - soft_start) / float(overlong_buffer))
     return raw_reward - max_penalty * frac
 
 
@@ -383,6 +403,9 @@ class OnlineGrpoRecipe:
     - Left-padded prompts (`pad_token_id`, or the generator's `.pad_token_id`) are scored with an attention
       mask (and position ids when `backbone_fn` accepts them), matching how they were sampled.
     - Dropout is off in every scoring forward, so the on-policy importance ratio is exactly 1.
+    - With kl_beta > 0 the reference is the adapter-disabled base when every trainable parameter is an
+      adapter's; otherwise (full fine-tune) `build_state` keeps a frozen copy of the initial model, built
+      with a second `model_builder()` call (twice the weight memory, as in TRL).
     - `filter_zero_variance_groups=True` is DAPO dynamic sampling: flat groups are dropped from the loss and
       its normaliser, and replaced by active groups resampled from the prompt pool, for at most
       `max_resample_rounds` extra generations (metrics `kept_groups` / `target_groups` show any shortfall).
@@ -436,6 +459,10 @@ class OnlineGrpoRecipe:
             raise ValueError(
                 f"rollout_temperature={rollout_temperature} differs from the rollout_generator's "
                 f"sampling temperature {gen_temp}"
+            )
+        if overlong_max_penalty > 0.0 and not 0 < overlong_buffer <= gen_len:
+            raise ValueError(
+                f"overlong_buffer={overlong_buffer} must be in [1, gen_len={gen_len}] (DAPO L_cache <= L_max)"
             )
         if not float(rollout_temperature) > 0.0:
             raise ValueError(f"online RL needs sampled rollouts: rollout_temperature must be > 0, got {rollout_temperature}")
@@ -504,18 +531,34 @@ class OnlineGrpoRecipe:
             else extract_model_logit_softcap(model)
         )
         takes_mask, takes_pos = _backbone_accepts(backbone_fn)
-        return TorchTrainState(
-            model=model,
-            extra={
-                "backbone_fn": backbone_fn,
-                "lm_head_weight": lm_head_weight,
-                "logit_softcap": eff_softcap,
-                "backbone_takes_mask": takes_mask,
-                "backbone_takes_positions": takes_pos,
-                "sync_calls": 0,
-                "last_sync_ms": 0.0,
-            },
-        )
+        extra: dict[str, object] = {
+            "backbone_fn": backbone_fn,
+            "lm_head_weight": lm_head_weight,
+            "logit_softcap": eff_softcap,
+            "backbone_takes_mask": takes_mask,
+            "backbone_takes_positions": takes_pos,
+            "sync_calls": 0,
+            "last_sync_ms": 0.0,
+        }
+        if self.kl_beta > 0.0 and not _adapters_hold_all_trainable(model):
+            # Full fine-tune (or trainable weights outside the adapters): disabling adapters would not give
+            # the initial policy, so keep a frozen copy of it as the KL reference (TRL GRPOTrainer, beta > 0
+            # without PEFT). Built before any checkpoint is loaded, so a resumed run keeps the step-0 reference.
+            cuda_devs = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+            with torch.random.fork_rng(devices=cuda_devs):  # building the copy must not move the run's RNG
+                ref_model, ref_backbone_fn, ref_lm_head = self.model_builder()
+            ref_model.load_state_dict(model.state_dict())
+            ref_model.requires_grad_(False)
+            ref_model.eval()
+            ref_mask, ref_pos = _backbone_accepts(ref_backbone_fn)
+            extra.update(
+                ref_model=ref_model,
+                ref_backbone_fn=ref_backbone_fn,
+                ref_lm_head_weight=ref_lm_head,
+                ref_backbone_takes_mask=ref_mask,
+                ref_backbone_takes_positions=ref_pos,
+            )
+        return TorchTrainState(model=model, extra=extra)
 
     def build_data(
         self, cfg: RunConfig
@@ -532,13 +575,15 @@ class OnlineGrpoRecipe:
             detail="OK",
         )
 
-    def _run_backbone(self, state: TorchTrainState, ids: Tensor, attn_mask: Tensor | None) -> Tensor:
+    def _run_backbone(
+        self, state: TorchTrainState, ids: Tensor, attn_mask: Tensor | None, prefix: str = ""
+    ) -> Tensor:
         assert state.extra is not None
-        backbone_fn = state.extra["backbone_fn"]
+        backbone_fn = state.extra[f"{prefix}backbone_fn"]
         if attn_mask is None:
             return backbone_fn(ids)
-        takes_mask = state.extra.get("backbone_takes_mask")
-        takes_pos = state.extra.get("backbone_takes_positions")
+        takes_mask = state.extra.get(f"{prefix}backbone_takes_mask")
+        takes_pos = state.extra.get(f"{prefix}backbone_takes_positions")
         if takes_mask is None:
             takes_mask, takes_pos = _backbone_accepts(backbone_fn)
         if not takes_mask:
@@ -556,13 +601,15 @@ class OnlineGrpoRecipe:
         state: TorchTrainState,
         traj: RolloutTrajectoryGroup,
         shift_labels: Tensor,
+        prefix: str = "",
     ) -> Tensor:
+        """Per-token logprobs under the policy, or under the frozen reference copy with prefix="ref_"."""
         assert state.extra is not None
         mask = traj.attention_mask[:, :-1] if traj.attention_mask is not None else None
-        h = self._run_backbone(state, traj.full_ids[:, :-1], mask)
+        h = self._run_backbone(state, traj.full_ids[:, :-1], mask, prefix)
         return chunked_token_logprobs(
             h,
-            state.extra["lm_head_weight"],
+            state.extra[f"{prefix}lm_head_weight"],
             shift_labels,
             ignore_index=-100,
             chunk_size=self.chunk_size,
@@ -771,11 +818,15 @@ class OnlineGrpoRecipe:
             rl_met = {"pg_loss": 0.0, "kl_div": 0.0, "clip_frac": 0.0, "mean_ratio": 1.0}
         else:
             with _dropout_disabled(state.model):
-                # Reference KL via 0-GiB disable_adapters() reusing frozen base model weights
+                # Reference: the frozen initial copy for a full fine-tune, else the adapter-disabled base.
                 ref_lp: Tensor | None = None
                 if self.kl_beta > 0.0:
-                    with torch.no_grad(), disable_adapters(state.model):
-                        ref_lp = self._score(state, traj, shift_labels)
+                    if "ref_model" in state.extra:
+                        with torch.no_grad():
+                            ref_lp = self._score(state, traj, shift_labels, prefix="ref_")
+                    else:
+                        with torch.no_grad(), disable_adapters(state.model):
+                            ref_lp = self._score(state, traj, shift_labels)
                 new_lp = self._score(state, traj, shift_labels)
 
             loss, rl_met = compute_rl_policy_loss(

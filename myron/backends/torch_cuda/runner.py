@@ -9,6 +9,7 @@ import json
 import math
 import os
 import random
+import re
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
@@ -172,6 +173,10 @@ def _resume_signature(
         settings["optimizer_identity"] = optimizer_key
     if not cfg.torch_cosine_at_step_end:
         settings.pop("torch_cosine_at_step_end")
+    if tuple(cfg.adam_betas) == (0.9, 0.95):
+        settings.pop("adam_betas")
+    else:
+        settings["adam_betas"] = [float(b) for b in cfg.adam_betas]
     if cfg.torch_device_ema_floor is None:
         settings.pop("torch_device_ema_floor")
     else:
@@ -194,6 +199,44 @@ def _resume_signature(
     }
     raw = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+_NORM_LAYER_TYPES = (nn.LayerNorm, nn.RMSNorm, nn.GroupNorm, nn.modules.batchnorm._NormBase)
+# transformers Trainer.get_decay_parameter_names (5.27.1)
+_NO_DECAY_NAME_PATTERNS = tuple(
+    re.compile(p) for p in (r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)")
+)
+
+
+def decay_parameter_names(model: nn.Module) -> set[str]:
+    """Names of the parameters that get weight decay, matching HF Trainer.get_decay_parameter_names.
+
+    A parameter is excluded when it is owned by a normalization layer (HF checks nn.LayerNorm; torch's
+    RMSNorm, GroupNorm and batch/instance norms are excluded too) or when its full lower-cased name
+    matches a bias or norm pattern (catches custom RMSNorm classes such as `input_layernorm`, `q_norm`).
+    """
+    no_decay: set[str] = set()
+    for mod_name, mod in model.named_modules():
+        if isinstance(mod, _NORM_LAYER_TYPES):
+            for p_name, _ in mod.named_parameters(recurse=False):
+                no_decay.add(f"{mod_name}.{p_name}" if mod_name else p_name)
+    return {
+        name
+        for name, _ in model.named_parameters()
+        if name not in no_decay and not any(pat.search(name.lower()) for pat in _NO_DECAY_NAME_PATTERNS)
+    }
+
+
+def adamw_param_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
+    """Trainable parameters split into a decayed group and a weight_decay=0 group (empty groups dropped)."""
+    decay = decay_parameter_names(model)
+    with_wd: list[nn.Parameter] = []
+    without_wd: list[nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            (with_wd if name in decay else without_wd).append(p)
+    groups = [{"params": with_wd, "weight_decay": weight_decay}, {"params": without_wd, "weight_decay": 0.0}]
+    return [g for g in groups if g["params"]]
 
 
 def _export_cpu_state_dict(model: nn.Module, trainable_only: bool) -> tuple[dict[str, torch.Tensor], bool]:
@@ -550,10 +593,9 @@ class CudaEngineRunner:
                     raise ValueError("Rank RNG requires a single local model device per rank")
 
                 optimizer = state.optimizer or torch.optim.AdamW(
-                    trainable,
+                    adamw_param_groups(state.model, self.cfg.weight_decay),
                     lr=self.cfg.lr,
-                    weight_decay=self.cfg.weight_decay,
-                    betas=(0.9, 0.95),
+                    betas=tuple(self.cfg.adam_betas),
                 )
                 state.optimizer = optimizer
 
