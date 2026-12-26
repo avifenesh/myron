@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import re
-from typing import Iterator, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -88,13 +88,61 @@ class LoRALinear(nn.Module):
         # DoRA (Liu et al., ICML 2024 Sec. 4.2 & PEFT DoraLinearLayer): detach ||W_0 + s B A||_2 so
         # [D_out, D_in] is never retained on the autograd tape, preserving LoRA-level VRAM on 7B+ models.
         with torch.no_grad():
-            w_eff = _materialize_base_weight_fp32(self.base) + self.delta_weight(dtype=torch.float32).detach()
+            w_base = _materialize_base_weight_fp32(self.base)
+            w_eff = w_base + self.delta_weight(dtype=torch.float32).detach()
             weight_norm = w_eff.norm(p=2, dim=1).clamp(min=1e-8)
         mag_norm_scale = (self.dora_m / weight_norm).to(dtype=base_out.dtype)
+        if self.training and not isinstance(self.drop, nn.Identity):
+            # PEFT DoraLinearVariant with active dropout: the magnitude correction acts on W_0 drop(x),
+            # not on the undropped base output: base(x) + (m/n - 1) W_0 drop(x) + (m/n) s B A drop(x).
+            base_drop = F.linear(x_d, w_base.to(dtype=x_d.dtype)).to(base_out.dtype)
+            return base_out + (mag_norm_scale - 1.0) * base_drop + mag_norm_scale * delta.to(base_out.dtype)
         if self.base.bias is not None:
             base_no_bias = base_out - self.base.bias.to(base_out.dtype)
             return mag_norm_scale * (base_no_bias + delta.to(base_out.dtype)) + self.base.bias.to(base_out.dtype)
         return mag_norm_scale * (base_out + delta.to(base_out.dtype))
+
+    @torch.no_grad()
+    def reset_adapter(
+        self,
+        *,
+        alpha: float,
+        dropout: float,
+        use_rslora: bool,
+        use_dora: bool,
+    ) -> None:
+        """Reconfigure this adapter in place (same rank) for a new adapter: scaling, dropout and DoRA state.
+
+        Existing `lora_a` / `lora_b` parameter objects are kept so optimizers holding them stay valid; the
+        caller overwrites their values. A newly enabled DoRA magnitude starts at the base row norms.
+        """
+        self.alpha = float(alpha)
+        self.use_rslora = bool(use_rslora)
+        self.scaling = self.alpha / (math.sqrt(self.rank) if self.use_rslora else float(self.rank))
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+        self.drop.train(self.training)
+        self.use_dora = bool(use_dora)
+        if self.use_dora:
+            if self.dora_m is None:
+                col_norm = _materialize_base_weight_fp32(self.base).norm(p=2, dim=1)
+                self.dora_m = nn.Parameter(col_norm.to(device=self.lora_a.device, dtype=torch.float32))
+        else:
+            self.dora_m = None
+
+
+def get_pattern_key(pattern_keys: Iterable[str], key_to_match: str) -> str:
+    r"""PEFT `get_pattern_key`: first pattern `p` with `re.match(rf"(.*\.)?({p})$", key)`, else the key itself."""
+    for pat in pattern_keys:
+        if re.match(rf"(.*\.)?({pat})$", key_to_match):
+            return pat
+    return key_to_match
+
+
+def pattern_value(pattern: Mapping[str, float] | None, full_name: str, default: float) -> float:
+    """PEFT `rank_pattern` / `alpha_pattern` lookup: `pattern.get(get_pattern_key(pattern, name), default)`."""
+    if not pattern:
+        return default
+    return pattern.get(get_pattern_key(pattern.keys(), full_name), default)
 
 
 def matches_lora_target(mod_name: str, target_suffixes: Sequence[str] | str) -> bool:
@@ -122,28 +170,38 @@ def inject_lora(
     use_rslora: bool = False,
     use_dora: bool = False,
     exclude_modules: Sequence[str] = (),
+    rank_pattern: Mapping[str, int] | None = None,
+    alpha_pattern: Mapping[str, float] | None = None,
+    name_prefix: str = "",
 ) -> int:
-    """Replace matching nn.Linear modules in-place with LoRALinear and freeze all base parameters."""
+    """Replace matching nn.Linear modules in-place with LoRALinear and freeze all base parameters.
+
+    `rank_pattern` / `alpha_pattern` override rank and alpha per module with PEFT's `get_pattern_key` matching
+    on the module's full name (`name_prefix` + its name inside `model`).
+    """
     for p in model.parameters():
         p.requires_grad_(False)
 
-    replacements: list[tuple[nn.Module, str, nn.Linear]] = []
+    replacements: list[tuple[nn.Module, str, nn.Linear, str]] = []
     for name, mod in model.named_modules():
         if isinstance(mod, nn.Linear) and matches_lora_target(name, target_suffixes):
             if exclude_modules and matches_lora_target(name, exclude_modules):
                 continue
             parent_path, _, attr = name.rpartition(".")
             parent = model.get_submodule(parent_path) if parent_path else model
-            replacements.append((parent, attr, mod))
+            full_name = f"{name_prefix}.{name}" if name_prefix and name else (name_prefix or name)
+            replacements.append((parent, attr, mod, full_name))
 
-    for parent, attr, lin in replacements:
+    for parent, attr, lin, full_name in replacements:
+        r_i = int(pattern_value(rank_pattern, full_name, rank))
+        a_i = float(pattern_value(alpha_pattern, full_name, alpha))
         setattr(
             parent,
             attr,
             LoRALinear(
                 lin,
-                rank=rank,
-                alpha=alpha,
+                rank=r_i,
+                alpha=a_i,
                 dropout=dropout,
                 use_rslora=use_rslora,
                 use_dora=use_dora,
