@@ -216,15 +216,16 @@ def bench_offline_topk_kd_vs_hard_sft(device: torch.device, work_dir: Path) -> d
         if i < 32:
             mask_np = np.ones((seq_len,), dtype=np.uint8)
             mask_np[:16] = 0
+            # Capture shard convention: tokens = ids[:-1], row t predicts ids[t+1], mask target-aligned.
             shard = pack_topk_logits(
-                seq[0].cpu().numpy().astype(np.int32),
-                mask_np,
-                tk_ids.cpu().numpy(),
-                tk_lp.cpu().numpy(),
+                seq[0, :-1].cpu().numpy().astype(np.int32),
+                mask_np[1:],
+                tk_ids[:-1].cpu().numpy(),
+                tk_lp[:-1].cpu().numpy(),
             )
             sp = shard_dir / f"s_{i:03d}.safetensors"
             save_topk_shard(shard, sp)
-            kb = shard_to_offline_batch(sp, device=device)
+            kb = shard_to_offline_batch(sp, device=device, next_token=int(seq[0, -1]))
             kd_train.append(kb)
             sft_train.append(SftBatch(input_ids=kb.input_ids, labels=kb.labels))
         else:
