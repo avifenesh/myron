@@ -104,11 +104,29 @@ def build_vocab_overlap_table(
     return table.to(device=device)
 
 
+def _span_rows(
+    aligned_spans: Sequence[AlignedSpan] | Sequence[Sequence[AlignedSpan]],
+    batch_size: int,
+) -> list[Sequence[AlignedSpan]]:
+    """Normalise spans to one list per batch row (a flat list is only valid for batch size 1)."""
+    spans = list(aligned_spans)
+    if not spans or isinstance(spans[0], AlignedSpan):
+        if batch_size != 1:
+            raise ValueError(
+                f"aligned_spans is a flat span list but the batch has {batch_size} rows; "
+                "pass one span list per batch row"
+            )
+        return [spans]  # type: ignore[list-item]
+    if len(spans) != batch_size:
+        raise ValueError(f"aligned_spans has {len(spans)} span lists for a batch of {batch_size} rows")
+    return spans  # type: ignore[return-value]
+
+
 def hybrid_cross_tokenizer_uld_loss(
     student_hidden: Tensor,
     student_lm_head: Tensor,
     student_targets: Tensor,
-    aligned_spans: Sequence[AlignedSpan],
+    aligned_spans: Sequence[AlignedSpan] | Sequence[Sequence[AlignedSpan]],
     teacher_topk_ids: Tensor,
     teacher_topk_logprobs: Tensor,
     teacher_tail_prob: Tensor,
@@ -123,15 +141,42 @@ def hybrid_cross_tokenizer_uld_loss(
 ) -> ULDLossOutput:
     """Tiled Hybrid ULD loss: works online or from offline Top-K shards with 0 [N, V] allocation.
 
+    Layout: `student_hidden` is the backbone output on `student_ids[:, :-1]`, so student row r
+    predicts student token r+1 (`student_targets[r]`). Teacher rows follow the same convention on
+    the teacher's own tokens. Tensors are [B, R, ...] or flat [R, ...] for a single sequence.
+    `aligned_spans` are in token coordinates (from `align_token_byte_spans`): one list per batch
+    row, or a flat list when B == 1.
+
     1. All valid student tokens receive chunked hard-label CE anchor ((1 - alpha_uld) * CE).
-    2. At every synchronized span prefix (t_start, s_start), teacher and student share the exact
-       UTF-8 conditioning prefix, so we evaluate:
-         - Matched Term: exact token-mapped cross-entropy over shared vocabulary pieces in Top-K.
+    2. A span starting at teacher token t_start and student token s_start begins at the same
+       byte, so teacher row t_start-1 and student row s_start-1 condition on the same UTF-8
+       prefix and both predict the span's first token. At each such pair we evaluate:
+         - Matched Term: exact token-mapped KL over shared vocabulary pieces in Top-K, plus the
+           complement-mass bucket.
          - Unmatched OT Term: sorted-probability Wasserstein-1 / L1 alignment over Top-K + tail mass.
+       Spans that start at token 0 have no previous row and are skipped; so are spans whose
+       student target (the span's first student token) is `ignore_index`.
     """
+    k_top = teacher_topk_ids.shape[-1]
+    if student_hidden.dim() == 3:
+        bsz, s_rows = int(student_hidden.shape[0]), int(student_hidden.shape[1])
+    else:
+        bsz, s_rows = 1, int(student_hidden.shape[0])
+    if teacher_topk_ids.dim() == 3:
+        if int(teacher_topk_ids.shape[0]) != bsz:
+            raise ValueError(f"teacher batch {teacher_topk_ids.shape[0]} != student batch {bsz}")
+        t_rows = int(teacher_topk_ids.shape[1])
+    else:
+        if bsz != 1:
+            raise ValueError("flat teacher tensors are only valid for batch size 1; pass [B, R, K]")
+        t_rows = int(teacher_topk_ids.shape[0])
+    per_row_spans = _span_rows(aligned_spans, bsz)
+
     h_2d = student_hidden.reshape(-1, student_hidden.shape[-1])
     t_1d = student_targets.reshape(-1)
-    k_top = teacher_topk_ids.shape[-1]
+    teacher_topk_ids = teacher_topk_ids.reshape(-1, k_top)
+    teacher_topk_logprobs = teacher_topk_logprobs.reshape(-1, k_top)
+    teacher_tail_prob = teacher_tail_prob.reshape(-1)
 
     ce_loss = chunked_linear_cross_entropy(
         h_2d,
@@ -142,14 +187,21 @@ def hybrid_cross_tokenizer_uld_loss(
         logit_softcap=logit_softcap,
     )
 
-    valid_spans = [
-        sp
-        for sp in aligned_spans
-        if sp.s_start < h_2d.shape[0]
-        and sp.t_start < teacher_topk_ids.shape[0]
-        and int(t_1d[sp.s_start].item()) != ignore_index
-    ]
-    if not valid_spans:
+    s_list: list[int] = []
+    t_list: list[int] = []
+    for b, spans in enumerate(per_row_spans):
+        for sp in spans:
+            s_row, t_row = sp.s_start - 1, sp.t_start - 1
+            if s_row < 0 or t_row < 0 or s_row >= s_rows or t_row >= t_rows:
+                continue
+            s_list.append(b * s_rows + s_row)
+            t_list.append(b * t_rows + t_row)
+    if s_list:
+        s_cand = torch.tensor(s_list, dtype=torch.int64)
+        keep = (t_1d.index_select(0, s_cand.to(t_1d.device)) != ignore_index).cpu()
+        s_list = s_cand[keep].tolist()
+        t_list = torch.tensor(t_list, dtype=torch.int64)[keep].tolist()
+    if not s_list:
         z0 = ce_loss.new_zeros(())
         return ULDLossOutput(
             total_loss=ce_loss,
@@ -159,8 +211,8 @@ def hybrid_cross_tokenizer_uld_loss(
             num_aligned_spans=0,
         )
 
-    s_indices = torch.tensor([sp.s_start for sp in valid_spans], device=h_2d.device, dtype=torch.int64)
-    t_indices = torch.tensor([sp.t_start for sp in valid_spans], device=teacher_topk_ids.device, dtype=torch.int64)
+    s_indices = torch.tensor(s_list, device=h_2d.device, dtype=torch.int64)
+    t_indices = torch.tensor(t_list, device=teacher_topk_ids.device, dtype=torch.int64)
 
     h_sync = h_2d.index_select(0, s_indices)  # [S, D]
     t_ids_sync = teacher_topk_ids.index_select(0, t_indices).to(h_2d.device)  # [S, K]
