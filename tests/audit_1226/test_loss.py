@@ -536,9 +536,10 @@ def _uld_reference(h, w, t, spans, t_ids, t_lp, t_tail, vmap, alpha, mw, ow, tem
     """Independent fp64 rewrite of the documented hybrid ULD objective (Myron's own spec)."""
     z = (h @ w.t()).double()
     ce = F.cross_entropy(z, t, ignore_index=-100)
-    sp = [s for s in spans if int(t[s.s_start]) != -100]
-    s_idx = torch.tensor([s.s_start for s in sp])
-    t_idx = torch.tensor([s.t_start for s in sp])
+    # A span is predicted by the rows just before it (distill-1): the student row s_start-1, the teacher row t_start-1.
+    sp = [s for s in spans if s.s_start > 0 and s.t_start > 0 and int(t[s.s_start - 1]) != -100]
+    s_idx = torch.tensor([s.s_start - 1 for s in sp])
+    t_idx = torch.tensor([s.t_start - 1 for s in sp])
     u = z[s_idx] / temp
     logq = u.log_softmax(-1)
     lp = t_lp[t_idx].double()
