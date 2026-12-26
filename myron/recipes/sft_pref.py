@@ -227,6 +227,9 @@ class SftPreferenceRecipe:
         self.logit_softcap = logit_softcap
         self.beta = beta
         self.sft_anchor_weight = sft_anchor_weight
+        # Kind of loss item counted in the current optimizer step (see loss_item_count).
+        self._step_kind: str | None = None
+        self._step_forward_seen = False
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
@@ -265,6 +268,7 @@ class SftPreferenceRecipe:
         self, state: TorchTrainState, batch: SftBatch | PreferenceBatch
     ) -> tuple[Tensor, Mapping[str, float]]:
         assert state.extra is not None
+        self._step_forward_seen = True
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
         softcap = state.extra.get("logit_softcap")
@@ -311,14 +315,37 @@ class SftPreferenceRecipe:
 
     def loss_item_count(self, state: TorchTrainState, batch: SftBatch | PreferenceBatch) -> float:
         """Items forward_and_loss averages over: pairs for preference batches; for SFT the
-        token-weight sum over supervised targets (valid target tokens without weights)."""
+        token-weight sum over supervised targets (valid target tokens without weights).
+
+        Pairs and tokens have no common unit, so one optimizer step may not weigh both kinds:
+        raises when a step holds a preference batch and an SFT batch with supervised tokens.
+        The runner counts every micro-batch of a step before the step's first forward_and_loss,
+        which is how a new step is recognised. A stream may still alternate kinds between steps.
+        """
         if isinstance(batch, PreferenceBatch):
-            return float(batch.chosen_ids.shape[0])
-        valid = batch.labels[:, 1:] != -100
-        if batch.token_weights is None:
-            return float(valid.sum().item())
-        w = batch.token_weights[:, 1:].to(device=valid.device, dtype=torch.float32)
-        return float(w[valid].sum().item())
+            kind, count = "preference pairs", float(batch.chosen_ids.shape[0])
+        else:
+            valid = batch.labels[:, 1:] != -100
+            if batch.token_weights is None:
+                count = float(valid.sum().item())
+            else:
+                w = batch.token_weights[:, 1:].to(device=valid.device, dtype=torch.float32)
+                count = float(w[valid].sum().item())
+            kind = "SFT tokens"
+        if self._step_forward_seen:
+            self._step_kind = None
+            self._step_forward_seen = False
+        if count > 0.0:
+            if self._step_kind is not None and self._step_kind != kind:
+                raise ValueError(
+                    "SftPreferenceRecipe: one optimizer step mixes PreferenceBatch and SftBatch micro-batches. "
+                    "Their losses average over different units (preference pairs vs SFT tokens), so no "
+                    "item-count weighting of the step is meaningful. Order the stream so each step of "
+                    "grad_accum micro-batches holds one kind, train SFT and preference in separate stages, "
+                    "or keep the SFT signal inside the preference loss with sft_anchor_weight."
+                )
+            self._step_kind = kind
+        return count
 
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]

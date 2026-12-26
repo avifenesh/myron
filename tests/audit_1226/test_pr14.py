@@ -88,3 +88,62 @@ def test_pr14_distill_eval_slice_without_targets_is_not_a_pass(kind: str) -> Non
     gate.evaluate(SliceScores(step=0, primary=0.0, slices={"val": SliceMetric(score=-2.0, count=2)}))
     decision = gate.evaluate(SliceScores(step=1, primary=0.0, slices={"val": m}))
     assert decision.breaches, "an unsupervised slice passed the val-delta gate"
+
+
+# Item 4: SftPreferenceRecipe.loss_item_count summed preference pairs and SFT tokens in one step.
+def _pref_toy_builder(seed: int = 0, vocab: int = 16, dim: int = 8):
+    def build():
+        torch.manual_seed(seed)
+        model = nn.Sequential()
+        model.add_module("emb", nn.Embedding(vocab, dim))
+        model.add_module("proj", nn.Linear(dim, dim, bias=False))
+        model.add_module("head", nn.Linear(dim, vocab, bias=False))
+        return model, (lambda ids, attention_mask=None: model.proj(model.emb(ids))), model.head.weight
+
+    return build
+
+
+def _pref_batch(seed: int = 3, vocab: int = 16):
+    from myron.recipes.sft_pref import PreferenceBatch
+
+    g = torch.Generator().manual_seed(seed)
+    chosen = torch.randint(1, vocab, (2, 8), generator=g)
+    rejected = torch.randint(1, vocab, (2, 8), generator=g)
+    cl, rl = chosen.clone(), rejected.clone()
+    cl[:, :3] = -100
+    rl[:, :3] = -100
+    return PreferenceBatch(chosen_ids=chosen, chosen_labels=cl, rejected_ids=rejected, rejected_labels=rl)
+
+
+def _sft_toy_batch(seed: int = 4, vocab: int = 16, supervised: bool = True) -> SftBatch:
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(1, vocab, (2, 10), generator=g)
+    lbl = ids.clone() if supervised else torch.full_like(ids, -100)
+    if supervised:
+        lbl[:, :4] = -100
+    return SftBatch(input_ids=ids, labels=lbl)
+
+
+def test_pr14_distill_mixed_sft_preference_step_raises(tmp_path) -> None:
+    from myron.backends.torch_cuda import CudaEngineRunner
+    from myron.protocol import RunConfig
+    from myron.recipes.sft_pref import SftPreferenceRecipe
+
+    stream = [_sft_toy_batch(), _pref_batch()]
+    recipe = SftPreferenceRecipe(_pref_toy_builder(), stream, {}, chunk_size=8)
+    cfg = RunConfig(run_dir=tmp_path / "mixed", total_steps=1, lr=1e-3, warmup_steps=0, grad_accum=2, eval_every=100, ckpt_every=100)
+    with pytest.raises(ValueError, match="mixes PreferenceBatch and SftBatch"):
+        CudaEngineRunner(cfg).run(recipe)
+
+
+def test_pr14_distill_one_kind_per_step_still_trains(tmp_path) -> None:
+    from myron.backends.torch_cuda import CudaEngineRunner
+    from myron.protocol import RunConfig
+    from myron.recipes.sft_pref import SftPreferenceRecipe
+
+    # Kinds alternate between steps; an unsupervised SFT batch carries no weight, so it may share a step.
+    stream = [_sft_toy_batch(), _sft_toy_batch(5), _pref_batch(), _sft_toy_batch(supervised=False)]
+    recipe = SftPreferenceRecipe(_pref_toy_builder(), stream, {}, chunk_size=8)
+    cfg = RunConfig(run_dir=tmp_path / "alt", total_steps=2, lr=1e-3, warmup_steps=0, grad_accum=2, eval_every=100, ckpt_every=100)
+    rec = CudaEngineRunner(cfg).run(recipe)
+    assert rec.completed_steps == 2
