@@ -307,7 +307,7 @@ def test_distill3_static_completion_mask_excludes_padding() -> None:
     prompt = torch.randint(4, vocab, (2, p_len))
     comp = torch.randint(4, vocab, (2, c_len))
     cmask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
-    recipe = OnlineOnPolicyDistillRecipe(lambda: (emb, emb, head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=0.5)
+    recipe = OnlineOnPolicyDistillRecipe(lambda: (emb, emb, head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=0.5, mask_after_eos=False)
     loss, _ = recipe.forward_and_loss(_state(emb, emb, head), OnPolicyDistillBatch(prompt, comp, completion_mask=cmask))
     h_comp = emb(torch.cat([prompt, comp], 1)[:, :-1])[:, p_len - 1 :]
     tgt = torch.where(cmask, comp, torch.full_like(comp, -100))
@@ -340,7 +340,8 @@ def test_distill5_online_beta_matches_trl_generalized_jsd(beta: float) -> None:
     cmask = torch.ones(2, c_len, dtype=torch.bool)
     cmask[0, -2:] = False
     recipe = OnlineOnPolicyDistillRecipe(
-        lambda: (student, student, s_head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=1.0, beta=beta, chunk_size=4
+        lambda: (student, student, s_head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=1.0, beta=beta, chunk_size=4,
+        mask_after_eos=False,
     )
     loss, _ = recipe.forward_and_loss(_state(student, student, s_head), OnPolicyDistillBatch(prompt, comp, completion_mask=cmask))
     g_rec = torch.autograd.grad(loss, s_head)[0]
@@ -377,6 +378,149 @@ def test_distill5_bucketed_jsd_beta0_matches_fused_forward_kl() -> None:
 def test_distill5_rollout_temperature_defaults_to_loss_temperature() -> None:
     r = OnlineOnPolicyDistillRecipe(lambda: None, [], {}, temperature=0.9)  # type: ignore[arg-type,return-value]
     assert r.rollout_temperature == 0.9
+
+
+@pytest.mark.parametrize("temp", [1.0, 2.0])
+@pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+def test_distill5_bucketed_jsd_full_vocab_matches_trl(beta: float, temp: float) -> None:
+    """K = V with the teacher tail as 1 - sum(p_k) (tiny positive rounding): equals TRL (times T^2), finite."""
+    trl_gkd = pytest.importorskip("trl.experimental.gkd.gkd_trainer")
+    from myron.recipes.distill_online import topk_tail_generalized_jsd
+
+    torch.manual_seed(15)
+    n, d, vocab = 12, 16, 40
+    h = torch.randn(n, d, requires_grad=True)
+    w = torch.randn(vocab, d) * 0.5
+    z_t = torch.randn(n, vocab) * 2.0
+    tgt = torch.randint(0, vocab, (n,))
+    tgt[3] = -100
+    t_lp, t_ids = F.log_softmax(z_t / temp, -1).topk(vocab, -1)
+    tail = (1.0 - t_lp.exp().sum(-1)).clamp(min=0.0)
+    tot, _, jsd = topk_tail_generalized_jsd(h, w, tgt, t_ids, t_lp, tail, beta=beta, alpha_kl=1.0, temperature=temp, chunk_size=5)
+    g = torch.autograd.grad(tot, h)[0]
+    valid = tgt != -100
+    ref = trl_gkd.GKDTrainer.generalized_jsd_loss(
+        (h @ w.t())[valid][None], z_t[valid][None], beta=beta, temperature=temp, reduction="batchmean"
+    ) / valid.sum() * temp * temp
+    g_ref = torch.autograd.grad(ref, h)[0]
+    assert math.isfinite(float(jsd))
+    assert math.isclose(float(jsd), float(ref), rel_tol=1e-4), (float(jsd), float(ref))
+    torch.testing.assert_close(g, g_ref, rtol=1e-3, atol=1e-6)
+
+
+class _EosLM(nn.Module):
+    def __init__(self, vocab: int, d: int, gen_eos=None, cfg_eos=None) -> None:
+        super().__init__()
+        from types import SimpleNamespace
+
+        self.emb = nn.Embedding(vocab, d)
+        self.head = nn.Parameter(torch.randn(vocab, d) * 0.5)
+        self.config = SimpleNamespace(eos_token_id=cfg_eos)
+        if gen_eos is not None:
+            self.generation_config = SimpleNamespace(eos_token_id=gen_eos)
+
+    def builder(self):
+        return lambda: (self, self.emb, self.head)
+
+
+def test_distill3_eos_falls_back_to_model_config(tmp_path: Path) -> None:
+    from myron.protocol import RunConfig
+
+    vocab, d, p_len, c_len = 16, 8, 3, 6
+    cfg = RunConfig(run_dir=tmp_path)
+    t_lp = F.log_softmax(torch.randn(1, c_len, vocab), -1)
+
+    def scorer(full_ids: torch.Tensor, cl: int):
+        return torch.arange(vocab).expand(1, cl, vocab).clone(), t_lp[:, :cl], torch.zeros(1, cl)
+
+    def make(model: _EosLM, **kw):
+        return OnlineOnPolicyDistillRecipe(model.builder(), [], {}, teacher_scorer=scorer, lmbda_on_policy=0.0, **kw)
+
+    torch.manual_seed(16)
+    m = _EosLM(vocab, d, gen_eos=[5, 9], cfg_eos=7)
+    st = make(m).build_state(cfg)
+    assert st.extra is not None and st.extra["eos_token_id"] == (5, 9)  # generation_config wins
+    assert make(_EosLM(vocab, d, cfg_eos=7)).build_state(cfg).extra["eos_token_id"] == 7  # type: ignore[index]
+    with pytest.raises(ValueError, match="EOS"):
+        make(_EosLM(vocab, d)).build_state(cfg)
+    make(_EosLM(vocab, d), mask_after_eos=False).build_state(cfg)
+
+    # The resolved EOS masks a static completion exactly like an explicit eos_token_id.
+    batch = OnPolicyDistillBatch(torch.tensor([[1, 2, 3]]), torch.tensor([[4, 9, 6, 5, 2, 2]]))
+    loss_cfg, met = make(m).forward_and_loss(st, batch)
+    loss_exp, _ = make(m, eos_token_id=[5, 9]).forward_and_loss(make(m, eos_token_id=[5, 9]).build_state(cfg), batch)
+    assert met["completion_tokens"] == 2.0  # 4 and the first EOS (9)
+    assert math.isclose(float(loss_cfg), float(loss_exp), rel_tol=1e-6)
+
+
+def test_distill_online_loss_item_count_matches_one_big_batch() -> None:
+    """Two micro-batches weighted by loss_item_count / total equal one batch holding both (runner contract)."""
+    torch.manual_seed(17)
+    vocab, d, p_len, c_len, eos = 20, 8, 3, 6, 2
+    emb = nn.Embedding(vocab, d)
+    head = nn.Parameter(torch.randn(vocab, d) * 0.5)
+    t_lp_all = F.log_softmax(torch.randn(3, c_len, vocab) * 2.0, -1)
+
+    def scorer_for(rows: slice):
+        def scorer(full_ids: torch.Tensor, cl: int):
+            b = full_ids.shape[0]
+            return torch.arange(vocab).expand(b, cl, vocab).clone(), t_lp_all[rows, :cl], torch.zeros(b, cl)
+
+        return scorer
+
+    prompts = torch.randint(3, vocab, (3, p_len))
+    comps = torch.randint(3, vocab, (3, c_len))
+    comps[0, 1] = eos  # row 0 trains 2 tokens
+    comps[2, 4] = eos  # row 2 trains 5 tokens
+    cmask = torch.ones(3, c_len, dtype=torch.bool)
+    cmask[1, 3:] = False  # row 1 trains 3 tokens
+
+    def loss_and_count(rows: slice):
+        r = OnlineOnPolicyDistillRecipe(lambda: (emb, emb, head), [], {}, teacher_scorer=scorer_for(rows), lmbda_on_policy=0.0, alpha_kl=0.6, eos_token_id=eos)
+        st = _state(emb, emb, head)
+        b = OnPolicyDistillBatch(prompts[rows], comps[rows], completion_mask=cmask[rows])
+        n = r.loss_item_count(st, b)
+        loss, _ = r.forward_and_loss(st, b)
+        return loss, n
+
+    l1, n1 = loss_and_count(slice(0, 1))
+    l2, n2 = loss_and_count(slice(1, 3))
+    big, n_big = loss_and_count(slice(0, 3))
+    assert (n1, n2, n_big) == (2.0, 8.0, 10.0)
+    combined = l1 * (n1 / (n1 + n2)) + l2 * (n2 / (n1 + n2))
+    assert math.isclose(float(combined), float(big), rel_tol=1e-5)
+    g_c = torch.autograd.grad(combined, head)[0]
+    g_b = torch.autograd.grad(big, head)[0]
+    torch.testing.assert_close(g_c, g_b, rtol=1e-4, atol=1e-6)
+
+
+def test_distill_online_loss_item_count_caches_the_rollout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On-policy: loss_item_count generates once; forward_and_loss trains on that same rollout."""
+    import myron.recipes.distill_online as don
+
+    vocab, d, c_len, eos = 16, 8, 4, 3
+    emb = nn.Embedding(vocab, vocab)
+    with torch.no_grad():
+        emb.weight.fill_(-10.0)
+        emb.weight[2, eos] = 10.0  # prompt [1, 2] -> EOS first
+    calls = {"n": 0}
+    real = don.greedy_or_sampled_rollout
+
+    def counting(*a, **k):
+        calls["n"] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(don, "greedy_or_sampled_rollout", counting)
+
+    def scorer(full_ids: torch.Tensor, cl: int):
+        return torch.arange(vocab).expand(1, cl, vocab).clone(), F.log_softmax(torch.zeros(1, cl, vocab), -1), torch.zeros(1, cl)
+
+    r = OnlineOnPolicyDistillRecipe(lambda: (emb, emb, torch.eye(vocab)), [], {}, teacher_scorer=scorer, lmbda_on_policy=1.0, rollout_temperature=0.0, eos_token_id=eos)
+    st = _state(emb, emb, torch.eye(vocab))
+    b = OnPolicyDistillBatch(torch.tensor([[1, 2]]), torch.zeros(1, c_len, dtype=torch.long))
+    assert r.loss_item_count(st, b) == 1.0
+    _, met = r.forward_and_loss(st, b)
+    assert calls["n"] == 1 and met["completion_tokens"] == 1.0 and met["on_policy"] == 1.0
 
 
 # =============================================================================================
@@ -471,7 +615,8 @@ def test_cov_online_offpolicy_equals_trl_gkd_beta0() -> None:
             lp = F.log_softmax(teacher(full_ids[:, :-1])[:, -cl:] @ t_head.t(), -1)
         return torch.arange(vocab).expand(1, cl, vocab).clone(), lp, torch.zeros(1, cl)
 
-    recipe = OnlineOnPolicyDistillRecipe(lambda: (student, student, s_head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=1.0)
+    # mask_after_eos=False: plumbing for the EOS-masking default, the TRL reference has no EOS truncation.
+    recipe = OnlineOnPolicyDistillRecipe(lambda: (student, student, s_head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=1.0, mask_after_eos=False)
     prompt = torch.randint(0, vocab, (1, p_len))
     comp = torch.randint(0, vocab, (1, c_len))
     loss, _ = recipe.forward_and_loss(_state(student, student, s_head), OnPolicyDistillBatch(prompt, comp))
