@@ -228,17 +228,40 @@ def _init_mp_tok_worker(model_path: str, max_seq_len: int) -> None:
 TOK_CACHE_VERSION = "tether-tok-v6-fullrender-reasoning-cutmask"
 
 
+def _tokenizer_fingerprint(tok: Any) -> bytes:
+    """Bytes that identify what a tokenizer produces: its full serialized model when it has one, else its vocab."""
+    backend = getattr(tok, "backend_tokenizer", None)
+    if backend is not None and hasattr(backend, "to_str"):
+        body = backend.to_str()
+    elif hasattr(tok, "get_vocab"):
+        body = json.dumps(sorted(tok.get_vocab().items()), ensure_ascii=False)
+    else:
+        body = ""
+    specials = getattr(tok, "special_tokens_map", None) or {}
+    head = f"{type(tok).__name__}|{json.dumps(specials, sort_keys=True, default=str)}|"
+    return head.encode() + body.encode()
+
+
 def tok_cache_key(tok: Any, raw_rows: list[dict[str, Any]], max_seq_len: int) -> str:
-    """Content hash for the tokenized cache: code version, chat template, sequence cap and the row ids."""
+    """Content hash for the tokenized cache.
+
+    Covers the code version, the tokenizer (vocab, merges, normalizer, special tokens), the chat template,
+    the sequence cap and every row's full content in order, so a re-harvest under the same ids or rows
+    without ids never reuse stale tokens. Rows are serialized one at a time into the running hash.
+    """
     import hashlib
 
     h = hashlib.sha256()
     h.update(TOK_CACHE_VERSION.encode())
+    h.update(b"\0tok\0")
+    h.update(_tokenizer_fingerprint(tok))
+    h.update(b"\0tpl\0")
     h.update(str(getattr(tok, "chat_template", "") or "").encode())
     h.update(f"|L={int(max_seq_len)}|n={len(raw_rows)}|".encode())
     for r in raw_rows:
-        h.update(str(r.get("id", "")).encode())
-        h.update(b"\0")
+        b = json.dumps(r, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode()
+        h.update(len(b).to_bytes(8, "little"))
+        h.update(b)
     return h.hexdigest()[:16]
 
 
