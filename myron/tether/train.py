@@ -43,12 +43,123 @@ from myron.tether.model import (
 )
 
 
+def _turn_reasoning_and_content(tok: Any, turn: dict[str, Any], effort: str) -> tuple[str, str]:
+    """Split a harvest turn into (reasoning, content) as the model generated them.
+
+    The generated `token_ids` are authoritative: the harvest text fields were decoded with special tokens
+    skipped, so on thinking turns `</think>` is lost and `assistant_reasoning` holds reasoning and answer
+    glued together with empty `assistant_content`. Without ids, `assistant_raw` is split at `</think>`,
+    then the text fields are used as they are. Reasoning goes to the template's `reasoning_content`
+    field, never into content as raw `<think>` text.
+    """
+    ids = [int(x) for x in (turn.get("token_ids") or [])]
+    if ids:
+        stop_ids = {int(x) for x in (tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id) if x is not None}
+        while ids and ids[-1] in stop_ids:
+            ids.pop()
+        def _dec(part: list[int]) -> str:
+            # A turn cut at max_tokens can end inside a UTF-8 character; drop the replacement char, as the text fields do.
+            return tok.decode(part, skip_special_tokens=False).rstrip("\ufffd")
+
+        think_end = tok.convert_tokens_to_ids("</think>")
+        if think_end in ids:
+            cut = ids.index(think_end)
+            return _dec(ids[:cut]), _dec(ids[cut + 1 :])
+        text = _dec(ids)
+        # No `</think>`: off-effort turns are all answer, thinking turns stopped inside their reasoning.
+        return ("", text) if effort == "off" else (text, "")
+    content = str(turn.get("assistant_content") or "")
+    raw = str(turn.get("assistant_raw") or "")
+    reasoning = turn.get("assistant_reasoning")
+    if raw.lstrip().startswith("<think>"):
+        after = raw.lstrip()[len("<think>") :]
+        if "</think>" in after:
+            r_part, rest = after.split("</think>", 1)
+            return r_part, content or rest.strip()
+        if reasoning is None:
+            return after, content
+    if reasoning is not None:
+        return str(reasoning), content
+    return "", content or raw
+
+
+def _cut_turn_info(tok: Any, turn: dict[str, Any], effort: str, content: str) -> tuple[bool, bool, list[int] | None]:
+    """Return (cut, cut_in_reasoning, generated ids without the stop token) for a harvest turn.
+
+    A turn is cut when it hit max_tokens (`finish_reason == "length"`) or its generated ids lack the stop
+    token, or (thinking effort) lack `</think>`. The template then appends tokens the model never generated.
+    """
+    raw_ids = [int(x) for x in (turn.get("token_ids") or [])]
+    if raw_ids:
+        stop_ids = {int(x) for x in (tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id) if x is not None}
+        ended = raw_ids[-1] in stop_ids
+        gen = list(raw_ids)
+        while gen and gen[-1] in stop_ids:
+            gen.pop()
+        has_te = tok.convert_tokens_to_ids("</think>") in gen
+        in_reasoning = effort != "off" and not has_te
+        cut = str(turn.get("finish_reason") or "") == "length" or not ended or in_reasoning
+        return cut, in_reasoning, gen
+    cut = str(turn.get("finish_reason") or "") == "length"
+    return cut, cut and effort != "off" and not content, None
+
+
+def _generated_end(
+    tok: Any, ids: list[int], s: int, e: int, gen: list[int] | None, in_reasoning: bool, window: int = 32
+) -> int:
+    """Exclusive end of the generated tokens inside a cut turn's span `[s, e)`.
+
+    Everything from there on (`</think>`, `<|im_end|>`, `\n`, and tail tokens the template's whitespace trim
+    removed or re-split) was added by the template and is not supervised. With the generated ids, the end is
+    the last stream token that equals the generated token ending at the same character offset.
+    """
+    think_end = tok.convert_tokens_to_ids("</think>")
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    span = ids[s:e]
+    te = span.index(think_end) + s if think_end in span else -1
+    if in_reasoning:
+        part_start = s
+        part_end = te if te >= 0 else (span.index(im_end) + s if im_end in span else e)
+        g_part = gen
+    else:
+        part_start = te + 1 if te >= 0 else s
+        tail = ids[part_start:e]
+        part_end = tail.index(im_end) + part_start if im_end in tail else e
+        g_part = None
+        if gen is not None:
+            g_part = gen[gen.index(think_end) + 1 :] if think_end in gen else gen
+    if g_part is None:
+        return part_end
+    t_part = ids[part_start:part_end]
+    gt = tok.decode(g_part, skip_special_tokens=False).rstrip("\ufffd")
+    lead = len(gt) - len(gt.lstrip())
+    gt = gt[lead:]
+    bounds: dict[int, int] = {}
+    for i in range(max(1, len(g_part) - window), len(g_part) + 1):
+        bounds[len(tok.decode(g_part[:i], skip_special_tokens=False)) - lead] = i
+    best_text_k = 0
+    for k in range(len(t_part), max(0, len(t_part) - window), -1):
+        tt = tok.decode(t_part[:k], skip_special_tokens=False)
+        if not gt.startswith(tt):
+            continue
+        best_text_k = max(best_text_k, k)
+        i = bounds.get(len(tt))
+        if i is not None and g_part[i - 1] == t_part[k - 1]:
+            return part_start + k
+    return part_start + best_text_k
+
+
 def tokenize_conversation_with_assistant_mask(
     tok: Any,
     rec: dict[str, Any],
     max_seq_len: int,
 ) -> tuple[list[int], list[bool]] | None:
     """Tokenize the full conversation render once and mark every assistant turn's tokens.
+
+    Each turn's reasoning is passed as `reasoning_content`, so the stream equals the template render of what
+    the model generated at that effort (reasoning + `</think>` + content supervised). A turn with empty
+    content but reasoning (cut inside its reasoning) stays valid. In a cut turn (max_tokens) the tokens the
+    template appends after the last generated token are kept in the stream but not supervised.
 
     Spans come from `myron.data.assistant_token_spans`, so templates that render historic turns differently
     from the last turn (Qwen3 think blocks) keep every turn boundary intact. Rows that cannot be aligned raise.
@@ -70,14 +181,18 @@ def tokenize_conversation_with_assistant_mask(
     turns = rec.get("turns") or []
     if not turns:
         return None
+    cut_info: list[tuple[bool, bool, list[int] | None]] = []
     for t in turns:
         u_txt = t.get("user") or ""
-        a_content = t.get("assistant_content") or ""
-        a_raw = t.get("assistant_raw") or a_content
-        if not u_txt or not (a_content or a_raw):
+        reasoning, a_content = _turn_reasoning_and_content(tok, t, effort)
+        if not u_txt or not (a_content or reasoning):
             continue
+        cut_info.append(_cut_turn_info(tok, t, effort, a_content))
         msgs.append({"role": "user", "content": u_txt})
-        msgs.append({"role": "assistant", "content": a_content if a_content else a_raw})
+        a_msg: dict[str, str] = {"role": "assistant", "content": a_content}
+        if reasoning:
+            a_msg["reasoning_content"] = reasoning
+        msgs.append(a_msg)
     if not any(m["role"] == "assistant" for m in msgs):
         return None
 
@@ -85,7 +200,10 @@ def tokenize_conversation_with_assistant_mask(
         tok, msgs, chat_template_kwargs=tpl_kw, row_id=str(rec.get("id") or rec.get("conv_id") or "")
     )
     asst_mask = [False] * len(full_ids)
-    for s_idx, e_idx in spans:
+    for (s_idx, e_idx), (cut, in_reasoning, gen) in zip(spans, cut_info):
+        if cut:
+            # Cut turns stay in the context; only the tokens the model generated are supervised.
+            e_idx = _generated_end(tok, full_ids, s_idx, e_idx, gen, in_reasoning)
         for pos in range(s_idx, e_idx):
             asst_mask[pos] = True
     full_ids = full_ids[:max_seq_len]
