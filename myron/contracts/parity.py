@@ -16,6 +16,17 @@ class ParityProbe:
     top5_logprobs: np.ndarray  # float32[T, 5]
 
 
+def _failed(detail: str) -> ParityReport:
+    return ParityReport(
+        passed=False,
+        max_state_abs_err=float("nan"),
+        max_top5_logprob_err=float("nan"),
+        greedy_match_rate=0.0,
+        max_mismatch_tie_margin=float("nan"),
+        detail=detail,
+    )
+
+
 def verify_serving_parity(
     train_probe: ParityProbe,
     serve_probe: ParityProbe,
@@ -24,25 +35,39 @@ def verify_serving_parity(
     min_greedy_match: float = 0.98,
     allowed_tie_margin_nats: float = 0.08,
 ) -> ParityReport:
-    """Compare training-mode forward against live serving engine (vLLM, SGLang, oMLX)."""
+    """Compare training-mode forward against live serving engine (vLLM, SGLang, oMLX).
+
+    Fails on an empty probe or mismatched shapes. The logprob error is the max absolute
+    difference over every token id that appears in both top-k lists at a position, so a
+    tail-mass mismatch (temperature, softcap) fails even when rank 1 agrees.
+    """
     t_st = np.asarray(train_probe.hidden_or_state, dtype=np.float32)
     s_st = np.asarray(serve_probe.hidden_or_state, dtype=np.float32)
-    state_err = float(np.max(np.abs(t_st - s_st))) if t_st.size else 0.0
-
     t_ids = np.asarray(train_probe.top5_ids, dtype=np.int64)
     s_ids = np.asarray(serve_probe.top5_ids, dtype=np.int64)
     t_lp = np.asarray(train_probe.top5_logprobs, dtype=np.float32)
     s_lp = np.asarray(serve_probe.top5_logprobs, dtype=np.float32)
 
-    greedy_eq = t_ids[:, 0] == s_ids[:, 0]
-    greedy_rate = float(np.mean(greedy_eq)) if greedy_eq.size else 1.0
+    if t_st.shape != s_st.shape:
+        return _failed(f"state shape mismatch: train {t_st.shape} vs serve {s_st.shape}")
+    if t_ids.ndim != 2 or t_ids.shape[0] == 0 or t_ids.shape[1] < 2:
+        return _failed(f"top-k ids must be [T>=1, k>=2], got {t_ids.shape}")
+    for name, arr in (("serve ids", s_ids), ("train logprobs", t_lp), ("serve logprobs", s_lp)):
+        if arr.shape != t_ids.shape:
+            return _failed(f"{name} shape {arr.shape} != train ids shape {t_ids.shape}")
+    if not (np.all(np.isfinite(t_st)) and np.all(np.isfinite(s_st))
+            and np.all(np.isfinite(t_lp)) and np.all(np.isfinite(s_lp))):
+        return _failed("non-finite value in probe state or logprobs")
 
-    # On positions where top-1 agrees, measure logprob error; where top-1 differs, check tie margin
-    agreed_lp_err = (
-        float(np.max(np.abs(t_lp[greedy_eq, 0] - s_lp[greedy_eq, 0])))
-        if np.any(greedy_eq)
-        else 0.0
-    )
+    state_err = float(np.max(np.abs(t_st - s_st))) if t_st.size else 0.0
+
+    greedy_eq = t_ids[:, 0] == s_ids[:, 0]
+    greedy_rate = float(np.mean(greedy_eq))
+
+    # Logprob error on shared ids: same token, same position, any rank.
+    shared = t_ids[:, :, None] == s_ids[:, None, :]
+    lp_diff = np.abs(t_lp[:, :, None] - s_lp[:, None, :])
+    shared_lp_err = float(np.max(np.where(shared, lp_diff, 0.0)))
 
     mismatches = np.where(~greedy_eq)[0]
     max_tie_margin = 0.0
@@ -58,7 +83,7 @@ def verify_serving_parity(
 
     passed = (
         state_err <= max_state_tol
-        and agreed_lp_err <= max_logprob_tol
+        and shared_lp_err <= max_logprob_tol
         and greedy_rate >= min_greedy_match
         and not unexplained_swap
     )
@@ -66,7 +91,7 @@ def verify_serving_parity(
         "OK"
         if passed
         else (
-            f"state_err={state_err:.5f}, lp_err={agreed_lp_err:.4f}, "
+            f"state_err={state_err:.5f}, lp_err={shared_lp_err:.4f}, "
             f"greedy={greedy_rate:.3f}, max_tie_margin={max_tie_margin:.4f}, "
             f"unexplained_swap={unexplained_swap}"
         )
@@ -74,7 +99,7 @@ def verify_serving_parity(
     return ParityReport(
         passed=passed,
         max_state_abs_err=state_err,
-        max_top5_logprob_err=agreed_lp_err,
+        max_top5_logprob_err=shared_lp_err,
         greedy_match_rate=greedy_rate,
         max_mismatch_tie_margin=max_tie_margin,
         detail=detail,

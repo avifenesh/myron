@@ -59,6 +59,8 @@ def train_causal_lm(
     target_payload_alpha: float | None = None,
     replay_alpha: float | None = None,
     use_ref_dpo: bool = False,
+    pref_beta: float | None = None,
+    pref_anchor_weight: float | None = None,
     ema_decay: float = 0.90,
     eval_every: int | None = None,
     ckpt_every: int | None = None,
@@ -145,6 +147,8 @@ def train_causal_lm(
         )
 
         mode_norm = mode.strip().lower()
+        if (pref_beta is not None or pref_anchor_weight is not None) and mode_norm not in ("smpo", "dpo", "pref"):
+            raise ValueError(f"pref_beta / pref_anchor_weight apply to smpo/dpo only, not mode='{mode}'")
         if mode_norm == "sft":
             if train_jsonl is None:
                 raise ValueError("mode='sft' requires train_jsonl")
@@ -164,6 +168,12 @@ def train_causal_lm(
                 chunk_size=chunk_size,
             )
         elif mode_norm in ("smpo", "dpo", "pref"):
+            # None keeps the mode's own default (SftPreferenceRecipe decides per mode).
+            pref_kwargs: dict[str, float] = {}
+            if pref_beta is not None:
+                pref_kwargs["beta"] = float(pref_beta)
+            if pref_anchor_weight is not None:
+                pref_kwargs["sft_anchor_weight"] = float(pref_anchor_weight)
             if train_jsonl is None:
                 raise ValueError(f"mode='{mode}' requires train_jsonl")
             pref_batches = build_preference_batches(
@@ -175,6 +185,7 @@ def train_causal_lm(
                 eval_slices=eval_slices,
                 chunk_size=chunk_size,
                 use_ref_dpo=(mode_norm == "dpo" or use_ref_dpo),
+                **pref_kwargs,
             )
         elif mode_norm in ("topk_kd", "kd", "distill"):
             if shard_dir is None:
@@ -352,6 +363,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         target_think_alpha=args.target_think_alpha,
         target_payload_alpha=args.target_payload_alpha,
         replay_alpha=args.replay_alpha,
+        pref_beta=args.pref_beta,
+        pref_anchor_weight=args.pref_anchor_weight,
         ema_decay=args.ema_decay,
         eval_every=args.eval_every,
         ckpt_every=args.ckpt_every,
@@ -462,10 +475,17 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
         return f"Verification failed ({info.get('reason', 'mismatch')}). Re-verify step by step and emit the exact required format."
 
     comp_models = tuple(m.strip() for m in args.compaction_models.split(",") if m.strip())
+    if args.max_turns < 1:
+        raise ValueError(f"--max-turns must be >= 1, got {args.max_turns}")
+    # One verification turn per ladder entry: greedy first, then 0.25 hotter per retry (capped at 1.0).
+    ladder = tuple(min(1.0, 0.25 * i) for i in range(args.max_turns))
     policy = HarvestPolicyConfig(
         max_concurrency=args.concurrency,
-        max_turns=args.max_turns,
+        temperature_ladder=ladder,
         thinking_budget_tokens=args.thinking_budget,
+        max_solve_tokens=args.max_solve_tokens,
+        cot_max_words=args.cot_max_words,
+        max_stream_seconds=args.max_stream_seconds,
         compaction_models=comp_models,
         live_status_path=Path(args.status_file) if args.status_file else None,
         control_path=Path(args.control_file) if args.control_file else None,
@@ -491,7 +511,15 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
                     )
                     + "\n"
                 )
-    print(json.dumps(dataclasses.asdict(rec), indent=2))
+    rec_json = json.dumps(dataclasses.asdict(rec), indent=2)
+    out_p.with_suffix(".receipt.json").write_text(rec_json + "\n", encoding="utf-8")
+    print(rec_json)
+    if rec.length_cutoffs:
+        print(
+            f"[harvest] {rec.length_cutoffs} teacher call(s) on {rec.items_with_length_cutoff} item(s) stopped at "
+            f"max_tokens={args.max_solve_tokens} and were rejected; raise --max-solve-tokens if this is not intended",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -652,6 +680,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--target-think-alpha", type=float, default=None, help="Selective KL alpha inside <think>...</think>")
     p_tr.add_argument("--target-payload-alpha", type=float, default=None, help="Selective KL alpha on post-</think> payload")
     p_tr.add_argument("--replay-alpha", type=float, default=None, help="Selective KL alpha on `is_replay` rows")
+    p_tr.add_argument("--pref-beta", type=float, default=None,
+                      help="smpo/dpo preference beta; default: the mode's own default")
+    p_tr.add_argument("--pref-anchor-weight", type=float, default=None,
+                      help="smpo/dpo SFT anchor weight on the chosen response; default: the mode's own default")
     p_tr.add_argument("--ema-decay", type=float, default=0.90)
     p_tr.add_argument("--eval-every", type=int, default=None)
     p_tr.add_argument("--ckpt-every", type=int, default=None)
@@ -691,8 +723,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_hv.add_argument("--qwen-subscription", action="store_true", help="Authenticate via local Qwen CLI OAuth subscription")
     p_hv.add_argument("--system-prompt", default="Solve accurately step by step.")
     p_hv.add_argument("--concurrency", type=int, default=8)
-    p_hv.add_argument("--max-turns", type=int, default=2)
+    p_hv.add_argument(
+        "--max-turns", type=int, default=2,
+        help="Verification turns per item; turn k samples at temperature min(1.0, 0.25*(k-1))",
+    )
     p_hv.add_argument("--thinking-budget", type=int, default=1200)
+    p_hv.add_argument(
+        "--max-solve-tokens", type=int, default=32768,
+        help="Output token cap per solve call (thinking budget is added on top). Calls that hit it are rejected and counted",
+    )
+    p_hv.add_argument(
+        "--cot-max-words", type=int, default=0,
+        help="> 0 rewrites verified <think> traces longer than this with a compaction call; 0 keeps teacher reasoning verbatim",
+    )
+    p_hv.add_argument(
+        "--max-stream-seconds", type=float, default=0.0,
+        help="Per-call wall-clock limit before failing over to the next model; <= 0 (default) disables it. "
+        "Stalled streams are still cut by the min tok/s floor",
+    )
     p_hv.add_argument("--rpm-limit", type=int, default=0)
     p_hv.add_argument("--tpm-limit", type=int, default=0)
     p_hv.add_argument("--status-file", default="")

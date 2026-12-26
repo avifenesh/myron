@@ -194,6 +194,11 @@ def run(args):
     if receipt.completed_steps != cfg.total_steps:
         raise RuntimeError("Incomplete classifier run")
     adapter.save(model, args.out / "adapter", name=args.model, profile=args.profile, label_names=labels)
+    # Record the trained token length next to the adapter so predict truncates the same way.
+    style_path = args.out / "adapter" / "style.json"
+    style = json.loads(style_path.read_bytes())
+    style["length"] = args.length
+    style_path.write_text(json.dumps(style, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     history = asdict(receipt)
     history["manifest_sha256"] = model.manifest_sha256
     history["length"] = args.length
