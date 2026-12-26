@@ -348,3 +348,55 @@ def test_s7_dapo_overlong_buffer_uses_requested_cache() -> None:
         assert got == pytest.approx(_trl_soft_overlong(n, lmax, lcache)), n
     with pytest.raises(ValueError, match="overlong_buffer"):
         apply_dapo_overlong_penalty(0.0, 10, True, 100, overlong_buffer=200, max_penalty=1.0)
+
+
+# ---------------------------------------------------------------------------------------------
+# s5b: the MLX runner decayed every trainable parameter (biases and norm weights too)
+# ---------------------------------------------------------------------------------------------
+
+
+def test_s5b_mlx_runner_weight_decay_skips_bias_and_norms(tmp_path) -> None:
+    mx = pytest.importorskip("mlx.core")
+    import mlx.nn as mnn
+    import numpy as np
+
+    from myron.backends.mlx_metal.runner import MlxEngineRunner, MlxTrainState
+    from myron.protocol import ParityReport, RunConfig
+
+    holder = {}
+
+    class _Net(mnn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = mnn.Linear(4, 4, bias=True)
+            self.norm = mnn.RMSNorm(4)
+
+        def __call__(self, x):
+            return self.norm(self.proj(x))
+
+    class _Recipe:
+        def build_state(self, cfg):
+            m = _Net()
+            m.proj.bias = mx.ones((4,))
+            holder["m"] = m
+            holder["w0"] = np.array(m.proj.weight)
+            return MlxTrainState(model=m)
+
+        def parity_gate(self, state):
+            return ParityReport(True, 0.0, 0.0, 1.0, 0.0)
+
+        def build_data(self, cfg):
+            return [mx.ones((1, 4))], {}
+
+        def forward_and_loss(self, state, batch):
+            return 0.0 * state.model(batch).sum(), {}  # zero gradient: only decoupled decay moves weights
+
+    cfg = RunConfig(
+        run_dir=tmp_path, total_steps=1, lr=0.5, warmup_steps=0, min_lr_ratio=1.0,
+        weight_decay=0.2, max_grad_norm=0.0, eval_every=0, ckpt_every=0,
+    )
+    MlxEngineRunner(cfg).run(_Recipe())
+    m = holder["m"]
+    np.testing.assert_allclose(np.array(m.proj.weight), holder["w0"] * (1 - 0.5 * 0.2), rtol=1e-6)
+    np.testing.assert_allclose(np.array(m.proj.bias), np.ones(4), rtol=0, atol=0)
+    np.testing.assert_allclose(np.array(m.norm.weight), np.ones(4), rtol=0, atol=0)

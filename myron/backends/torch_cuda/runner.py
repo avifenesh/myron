@@ -9,7 +9,6 @@ import json
 import math
 import os
 import random
-import re
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
@@ -21,6 +20,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from myron.backends.decay import name_excluded_from_decay
 from myron.backends.torch_cuda.dist import DistContext
 from myron.backends.torch_cuda.finite_update import check_and_clip
 from myron.backends.torch_cuda.module_modes import ModuleModes
@@ -202,10 +202,6 @@ def _resume_signature(
 
 
 _NORM_LAYER_TYPES = (nn.LayerNorm, nn.RMSNorm, nn.GroupNorm, nn.modules.batchnorm._NormBase)
-# transformers Trainer.get_decay_parameter_names (5.27.1)
-_NO_DECAY_NAME_PATTERNS = tuple(
-    re.compile(p) for p in (r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)")
-)
 
 
 def decay_parameter_names(model: nn.Module) -> set[str]:
@@ -223,7 +219,7 @@ def decay_parameter_names(model: nn.Module) -> set[str]:
     return {
         name
         for name, _ in model.named_parameters()
-        if name not in no_decay and not any(pat.search(name.lower()) for pat in _NO_DECAY_NAME_PATTERNS)
+        if name not in no_decay and not name_excluded_from_decay(name)
     }
 
 

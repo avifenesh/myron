@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
+from myron.backends.decay import name_excluded_from_decay
 from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, primary_score
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 
@@ -45,6 +46,36 @@ class MlxTrainState:
     model: Any
     optimizer: Any = None
     extra: dict[str, Any] | None = None
+
+
+def _mlx_adamw(model: Any, cfg: RunConfig, nn: Any, optim: Any) -> Any:
+    """AdamW as the CUDA runner builds it: no weight decay on biases and normalization weights, betas from cfg.
+
+    MLX defaults to no bias correction; torch.optim.AdamW (the CUDA runner) corrects.
+    """
+    from mlx.utils import tree_flatten
+
+    norm_types = tuple(
+        t for t in (getattr(nn, n, None) for n in ("LayerNorm", "RMSNorm", "GroupNorm", "BatchNorm", "InstanceNorm"))
+        if isinstance(t, type)
+    )
+    norm_owned: set[str] = set()
+    for mod_name, mod in model.named_modules():
+        if isinstance(mod, norm_types):
+            for p_name, _ in tree_flatten(mod.parameters()):
+                norm_owned.add(f"{mod_name}.{p_name}" if mod_name else p_name)
+
+    def make(wd: float) -> Any:
+        return optim.AdamW(
+            learning_rate=cfg.lr, weight_decay=wd, betas=list(cfg.adam_betas), bias_correction=True
+        )
+
+    if cfg.weight_decay == 0.0:
+        return make(0.0)
+    return optim.MultiOptimizer(
+        [make(0.0), make(cfg.weight_decay)],
+        [lambda path, _p: path in norm_owned or name_excluded_from_decay(path)],
+    )
 
 
 class MlxEngineRunner:
@@ -88,13 +119,7 @@ class MlxEngineRunner:
             if not parity.passed:
                 raise RuntimeError(f"Pre-step-1 MLX serving ParityGate failed: {parity.detail}")
 
-            opt = state.optimizer or optim.AdamW(
-                learning_rate=self.cfg.lr,
-                weight_decay=self.cfg.weight_decay,
-                betas=[0.9, 0.95],
-                # MLX defaults to no bias correction; torch.optim.AdamW (the CUDA runner) corrects.
-                bias_correction=True,
-            )
+            opt = state.optimizer or _mlx_adamw(state.model, self.cfg, nn, optim)
             state.optimizer = opt
 
             train_stream, eval_streams = recipe.build_data(self.cfg)
