@@ -262,7 +262,9 @@ def train_causal_lm(
 
                     shutil.rmtree(raw_peft)
                 exported_peft.rename(raw_peft)
-                exported_peft = merge_peft_wise_ft([raw_peft], peft_dest, attn_alpha=a_at, mlp_alpha=a_ml)
+                exported_peft = merge_peft_wise_ft(
+                    [raw_peft], peft_dest, attn_alpha=a_at, mlp_alpha=a_ml, base=wrapped.model
+                )
             (run_path / "stage_receipt.json").write_text(
                 json.dumps(
                     {
@@ -405,6 +407,7 @@ def _cmd_wise_ft(args: argparse.Namespace) -> int:
         attn_alpha=args.attn_alpha,
         mlp_alpha=args.mlp_alpha,
         anchor_dir=(args.anchor_adapter or None),
+        base=(args.base or None),
     )
     print(
         json.dumps(
@@ -710,6 +713,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--out-dir", required=True, help="Output PEFT adapter directory")
     p_wf.add_argument("--attn-alpha", type=float, default=0.94)
     p_wf.add_argument("--mlp-alpha", type=float, default=0.88)
+    p_wf.add_argument(
+        "--base",
+        default="",
+        help="Base model directory or Hub id; required to merge DoRA adapters exactly",
+    )
     p_wf.set_defaults(func=_cmd_wise_ft)
 
     # 5. harvest
