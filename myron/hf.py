@@ -53,6 +53,7 @@ class WrappedCausalLM:
     trainable_params: int = 0
     split_parity_max_err: float = 0.0
     logit_softcap: float | None = None
+    hub_kernels: bool = False
 
     def as_builder(self) -> Callable[[], tuple[nn.Module, Callable[..., Tensor], Tensor]]:
         """Return a `model_builder` closure directly consumable by any Myron `TaskRecipe`."""
@@ -276,6 +277,21 @@ def wrap_hf_causal_lm(
         cfg = getattr(model, "config", None)
         base_model_id = str(getattr(cfg, "_name_or_path", "") or "")
 
+    hub_kernels = bool(getattr(model, "use_kernels", False))
+    if hub_kernels:
+        # transformers swaps in Hub kernels (RMSNorm, SiLU-mul, rotary) when `kernels` is installed and
+        # fetches the training-mode set at the first train(). Kernelize now so a kernel that cannot be
+        # fetched (offline and not cached) fails at load, not after data preparation.
+        was_train = model.training
+        try:
+            model.train()
+        except ValueError as exc:
+            raise RuntimeError(
+                f"transformers Hub kernels could not be loaded for training ({exc}). Fetch them once online, "
+                "or pass from_pretrained_kwargs={'use_kernels': False} for plain PyTorch layers (slower)."
+            ) from exc
+        model.train(was_train)
+
     trunk, head_linear = discover_hf_trunk_and_head(model)
     softcap = extract_model_logit_softcap(model)
     if head_linear.bias is not None and float(head_linear.bias.detach().abs().max().item()) > 0.0:
@@ -368,6 +384,7 @@ def wrap_hf_causal_lm(
         trainable_params=n_trainable,
         split_parity_max_err=split_err,
         logit_softcap=softcap,
+        hub_kernels=hub_kernels,
     )
 
 
