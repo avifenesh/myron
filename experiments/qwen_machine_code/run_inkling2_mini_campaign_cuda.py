@@ -103,6 +103,16 @@ INKLING_SYSTEM_KNOW = (
 )
 
 
+def _one_kind_per_step(sft: list, pref: list, grad_accum: int) -> list:
+    """SFT batches then preference batches, each kind padded to a multiple of grad_accum by repeating its first
+    batches, so every optimizer step of the cycled stream holds one kind (the recipe refuses a mixed step)."""
+    out: list = []
+    for part in (sft, pref):
+        if part:
+            out += part + [part[i % len(part)] for i in range((-len(part)) % grad_accum)]
+    return out
+
+
 def _clear_cuda() -> None:
     gc.collect()
     if torch.cuda.is_available():
@@ -2002,15 +2012,18 @@ def run_myron_full_chained_arm(
                 if c_sub is not None and hasattr(c_sub, "use_cache"):
                     c_sub.use_cache = False
 
-            sd_batches: list[SftBatch | PreferenceBatch] = []
+            sd_sft: list[SftBatch] = []
+            sd_pref: list[PreferenceBatch] = []
             if on_policy_sft_rows:
                 n_rp = max(16, len(on_policy_sft_rows) // 3)
                 sd_mix = on_policy_sft_rows + [onpol_replay_rows[i % len(onpol_replay_rows)] for i in range(n_rp)]
-                sd_batches.extend(build_sft_batches(tok, sd_mix, batch_size=4, max_length=1024, payload_weight=2.5))
+                sd_sft.extend(build_sft_batches(tok, sd_mix, batch_size=4, max_length=1024, payload_weight=2.5))
             if smpo_pref_rows:
-                sd_batches.extend(build_preference_batches(tok, smpo_pref_rows, batch_size=2, max_length=1024))
+                sd_pref.extend(build_preference_batches(tok, smpo_pref_rows, batch_size=2, max_length=1024))
 
             sd_peak_bytes = 0
+            sd_batches = _one_kind_per_step(sd_sft, sd_pref, grad_accum=2)
+
             if sd_batches:
                 sd_dir = run_root / "stageB_runner"
                 sd_rec = CudaEngineRunner(
