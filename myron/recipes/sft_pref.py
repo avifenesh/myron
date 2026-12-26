@@ -32,24 +32,38 @@ class PreferenceBatch:
     rejected_labels: Tensor  # int64[B, Lr]
 
 
-def _sequence_mean_logprob(
+# SMPO: length-normalised margin loss with an SFT anchor on the chosen response.
+SMPO_BETA = 2.0
+SMPO_SFT_ANCHOR = 0.10
+# Reference DPO: TRL DPOConfig defaults (loss_type="sigmoid", beta=0.1, rpo_alpha=None).
+DPO_BETA = 0.1
+DPO_SFT_ANCHOR = 0.0
+
+
+def _sequence_logprob(
     backbone_fn: Callable[[Tensor], Tensor],
     lm_head_weight: Tensor,
     input_ids: Tensor,
     labels: Tensor,
     chunk_size: int = 2048,
     logit_softcap: float | None = None,
-) -> Tensor:
-    """Compute length-normalized per-sequence log-probability without materializing [B, L, V]."""
+) -> tuple[Tensor, Tensor]:
+    """Per-sequence (mean, summed) completion log-probability without materializing [B, L, V].
+
+    A row with no supervised token has mean and sum 0.
+    """
     bsz, seq_len = input_ids.shape
     hidden = backbone_fn(input_ids[:, :-1])  # [B, L-1, D]
     shift_labels = labels[:, 1:]  # [B, L-1]
-    out_logp = []
+    out_mean = []
+    out_sum = []
     for b in range(bsz):
         valid = shift_labels[b] != -100
         n_tok = int(valid.sum().item())
         if n_tok == 0:
-            out_logp.append(hidden.new_zeros((), dtype=torch.float32))
+            zero = hidden.new_zeros((), dtype=torch.float32)
+            out_mean.append(zero)
+            out_sum.append(zero)
             continue
         # chunked_linear_cross_entropy returns mean negative log-likelihood over valid tokens
         nll = chunked_linear_cross_entropy(
@@ -60,23 +74,37 @@ def _sequence_mean_logprob(
             chunk_size=chunk_size,
             logit_softcap=logit_softcap,
         )
-        out_logp.append(-nll)
-    return torch.stack(out_logp, dim=0)
+        out_mean.append(-nll)
+        out_sum.append(-nll * n_tok)
+    return torch.stack(out_mean, dim=0), torch.stack(out_sum, dim=0)
 
 
 def compute_smpo_loss(
     backbone_fn: Callable[[Tensor], Tensor],
     lm_head_weight: Tensor,
     batch: PreferenceBatch,
-    beta: float = 2.0,
+    beta: float | None = None,
     gamma_margin: float = 0.5,
-    sft_anchor_weight: float = 0.10,
+    sft_anchor_weight: float | None = None,
     model_for_ref_dpo: nn.Module | None = None,
     chunk_size: int = 2048,
     logit_softcap: float | None = None,
 ) -> tuple[Tensor, dict[str, float]]:
-    """Simple Margin Preference Optimization (SMPO) or zero-copy reference DPO when model_for_ref_dpo is set."""
-    pi_chosen = _sequence_mean_logprob(
+    """SMPO, or reference DPO when model_for_ref_dpo is set. Both average over pairs.
+
+    SMPO: -logsigmoid(beta * (mean_logp_chosen - mean_logp_rejected - gamma_margin)) with
+    length-normalised log-probs, beta 2.0 and an SFT anchor of 0.10 * mean-token NLL of chosen.
+    Reference DPO (TRL sigmoid DPO): -logsigmoid(beta * ((pc - rc) - (pr - rr))) with summed
+    completion log-probs, the reference being the model with adapters disabled, beta 0.1 and
+    no anchor. beta=None or sft_anchor_weight=None selects the mode's default. A nonzero anchor
+    in DPO mode is the mean-token NLL of chosen (TRL rpo_alpha).
+    """
+    ref_dpo = model_for_ref_dpo is not None
+    if beta is None:
+        beta = DPO_BETA if ref_dpo else SMPO_BETA
+    if sft_anchor_weight is None:
+        sft_anchor_weight = DPO_SFT_ANCHOR if ref_dpo else SMPO_SFT_ANCHOR
+    pi_chosen, pi_chosen_sum = _sequence_logprob(
         backbone_fn,
         lm_head_weight,
         batch.chosen_ids,
@@ -84,7 +112,7 @@ def compute_smpo_loss(
         chunk_size=chunk_size,
         logit_softcap=logit_softcap,
     )
-    pi_rejected = _sequence_mean_logprob(
+    pi_rejected, pi_rejected_sum = _sequence_logprob(
         backbone_fn,
         lm_head_weight,
         batch.rejected_ids,
@@ -93,9 +121,9 @@ def compute_smpo_loss(
         logit_softcap=logit_softcap,
     )
 
-    if model_for_ref_dpo is not None:
+    if ref_dpo:
         with torch.no_grad(), disable_adapters(model_for_ref_dpo):
-            ref_chosen = _sequence_mean_logprob(
+            _, ref_chosen_sum = _sequence_logprob(
                 backbone_fn,
                 lm_head_weight,
                 batch.chosen_ids,
@@ -103,7 +131,7 @@ def compute_smpo_loss(
                 chunk_size=chunk_size,
                 logit_softcap=logit_softcap,
             )
-            ref_rejected = _sequence_mean_logprob(
+            _, ref_rejected_sum = _sequence_logprob(
                 backbone_fn,
                 lm_head_weight,
                 batch.rejected_ids,
@@ -111,14 +139,17 @@ def compute_smpo_loss(
                 chunk_size=chunk_size,
                 logit_softcap=logit_softcap,
             )
-        logits = beta * ((pi_chosen - ref_chosen) - (pi_rejected - ref_rejected))
+        chosen_reward = pi_chosen_sum - ref_chosen_sum
+        rejected_reward = pi_rejected_sum - ref_rejected_sum
+        logits = beta * (chosen_reward - rejected_reward)
+        win_rate = float((chosen_reward > rejected_reward).float().mean().item())
     else:
         logits = beta * (pi_chosen - pi_rejected - gamma_margin)
+        win_rate = float((pi_chosen > pi_rejected).float().mean().item())
 
     pref_loss = -F.logsigmoid(logits).mean()
     sft_nll = -pi_chosen.mean()
-    total = pref_loss + sft_anchor_weight * sft_nll
-    win_rate = float((pi_chosen > pi_rejected).float().mean().item())
+    total = pref_loss + sft_anchor_weight * sft_nll if sft_anchor_weight else pref_loss
     return total, {
         "pref_loss": float(pref_loss.detach().item()),
         "sft_nll": float(sft_nll.detach().item()),
@@ -139,7 +170,11 @@ class SftPreferenceRecipe:
         use_ref_dpo: bool = False,
         slice_evaluator: Callable[[nn.Module, str, Iterable[SftBatch]], SliceMetric] | None = None,
         logit_softcap: float | None = None,
+        beta: float | None = None,
+        sft_anchor_weight: float | None = None,
     ) -> None:
+        """beta and sft_anchor_weight apply to preference batches; None keeps the mode's default
+        (SMPO 2.0 / 0.10, reference DPO 0.1 / 0.0)."""
         self.model_builder = model_builder
         self.train_batches = train_batches
         self.eval_slices = eval_slices
@@ -148,6 +183,8 @@ class SftPreferenceRecipe:
         self.use_ref_dpo = use_ref_dpo
         self.slice_evaluator = slice_evaluator
         self.logit_softcap = logit_softcap
+        self.beta = beta
+        self.sft_anchor_weight = sft_anchor_weight
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
@@ -203,6 +240,8 @@ class SftPreferenceRecipe:
                 backbone_fn,
                 lm_head_w,
                 batch,
+                beta=self.beta,
+                sft_anchor_weight=self.sft_anchor_weight,
                 model_for_ref_dpo=state.model if self.use_ref_dpo else None,
                 chunk_size=self.chunk_size,
                 logit_softcap=softcap,
@@ -228,9 +267,22 @@ class SftPreferenceRecipe:
         )
         return loss, {"ce_loss": float(loss.detach().item())}
 
+    def loss_item_count(self, state: TorchTrainState, batch: SftBatch | PreferenceBatch) -> float:
+        """Items forward_and_loss averages over: pairs for preference batches; for SFT the
+        token-weight sum over supervised targets (valid target tokens without weights)."""
+        if isinstance(batch, PreferenceBatch):
+            return float(batch.chosen_ids.shape[0])
+        valid = batch.labels[:, 1:] != -100
+        if batch.token_weights is None:
+            return float(valid.sum().item())
+        w = batch.token_weights[:, 1:].to(device=valid.device, dtype=torch.float32)
+        return float(w[valid].sum().item())
+
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        """Token-weighted mean log-probability of supervised targets; count is the number of
+        examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
         if self.slice_evaluator is not None:
             return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
@@ -240,7 +292,8 @@ class SftPreferenceRecipe:
         dev = lm_head_w.device
 
         total_nll = 0.0
-        n_batches = 0
+        n_tokens = 0
+        n_examples = 0
         for b in batches:
             in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
             lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
@@ -254,8 +307,10 @@ class SftPreferenceRecipe:
                 chunk_size=self.chunk_size,
                 logit_softcap=softcap,
             )
-            total_nll += float(nll.item())
-            n_batches += 1
+            n_valid = int((labels != -100).sum().item())
+            total_nll += float(nll.item()) * n_valid
+            n_tokens += n_valid
+            n_examples += int(in_ids.shape[0])
         # Negate NLL so higher_is_better=True (-NLL == mean token log-probability) works uniformly
-        mean_logp = -(total_nll / max(1, n_batches))
-        return SliceMetric(score=mean_logp, count=max(1, n_batches) * 16)
+        mean_logp = -(total_nll / n_tokens) if n_tokens > 0 else float("nan")
+        return SliceMetric(score=mean_logp, count=n_examples)

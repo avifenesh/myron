@@ -264,11 +264,10 @@ def test_loop3_ddp_globally_unused_param_is_not_updated(tmp_path: Path) -> None:
 def test_loop_cov_clip_is_global_norm_after_accumulation(tmp_path: Path) -> None:
     # coverage: correct
     small, large = _uneven_pair()
-    # Expected: the accumulated grad (mean of per-micro token means, the runner's own semantics)
-    # clipped as one vector over all trainable params.
-    m1 = _reference_token_mean_grad([small])
-    m2 = _reference_token_mean_grad([large])
-    g = {n: 0.5 * (m1[n] + m2[n]) for n in m1}
+    # Expected: the accumulated grad clipped as one vector over all trainable params.
+    # The accumulated grad is the token mean over both micro-batches: the loop1 fix replaced the
+    # old mean of per-micro token means, which this coverage test had encoded.
+    g = _reference_token_mean_grad([small, large])
     norm = float(torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(v) for v in g.values()])))
     limit = norm / 4.0
     acc = _run_and_delta(tmp_path / "c", [small, large], grad_accum=2, max_grad_norm=limit)

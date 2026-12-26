@@ -29,7 +29,7 @@ from myron.backends.torch_cuda.optimizer_identity import (
 )
 from myron.backends.torch_cuda.partial_resume import PartialResume
 from myron.backends.torch_cuda.rank_rng import RankRng
-from myron.contracts.val_delta import ValDeltaGate
+from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, primary_score
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import CpuEmaTracker, DeviceEmaTracker
 
@@ -244,6 +244,8 @@ class CudaEngineRunner:
         self._resume_identity: str | None = None
         self._optimizer_key: str | None = None
         self._partial: PartialResume | None = None
+        self._world_size = 1
+        self._legacy_rng: dict[str, Any] | None = None
 
     def _export(self, model: nn.Module) -> tuple[dict[str, torch.Tensor], bool]:
         if self._partial is not None:
@@ -277,6 +279,9 @@ class CudaEngineRunner:
             "model": mut_sd,
             "is_partial": is_partial,
             "optimizer": opt_state,
+            # The batch cursor is per rank and counts micro-batches: bind the layout it assumes.
+            "world_size": self._world_size,
+            "grad_accum": self.cfg.grad_accum,
             "gate": {
                 "step0": self.gate.step0,
                 "best_primary": self.gate.best_primary,
@@ -309,6 +314,15 @@ class CudaEngineRunner:
             raise ValueError("Invalid checkpoint payload")
         if payload.get("resume_identity") != self._resume_identity:
             raise ValueError("Cannot resume: input stream or training settings differ from the checkpoint")
+        # Checkpoints written before these keys existed cannot be checked here.
+        for key, live in (("world_size", self._world_size), ("grad_accum", self.cfg.grad_accum)):
+            saved = payload.get(key)
+            if saved is not None and saved != live:
+                raise ValueError(
+                    f"Cannot resume: checkpoint was written with {key}={saved}, this run has "
+                    f"{key}={live}. The per-rank batch cursor would skip or repeat batches; "
+                    "resume with the original setting or start a new run directory."
+                )
         if self._resume_identity is not None:
             step, cursor = payload.get("step"), payload.get("batches_consumed")
             if (
@@ -402,11 +416,8 @@ class CudaEngineRunner:
         model.load_state_dict(payload["model"], strict=not bool(payload.get("is_partial", False)))
         optimizer.load_state_dict(payload["optimizer"])
         if rng is None:
-            random.setstate(payload["py_rng"])
-            np.random.set_state(payload["np_rng"])
-            torch.set_rng_state(payload["torch_rng"])
-            if torch.cuda.is_available() and payload.get("cuda_rng") is not None:
-                torch.cuda.set_rng_state_all(payload["cuda_rng"])
+            # Applied after the data cursor seek: iterating the stream can draw from these generators.
+            self._legacy_rng = {k: payload.get(k) for k in ("py_rng", "np_rng", "torch_rng", "cuda_rng")}
 
         g = payload["gate"]
         self.gate.step0 = g["step0"]
@@ -443,14 +454,8 @@ class CudaEngineRunner:
                 for s_name, s_batches in eval_streams.items():
                     slice_results[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
 
-            if self.cfg.primary_metric in slice_results:
-                weighted_primary = slice_results[self.cfg.primary_metric].score
-            else:
-                total_weight = sum(max(1, m.count) for m in slice_results.values())
-                weighted_primary = sum(m.score * max(1, m.count) for m in slice_results.values()) / max(
-                    1, total_weight
-                )
-            scores = SliceScores(step=step, primary=weighted_primary, slices=slice_results)
+            primary = primary_score(slice_results, self.cfg.primary_metric)
+            scores = SliceScores(step=step, primary=primary, slices=slice_results)
             decision = self.gate.evaluate(scores)
 
             if decision.promote_best:
@@ -482,6 +487,38 @@ class CudaEngineRunner:
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
 
+    def _micro_weights(
+        self,
+        recipe: TaskRecipe[Any, Any],
+        state: TorchTrainState,
+        micro: list[Any],
+        dctx: DistContext,
+        device: torch.device,
+    ) -> list[tuple[float, float | None]] | None:
+        """Loss scale per micro-batch so one optimizer step equals one global batch.
+
+        With recipe.loss_item_count, micro-batch i on a rank is scaled by n_i * world_size /
+        N_global (the gradient all-reduce divides by world_size), so the step is the mean over
+        every loss item of every micro-batch and rank; its second entry n_i / n_local weights
+        logged recipe metrics. Without the hook each entry is (grad_accum, None): divide by
+        grad_accum. Returns None when no rank has any loss item.
+        """
+        count_fn = getattr(recipe, "loss_item_count", None)
+        if count_fn is None:
+            return [(float(len(micro)), None)] * len(micro)
+        counts = []
+        for i, batch in enumerate(micro):
+            n = float(count_fn(state, batch))
+            if not math.isfinite(n) or n < 0.0:
+                raise ValueError(f"loss_item_count returned {n} for micro-batch {i}; need a finite count >= 0")
+            counts.append(n)
+        local = sum(counts)
+        total = dctx.all_reduce_sum(local, device)
+        if total <= 0.0:
+            return None
+        scale = float(dctx.world_size) / total
+        return [(n * scale, n / local if local > 0.0 else 0.0) for n in counts]
+
     def run(self, recipe: TaskRecipe[TorchTrainState, Any]) -> StageReceipt:
         t0 = time.perf_counter()
         dctx = DistContext.detect_and_init()
@@ -490,6 +527,8 @@ class CudaEngineRunner:
                 self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
             dctx.barrier()
             self._seed_all(self.cfg.seed)
+            self._world_size = dctx.world_size
+            self._legacy_rng = None
 
             state = recipe.build_state(self.cfg)
             # All ranks enter the same collectives, even if only one hook is missing or fails.
@@ -523,6 +562,8 @@ class CudaEngineRunner:
                     ema = CpuEmaTracker(state.model, decay=self.cfg.ema_decay)
 
                 train_stream, eval_streams = recipe.build_data(self.cfg)
+                if eval_streams:
+                    check_primary_metric(self.cfg.primary_metric, eval_streams.keys())
                 self._optimizer_key = (
                     optimizer_identity(state.model, optimizer)
                     if self.cfg.torch_strict_optimizer_resume is True
@@ -608,9 +649,16 @@ class CudaEngineRunner:
                         "Training stream yielded no batches (empty iterable or exhausted one-shot iterator)"
                     ) from seek_error
 
+            # Seeking a deterministic stream can consume default generator draws.
             if rng is not None:
-                # Seeking a deterministic stream can consume default generator draws.
                 rng.restore()
+            elif self._legacy_rng is not None:
+                saved, self._legacy_rng = self._legacy_rng, None
+                random.setstate(saved["py_rng"])
+                np.random.set_state(saved["np_rng"])
+                torch.set_rng_state(saved["torch_rng"])
+                if torch.cuda.is_available() and saved["cuda_rng"] is not None:
+                    torch.cuda.set_rng_state_all(saved["cuda_rng"])
 
             log_path = self.cfg.run_dir / "log.jsonl"
             stopped_by_deadline = False
@@ -734,19 +782,13 @@ class CudaEngineRunner:
                     step_loss = 0.0
                     agg_metrics: dict[str, float] = {}
 
+                    # Fetch the whole step first so item counts are known before any backward.
+                    micro: list[Any] = []
                     stream_error: Exception | None = None
                     try:
                         for _ in range(self.cfg.grad_accum):
-                            batch = next(batch_iter)
+                            micro.append(next(batch_iter))
                             batches_consumed += 1
-                            loss, met = recipe.forward_and_loss(state, batch)
-                            scaled_loss = loss / float(self.cfg.grad_accum)
-                            scaled_loss.backward()
-                            step_loss += float(loss.detach().item()) / float(self.cfg.grad_accum)
-                            for k, v in met.items():
-                                agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) / float(
-                                    self.cfg.grad_accum
-                                )
                     except _StreamExhaustedError as exc:
                         if not dctx.is_distributed:
                             raise ValueError(str(exc)) from None
@@ -759,16 +801,36 @@ class CudaEngineRunner:
                             "Training stream yielded no batches (empty iterable or exhausted one-shot iterator)"
                         ) from stream_error
 
-                    dctx.all_reduce_trainable_grads(trainable)
-                    if dctx.is_distributed:
-                        step_loss = dctx.all_reduce_scalar(step_loss, trainable[0].device)
+                    weights = self._micro_weights(recipe, state, micro, dctx, trainable[0].device)
+                    if weights is not None:
+                        for batch, (w, mw) in zip(micro, weights):
+                            if w == 0.0:
+                                continue
+                            loss, met = recipe.forward_and_loss(state, batch)
+                            if mw is None:
+                                (loss / w).backward()
+                                step_loss += float(loss.detach().item()) / w
+                            else:
+                                (loss * w).backward()
+                                step_loss += float(loss.detach().item()) * w
+                            for k, v in met.items():
+                                m = float(v) / w if mw is None else float(v) * mw
+                                agg_metrics[k] = agg_metrics.get(k, 0.0) + m
 
-                    if finite_limit is not None:
-                        check_and_clip(trainable, step_loss, finite_limit, dctx)
-                    elif self.cfg.max_grad_norm > 0.0:
-                        torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
+                        dctx.all_reduce_trainable_grads(trainable)
+                        if dctx.is_distributed:
+                            # Rank terms are pre-scaled by world_size, so the rank mean is the global mean.
+                            step_loss = dctx.all_reduce_scalar(step_loss, trainable[0].device)
 
-                    optimizer.step()
+                        if finite_limit is not None:
+                            check_and_clip(trainable, step_loss, finite_limit, dctx)
+                        elif self.cfg.max_grad_norm > 0.0:
+                            torch.nn.utils.clip_grad_norm_(trainable, self.cfg.max_grad_norm)
+
+                        optimizer.step()
+                    else:
+                        # No loss items on any rank: nothing to learn from. Keep the schedule moving.
+                        agg_metrics["no_signal"] = 1.0
                     if torch.cuda.is_available():
                         train_peak_bytes = max(train_peak_bytes, int(torch.cuda.max_memory_allocated()))
                     step += 1

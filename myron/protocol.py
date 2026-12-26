@@ -28,6 +28,7 @@ class RunConfig:
     ema_decay: float = 0.0  # > 0 enables async CPU EMA tracking
     save_trainable_only: bool = False  # Save only trainable params + buffers (50x leaner PEFT checkpoints)
     seed: int = 42
+    # An eval slice name, or "primary" for the uniform mean over slices. Any other name raises.
     primary_metric: str = "primary"
     higher_is_better: bool = True
     # PyTorch only. End timing evaluates cosine at the update being applied (1..total_steps).
@@ -119,7 +120,14 @@ class StageReceipt:
 
 
 class TaskRecipe(Protocol[StateT, BatchT]):
-    """Five-hook seam: tokens, cached hidden shards, anchored blocks, or streaming audio."""
+    """Five-hook seam: tokens, cached hidden shards, anchored blocks, or streaming audio.
+
+    Optional sixth hook, `loss_item_count(state, batch) -> float`: the number of items (valid
+    tokens, token-weight sum, sequences, pairs) that forward_and_loss's mean loss divides by.
+    When present, the torch runner calls it for every micro-batch of a step before any
+    backward, sums it across micro-batches and ranks, and weights each micro-batch's loss by
+    its share, so the step equals one global batch. Without it micro-batches weigh 1/grad_accum.
+    """
 
     def build_state(self, cfg: RunConfig) -> StateT: ...
 

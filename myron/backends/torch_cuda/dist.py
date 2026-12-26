@@ -1,7 +1,7 @@
 """Zero-wrapper multi-GPU `torchrun` data-parallel coordinator (`NCCL` / `Gloo`).
 
 Synchronizes trainable adapter/sidecar/drafter gradients via a single coalesced `fp32`
-`all_reduce(AVG)` per optimizer step. Avoids `DistributedDataParallel` `.module.` prefix
+`all_reduce(AVG)` per optimizer step; parameters no rank produced a gradient for keep `grad=None`. Avoids `DistributedDataParallel` `.module.` prefix
 drift and double-forward autograd bucket errors on SMPO/DPO/GSPO recipes.
 """
 
@@ -83,35 +83,57 @@ class DistContext:
 
     @torch.no_grad()
     def all_reduce_trainable_grads(self, trainable: Sequence[nn.Parameter]) -> None:
-        """Coalesce trainable gradients into one contiguous fp32 buffer and run a single `all_reduce`."""
+        """Average trainable gradients across ranks with one coalesced fp32 `all_reduce`.
+
+        A has-grad flag per parameter rides in the same buffer. A parameter that no rank
+        produced a gradient for keeps `grad=None`, as under `DistributedDataParallel`, so
+        AdamW applies neither weight decay nor momentum to it.
+        """
         if not self.is_distributed or not trainable:
             return
         dev = trainable[0].device
         total_numel = sum(p.numel() for p in trainable)
-        flat = torch.empty((total_numel,), device=dev, dtype=torch.float32)
+        n_params = len(trainable)
+        flat = torch.empty((total_numel + n_params,), device=dev, dtype=torch.float32)
 
         offset = 0
-        for p in trainable:
+        for i, p in enumerate(trainable):
             n = p.numel()
             if p.grad is None:
                 flat[offset : offset + n].zero_()
+                flat[total_numel + i] = 0.0
             else:
                 flat[offset : offset + n].copy_(p.grad.detach().reshape(-1).float())
+                flat[total_numel + i] = 1.0
             offset += n
 
         # Use SUM + manual `/ world_size` so both NCCL and Gloo behave identically across dtypes
         dist.all_reduce(flat, op=dist.ReduceOp.SUM)
-        flat.mul_(1.0 / float(self.world_size))
+        has_grad = flat[total_numel:].tolist()
+        grads = flat[:total_numel]
+        grads.mul_(1.0 / float(self.world_size))
 
         offset = 0
-        for p in trainable:
+        for i, p in enumerate(trainable):
             n = p.numel()
-            chunk = flat[offset : offset + n].view_as(p).to(dtype=p.dtype)
-            if p.grad is None:
-                p.grad = chunk.clone()
+            if has_grad[i] == 0.0:
+                p.grad = None
             else:
-                p.grad.copy_(chunk)
+                chunk = grads[offset : offset + n].view_as(p).to(dtype=p.dtype)
+                if p.grad is None:
+                    p.grad = chunk.clone()
+                else:
+                    p.grad.copy_(chunk)
             offset += n
+
+    @torch.no_grad()
+    def all_reduce_sum(self, value: float, device: torch.device) -> float:
+        """Sum a scalar across ranks (fp64 so integer counts stay exact)."""
+        if not self.is_distributed:
+            return value
+        t = torch.tensor([value], device=device, dtype=torch.float64)
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+        return float(t.item())
 
     @torch.no_grad()
     def all_reduce_scalar(self, value: float, device: torch.device) -> float:

@@ -105,7 +105,8 @@ class AutonomousStageChainer:
         ):
             base_sd = base_state_dict_fn()
             soup_sd = uniform_swa_soup(collected_best_sds)
-            wf_gate = ValDeltaGate(higher_is_better=True)
+            # The sweep scores candidates with the final stage's metric, so it uses that direction.
+            wf_gate = ValDeltaGate(higher_is_better=stages[-1].config.higher_is_better)
             # Anchor step0 baseline at the raw base checkpoint or final stage checkpoint
             wf_gate.evaluate(slice_evaluator_fn(final_sd))
             w_alphas, w_sd, _ = sweep_layerwise_wise_ft(

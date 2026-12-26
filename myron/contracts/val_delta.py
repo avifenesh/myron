@@ -2,9 +2,33 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+import math
+from typing import Iterable, Mapping
 
-from myron.protocol import GateDecision, SliceScores
+from myron.protocol import GateDecision, SliceMetric, SliceScores
+
+# RunConfig.primary_metric value that selects the uniform mean over all eval slices.
+UNIFORM_SLICE_MEAN = "primary"
+
+
+def check_primary_metric(primary_metric: str, slice_names: Iterable[str]) -> None:
+    """Raise unless primary_metric names an eval slice or the uniform slice mean."""
+    names = list(slice_names)
+    if primary_metric not in names and primary_metric != UNIFORM_SLICE_MEAN:
+        raise ValueError(
+            f"primary_metric {primary_metric!r} is not an eval slice (slices: {sorted(names)}); "
+            f"use {UNIFORM_SLICE_MEAN!r} for the uniform slice mean"
+        )
+
+
+def primary_score(slices: Mapping[str, SliceMetric], primary_metric: str) -> float:
+    """The named slice's score, or the unweighted mean over slices for UNIFORM_SLICE_MEAN."""
+    check_primary_metric(primary_metric, slices.keys())
+    if primary_metric in slices:
+        return slices[primary_metric].score
+    if not slices:
+        raise ValueError("Cannot compute a primary metric without eval slices")
+    return sum(m.score for m in slices.values()) / len(slices)
 
 
 class ValDeltaGate:
@@ -33,6 +57,8 @@ class ValDeltaGate:
         return (cur - ref) if self.higher_is_better else (ref - cur)
 
     def _is_better_or_equal(self, cur: float, best: float | None) -> bool:
+        if math.isnan(cur):
+            return False
         if best is None:
             return True
         return (cur >= best) if self.higher_is_better else (cur <= best)
@@ -57,8 +83,13 @@ class ValDeltaGate:
             delt = round(self._signed_improvement(metric.score, base_score), 6)
             deltas[name] = delt
             tol = self.tolerance_for(name, metric.count)
-            if delt < tol:
+            # A NaN score cannot show non-regression.
+            if math.isnan(delt) or delt < tol:
                 breaches.append((name, delt, tol))
+        # A slice measured at step 0 that is no longer reported cannot show non-regression.
+        for name, base in self.step0.slices.items():
+            if name not in current.slices:
+                breaches.append((name, float("-inf"), self.tolerance_for(name, base.count)))
 
         raw_better = self._is_better_or_equal(current.primary, self.best_raw_primary)
         if raw_better:
