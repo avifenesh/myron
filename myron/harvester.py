@@ -30,6 +30,7 @@ class ChatCompletionResult:
     completion_tokens: int = 0
     latency_ms: float = 0.0
     top_logprobs: list[dict[str, float]] | None = None
+    # "length" when the server stopped at max_tokens (finish_reason == "length"): the text is truncated.
     cutoff_reason: str = ""
 
     def combined_think_response(self) -> str:
@@ -465,10 +466,8 @@ class OpenAICompatibleHarvestClient:
                     if (enable_thinking and thinking_budget_tokens is not None and thinking_budget_tokens > 0)
                     else max_tokens
                 )
-                self.governor.acquire(
-                    max(est_tok, min(http_max_tokens, max_tokens + 600)),
-                    cancel_event=cancel_event,
-                )
+                # Reserve the estimate; record_actual_delta below corrects the ledger by (actual - est_tok).
+                self.governor.acquire(est_tok, cancel_event=cancel_event)
                 payload: dict[str, Any] = {
                     "model": model_id,
                     "messages": [dict(m) for m in messages],
@@ -517,6 +516,7 @@ class OpenAICompatibleHarvestClient:
                         chunk_idx = 0
                         p_tok = 0
                         c_tok = 0
+                        finish_reason = ""
                         with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
                             for raw_ln in resp:
                                 if cancel_event is not None and cancel_event.is_set():
@@ -539,6 +539,9 @@ class OpenAICompatibleHarvestClient:
                                     c_tok = int(u_ev.get("completion_tokens", c_tok))
                                 choices = ev.get("choices") or []
                                 if choices:
+                                    fr_ev = choices[0].get("finish_reason")
+                                    if fr_ev:
+                                        finish_reason = str(fr_ev)
                                     delta = choices[0].get("delta") or {}
                                     rc_d = delta.get("reasoning_content")
                                     if rc_d:
@@ -605,6 +608,7 @@ class OpenAICompatibleHarvestClient:
                             completion_tokens=c_tok,
                             latency_ms=round(dt_ms, 2),
                             top_logprobs=None,
+                            cutoff_reason="length" if finish_reason == "length" else "",
                         )
 
                     with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
@@ -645,6 +649,7 @@ class OpenAICompatibleHarvestClient:
                         completion_tokens=c_tok,
                         latency_ms=round(dt_ms, 2),
                         top_logprobs=extracted_lp,
+                        cutoff_reason="length" if choice.get("finish_reason") == "length" else "",
                     )
                 except InterruptedError:
                     raise
@@ -715,8 +720,13 @@ class HarvestPolicyConfig:
     max_concurrency: int = 16
     temperature_ladder: tuple[float, ...] = (0.0, 0.25, 0.50)
     enable_teacher_thinking: bool = True
-    max_solve_tokens: int = 1500
-    cot_max_words: int = 220  # <= 0 disables verified CoT compaction
+    # Output cap per solve call (answer tokens; the thinking budget is added on top when thinking is on).
+    # Sized for full teacher reasoning: Qwen3 recommends 32,768 output tokens. A call that hits the cap
+    # comes back with cutoff_reason == "length" and is never admitted.
+    max_solve_tokens: int = 32768
+    # > 0 rewrites verified <think> traces longer than this many words with a compaction call.
+    # Off by default: teacher reasoning is kept verbatim.
+    cot_max_words: int = 0
     max_compact_tokens: int = 750
     fallback_policy: str = "strict_teacher_only"  # "strict_teacher_only" | "oracle_guided_teacher"
     top_logprobs: int | None = None
@@ -726,7 +736,9 @@ class HarvestPolicyConfig:
     turn_thinking_schedule: tuple[bool, ...] | None = None  # e.g. (False, True) = fast inline speculation -> deep thinking escalation
     thinking_budget_tokens: int = 900  # <= 0 disables Turn-1 thinking token cap
     escalation_thinking_budget_tokens: int = 1600  # Turn-2+ thinking token cap
-    max_stream_seconds: float = 42.0  # Per-call wall-clock timeout before failing over
+    # Per-call wall-clock timeout before failing over; <= 0 disables. Off by default: a full reasoning
+    # trace can take minutes, and stalled streams are already cut by min_tok_per_s.
+    max_stream_seconds: float = 0.0
     min_tok_per_s: float = 12.0  # Abort stalled streams below floor after 10s grace
     fast_tier_models: tuple[str, ...] = ()  # Prioritized on Turn 1
     heavy_tier_models: tuple[str, ...] = ()  # Escalated to on Turn >= 2
@@ -781,6 +793,7 @@ class HarvestedTrace:
     completion_tokens: int = 0
     total_latency_ms: float = 0.0
     failed_attempts: tuple[str, ...] = ()
+    length_cutoffs: int = 0  # teacher calls for this item that stopped at max_tokens (rejected)
 
 
 @dataclass(frozen=True)
@@ -815,6 +828,9 @@ class HarvestTelemetryReceipt:
     worker_utilization: float = 0.0
     per_model_telemetry: Mapping[str, Any] = field(default_factory=dict)
     control_events_applied: tuple[str, ...] = ()
+    length_cutoffs: int = 0  # teacher calls that stopped at max_tokens; never admitted
+    items_with_length_cutoff: int = 0
+    effective_caps: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _cot_word_count(text: str) -> int:
@@ -1357,6 +1373,8 @@ class VerifiedDistillHarvester:
             ignore_disabled_for_preferred=bool(self.policy.compaction_models),
         )
         call_latencies.append(res.latency_ms)
+        if res.cutoff_reason == "length":
+            return verified_resp, False, 1, res.prompt_tokens, res.completion_tokens, res.latency_ms
         cand = _wrap_tagless_derivation_in_think(res.combined_think_response(), fallback_tail=final_tail)
         ok, _ = self.verifier_fn(item, cand)
         if ok and "<think>" in cand.lower() and "</think>" in cand.lower() and _cot_word_count(cand) >= 4:
@@ -1427,6 +1445,7 @@ class VerifiedDistillHarvester:
         tot_ms = 0.0
         call_lats: list[float] = []
         failed_attempts: list[str] = []
+        length_cutoffs = 0
 
         for turn_idx, temp in enumerate(self.policy.temperature_ladder, start=1):
             if cancel_ev.is_set() or self._stop_now_event.is_set():
@@ -1455,6 +1474,8 @@ class VerifiedDistillHarvester:
             )
 
             def _verify_candidate(cand_r: ChatCompletionResult) -> bool:
+                if cand_r.cutoff_reason == "length":
+                    return False
                 comb_c = _wrap_tagless_derivation_in_think(cand_r.combined_think_response())
                 ok_c, _ = self.verifier_fn(item, comb_c)
                 return bool(ok_c)
@@ -1485,10 +1506,15 @@ class VerifiedDistillHarvester:
             call_lats.append(res.latency_ms)
 
             combined = _wrap_tagless_derivation_in_think(res.combined_think_response())
-            try:
-                ok, v_meta = self.verifier_fn(item, combined)
-            except Exception as v_exc:
-                ok, v_meta = False, {"reason": f"verifier_exception:{type(v_exc).__name__}:{v_exc}"}
+            if res.cutoff_reason == "length":
+                # A truncated answer is never admitted, whatever the verifier would say about it.
+                length_cutoffs += 1
+                ok, v_meta = False, {"reason": "length_cutoff", "max_tokens": self.policy.max_solve_tokens}
+            else:
+                try:
+                    ok, v_meta = self.verifier_fn(item, combined)
+                except Exception as v_exc:
+                    ok, v_meta = False, {"reason": f"verifier_exception:{type(v_exc).__name__}:{v_exc}"}
             if hasattr(self.client, "record_verify_outcome"):
                 self.client.record_verify_outcome(res.model_used, ok)  # type: ignore[attr-defined]
 
@@ -1513,11 +1539,12 @@ class VerifiedDistillHarvester:
                         completion_tokens=c_toks + ex_c,
                         total_latency_ms=round(tot_ms + ex_ms, 2),
                         failed_attempts=tuple(failed_attempts),
+                        length_cutoffs=length_cutoffs,
                     ),
                     call_lats,
                 )
 
-            failed_attempts.append(combined)
+            failed_attempts.append(f"turn_{turn_idx}_length_cutoff:{combined}" if res.cutoff_reason == "length" else combined)
             if turn_idx < len(self.policy.temperature_ladder):
                 diag = self.diagnostic_fn(item, combined, v_meta)
                 short_prev = combined.split("</think>")[-1].strip() if "</think>" in combined else combined[-500:]
@@ -1558,7 +1585,11 @@ class VerifiedDistillHarvester:
                 tot_ms += res_g.latency_ms
                 call_lats.append(res_g.latency_ms)
                 comb_g = _wrap_tagless_derivation_in_think(res_g.combined_think_response())
-                ok_g, _ = self.verifier_fn(item, comb_g)
+                if res_g.cutoff_reason == "length":
+                    length_cutoffs += 1
+                    ok_g = False
+                else:
+                    ok_g, _ = self.verifier_fn(item, comb_g)
                 if ok_g and _cot_word_count(comb_g) >= 25:
                     return (
                         HarvestedTrace(
@@ -1577,6 +1608,7 @@ class VerifiedDistillHarvester:
                             completion_tokens=c_toks,
                             total_latency_ms=round(tot_ms, 2),
                             failed_attempts=tuple(failed_attempts),
+                            length_cutoffs=length_cutoffs,
                         ),
                         call_lats,
                     )
@@ -1597,6 +1629,7 @@ class VerifiedDistillHarvester:
                 completion_tokens=c_toks,
                 total_latency_ms=round(tot_ms, 2),
                 failed_attempts=tuple(failed_attempts),
+                length_cutoffs=length_cutoffs,
             ),
             call_lats,
         )
@@ -1633,6 +1666,7 @@ class VerifiedDistillHarvester:
                 completion_tokens=tr.completion_tokens + ex_c,
                 total_latency_ms=round(tr.total_latency_ms + ex_ms, 2),
                 failed_attempts=tr.failed_attempts,
+                length_cutoffs=tr.length_cutoffs,
             )
             self._record_token_accounting_and_yield_governor(ex_p, ex_c, comp_txt, True)
             return updated, call_lats
@@ -1947,5 +1981,17 @@ class VerifiedDistillHarvester:
             worker_utilization=float(p_vs_c["worker_utilization"]),
             per_model_telemetry=final_snap["per_model_telemetry"],
             control_events_applied=tuple(final_snap["control_events_applied"]),
+            length_cutoffs=sum(t.length_cutoffs for t in ordered),
+            items_with_length_cutoff=sum(1 for t in ordered if t.length_cutoffs > 0),
+            effective_caps={
+                "max_solve_tokens": self.policy.max_solve_tokens,
+                "thinking_budget_tokens": self.policy.thinking_budget_tokens,
+                "effective_thinking_budget_final": int(final_snap["effective_thinking_budget_tokens"]),
+                "escalation_thinking_budget_tokens": self.policy.escalation_thinking_budget_tokens,
+                "max_stream_seconds": self._effective_max_stream_s,
+                "cot_max_words": self.policy.cot_max_words,
+                "max_compact_tokens": self.policy.max_compact_tokens,
+                "turns": len(self.policy.temperature_ladder),
+            },
         )
         return ordered, receipt
