@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import inspect
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ class _PreparedRollouts:
     resample_rounds: int
     mean_reward: float
     param_version: tuple[int, int] = (0, 0)  # policy version the rollouts were sampled from
+    replay_batch: SftBatch | None = None  # SFT replay batch drawn for this micro-batch, if replay is on
 
 
 _ROLLOUT_CACHE_ATTR = "_myron_prepared_rollouts"
@@ -116,6 +118,48 @@ def _backbone_accepts(fn: Callable[..., Tensor]) -> tuple[bool, bool]:
         return False, False
     var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     return ("attention_mask" in params or var_kw), ("position_ids" in params or var_kw)
+
+
+class _BackboneCall(nn.Module):
+    """Runs a builder's `backbone_fn` with `policy` as a submodule, so `functional_call` can swap its tensors."""
+
+    def __init__(self, policy: nn.Module, backbone_fn: Callable[..., Tensor]) -> None:
+        super().__init__()
+        self.policy = policy
+        self.backbone_fn = backbone_fn
+
+    def forward(self, *args: object, **kwargs: object) -> Tensor:
+        return self.backbone_fn(*args, **kwargs)
+
+
+def _frozen_reference(
+    model: nn.Module, backbone_fn: Callable[..., Tensor], lm_head_weight: Tensor
+) -> tuple[nn.Module, Callable[..., Tensor], Tensor]:
+    """A frozen deep copy of the initial policy and a backbone / head pair that score with the copy.
+
+    `backbone_fn` usually closes over the policy's own submodules (`wrap_hf_causal_lm`, a bound method),
+    so it cannot simply be pointed at a copy. The reference backbone runs the same function with every
+    parameter and buffer of the policy swapped for the copy's (`torch.func.functional_call`), which works
+    for any builder whose `backbone_fn` computes from `model`'s parameters. The policy's tensors are
+    restored when the call returns.
+    """
+    ref_model = copy.deepcopy(model)
+    ref_model.requires_grad_(False)
+    ref_model.eval()
+    ref_tensors = {f"policy.{n}": t for n, t in ref_model.named_parameters()}
+    ref_tensors.update({f"policy.{n}": t for n, t in ref_model.named_buffers()})
+    caller = _BackboneCall(model, backbone_fn)
+
+    def ref_backbone_fn(*args: object, **kwargs: object) -> Tensor:
+        return torch.func.functional_call(caller, ref_tensors, args, kwargs, strict=True)
+
+    ref_by_name = dict(ref_model.named_parameters(remove_duplicate=False))
+    head_name = next((n for n, p in model.named_parameters(remove_duplicate=False) if p is lm_head_weight), None)
+    if head_name is not None:
+        ref_head = ref_by_name[head_name]
+    else:  # a head tensor the builder keeps outside `model`
+        ref_head = lm_head_weight.detach().clone()
+    return ref_model, ref_backbone_fn, ref_head
 
 
 def compute_group_advantages(
@@ -404,8 +448,8 @@ class OnlineGrpoRecipe:
       mask (and position ids when `backbone_fn` accepts them), matching how they were sampled.
     - Dropout is off in every scoring forward, so the on-policy importance ratio is exactly 1.
     - With kl_beta > 0 the reference is the adapter-disabled base when every trainable parameter is an
-      adapter's; otherwise (full fine-tune) `build_state` keeps a frozen copy of the initial model, built
-      with a second `model_builder()` call (twice the weight memory, as in TRL).
+      adapter's; otherwise (full fine-tune) `build_state` keeps a frozen deep copy of the initial model
+      (twice the weight memory, as in TRL) and scores it by running `backbone_fn` on the copy's tensors.
     - `filter_zero_variance_groups=True` is DAPO dynamic sampling: flat groups are dropped from the loss and
       its normaliser, and replaced by active groups resampled from the prompt pool, for at most
       `max_resample_rounds` extra generations (metrics `kept_groups` / `target_groups` show any shortfall).
@@ -414,6 +458,11 @@ class OnlineGrpoRecipe:
       (active tokens for dapo, sequences otherwise). A batch whose count is 0 caches nothing. Each cached
       entry carries the policy version it was sampled from; `forward_and_loss` regenerates instead of
       using an entry from before an optimizer step.
+    - With SFT replay on (`replay_batches` and `replay_weight > 0`) the loss has two terms with different
+      normalisers: `loss_item_count` returns {"policy": RL items, "replay": replay supervised tokens (token
+      weight sum)} and the runner calls `forward_and_loss_terms`, so the step is the RL mean over the whole
+      global batch plus `replay_weight` times the token mean CE over every replay token of the step. A
+      micro-batch whose groups are all flat still trains its replay term.
     """
 
     def __init__(
@@ -542,21 +591,15 @@ class OnlineGrpoRecipe:
         }
         if self.kl_beta > 0.0 and not _adapters_hold_all_trainable(model):
             # Full fine-tune (or trainable weights outside the adapters): disabling adapters would not give
-            # the initial policy, so keep a frozen copy of it as the KL reference (TRL GRPOTrainer, beta > 0
-            # without PEFT). Built before any checkpoint is loaded, so a resumed run keeps the step-0 reference.
-            cuda_devs = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
-            with torch.random.fork_rng(devices=cuda_devs):  # building the copy must not move the run's RNG
-                ref_model, ref_backbone_fn, ref_lm_head = self.model_builder()
-            ref_model.load_state_dict(model.state_dict())
-            ref_model.requires_grad_(False)
-            ref_model.eval()
-            ref_mask, ref_pos = _backbone_accepts(ref_backbone_fn)
+            # the initial policy, so keep a frozen copy of it as the KL reference (TRL create_reference_model).
+            # Taken before any checkpoint is loaded, so a resumed run keeps the step-0 reference.
+            ref_model, ref_backbone_fn, ref_lm_head = _frozen_reference(model, backbone_fn, lm_head_weight)
             extra.update(
                 ref_model=ref_model,
                 ref_backbone_fn=ref_backbone_fn,
                 ref_lm_head_weight=ref_lm_head,
-                ref_backbone_takes_mask=ref_mask,
-                ref_backbone_takes_positions=ref_pos,
+                ref_backbone_takes_mask=takes_mask,
+                ref_backbone_takes_positions=takes_pos,
             )
         return TorchTrainState(model=model, extra=extra)
 
@@ -770,24 +813,60 @@ class OnlineGrpoRecipe:
             return float((prepared.traj.response_labels[:, 1:] != -100).sum().item())
         return float(prepared.traj.full_ids.shape[0])
 
-    def loss_item_count(self, state: TorchTrainState, batch: GrpoGroupPromptBatch) -> float:
+    def _replay_on(self) -> bool:
+        return bool(self.replay_batches) and self.replay_weight > 0.0
+
+    def _next_replay_batch(self) -> SftBatch:
+        rp_b = self.replay_batches[self._replay_cursor % len(self.replay_batches)]
+        self._replay_cursor += 1
+        return rp_b
+
+    @staticmethod
+    def _replay_item_count(rp_b: SftBatch) -> float:
+        """Supervised target tokens of a replay batch, or their token-weight sum: the CE's normaliser."""
+        valid = rp_b.labels[:, 1:] != -100
+        if rp_b.token_weights is None:
+            return float(valid.sum().item())
+        w = rp_b.token_weights[:, 1:].to(device=valid.device, dtype=torch.float32)
+        return float(w[valid].sum().item())
+
+    def loss_item_count(
+        self, state: TorchTrainState, batch: GrpoGroupPromptBatch
+    ) -> float | dict[str, float]:
         """Generate this micro-batch's rollouts now, cache them on `batch`, return the loss's item count.
 
-        Units: active completion tokens for "dapo", kept sequences for "grpo" / "dr_grpo" / "gspo".
+        Units: active completion tokens for "dapo", kept sequences for "grpo" / "dr_grpo" / "gspo". With
+        SFT replay on, {"policy": that count, "replay": replay supervised tokens (token-weight sum)}.
         """
         prepared = self._prepare_rollouts(state, batch)
         count = self._item_count(prepared)
-        if count > 0:
+        replay_count = 0.0
+        if self._replay_on():
+            rp_b = self._next_replay_batch()
+            replay_count = self._replay_item_count(rp_b)
+            prepared = dataclasses.replace(prepared, replay_batch=rp_b)
+        if count > 0 or replay_count > 0:
             queue = getattr(batch, _ROLLOUT_CACHE_ATTR, None)
             if queue is None:
                 queue = []
                 object.__setattr__(batch, _ROLLOUT_CACHE_ATTR, queue)
             queue.append(dataclasses.replace(prepared, param_version=self._policy_version(state)))
+        if self._replay_on():
+            return {"policy": count, "replay": replay_count}
         return count
 
     def forward_and_loss(
         self, state: TorchTrainState, batch: GrpoGroupPromptBatch
     ) -> tuple[Tensor, Mapping[str, float]]:
+        """Policy loss (mean over this micro-batch's items) plus `replay_weight` times the replay CE."""
+        terms, met = self.forward_and_loss_terms(state, batch)
+        return sum(terms.values(), torch.zeros((), device=state.extra["lm_head_weight"].device)), met
+
+    def forward_and_loss_terms(
+        self, state: TorchTrainState, batch: GrpoGroupPromptBatch
+    ) -> tuple[dict[str, Tensor], Mapping[str, float]]:
+        """{"policy": RL loss mean over its items} and, with replay on, {"replay": replay_weight * token
+        mean CE of the replay batch}; each term is normalised by its own `loss_item_count` entry."""
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
@@ -797,10 +876,13 @@ class OnlineGrpoRecipe:
         # entries from an older policy version are dropped and the batch is generated afresh.
         queue = getattr(batch, _ROLLOUT_CACHE_ATTR, None)
         prepared: _PreparedRollouts | None = None
+        replay_b: SftBatch | None = None
         if queue:
             version = self._policy_version(state)
             while queue and prepared is None:
                 entry = queue.pop(0)
+                if replay_b is None:
+                    replay_b = entry.replay_batch  # counted by loss_item_count; kept even if rollouts are stale
                 if entry.param_version == version:
                     prepared = entry
         if prepared is None:
@@ -841,11 +923,11 @@ class OnlineGrpoRecipe:
                 kl_beta=self.kl_beta,
                 dr_grpo_length_cap=self.gen_len,
             )
+        terms: dict[str, Tensor] = {"policy": loss}
         replay_ce_val = 0.0
-        if self.replay_batches and self.replay_weight > 0.0:
+        if self._replay_on():
             dev = lm_head_w.device
-            rp_b = self.replay_batches[self._replay_cursor % len(self.replay_batches)]
-            self._replay_cursor += 1
+            rp_b = replay_b if replay_b is not None else self._next_replay_batch()
             rp_ids = rp_b.input_ids.to(dev) if rp_b.input_ids.device != dev else rp_b.input_ids
             rp_lbl = rp_b.labels.to(dev) if rp_b.labels.device != dev else rp_b.labels
             rp_w = (
@@ -862,9 +944,9 @@ class OnlineGrpoRecipe:
                 token_weights=rp_w,
                 logit_softcap=softcap,
             )
-            loss = loss + self.replay_weight * rp_ce
+            terms["replay"] = self.replay_weight * rp_ce
             replay_ce_val = float(rp_ce.detach().item())
-        return loss, {
+        return terms, {
             **rl_met,
             "replay_ce": replay_ce_val,
             "mean_reward": prepared.mean_reward,
@@ -878,6 +960,8 @@ class OnlineGrpoRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        """Token-weighted mean log-probability of supervised targets (as SftPreferenceRecipe); count is
+        the number of examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
         if self.slice_evaluator is not None:
             return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
@@ -885,20 +969,24 @@ class OnlineGrpoRecipe:
         lm_head_w = state.extra["lm_head_weight"]
         softcap = state.extra.get("logit_softcap")
         dev = lm_head_w.device
-        tot_nll = 0.0
-        n_b = 0
+        total_nll = 0.0
+        n_tokens = 0
+        n_examples = 0
         for b in batches:
             in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
             lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
-            h = backbone_fn(in_ids[:, :-1])
+            labels = lbls[:, 1:]
             nll = chunked_linear_cross_entropy(
-                h,
+                backbone_fn(in_ids[:, :-1]),
                 lm_head_w,
-                lbls[:, 1:],
+                labels,
                 ignore_index=-100,
                 chunk_size=self.chunk_size,
                 logit_softcap=softcap,
             )
-            tot_nll += float(nll.item())
-            n_b += 1
-        return SliceMetric(score=-(tot_nll / max(1, n_b)), count=max(1, n_b) * 16)
+            n_valid = int((labels != -100).sum().item())
+            total_nll += float(nll.item()) * n_valid
+            n_tokens += n_valid
+            n_examples += int(in_ids.shape[0])
+        mean_logp = -(total_nll / n_tokens) if n_tokens > 0 else float("nan")
+        return SliceMetric(score=mean_logp, count=n_examples)

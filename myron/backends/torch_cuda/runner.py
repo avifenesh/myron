@@ -533,7 +533,7 @@ class CudaEngineRunner:
         micro: list[Any],
         dctx: DistContext,
         device: torch.device,
-    ) -> list[tuple[float, float | None]] | None:
+    ) -> list[tuple[float | dict[str, float], float | None]] | None:
         """Loss scale per micro-batch so one optimizer step equals one global batch.
 
         With recipe.loss_item_count, micro-batch i on a rank is scaled by n_i * world_size /
@@ -541,22 +541,44 @@ class CudaEngineRunner:
         every loss item of every micro-batch and rank; its second entry n_i / n_local weights
         logged recipe metrics. Without the hook each entry is (grad_accum, None): divide by
         grad_accum. Returns None when no rank has any loss item.
+
+        A loss made of terms with different normalisers returns a mapping {term: count} from
+        loss_item_count; then each term gets its own n_{i,t} * world_size / N_{t,global} (a dict
+        entry) and the runner calls forward_and_loss_terms. Metrics of such a recipe are averaged
+        over the local micro-batches that run.
         """
         count_fn = getattr(recipe, "loss_item_count", None)
         if count_fn is None:
             return [(float(len(micro)), None)] * len(micro)
-        counts = []
-        for i, batch in enumerate(micro):
-            n = float(count_fn(state, batch))
-            if not math.isfinite(n) or n < 0.0:
-                raise ValueError(f"loss_item_count returned {n} for micro-batch {i}; need a finite count >= 0")
-            counts.append(n)
-        local = sum(counts)
-        total = dctx.all_reduce_sum(local, device)
-        if total <= 0.0:
+        raw = [count_fn(state, batch) for batch in micro]
+        multi = isinstance(raw[0], Mapping) if raw else False
+        keys = sorted(raw[0]) if multi else [""]
+        counts: list[dict[str, float]] = []
+        for i, c in enumerate(raw):
+            if isinstance(c, Mapping) != multi or (multi and sorted(c) != keys):
+                raise ValueError(
+                    f"loss_item_count returned {c!r} for micro-batch {i}; every micro-batch must return a "
+                    f"number, or a mapping with the same terms {keys}"
+                )
+            row = {k: float(c[k]) for k in keys} if multi else {"": float(c)}
+            for k, n in row.items():
+                if not math.isfinite(n) or n < 0.0:
+                    raise ValueError(
+                        f"loss_item_count returned {n} for micro-batch {i}"
+                        + (f" term {k!r}" if multi else "")
+                        + "; need a finite count >= 0"
+                    )
+            counts.append(row)
+        local = {k: sum(row[k] for row in counts) for k in keys}
+        total = {k: dctx.all_reduce_sum(local[k], device) for k in keys}
+        if all(t <= 0.0 for t in total.values()):
             return None
-        scale = float(dctx.world_size) / total
-        return [(n * scale, n / local if local > 0.0 else 0.0) for n in counts]
+        scale = {k: float(dctx.world_size) / t if t > 0.0 else 0.0 for k, t in total.items()}
+        if not multi:
+            return [(row[""] * scale[""], row[""] / local[""] if local[""] > 0.0 else 0.0) for row in counts]
+        weights = [{k: row[k] * scale[k] for k in keys} for row in counts]
+        n_run = sum(1 for w in weights if any(v > 0.0 for v in w.values()))
+        return [(w, 1.0 / n_run if n_run else 0.0) for w in weights]
 
     def run(self, recipe: TaskRecipe[TorchTrainState, Any]) -> StageReceipt:
         t0 = time.perf_counter()
@@ -842,6 +864,23 @@ class CudaEngineRunner:
                     weights = self._micro_weights(recipe, state, micro, dctx, trainable[0].device)
                     if weights is not None:
                         for batch, (w, mw) in zip(micro, weights):
+                            if isinstance(w, dict):
+                                live = {k: v for k, v in w.items() if v > 0.0}
+                                if not live:
+                                    continue
+                                terms, met = recipe.forward_and_loss_terms(state, batch)  # type: ignore[attr-defined]
+                                if sorted(terms) != sorted(w):
+                                    raise ValueError(
+                                        f"forward_and_loss_terms returned terms {sorted(terms)}, "
+                                        f"loss_item_count counted {sorted(w)}"
+                                    )
+                                # A term with no items here is left out: its mean may be undefined.
+                                scaled = sum(terms[k] * v for k, v in live.items())
+                                scaled.backward()
+                                step_loss += float(scaled.detach().item())
+                                for k, v in met.items():
+                                    agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) * float(mw)
+                                continue
                             if w == 0.0:
                                 continue
                             loss, met = recipe.forward_and_loss(state, batch)

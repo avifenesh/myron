@@ -128,6 +128,12 @@ class TaskRecipe(Protocol[StateT, BatchT]):
     When present, the torch runner calls it for every micro-batch of a step before any
     backward, sums it across micro-batches and ranks, and weights each micro-batch's loss by
     its share, so the step equals one global batch. Without it micro-batches weigh 1/grad_accum.
+
+    A loss made of terms with different normalisers (an RL term over tokens plus a replay CE over
+    replay tokens) returns a mapping {term: count} from loss_item_count, with the same terms for
+    every micro-batch and rank, and defines `forward_and_loss_terms(state, batch) ->
+    (Mapping[str, Tensor], metrics)` with each term's mean loss (weights folded in). The runner
+    normalises each term by its own global count and skips a term with no items in a micro-batch.
     """
 
     def build_state(self, cfg: RunConfig) -> StateT: ...
