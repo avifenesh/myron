@@ -131,3 +131,58 @@ def test_low_effort_reasoning_comes_from_generated_ids_when_text_lost_think_end(
         g = t["token_ids"]
         pos = next(i for i in range(len(ids) - len(g) + 1) if ids[i : i + len(g)] == g)
         assert all(mask[pos : pos + len(g)])  # every generated token, </think> and <|im_end|> included
+
+
+def _turn_region(tok, ids, mask, user_text_after):
+    """Supervised ids of the first assistant turn and the ids from its first supervised token to the next user turn."""
+    first = mask.index(True)
+    im_start = tok.convert_tokens_to_ids("<|im_start|>")
+    nxt = ids.index(im_start, first)
+    return [t for t, m in zip(ids[first:nxt], mask[first:nxt]) if m], ids[first:nxt], mask[first:nxt]
+
+
+def _cut_rows(q4tok, gen1):
+    im_end = q4tok.convert_tokens_to_ids("<|im_end|>")
+    think_end = q4tok.convert_tokens_to_ids("</think>")
+    enc = lambda txt: q4tok(txt, add_special_tokens=False)["input_ids"]  # noqa: E731
+    r2, c2 = R2.strip(), C2.strip()
+    return {
+        "effort": "low",
+        "turns": [
+            {"user": "What is 2+2?", "assistant_content": "", "assistant_reasoning": "", "assistant_raw": "",
+             "token_ids": gen1, "finish_reason": "length"},
+            {"user": "And 3+3?", "assistant_content": "", "assistant_reasoning": "", "assistant_raw": "",
+             "token_ids": enc(r2) + [think_end] + enc(c2) + [im_end], "finish_reason": "stop"},
+        ],
+    }
+
+
+def test_cut_low_effort_turn_supervises_only_generated_tokens(q4tok):
+    """Turn 1 hit max_tokens inside its reasoning, ending in whitespace. The template trims it and appends
+    `</think><|im_end|>\\n`: those stay in the context but supervised tokens end at the last generated token."""
+    from myron.tether.train import tokenize_conversation_with_assistant_mask
+
+    enc = lambda txt: q4tok(txt, add_special_tokens=False)["input_ids"]  # noqa: E731
+    gen1 = enc(R1.strip() + "\n  ")
+    rec = _cut_rows(q4tok, gen1)
+    ids, mask = tokenize_conversation_with_assistant_mask(q4tok, rec, 8192)
+    sup1, region, rmask = _turn_region(q4tok, ids, mask, "And 3+3?")
+    assert sup1 == gen1[: len(sup1)] and len(sup1) >= len(enc(R1.strip())) - 1, (sup1[-5:], gen1[-5:])
+    unsup_tail = q4tok.decode([t for t, m in zip(region, rmask) if not m])
+    assert unsup_tail == "</think><|im_end|>\n", repr(unsup_tail)
+    assert "And 3+3?" in q4tok.decode(ids)  # the turn stays in the context for later turns
+    assert R2.strip() in q4tok.decode([t for t, m in zip(ids, mask) if m])  # the finished turn is untouched
+
+
+def test_cut_turn_inside_content_keeps_generated_think_end(q4tok):
+    from myron.tether.train import tokenize_conversation_with_assistant_mask
+
+    enc = lambda txt: q4tok(txt, add_special_tokens=False)["input_ids"]  # noqa: E731
+    think_end = q4tok.convert_tokens_to_ids("</think>")
+    gen1 = enc(R1.strip()) + [think_end] + enc("The answer is four, because ")
+    rec = _cut_rows(q4tok, gen1)
+    ids, mask = tokenize_conversation_with_assistant_mask(q4tok, rec, 8192)
+    sup1, region, rmask = _turn_region(q4tok, ids, mask, "And 3+3?")
+    assert sup1 == gen1[: len(sup1)] and think_end in sup1
+    assert q4tok.decode([t for t, m in zip(region, rmask) if not m]).endswith("<|im_end|>\n")
+    assert q4tok.convert_tokens_to_ids("<|im_end|>") not in sup1
