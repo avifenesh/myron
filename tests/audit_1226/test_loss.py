@@ -311,6 +311,7 @@ def test_loss05_online_distill_applies_logit_softcap(tmp_path: Path) -> None:
         lmbda_on_policy=0.0,
         alpha_kl=1.0,
         temperature=1.0,
+        mask_after_eos=False,  # plumbing: _TinyLM has no EOS id and the check is EOS-independent
     )
     state = recipe.build_state(RunConfig(run_dir=tmp_path))
     loss, met = recipe.forward_and_loss(state, batch)
