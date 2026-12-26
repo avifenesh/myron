@@ -31,7 +31,7 @@ if triton is not None:
         USE_SOFTCAP: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         part = tl.program_id(1)
         cols = part * BLOCK_V + tl.arange(0, BLOCK_V)
         mask = cols < vocab
@@ -70,7 +70,7 @@ if triton is not None:
         USE_SOFTCAP: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         j = tl.arange(0, BLOCK_P)
         p_mask = j < parts
         offset = row * parts + j
@@ -114,7 +114,7 @@ if triton is not None:
         USE_SOFTCAP: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         part = tl.program_id(1)
         cols = part * BLOCK_V + tl.arange(0, BLOCK_V)
         mask = cols < vocab
@@ -144,6 +144,16 @@ if triton is not None:
         ind = tl.where(cols == t, 1.0, 0.0)
         dz = scale * (ind - prob) * cap_d
         tl.store(row_base + cols, dz, mask=mask)
+
+
+def _check_targets(targets: Tensor, vocab_size: int) -> None:
+    """Raise when a non-ignored target lies outside [0, vocab_size), as F.cross_entropy does."""
+    bad = (targets < 0) | (targets >= vocab_size)
+    if bool(bad.any()):
+        first = int(targets[bad][0])
+        raise ValueError(
+            f"target id {first} is outside the vocabulary [0, {vocab_size}) and is not ignore_index"
+        )
 
 
 def _resolve_triton_path(
@@ -307,6 +317,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
         compacted = n_valid < n_rows
         h_work = h_2d.index_select(0, keep) if compacted else h_2d
         t_work = t_1d.index_select(0, keep) if compacted else t_1d
+        _check_targets(t_work, vocab_size)
         if token_weights is not None:
             tw_all = token_weights.reshape(-1).to(
                 device=h_2d.device, dtype=torch.float32
@@ -563,6 +574,8 @@ class _ChunkedTokenLogprobs(torch.autograd.Function):
         compacted = 0 < n_valid < n_rows
         h_work = h_2d.index_select(0, keep) if compacted else h_2d
         t_work = t_1d.index_select(0, keep) if compacted else t_1d
+        if n_valid > 0:
+            _check_targets(t_work, vocab_size)
         lse_saved = torch.zeros((n_valid,), device=h_2d.device, dtype=torch.float32)
 
         if n_valid > 0:
@@ -847,6 +860,8 @@ class _ChunkedFrozenHeadLogprobs(torch.autograd.Function):
         compacted = 0 < n_valid < n_rows
         h_work = h_2d.index_select(0, keep) if compacted else h_2d
         t_work = t_1d.index_select(0, keep) if compacted else t_1d
+        if n_valid > 0:
+            _check_targets(t_work, vocab_size)
         local_grad_work = (
             torch.zeros_like(h_work) if (need_gh and n_valid > 0) else None
         )

@@ -160,19 +160,32 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
 
             logq_topk = u_topk - lse_t.unsqueeze(1)
             q_topk = torch.exp(logq_topk.clamp(min=-80.0))
-            p_topk = torch.exp(lp_c.clamp(min=-80.0))
+            lp_safe = lp_c.clamp(min=-80.0)
+            p_topk = torch.exp(lp_safe)
 
-            q_tail = (1.0 - q_topk.sum(dim=-1)).clamp(min=1e-7, max=1.0)
+            # 1 - sum(q_topk) cancels in fp32 once the student tail is small, so rows below 1e-4
+            # take the tail from a logsumexp over their non-top-K logits.
+            q_tail = (1.0 - q_topk.sum(dim=-1)).clamp(min=0.0, max=1.0)
+            log_q_tail = torch.log(q_tail.clamp(min=1e-30))
+            low_rows = (q_tail < 1e-4).nonzero(as_tuple=True)[0]
+            for b0 in range(0, int(low_rows.numel()), 64):
+                rows = low_rows[b0 : b0 + 64]
+                z_rows = z.index_select(0, rows)
+                z_rows.scatter_(1, ids_c.index_select(0, rows), float("-inf"))
+                exact = torch.logsumexp(z_rows, dim=-1) - lse_t.index_select(0, rows)
+                log_q_tail.index_copy_(0, rows, exact)
+            log_q_tail = log_q_tail.clamp(min=-69.0, max=0.0)
+            q_tail = torch.exp(log_q_tail)
             p_tail_safe = ptail_c.clamp(min=0.0, max=1.0)
 
             overlap_out[s:e] = torch.minimum(p_topk, q_topk).sum(dim=-1) + torch.minimum(
                 p_tail_safe, q_tail
             )
 
-            kl_topk = (p_topk * (lp_c - logq_topk)).sum(dim=-1)
+            kl_topk = (p_topk * (lp_safe - logq_topk)).sum(dim=-1)
             tail_term = torch.where(
                 p_tail_safe > 1e-8,
-                p_tail_safe * (torch.log(p_tail_safe.clamp(min=1e-12)) - torch.log(q_tail)),
+                p_tail_safe * (torch.log(p_tail_safe.clamp(min=1e-12)) - log_q_tail),
                 torch.zeros_like(q_tail),
             )
             kl_row = (kl_topk + tail_term).clamp(min=0.0) * temp_sq
@@ -197,16 +210,14 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
                     tail_scale = (1.0 - (p_tail_safe / q_tail)).unsqueeze(1)
                     if wkl_col is not None and wce_col is not None:
                         z.mul_(wce_col + wkl_col * tail_scale)
+                        z.scatter_(1, ids_c, q_topk * (wce_col + wkl_col) - wkl_col * p_topk)
                         z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce_col)
-                        corr_s = wkl_col * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
-                        z.scatter_add_(1, ids_c, corr_s)
                     else:
                         z.mul_(w_ce + w_kl * tail_scale)
+                        if w_kl != 0.0:
+                            z.scatter_(1, ids_c, q_topk * (w_ce + w_kl) - w_kl * p_topk)
                         if w_ce != 0.0:
                             z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce_col)
-                        if w_kl != 0.0:
-                            corr_s = w_kl * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
-                            z.scatter_add_(1, ids_c, corr_s)
                 else:
                     # z currently holds u = raw_z / T
                     if buf_qt is not None:
@@ -217,24 +228,14 @@ class _FusedShortlistTopKKL(torch.autograd.Function):
                     tail_scale = (1.0 - (p_tail_safe / q_tail)).unsqueeze(1)
                     if wkl_col is not None and wce_col is not None:
                         z.mul_(wkl_col * temperature * tail_scale)
-                        corr_s = (
-                            wkl_col
-                            * temperature
-                            * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
-                        )
-                        z.scatter_add_(1, ids_c, corr_s)
+                        z.scatter_(1, ids_c, wkl_col * temperature * (q_topk - p_topk))
                         if buf_qt is not None:
                             buf_qt[:c_len].mul_(wce_col)
                             z.add_(buf_qt[:c_len])
                             z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce_col)
                     else:
                         z.mul_(w_kl * temperature * tail_scale)
-                        corr_s = (
-                            w_kl
-                            * temperature
-                            * (q_topk * (p_tail_safe / q_tail).unsqueeze(1) - p_topk)
-                        )
-                        z.scatter_add_(1, ids_c, corr_s)
+                        z.scatter_(1, ids_c, w_kl * temperature * (q_topk - p_topk))
                         if w_ce != 0.0 and buf_qt is not None:
                             z.add_(buf_qt[:c_len], alpha=w_ce)
                             z.scatter_add_(1, safe_t.unsqueeze(1), neg_wce_col)
