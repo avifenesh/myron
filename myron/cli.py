@@ -59,6 +59,8 @@ def train_causal_lm(
     target_payload_alpha: float | None = None,
     replay_alpha: float | None = None,
     use_ref_dpo: bool = False,
+    pref_beta: float | None = None,
+    pref_anchor_weight: float | None = None,
     ema_decay: float = 0.90,
     eval_every: int | None = None,
     ckpt_every: int | None = None,
@@ -145,6 +147,8 @@ def train_causal_lm(
         )
 
         mode_norm = mode.strip().lower()
+        if (pref_beta is not None or pref_anchor_weight is not None) and mode_norm not in ("smpo", "dpo", "pref"):
+            raise ValueError(f"pref_beta / pref_anchor_weight apply to smpo/dpo only, not mode='{mode}'")
         if mode_norm == "sft":
             if train_jsonl is None:
                 raise ValueError("mode='sft' requires train_jsonl")
@@ -164,6 +168,12 @@ def train_causal_lm(
                 chunk_size=chunk_size,
             )
         elif mode_norm in ("smpo", "dpo", "pref"):
+            # None keeps the mode's own default (SftPreferenceRecipe decides per mode).
+            pref_kwargs: dict[str, float] = {}
+            if pref_beta is not None:
+                pref_kwargs["beta"] = float(pref_beta)
+            if pref_anchor_weight is not None:
+                pref_kwargs["sft_anchor_weight"] = float(pref_anchor_weight)
             if train_jsonl is None:
                 raise ValueError(f"mode='{mode}' requires train_jsonl")
             pref_batches = build_preference_batches(
@@ -175,6 +185,7 @@ def train_causal_lm(
                 eval_slices=eval_slices,
                 chunk_size=chunk_size,
                 use_ref_dpo=(mode_norm == "dpo" or use_ref_dpo),
+                **pref_kwargs,
             )
         elif mode_norm in ("topk_kd", "kd", "distill"):
             if shard_dir is None:
@@ -352,6 +363,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         target_think_alpha=args.target_think_alpha,
         target_payload_alpha=args.target_payload_alpha,
         replay_alpha=args.replay_alpha,
+        pref_beta=args.pref_beta,
+        pref_anchor_weight=args.pref_anchor_weight,
         ema_decay=args.ema_decay,
         eval_every=args.eval_every,
         ckpt_every=args.ckpt_every,
@@ -667,6 +680,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--target-think-alpha", type=float, default=None, help="Selective KL alpha inside <think>...</think>")
     p_tr.add_argument("--target-payload-alpha", type=float, default=None, help="Selective KL alpha on post-</think> payload")
     p_tr.add_argument("--replay-alpha", type=float, default=None, help="Selective KL alpha on `is_replay` rows")
+    p_tr.add_argument("--pref-beta", type=float, default=None,
+                      help="smpo/dpo preference beta; default: the mode's own default")
+    p_tr.add_argument("--pref-anchor-weight", type=float, default=None,
+                      help="smpo/dpo SFT anchor weight on the chosen response; default: the mode's own default")
     p_tr.add_argument("--ema-decay", type=float, default=0.90)
     p_tr.add_argument("--eval-every", type=int, default=None)
     p_tr.add_argument("--ckpt-every", type=int, default=None)
