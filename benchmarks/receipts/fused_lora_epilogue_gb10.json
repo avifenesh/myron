@@ -1,0 +1,108 @@
+{
+ "name": "LoRA GEMM-epilogue fusion, production SFT shape",
+ "date": "2026-12-26",
+ "hardware": "DGX Spark (GB10, sm_121), alone on the GPU: each arm checked idle before start and sampled every 5 s (only the arm's own pid seen)",
+ "software": {
+  "torch": "2.15.0+cu132",
+  "transformers": "5.27.1 (Hub kernels on)"
+ },
+ "shape": {
+  "batch_size": 4,
+  "grad_accum": 2,
+  "max_length": 2048,
+  "chunk_size": 512,
+  "grad_ckpt": true,
+  "lora": "r16 a32 all-linear",
+  "model": "Qwen/Qwen3-1.7B",
+  "data": "allenai/tulu-3-sft-mixture train-00000 rows",
+  "steps": 30,
+  "warmup_steps_excluded": 5
+ },
+ "order": "main, unfused, fused, fused, unfused, main",
+ "arms": [
+  {
+   "tag": "main0",
+   "code": "d6431d5",
+   "padded_tokens_per_s": 2936.8,
+   "supervised_tokens_per_s": 1518.3,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.7637,
+   "timed_seconds": 37.96,
+   "gpu_processes_seen": [
+    "2838287"
+   ]
+  },
+  {
+   "tag": "unfused1",
+   "code": "audit/usage-day-1226 b00347a, lora.py unfused (eedb7b2^)",
+   "padded_tokens_per_s": 2884.0,
+   "supervised_tokens_per_s": 1485.7,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.9634,
+   "timed_seconds": 38.65,
+   "gpu_processes_seen": [
+    "2845002"
+   ]
+  },
+  {
+   "tag": "fused1",
+   "code": "audit/usage-day-1226 b00347a, lora.py fused",
+   "padded_tokens_per_s": 3113.1,
+   "supervised_tokens_per_s": 1603.7,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.9592,
+   "timed_seconds": 35.81,
+   "gpu_processes_seen": [
+    "2849862"
+   ]
+  },
+  {
+   "tag": "fused2",
+   "code": "audit/usage-day-1226 b00347a, lora.py fused",
+   "padded_tokens_per_s": 3407.2,
+   "supervised_tokens_per_s": 1755.2,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.9615,
+   "timed_seconds": 32.72,
+   "gpu_processes_seen": [
+    "2867110"
+   ]
+  },
+  {
+   "tag": "unfused2",
+   "code": "audit/usage-day-1226 b00347a, lora.py unfused (eedb7b2^)",
+   "padded_tokens_per_s": 2975.6,
+   "supervised_tokens_per_s": 1532.9,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.9605,
+   "timed_seconds": 37.46,
+   "gpu_processes_seen": [
+    "2873023"
+   ]
+  },
+  {
+   "tag": "main1",
+   "code": "d6431d5",
+   "padded_tokens_per_s": 2975.6,
+   "supervised_tokens_per_s": 1538.3,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.7747,
+   "timed_seconds": 37.46,
+   "gpu_processes_seen": [
+    "2881714"
+   ]
+  }
+ ],
+ "summary": {
+  "fused_best": 3407.2,
+  "unfused_best": 2975.6,
+  "main_best": 2975.6,
+  "fused_mean": 3260.1,
+  "unfused_mean": 2929.8,
+  "main_mean": 2956.2,
+  "fused_vs_unfused_best_pct": 14.5,
+  "fused_vs_unfused_mean_pct": 11.3,
+  "peak_vram_change_gib": 0.0
+ },
+ "notes": "final_loss differs between main and the merged branch because the runner now reports the token-weighted step loss and weights micro-batches by tokens. Two runs per arm."
+}
