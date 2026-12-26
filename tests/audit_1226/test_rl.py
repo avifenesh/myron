@@ -637,3 +637,56 @@ def test_rl09_hf_backbone_method_passes_or_rejects_attention_mask() -> None:
     w2.backbone_fn(ids, attention_mask=torch.ones_like(ids))  # nothing padded: fine
     with pytest.raises(ValueError, match="attention_mask"):
         w2.backbone_fn(ids, attention_mask=padded)
+
+
+def _counting_recipe(calls: list[int]) -> tuple[OnlineGrpoRecipe, GrpoGroupPromptBatch]:
+    batch = GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,))
+    recipe = OnlineGrpoRecipe(
+        model_builder=_tiny_builder(), prompt_batches=[batch], eval_slices={}, reward_verifier=lambda c, m: 0.0,
+        group_size=2, gen_len=4, rollout_temperature=1.0, mode="dapo", kl_beta=0.0, chunk_size=8,
+    )
+    real = recipe._generate_group_rollouts
+
+    def counted(state, b, **k):
+        calls.append(1)
+        traj = real(state, b, **k)
+        return RolloutTrajectoryGroup(
+            traj.full_ids, traj.response_labels, traj.old_token_logprobs, torch.tensor([[1.0, 0.0]]),
+            traj.attention_mask,
+        )
+
+    recipe._generate_group_rollouts = counted  # type: ignore[method-assign]
+    return recipe, batch
+
+
+def test_rl10_cached_rollouts_from_an_older_policy_are_not_reused() -> None:
+    """Rollouts cached by loss_item_count must come from the current policy: after an optimizer step
+    forward_and_loss regenerates instead of training on rollouts of the previous parameters."""
+    calls: list[int] = []
+    recipe, batch = _counting_recipe(calls)
+    state = _state(recipe)
+    state.optimizer = torch.optim.SGD([p for p in state.model.parameters() if p.requires_grad], lr=0.5)
+
+    recipe.loss_item_count(state, batch)
+    loss, _ = recipe.forward_and_loss(state, batch)
+    assert len(calls) == 1  # normal path: the cached rollouts are used
+    loss.backward()
+
+    recipe.loss_item_count(state, batch)  # cached, then the policy moves before the forward
+    state.optimizer.step()
+    state.optimizer.zero_grad(set_to_none=True)
+    recipe.forward_and_loss(state, batch)
+    assert len(calls) == 3
+
+
+def test_rl10b_runner_uses_cached_rollouts(tmp_path) -> None:
+    """CudaEngineRunner calls loss_item_count then forward_and_loss each step: one generation per micro-batch."""
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+    from myron.protocol import RunConfig
+
+    calls: list[int] = []
+    recipe, _ = _counting_recipe(calls)
+    cfg = RunConfig(run_dir=tmp_path / "run", total_steps=2, lr=1e-2, warmup_steps=0, grad_accum=2,
+                    eval_every=0, ckpt_every=0)
+    CudaEngineRunner(cfg).run(recipe)
+    assert len(calls) == 4
