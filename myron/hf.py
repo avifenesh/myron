@@ -55,6 +55,7 @@ class WrappedCausalLM:
     split_parity_max_err: float = 0.0
     logit_softcap: float | None = None
     hub_kernels: bool = False
+    checkpointed_layers: int = 0
 
     def as_builder(self) -> Callable[[], tuple[nn.Module, Callable[..., Tensor], Tensor]]:
         """Return a `model_builder` closure directly consumable by any Myron `TaskRecipe`."""
@@ -250,7 +251,7 @@ def wrap_hf_causal_lm(
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str | None = None,
     attn_implementation: str | None = "sdpa",
-    gradient_checkpointing: bool = True,
+    gradient_checkpointing: bool | float = True,
     verify_split: bool = True,
     load_tokenizer: bool = True,
     from_pretrained_kwargs: Mapping[str, Any] | None = None,
@@ -376,6 +377,7 @@ def wrap_hf_causal_lm(
             model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
         elif hasattr(model, "gradient_checkpointing_enable"):
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    checkpointed_layers = _apply_checkpoint_fraction(model, gradient_checkpointing)
 
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return WrappedCausalLM(
@@ -389,7 +391,29 @@ def wrap_hf_causal_lm(
         split_parity_max_err=split_err,
         logit_softcap=softcap,
         hub_kernels=hub_kernels,
+        checkpointed_layers=checkpointed_layers,
     )
+
+
+def _apply_checkpoint_fraction(model: nn.Module, setting: bool | float) -> int:
+    """Keep activation checkpointing on round(f * L) evenly spread decoder layers; return how many are on.
+
+    `True` / `False` mean all / none. A float in [0, 1] trades memory for speed: an uncheckpointed layer keeps its
+    activations and skips the backward-time recompute of its forward.
+    """
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+    if isinstance(setting, bool) or setting is None:
+        return sum(1 for m in layers if m.gradient_checkpointing) if setting else 0
+    frac = float(setting)
+    if not 0.0 <= frac <= 1.0:
+        raise ValueError(f"gradient_checkpointing fraction must be in [0, 1], got {frac}")
+    keep = round(frac * len(layers))
+    on = {int(i * len(layers) / keep) for i in range(keep)} if keep else set()
+    for i, m in enumerate(layers):
+        m.gradient_checkpointing = m.gradient_checkpointing and i in on
+    return sum(1 for m in layers if m.gradient_checkpointing)
 
 
 def save_peft_pretrained(

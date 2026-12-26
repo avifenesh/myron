@@ -76,7 +76,7 @@ def train_causal_lm(
     audit_shingle_k: int = 12,
     audit_field: str | None = None,
     dtype: torch.dtype = torch.bfloat16,
-    gradient_checkpointing: bool = True,
+    gradient_checkpointing: bool | float = True,
     seed: int = 42,
 ) -> tuple[StageReceipt, Path | None]:
     """One-call turnkey training & distillation pipeline for any HuggingFace CausalLM (1 GPU or `torchrun` multi-GPU)."""
@@ -273,6 +273,8 @@ def train_causal_lm(
                         "world_size": dctx.world_size,
                         "trainable_params": wrapped.trainable_params,
                         "split_parity_max_err": wrapped.split_parity_max_err,
+                        "hub_kernels": wrapped.hub_kernels,
+                        "checkpointed_layers": wrapped.checkpointed_layers,
                         "exported_checkpoint_source": ckpt_source,
                         "peft_adapter_dir": str(exported_peft),
                     },
@@ -382,7 +384,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         audit_shingle_k=args.audit_shingle_k,
         audit_field=(args.audit_field or None),
         dtype=dt,
-        gradient_checkpointing=not args.no_grad_ckpt,
+        gradient_checkpointing=(0.0 if args.no_grad_ckpt else args.grad_ckpt_fraction),
         seed=args.seed,
     )
     if int(os.environ.get("RANK", "0")) == 0:
@@ -703,6 +705,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--audit-field", default="", help="Optional semantic content field for pre-flight eval leakage audit")
     p_tr.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     p_tr.add_argument("--no-grad-ckpt", action="store_true")
+    p_tr.add_argument(
+        "--grad-ckpt-fraction",
+        type=float,
+        default=1.0,
+        help="Fraction of decoder layers that keep activation checkpointing (1.0 all, 0.0 none): lower is faster and uses more memory",
+    )
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.set_defaults(func=_cmd_train)
 
