@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import time
 import warnings
 from dataclasses import dataclass
@@ -37,6 +38,16 @@ class EncodedChatExample:
     is_replay: bool = False
     active_tokens: int = 0
     was_truncated: bool = False
+
+
+class EncodedChatDataset(list):
+    """List of EncodedChatExample; `skipped_rows` holds (row_id, reason) for rows that raised during tokenization."""
+
+    skipped_rows: list[tuple[str, str]]
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.skipped_rows = []
 
 
 @dataclass(frozen=True)
@@ -73,8 +84,20 @@ def _uses_structured_reasoning_template(tokenizer: Any) -> bool:
     return "reasoning_content" in tmpl and ("<|content_thinking|>" in tmpl or "<|thinking|>" in tmpl)
 
 
-def _split_think_tags_if_needed(msg: Mapping[str, Any], structured_reasoning: bool) -> dict[str, str]:
-    out: dict[str, str] = {"role": str(msg["role"]), "content": str(msg.get("content", ""))}
+# Message keys the chat template needs besides role/content (tool-call turns and tool results).
+_PASSTHROUGH_MSG_KEYS = ("tool_calls", "tool_call_id", "name")
+
+
+def _msg_content(msg: Mapping[str, Any]) -> str:
+    c = msg.get("content")
+    return "" if c is None else str(c)
+
+
+def _split_think_tags_if_needed(msg: Mapping[str, Any], structured_reasoning: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {"role": str(msg["role"]), "content": _msg_content(msg)}
+    for key in _PASSTHROUGH_MSG_KEYS:
+        if msg.get(key) is not None:
+            out[key] = msg[key]
     explicit_rc = (
         str(msg["reasoning_content"])
         if ("reasoning_content" in msg and msg["reasoning_content"] is not None)
@@ -101,9 +124,12 @@ def normalize_chat_messages(
     if "messages" in row and isinstance(row["messages"], Sequence):
         msgs: list[dict[str, str]] = []
         for m in row["messages"]:
-            item = {"role": str(m["role"]), "content": str(m.get("content", ""))}
+            item: dict[str, Any] = {"role": str(m["role"]), "content": _msg_content(m)}
             if "reasoning_content" in m and m["reasoning_content"] is not None:
                 item["reasoning_content"] = str(m["reasoning_content"])
+            for key in _PASSTHROUGH_MSG_KEYS:
+                if m.get(key) is not None:
+                    item[key] = m[key]
             msgs.append(item)
         if default_system and (not msgs or msgs[0]["role"] != "system"):
             msgs.insert(0, {"role": "system", "content": default_system})
@@ -271,6 +297,38 @@ class _TurnMarkers:
     header_ids: tuple[int, ...]
     stub_ids: tuple[int, ...]
     end_ids: tuple[int, ...]
+    header_txt: str = ""
+    stub_txt: str = ""
+    end_txt: str = ""
+
+
+_EMPTY_THINK_RE = re.compile(r"\s*<think>\s*</think>\s*")
+
+
+def _token_offsets(tokenizer: Any, text: str, ids: Sequence[int]) -> list[tuple[int, int]] | None:
+    """Character offsets of `ids` in `text` when the tokenizer provides them for exactly these ids."""
+    try:
+        out = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+        if [int(x) for x in out["input_ids"]] == list(ids):
+            return [(int(a), int(b)) for a, b in out["offset_mapping"]]
+    except Exception:
+        pass
+    return None
+
+
+def _skip_empty_think(tokenizer: Any, ids: Sequence[int], s: int, e: int) -> int | None:
+    """Start of the turn after an empty think block (`<think>`, whitespace, `</think>`, whitespace) at `ids[s:]`.
+
+    Matched on decoded text, so it works whatever whitespace the template rewrote the block to. Returns None
+    when the tokenizer cannot decode, `s` when there is no empty think block.
+    """
+    if not hasattr(tokenizer, "decode"):
+        return None
+    best = 0
+    for k in range(1, min(32, e - s) + 1):
+        if _EMPTY_THINK_RE.fullmatch(tokenizer.decode(list(ids[s : s + k]), skip_special_tokens=False)):
+            best = k
+    return s + best
 
 
 def _probe_turn_markers(
@@ -314,7 +372,38 @@ def _probe_turn_markers(
     stub_ids = tuple(_encode_raw_text(tokenizer, stub)) if stub else ()
     if not header_ids or not end_ids:
         return None
-    return _TurnMarkers(header_ids=header_ids, stub_ids=stub_ids, end_ids=end_ids)
+    return _TurnMarkers(
+        header_ids=header_ids, stub_ids=stub_ids, end_ids=end_ids, header_txt=header, stub_txt=stub, end_txt=end
+    )
+
+
+def _locate_turn_by_chars(
+    full_txt: str,
+    offsets: Sequence[tuple[int, int]],
+    markers: _TurnMarkers,
+    cursor: int,
+    row_id: str,
+    m_i: int,
+) -> tuple[int, int]:
+    """Token span of an assistant turn located by character search in the full render (see assistant_token_spans)."""
+    cur_c = offsets[cursor - 1][1] if cursor > 0 else 0
+    h_c = full_txt.find(markers.header_txt, cur_c)
+    if h_c < 0:
+        raise ValueError(f"row {row_id!r}: assistant header for turn {m_i} not found in the full render")
+    s_c = h_c + len(markers.header_txt)
+    if markers.stub_txt and full_txt.startswith(markers.stub_txt, s_c):
+        s_c += len(markers.stub_txt)
+    e_c = full_txt.find(markers.end_txt, s_c)
+    if e_c < 0:
+        raise ValueError(f"row {row_id!r}: turn end for assistant turn {m_i} not found in the full render")
+    e_c += len(markers.end_txt)
+    if markers.header_txt in full_txt[s_c:e_c]:
+        raise ValueError(f"row {row_id!r}: assistant turn {m_i} span overlaps another assistant header")
+    # First token ending after the span start (a token straddling the header end carries content), and the
+    # first token starting at or after the span end.
+    s = next((i for i in range(cursor, len(offsets)) if offsets[i][1] > s_c), len(offsets))
+    e = next((i for i in range(s, len(offsets)) if offsets[i][0] >= e_c), len(offsets))
+    return s, e
 
 
 def assistant_token_spans(
@@ -323,7 +412,7 @@ def assistant_token_spans(
     *,
     chat_template_kwargs: Mapping[str, Any] | None = None,
     row_id: str = "",
-    last_turn_prefix: str = "",
+    mask_last_empty_think: bool = False,
     last_turn_after_marker: str = "",
 ) -> tuple[list[int], list[tuple[int, int]]]:
     """Tokenize the FULL render of `messages` and return `(ids, spans)`, one `[start, end)` token span per assistant turn.
@@ -337,9 +426,12 @@ def assistant_token_spans(
     are prefixes of the full ids. Templates that render history differently from the last turn (Qwen3 drops
     historic think blocks and adds an empty one to the last turn) fail that check; the turn is then located in
     the full ids: after the next assistant header from the previous span end (skipping the prefill stub when
-    present) up to the first turn-end sequence. A turn that cannot be aligned raises ValueError naming `row_id`.
+    present) up to the first turn-end text. The search runs on characters when the tokenizer gives offsets, so
+    a header newline merged with leading whitespace of the content into one token is found (that token is
+    supervised, as it carries content). A turn that cannot be aligned raises ValueError naming `row_id`.
 
-    `last_turn_prefix` is extra text masked at the start of the last assistant turn (eval CoT stub);
+    `mask_last_empty_think` masks an empty think block at the start of the last assistant turn (eval CoT stub),
+    matched on decoded text whatever whitespace the template rendered it with;
     `last_turn_after_marker` moves the last turn's start after the marker's last occurrence inside the turn.
     """
     kw = dict(chat_template_kwargs or {})
@@ -350,6 +442,8 @@ def assistant_token_spans(
     last_asst = asst_idx[-1] if asst_idx else -1
     markers: _TurnMarkers | None = None
     markers_probed = False
+    offsets: list[tuple[int, int]] | None = None
+    offsets_probed = False
     spans: list[tuple[int, int]] = []
     cursor = 0
     n = len(full_ids)
@@ -360,8 +454,6 @@ def assistant_token_spans(
         end_txt = _render_chat_text(tokenizer, msgs[: m_i + 1], add_generation_prompt=False, chat_template_kwargs=kw)
         if is_last and last_turn_after_marker and last_turn_after_marker in end_txt:
             start_txt = end_txt[: end_txt.rfind(last_turn_after_marker) + len(last_turn_after_marker)]
-        elif is_last and last_turn_prefix:
-            start_txt = start_txt + last_turn_prefix
         s_ids = _encode_raw_text(tokenizer, start_txt)
         e_ids = _encode_raw_text(tokenizer, end_txt)
         if (
@@ -369,8 +461,20 @@ def assistant_token_spans(
             and full_ids[: len(e_ids)] == e_ids
             and e_ids[: len(s_ids)] == s_ids
         ):
-            spans.append((len(s_ids), len(e_ids)))
-            cursor = len(e_ids)
+            s_p, e_p = len(s_ids), len(e_ids)
+            if is_last and mask_last_empty_think:
+                skipped = _skip_empty_think(tokenizer, full_ids, s_p, e_p)
+                if skipped is None:
+                    # No decode (toy tokenizers): the stub is masked when its raw text is a token prefix.
+                    sp_ids = _encode_raw_text(tokenizer, start_txt + "<think>\n</think>\n")
+                    if e_ids[: len(sp_ids)] == sp_ids:
+                        s_p = len(sp_ids)
+                else:
+                    s_p = skipped
+            if s_p >= e_p:
+                raise ValueError(f"row {row_id!r}: assistant turn {m_i} has an empty span in the full render")
+            spans.append((s_p, e_p))
+            cursor = e_p
             continue
 
         if not markers_probed:
@@ -381,18 +485,24 @@ def assistant_token_spans(
                 f"row {row_id!r}: chat template renders assistant turn {m_i} differently in the full conversation "
                 "than in its prefix render, and its assistant header / turn end could not be derived from probe renders"
             )
-        h_pos = _find_subseq(full_ids, markers.header_ids, cursor)
-        if h_pos < 0:
-            raise ValueError(f"row {row_id!r}: assistant header for turn {m_i} not found in the full render")
-        s = h_pos + len(markers.header_ids)
-        if markers.stub_ids and list(full_ids[s : s + len(markers.stub_ids)]) == list(markers.stub_ids):
-            s += len(markers.stub_ids)
-        e_pos = _find_subseq(full_ids, markers.end_ids, s)
-        if e_pos < 0:
-            raise ValueError(f"row {row_id!r}: turn end for assistant turn {m_i} not found in the full render")
-        e = e_pos + len(markers.end_ids)
-        if _find_subseq(full_ids[:e], markers.header_ids, s) >= 0:
-            raise ValueError(f"row {row_id!r}: assistant turn {m_i} span overlaps another assistant header")
+        if not offsets_probed:
+            offsets = _token_offsets(tokenizer, full_txt, full_ids)
+            offsets_probed = True
+        if offsets is not None:
+            s, e = _locate_turn_by_chars(full_txt, offsets, markers, cursor, row_id, m_i)
+        else:
+            h_pos = _find_subseq(full_ids, markers.header_ids, cursor)
+            if h_pos < 0:
+                raise ValueError(f"row {row_id!r}: assistant header for turn {m_i} not found in the full render")
+            s = h_pos + len(markers.header_ids)
+            if markers.stub_ids and list(full_ids[s : s + len(markers.stub_ids)]) == list(markers.stub_ids):
+                s += len(markers.stub_ids)
+            e_pos = _find_subseq(full_ids, markers.end_ids, s)
+            if e_pos < 0:
+                raise ValueError(f"row {row_id!r}: turn end for assistant turn {m_i} not found in the full render")
+            e = e_pos + len(markers.end_ids)
+            if _find_subseq(full_ids[:e], markers.header_ids, s) >= 0:
+                raise ValueError(f"row {row_id!r}: assistant turn {m_i} span overlaps another assistant header")
         if is_last and last_turn_after_marker:
             mk_ids = _encode_raw_text(tokenizer, last_turn_after_marker)
             last_mk = -1
@@ -402,10 +512,10 @@ def assistant_token_spans(
                 pos = _find_subseq(full_ids[:e], mk_ids, pos + 1)
             if last_mk >= 0:
                 s = last_mk + len(mk_ids)
-        elif is_last and last_turn_prefix:
-            pf_ids = _encode_raw_text(tokenizer, last_turn_prefix)
-            if list(full_ids[s : s + len(pf_ids)]) == pf_ids:
-                s += len(pf_ids)
+        elif is_last and mask_last_empty_think:
+            skipped = _skip_empty_think(tokenizer, full_ids, s, e)
+            if skipped is not None:
+                s = skipped
         if s >= e:
             raise ValueError(f"row {row_id!r}: assistant turn {m_i} has an empty span in the full render")
         spans.append((s, e))
@@ -422,21 +532,24 @@ def tokenize_chat_dataset(
     preserve_think_end: bool = True,
     eval_cot_stub: bool = False,
     chat_template_kwargs: Mapping[str, Any] | None = None,
-) -> list[EncodedChatExample]:
+) -> EncodedChatDataset:
     """Tokenize single- or multi-turn chat rows with exact assistant-only `-100` masking and `</think>` / `<|content_thinking|>`-safe truncation.
 
     When `eval_cot_stub=True` (or `row.get('eval_cot_stub')`), answer-only reference responses without reasoning
     are conditioned on a masked empty reasoning prefix (`<think>\\n</think>\\n` or `<|content_thinking|>\\n<|end_message|><|message_model|><|content_text|>`)
     so teacher-forced validation NLL scores $P(\\text{payload} \\mid \\text{prompt}, \\text{end\\_think})$.
+
+    A row that raises (template error, a turn that cannot be aligned exactly) is skipped, counted in the
+    returned list's `skipped_rows` and reported with a warning; it never aborts the dataset.
     """
     raw_rows = load_jsonl_rows(rows_or_path)
-    encoded_out: list[EncodedChatExample] = []
+    encoded_out = EncodedChatDataset()
     structured_tmpl = _uses_structured_reasoning_template(tokenizer)
 
-    for idx, row in enumerate(raw_rows):
+    def _encode_row(idx: int, row: Mapping[str, Any]) -> EncodedChatExample | None:
         msgs = [_split_think_tags_if_needed(m, structured_tmpl) for m in normalize_chat_messages(row, default_system=default_system)]
         if not any(m["role"] == "assistant" for m in msgs):
-            continue
+            return None
 
         row_tpl_kw: dict[str, Any] = dict(chat_template_kwargs or {})
         if isinstance(row.get("chat_template_kwargs"), Mapping):
@@ -532,7 +645,7 @@ def tokenize_chat_dataset(
             msgs,
             chat_template_kwargs=row_tpl_kw,
             row_id=row_id,
-            last_turn_prefix=cot_stub_str if (use_stub and not structured_stub) else "",
+            mask_last_empty_think=use_stub and not structured_stub,
             last_turn_after_marker="<|content_text|>" if structured_stub else "",
         )
         labels = [-100] * len(raw_full_ids)
@@ -544,13 +657,13 @@ def tokenize_chat_dataset(
         lbl_clip = labels[:max_length]
         act = sum(1 for x in lbl_clip if x != -100)
         if act < 1 or len(ids_clip) < 2:
-            continue
+            return None
 
         s_name = str(row.get("slice") or "default")
         t_type = str(row.get("task_type") or "")
         is_rep = bool(row.get("is_replay", False)) or t_type.startswith("replay_") or s_name.startswith("replay")
 
-        encoded_out.append(
+        return (
             EncodedChatExample(
                 row_id=row_id,
                 input_ids=ids_clip,
@@ -560,6 +673,24 @@ def tokenize_chat_dataset(
                 active_tokens=act,
                 was_truncated=was_trunc,
             )
+        )
+
+    skipped: list[tuple[str, str]] = []
+    for idx, row in enumerate(raw_rows):
+        try:
+            ex = _encode_row(idx, row)
+        except Exception as exc:  # one bad row must not abort the dataset
+            rid = str(row.get("id") or row.get("task_id") or f"row_{idx:05d}")
+            skipped.append((rid, f"{type(exc).__name__}: {exc}"))
+            continue
+        if ex is not None:
+            encoded_out.append(ex)
+    encoded_out.skipped_rows = skipped
+    if skipped:
+        warnings.warn(
+            f"tokenize_chat_dataset: skipped {len(skipped)}/{len(raw_rows)} rows that could not be tokenized "
+            f"exactly; first: {skipped[0][0]}: {skipped[0][1][:200]}",
+            stacklevel=2,
         )
     return encoded_out
 

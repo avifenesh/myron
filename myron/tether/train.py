@@ -224,11 +224,52 @@ def _init_mp_tok_worker(model_path: str, max_seq_len: int) -> None:
     _MP_MAX_SEQ_LEN = int(max_seq_len)
 
 
-def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[list[int], list[bool], str, int] | None:
-    res = tokenize_conversation_with_assistant_mask(_MP_TOK_INSTANCE, rec, _MP_MAX_SEQ_LEN)
+# Bump when tokenize_conversation_with_assistant_mask changes what it produces.
+TOK_CACHE_VERSION = "tether-tok-v6-fullrender-reasoning-cutmask"
+
+
+def tok_cache_key(tok: Any, raw_rows: list[dict[str, Any]], max_seq_len: int) -> str:
+    """Content hash for the tokenized cache: code version, chat template, sequence cap and the row ids."""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(TOK_CACHE_VERSION.encode())
+    h.update(str(getattr(tok, "chat_template", "") or "").encode())
+    h.update(f"|L={int(max_seq_len)}|n={len(raw_rows)}|".encode())
+    for r in raw_rows:
+        h.update(str(r.get("id", "")).encode())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Tokenize one row; a row that raises comes back as `("__error__", row_id, reason)` instead of killing the pool."""
+    try:
+        res = tokenize_conversation_with_assistant_mask(_MP_TOK_INSTANCE, rec, _MP_MAX_SEQ_LEN)
+    except Exception as exc:
+        return ("__error__", str(rec.get("id", "")), f"{type(exc).__name__}: {exc}")
     if res is None:
         return None
     return (res[0], res[1], rec.get("domain", "prose"), len(rec.get("turns") or []))
+
+
+def collect_tokenized(items: Any, total: int, log: Callable[[str], None] = print) -> tuple[list[tuple[Any, ...]], list[tuple[str, str]]]:
+    """Gather worker results: valid rows, plus (row_id, reason) for rows that raised (skipped and counted)."""
+    tokenized: list[tuple[Any, ...]] = []
+    errors: list[tuple[str, str]] = []
+    for idx_r, item in enumerate(items):
+        if item is not None and item[0] == "__error__":
+            errors.append((item[1], item[2]))
+        elif item is not None:
+            tokenized.append(item)
+        if (idx_r + 1) % 25000 == 0:
+            log(f"[train] Tokenized {idx_r + 1}/{total} -> valid={len(tokenized)} errors={len(errors)}")
+    if errors:
+        log(
+            f"[train] Warning: skipped {len(errors)}/{total} rows that could not be tokenized exactly; "
+            f"first: {errors[0][0]}: {errors[0][1][:200]}"
+        )
+    return tokenized, errors
 
 
 class TeacherFeatureCapture:
@@ -1164,6 +1205,25 @@ def load_tether_train_state(
     return {k: st[k] for k in ("global_step", "epoch", "next_batch", "extra")}
 
 
+def tether_resume_signature(args: Any, *, grad_accum: int, total_steps: int, tok_cache_id: str) -> dict[str, Any]:
+    """Settings the data order depends on; an exact resume refuses a checkpoint saved under different ones."""
+    return {
+        "dp_world_size": args.dp_world_size,
+        "batch_size": args.batch_size,
+        "grad_accum": grad_accum,
+        "max_batch_tokens": args.max_batch_tokens,
+        "max_seq_len": args.max_seq_len,
+        "epochs": args.epochs,
+        "total_steps": total_steps,
+        "harvest_glob": args.harvest_glob,
+        "val_size": args.val_size,
+        "tok_cache_id": tok_cache_id,
+        "prose_upsample": args.prose_upsample,
+        "deep_turn_upsample": args.deep_turn_upsample,
+        "long_ctx_upsample": args.long_ctx_upsample,
+    }
+
+
 def scale_accumulated_grads(
     params: Any,
     global_items: float,
@@ -1360,7 +1420,9 @@ def main() -> None:
     if is_master:
         print(f"[train] Loaded {len(raw_rows)} unique harvested conversations from {args.harvest_glob}", flush=True)
     import pickle
-    tok_cache_path = Path(args.cache_dir) / f"tok_cache_v5_n{len(raw_rows)}_L{args.max_seq_len}.pkl"
+    tok_cache_id = tok_cache_key(tok, raw_rows, args.max_seq_len)
+    tok_cache_path = Path(args.cache_dir) / f"tok_cache_{tok_cache_id}_n{len(raw_rows)}_L{args.max_seq_len}.pkl"
+    tok_fail_path = tok_cache_path.with_suffix(".failed")
     if tok_cache_path.is_file():
         with open(tok_cache_path, "rb") as cf:
             tokenized = pickle.load(cf)
@@ -1373,18 +1435,24 @@ def main() -> None:
 
             n_workers = int(os.environ.get("TETHER_TOK_WORKERS", "0")) or min(32, max(1, (os.cpu_count() or 8) - 2))
             print(f"[train] Building tokenized cache with {n_workers} CPU workers (max_seq_len={args.max_seq_len})...", flush=True)
-            tokenized = []
             ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
-            with ctx.Pool(
-                processes=n_workers,
-                initializer=_init_mp_tok_worker,
-                initargs=(model_path, args.max_seq_len),
-            ) as pool:
-                for idx_r, item in enumerate(pool.imap(_run_mp_tok_worker, raw_rows, chunksize=256)):
-                    if item is not None:
-                        tokenized.append(item)
-                    if (idx_r + 1) % 25000 == 0:
-                        print(f"[train] Tokenized {idx_r + 1}/{len(raw_rows)} -> valid={len(tokenized)}", flush=True)
+            tok_fail_path.unlink(missing_ok=True)
+            try:
+                with ctx.Pool(
+                    processes=n_workers,
+                    initializer=_init_mp_tok_worker,
+                    initargs=(model_path, args.max_seq_len),
+                ) as pool:
+                    tokenized, _tok_errors = collect_tokenized(
+                        pool.imap(_run_mp_tok_worker, raw_rows, chunksize=256),
+                        len(raw_rows),
+                        log=lambda m: print(m, flush=True),
+                    )
+            except BaseException as exc:
+                # Tell the waiting ranks instead of leaving them polling for a cache that never comes.
+                tok_fail_path.parent.mkdir(parents=True, exist_ok=True)
+                tok_fail_path.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                raise
             try:
                 tok_cache_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_p = tok_cache_path.with_suffix(".pkl.tmp")
@@ -1393,9 +1461,16 @@ def main() -> None:
                 tmp_p.replace(tok_cache_path)
                 print(f"[train] Saved tokenized cache to {tok_cache_path} ({len(tokenized)} rows)", flush=True)
             except Exception as exc:
-                print(f"[train] Warning: could not write tok_cache ({exc})", flush=True)
+                if args.dp_world_size == 1:
+                    print(f"[train] Warning: could not write tok_cache ({exc})", flush=True)
+                else:
+                    # The other ranks read the corpus from this file only.
+                    tok_fail_path.write_text(f"cache write failed: {exc}\n", encoding="utf-8")
+                    raise
         else:
             while not tok_cache_path.is_file():
+                if tok_fail_path.is_file():
+                    raise RuntimeError(f"rank 0 failed to build {tok_cache_path}: {tok_fail_path.read_text().strip()}")
                 time.sleep(1.0)
             with open(tok_cache_path, "rb") as cf:
                 tokenized = pickle.load(cf)
@@ -1664,19 +1739,7 @@ def main() -> None:
     base_overall_exp: float | None = None
     global_step = 0
     start_epoch, start_batch = 0, 0
-    resume_sig = {
-        "dp_world_size": args.dp_world_size,
-        "batch_size": args.batch_size,
-        "grad_accum": grad_accum,
-        "max_batch_tokens": args.max_batch_tokens,
-        "max_seq_len": args.max_seq_len,
-        "epochs": args.epochs,
-        "total_steps": total_steps,
-        "harvest_glob": args.harvest_glob,
-        "prose_upsample": args.prose_upsample,
-        "deep_turn_upsample": args.deep_turn_upsample,
-        "long_ctx_upsample": args.long_ctx_upsample,
-    }
+    resume_sig = tether_resume_signature(args, grad_accum=grad_accum, total_steps=total_steps, tok_cache_id=tok_cache_id)
     resumed: dict[str, Any] | None = None
     if args.resume_from:
         resumed = load_tether_train_state(Path(args.resume_from), model, optimizer, scheduler, signature=resume_sig)
