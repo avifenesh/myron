@@ -26,6 +26,39 @@ def _materialize_base_weight_fp32(base: nn.Module) -> Tensor:
     return w.detach().float()
 
 
+class _LoRAEpilogue(torch.autograd.Function):
+    """base_out += x A^T (s B)^T inside the GEMM (beta = 1), in place on the base output.
+
+    The scaling lands on the small [out, r] matrix, so no full-size [tokens, out] scale or add runs in forward or
+    backward; the base output's gradient passes straight through. `base_out` must not be saved by the base layer's
+    backward (true for a frozen linear); mark_dirty makes autograd raise if it was.
+    """
+
+    @staticmethod
+    def forward(ctx, x: Tensor, base_out: Tensor, lora_a: Tensor, lora_b: Tensor, scaling: float) -> Tensor:
+        a = lora_a.to(dtype=x.dtype)
+        b_s = (lora_b * scaling).to(dtype=x.dtype)
+        x2 = x.reshape(-1, x.shape[-1])
+        h = x2 @ a.t()
+        base_out.view(-1, base_out.shape[-1]).addmm_(h, b_s.t())
+        ctx.mark_dirty(base_out)
+        ctx.save_for_backward(x2, h, a, b_s)
+        ctx.scaling = scaling
+        ctx.x_shape = x.shape
+        ctx.param_dtypes = (lora_a.dtype, lora_b.dtype)
+        return base_out
+
+    @staticmethod
+    def backward(ctx, g: Tensor):  # type: ignore[override]
+        x2, h, a, b_s = ctx.saved_tensors
+        g2 = g.reshape(-1, g.shape[-1]).to(dtype=x2.dtype)
+        g_h = g2 @ b_s
+        grad_x = (g_h @ a).view(ctx.x_shape) if ctx.needs_input_grad[0] else None
+        grad_a = (g_h.t() @ x2).to(dtype=ctx.param_dtypes[0]) if ctx.needs_input_grad[2] else None
+        grad_b = (g2.t() @ h).to(dtype=ctx.param_dtypes[1]) * ctx.scaling if ctx.needs_input_grad[3] else None
+        return grad_x, (g if ctx.needs_input_grad[1] else None), grad_a, grad_b, None
+
+
 class LoRALinear(nn.Module):
     """Wraps a frozen nn.Linear with LoRA, RsLoRA (alpha / sqrt(r)), or DoRA magnitude scaling."""
 
@@ -79,6 +112,13 @@ class LoRALinear(nn.Module):
 
         # Cast tiny [rank, D] fp32 master adapter weights to x.dtype rather than casting giant [B, T, D] activations!
         x_d = self.drop(x)
+        if not self.use_dora and base_out.dtype == x_d.dtype and base_out.is_contiguous():
+            if not torch.is_grad_enabled():
+                a = self.lora_a.to(dtype=x_d.dtype)
+                b_s = (self.lora_b * self.scaling).to(dtype=x_d.dtype)
+                base_out.view(-1, base_out.shape[-1]).addmm_(x_d.reshape(-1, x_d.shape[-1]) @ a.t(), b_s.t())
+                return base_out
+            return _LoRAEpilogue.apply(x_d, base_out, self.lora_a, self.lora_b, self.scaling)
         a_cast = self.lora_a.to(dtype=x_d.dtype)
         b_cast = self.lora_b.to(dtype=x_d.dtype)
         delta = F.linear(F.linear(x_d, a_cast), b_cast) * self.scaling
