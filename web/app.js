@@ -2968,6 +2968,15 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "Myron keeps the original MXFP4 values and scale groups while choosing a width for each of 18,432 experts. The packed text weights occupy 191.71 GiB. I trained Tether drafts and tested them in a modified Flare engine.",
       gate: "On 12 cold LongBench requests with 8,192 input tokens each, MXFP8 GDP weights with BF16 inputs and banded expert launches reached 26.88 decode tokens/s, compared with 20.83 for the BF16 reference. Plain decode on that exact core matched 91 of the required 92 replay choices. The tuned 1,024-token core reduced median time to first token to 12.58 seconds but matched only 89/92. On 48 short prompts, the earlier split reached 14.06 with Tether and 12.15 plain.",
     },
+    {
+      id: 18,
+      status: "MEASURED",
+      label: ["LoRA subspace", "guard"],
+      short: "18 · LoRA guard",
+      title: "Slice 18 [MEASURED · OFF BY DEFAULT] · LoRA Subspace Guard: Less Forgetting in SFT",
+      ships: "myron train --subspace-text FILE. The base model reads 4,096 tokens of general text once. For each layer input, Myron keeps the directions that hold 90% of the energy and projects LoRA A off them at the start and after every optimizer step. DoRA is refused, and a checkpoint resumes only under the same text and energy.",
+      gate: "MEASURED on one DGX Spark (Qwen3-1.7B-Base, tulu-3, three seeds an arm): the WikiText loss rise fell from 0.0176 to 0.0013 and the C4 rise from 0.0094 to 0.0014. Held-out task loss rose by 0.003. Random directions of the same count gave no gain. Not tested on MoE or larger models. Receipt: benchmarks/receipts/lora_subspace_guard_gb10.json.",
+    },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
   const compactSlices = window.matchMedia("(max-width: 760px)");
