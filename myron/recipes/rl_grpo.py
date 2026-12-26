@@ -55,6 +55,7 @@ class _PreparedRollouts:
     resample_rounds: int
     mean_reward: float
     param_version: tuple[int, int] = (0, 0)  # policy version the rollouts were sampled from
+    replay_batch: SftBatch | None = None  # SFT replay batch drawn for this micro-batch, if replay is on
 
 
 _ROLLOUT_CACHE_ATTR = "_myron_prepared_rollouts"
@@ -457,6 +458,11 @@ class OnlineGrpoRecipe:
       (active tokens for dapo, sequences otherwise). A batch whose count is 0 caches nothing. Each cached
       entry carries the policy version it was sampled from; `forward_and_loss` regenerates instead of
       using an entry from before an optimizer step.
+    - With SFT replay on (`replay_batches` and `replay_weight > 0`) the loss has two terms with different
+      normalisers: `loss_item_count` returns {"policy": RL items, "replay": replay supervised tokens (token
+      weight sum)} and the runner calls `forward_and_loss_terms`, so the step is the RL mean over the whole
+      global batch plus `replay_weight` times the token mean CE over every replay token of the step. A
+      micro-batch whose groups are all flat still trains its replay term.
     """
 
     def __init__(
@@ -807,24 +813,60 @@ class OnlineGrpoRecipe:
             return float((prepared.traj.response_labels[:, 1:] != -100).sum().item())
         return float(prepared.traj.full_ids.shape[0])
 
-    def loss_item_count(self, state: TorchTrainState, batch: GrpoGroupPromptBatch) -> float:
+    def _replay_on(self) -> bool:
+        return bool(self.replay_batches) and self.replay_weight > 0.0
+
+    def _next_replay_batch(self) -> SftBatch:
+        rp_b = self.replay_batches[self._replay_cursor % len(self.replay_batches)]
+        self._replay_cursor += 1
+        return rp_b
+
+    @staticmethod
+    def _replay_item_count(rp_b: SftBatch) -> float:
+        """Supervised target tokens of a replay batch, or their token-weight sum: the CE's normaliser."""
+        valid = rp_b.labels[:, 1:] != -100
+        if rp_b.token_weights is None:
+            return float(valid.sum().item())
+        w = rp_b.token_weights[:, 1:].to(device=valid.device, dtype=torch.float32)
+        return float(w[valid].sum().item())
+
+    def loss_item_count(
+        self, state: TorchTrainState, batch: GrpoGroupPromptBatch
+    ) -> float | dict[str, float]:
         """Generate this micro-batch's rollouts now, cache them on `batch`, return the loss's item count.
 
-        Units: active completion tokens for "dapo", kept sequences for "grpo" / "dr_grpo" / "gspo".
+        Units: active completion tokens for "dapo", kept sequences for "grpo" / "dr_grpo" / "gspo". With
+        SFT replay on, {"policy": that count, "replay": replay supervised tokens (token-weight sum)}.
         """
         prepared = self._prepare_rollouts(state, batch)
         count = self._item_count(prepared)
-        if count > 0:
+        replay_count = 0.0
+        if self._replay_on():
+            rp_b = self._next_replay_batch()
+            replay_count = self._replay_item_count(rp_b)
+            prepared = dataclasses.replace(prepared, replay_batch=rp_b)
+        if count > 0 or replay_count > 0:
             queue = getattr(batch, _ROLLOUT_CACHE_ATTR, None)
             if queue is None:
                 queue = []
                 object.__setattr__(batch, _ROLLOUT_CACHE_ATTR, queue)
             queue.append(dataclasses.replace(prepared, param_version=self._policy_version(state)))
+        if self._replay_on():
+            return {"policy": count, "replay": replay_count}
         return count
 
     def forward_and_loss(
         self, state: TorchTrainState, batch: GrpoGroupPromptBatch
     ) -> tuple[Tensor, Mapping[str, float]]:
+        """Policy loss (mean over this micro-batch's items) plus `replay_weight` times the replay CE."""
+        terms, met = self.forward_and_loss_terms(state, batch)
+        return sum(terms.values(), torch.zeros((), device=state.extra["lm_head_weight"].device)), met
+
+    def forward_and_loss_terms(
+        self, state: TorchTrainState, batch: GrpoGroupPromptBatch
+    ) -> tuple[dict[str, Tensor], Mapping[str, float]]:
+        """{"policy": RL loss mean over its items} and, with replay on, {"replay": replay_weight * token
+        mean CE of the replay batch}; each term is normalised by its own `loss_item_count` entry."""
         assert state.extra is not None
         backbone_fn = state.extra["backbone_fn"]
         lm_head_w = state.extra["lm_head_weight"]
@@ -834,10 +876,13 @@ class OnlineGrpoRecipe:
         # entries from an older policy version are dropped and the batch is generated afresh.
         queue = getattr(batch, _ROLLOUT_CACHE_ATTR, None)
         prepared: _PreparedRollouts | None = None
+        replay_b: SftBatch | None = None
         if queue:
             version = self._policy_version(state)
             while queue and prepared is None:
                 entry = queue.pop(0)
+                if replay_b is None:
+                    replay_b = entry.replay_batch  # counted by loss_item_count; kept even if rollouts are stale
                 if entry.param_version == version:
                     prepared = entry
         if prepared is None:
@@ -878,11 +923,11 @@ class OnlineGrpoRecipe:
                 kl_beta=self.kl_beta,
                 dr_grpo_length_cap=self.gen_len,
             )
+        terms: dict[str, Tensor] = {"policy": loss}
         replay_ce_val = 0.0
-        if self.replay_batches and self.replay_weight > 0.0:
+        if self._replay_on():
             dev = lm_head_w.device
-            rp_b = self.replay_batches[self._replay_cursor % len(self.replay_batches)]
-            self._replay_cursor += 1
+            rp_b = replay_b if replay_b is not None else self._next_replay_batch()
             rp_ids = rp_b.input_ids.to(dev) if rp_b.input_ids.device != dev else rp_b.input_ids
             rp_lbl = rp_b.labels.to(dev) if rp_b.labels.device != dev else rp_b.labels
             rp_w = (
@@ -899,9 +944,9 @@ class OnlineGrpoRecipe:
                 token_weights=rp_w,
                 logit_softcap=softcap,
             )
-            loss = loss + self.replay_weight * rp_ce
+            terms["replay"] = self.replay_weight * rp_ce
             replay_ce_val = float(rp_ce.detach().item())
-        return loss, {
+        return terms, {
             **rl_met,
             "replay_ce": replay_ce_val,
             "mean_reward": prepared.mean_reward,

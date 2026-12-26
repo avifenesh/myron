@@ -123,3 +123,141 @@ def test_pr14_rl_full_finetune_reference_with_as_builder(tie: bool) -> None:
     assert all(p.requires_grad for n, p in policy.named_parameters() if n in trainable)
 
 
+# --------------------------------------------------------------------------------------------
+# 2. SFT replay with flat groups: the replay term keeps its own normaliser
+# --------------------------------------------------------------------------------------------
+
+
+def _replay_batch(seed: int, n_sup: list[int]) -> SftBatch:
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, 16, (len(n_sup), 10), generator=g)
+    labels = ids.clone()
+    for i, n in enumerate(n_sup):
+        labels[i, : 10 - n] = -100
+    return SftBatch(input_ids=ids, labels=labels)
+
+
+def _traj(model, rewards: list[float], seed: int) -> RolloutTrajectoryGroup:
+    g = torch.Generator().manual_seed(seed)
+    full = torch.randint(0, 16, (2, 8), generator=g)
+    labels = full.clone()
+    labels[:, :2] = -100
+    labels[1, 6:] = -100  # ragged completions
+    with torch.no_grad():
+        old = _token_lp(model.backbone, model.head.weight, full, labels)
+    return RolloutTrajectoryGroup(full, labels, old, torch.tensor([rewards]))
+
+
+def _run_one_step(tmp_path, recipe: OnlineGrpoRecipe) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], nn.Module]:
+    """One optimizer step through CudaEngineRunner; returns the gradients the optimizer saw by name."""
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+    from myron.protocol import RunConfig
+
+    holder: dict[str, nn.Module] = {}
+    orig_build = recipe.build_state
+
+    def build_state(cfg):
+        st = orig_build(cfg)
+        holder["model"] = st.model
+        return st
+
+    recipe.build_state = build_state  # type: ignore[method-assign]
+    grads: dict[str, torch.Tensor] = {}
+
+    def pre_hook(opt, args, kwargs):
+        for n, p in holder["model"].named_parameters():
+            if p.requires_grad and p.grad is not None:
+                grads[n] = p.grad.detach().clone()
+
+    from torch.optim.optimizer import register_optimizer_step_pre_hook
+
+    handle = register_optimizer_step_pre_hook(pre_hook)
+    try:
+        cfg = RunConfig(run_dir=tmp_path / "run", total_steps=1, lr=1e-2, warmup_steps=0, grad_accum=2,
+                        eval_every=0, ckpt_every=0, max_grad_norm=0.0, weight_decay=0.0)
+        builder_init = {n: p.detach().clone() for n, p in recipe.model_builder()[0].named_parameters()}
+        CudaEngineRunner(cfg).run(recipe)
+    finally:
+        handle.remove()
+    return grads, builder_init, holder["model"]
+
+
+def _replay_sum_and_count(model, rp: SftBatch) -> tuple[torch.Tensor, float]:
+    logits = F.linear(model.backbone(rp.input_ids[:, :-1]), model.head.weight).float()
+    tgt = rp.labels[:, 1:]
+    s = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt.reshape(-1), ignore_index=-100, reduction="sum")
+    return s, float((tgt != -100).sum())
+
+
+def _recipe(build, batches, replays, trajs, *, kl_beta: float = 0.1, max_resample_rounds: int = 3):
+    recipe = OnlineGrpoRecipe(
+        model_builder=build, prompt_batches=batches, eval_slices={}, reward_verifier=lambda c, m: 0.0,
+        group_size=2, gen_len=6, rollout_temperature=1.0, mode="grpo", kl_beta=kl_beta, chunk_size=8,
+        replay_batches=replays, replay_weight=0.3, filter_zero_variance_groups=True,
+        max_resample_rounds=max_resample_rounds,
+    )
+    recipe._generate_group_rollouts = lambda st, b, **k: trajs[id(b)]  # type: ignore[method-assign]
+    return recipe
+
+
+def test_pr14_rl_replay_trains_when_all_groups_are_flat(tmp_path) -> None:
+    """8e4658e: every group flat and filtered gave loss_item_count 0, so the runner skipped the step and the
+    replay CE never trained. Now the step is replay_weight * token mean CE over both micro-batches."""
+    build = _lora_builder()
+    ref_model = build()[0]
+    batches = [
+        GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,)),
+        GrpoGroupPromptBatch(prompt_ids=torch.tensor([[3, 4]]), prompt_meta=(1,)),
+    ]
+    replays = [_replay_batch(11, [3, 8]), _replay_batch(12, [2])]
+    trajs = {id(b): _traj(ref_model, [0.5, 0.5], 20 + i) for i, b in enumerate(batches)}
+    grads, init, model = _run_one_step(tmp_path, _recipe(build, batches, replays, trajs))
+
+    s0, n0 = _replay_sum_and_count(ref_model, replays[0])
+    s1, n1 = _replay_sum_and_count(ref_model, replays[1])
+    (0.3 * (s0 + s1) / (n0 + n1)).backward()
+    want = {n: p.grad for n, p in ref_model.named_parameters() if p.requires_grad}
+    assert set(grads) == set(want)
+    for n in want:
+        torch.testing.assert_close(grads[n], want[n], rtol=1e-5, atol=1e-7)
+    moved = [n for n, p in model.named_parameters() if p.requires_grad and not torch.equal(p.detach(), init[n])]
+    assert moved, "the optimizer step did not change any trainable parameter"
+
+
+def test_pr14_rl_replay_and_policy_terms_normalised_separately(tmp_path) -> None:
+    """Micro-batch A flat (no policy items), B active. The step is the GRPO loss over B's items plus
+    replay_weight * (CE_sum_A + CE_sum_B) / (tokens_A + tokens_B). 8e4658e dropped A's replay and gave
+    B's replay the policy share."""
+    build = _lora_builder()
+    ref_model = build()[0]
+    batches = [
+        GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,)),
+        GrpoGroupPromptBatch(prompt_ids=torch.tensor([[3, 4]]), prompt_meta=(1,)),
+    ]
+    replays = [_replay_batch(11, [3, 8]), _replay_batch(12, [2])]
+    t_flat = _traj(ref_model, [0.5, 0.5], 20)
+    t_act = _traj(ref_model, [1.0, 0.0], 21)
+    trajs = {id(batches[0]): t_flat, id(batches[1]): t_act}
+    grads, _, _ = _run_one_step(tmp_path, _recipe(build, batches, replays, trajs, max_resample_rounds=0))
+
+    # GRPO by hand for B: ratio exp(new - old), clip [0.8, 1.28], k3 KL to the adapter-disabled base,
+    # per-sequence token mean, then mean over sequences.
+    beta = 0.1
+    mask = (t_act.response_labels[:, 1:] != -100).float()
+    new = _token_lp(ref_model.backbone, ref_model.head.weight, t_act.full_ids, t_act.response_labels)
+    with torch.no_grad(), disable_adapters(ref_model):
+        ref = _token_lp(ref_model.backbone, ref_model.head.weight, t_act.full_ids, t_act.response_labels)
+    adv = compute_group_advantages(t_act.rewards)[0].reshape(-1, 1)
+    ratio = torch.exp(new - t_act.old_token_logprobs)
+    per_tok = -torch.min(ratio * adv, torch.clamp(ratio, 0.8, 1.28) * adv)
+    per_tok = per_tok + beta * (torch.exp(ref - new) - (ref - new) - 1)
+    l_policy = ((per_tok * mask).sum(-1) / mask.sum(-1)).mean()
+    s0, n0 = _replay_sum_and_count(ref_model, replays[0])
+    s1, n1 = _replay_sum_and_count(ref_model, replays[1])
+    (l_policy + 0.3 * (s0 + s1) / (n0 + n1)).backward()
+    want = {n: p.grad for n, p in ref_model.named_parameters() if p.requires_grad}
+    assert set(grads) == set(want)
+    for n in want:
+        torch.testing.assert_close(grads[n], want[n], rtol=1e-5, atol=1e-7)
+
+
