@@ -78,8 +78,10 @@ def _ref_topk_tail_kl(zs: torch.Tensor, ids, lp, pt, temp: float = 1.0) -> torch
         lps: list[float] = []
         for j in range(ids.shape[1]):
             i = int(ids[r, j])
-            if i in seen or not torch.isfinite(lp[r, j]):
+            if i in seen:
                 continue
+            # A slot with teacher logprob -inf stays its own zero-mass bucket (xlogy: it adds 0 and
+            # its token is not in the tail), which is the partition the kernel's gradient optimises.
             seen.append(i)
             lps.append(float(lp[r, j]))
         idx = torch.tensor(seen, device=zs.device)
@@ -88,7 +90,8 @@ def _ref_topk_tail_kl(zs: torch.Tensor, ids, lp, pt, temp: float = 1.0) -> torch
         mask[idx] = False
         log_qt = torch.logsumexp(logq[mask], 0)
         ptr = float(pt[r])
-        kl = (lp_t.exp() * (lp_t - logq[idx])).sum()
+        p_t = lp_t.exp()
+        kl = torch.where(p_t > 0, p_t * (lp_t - logq[idx]), torch.zeros_like(p_t)).sum()
         if ptr > 0:
             kl = kl + ptr * (torch.log(torch.tensor(ptr, dtype=torch.float64)) - log_qt)
         rows.append(kl * temp * temp)
