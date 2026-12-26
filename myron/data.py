@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -1095,12 +1096,20 @@ def harvest_on_policy_replay(
     verifier_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
     default_system: str = "",
     max_new_tokens: int = 1536,
+    max_prompt_length: int | None = None,
+    keep_truncated: bool = False,
     batch_size: int = 16,
     out_jsonl: str | Path | None = None,
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str | None = None,
 ) -> list[dict[str, Any]]:
-    """Harvest Base-Student on-policy replay completions to prevent CoT length collapse and catastrophic forgetting."""
+    """Harvest Base-Student on-policy replay completions to prevent CoT length collapse and catastrophic forgetting.
+
+    Prompts are never truncated: a rendered prompt longer than `max_prompt_length` tokens (None = no limit) is
+    skipped and counted, since cutting either end would drop the system header or the generation prompt.
+    A generation that ends without an EOS token (cut at `max_new_tokens`) gets `truncated=True`; such rows are
+    dropped (and counted) unless `keep_truncated=True`. Each kept row records its `truncated` flag.
+    """
     dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     raw_items = load_jsonl_rows(prompts_or_path)
     owns_model = isinstance(base_model_or_id, (str, Path))
@@ -1118,23 +1127,36 @@ def harvest_on_policy_replay(
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     rendered: list[str] = []
+    kept_items: list[dict[str, Any]] = []
+    n_long = 0
     for item in raw_items:
         sys_p = str(item.get("system", default_system) or "")
         msgs = ([{"role": "system", "content": sys_p}] if sys_p else []) + [
             {"role": "user", "content": str(item["prompt"])}
         ]
-        rendered.append(_render_chat_text(tokenizer, msgs, add_generation_prompt=True))
+        txt = _render_chat_text(tokenizer, msgs, add_generation_prompt=True)
+        if max_prompt_length is not None and len(_encode_raw_text(tokenizer, txt)) > int(max_prompt_length):
+            n_long += 1
+            continue
+        rendered.append(txt)
+        kept_items.append(item)
+    if n_long:
+        warnings.warn(
+            f"harvest_on_policy_replay: skipped {n_long}/{len(raw_items)} prompts longer than "
+            f"max_prompt_length={max_prompt_length} tokens",
+            stacklevel=2,
+        )
 
+    gen_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None) or tokenizer.eos_token_id
+    eos_set = {int(x) for x in (gen_eos if isinstance(gen_eos, (list, tuple)) else [gen_eos]) if x is not None}
     out_rows: list[dict[str, Any]] = []
+    n_cut = 0
     try:
         for i0 in range(0, len(rendered), batch_size):
             sub_txt = rendered[i0 : i0 + batch_size]
-            sub_items = raw_items[i0 : i0 + batch_size]
-            enc = tokenizer(
-                sub_txt, return_tensors="pt", padding=True, truncation=True, max_length=1536, add_special_tokens=False
-            ).to(dev)
+            sub_items = kept_items[i0 : i0 + batch_size]
+            enc = tokenizer(sub_txt, return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
             in_l = enc["input_ids"].shape[1]
-            gen_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None) or tokenizer.eos_token_id
             gen_ids = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
@@ -1143,8 +1165,14 @@ def harvest_on_policy_replay(
                 eos_token_id=gen_eos,
                 use_cache=True,
             )
-            decoded = tokenizer.batch_decode(gen_ids[:, in_l:], skip_special_tokens=True)
-            for item, resp in zip(sub_items, decoded):
+            new_ids = gen_ids[:, in_l:]
+            decoded = tokenizer.batch_decode(new_ids, skip_special_tokens=True)
+            for r, (item, resp) in enumerate(zip(sub_items, decoded)):
+                cut = not any(int(t) in eos_set for t in new_ids[r].tolist())
+                if cut:
+                    n_cut += 1
+                    if not keep_truncated:
+                        continue
                 if verifier_fn is None or verifier_fn(resp, item):
                     out_rows.append(
                         {
@@ -1154,6 +1182,7 @@ def harvest_on_policy_replay(
                             "response": resp,
                             "slice": str(item.get("slice", "replay")),
                             "is_replay": True,
+                            "truncated": cut,
                             "provenance": "on_policy_base_student",
                         }
                     )
@@ -1164,6 +1193,12 @@ def harvest_on_policy_replay(
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+    if n_cut:
+        warnings.warn(
+            f"harvest_on_policy_replay: {n_cut}/{len(rendered)} generations hit max_new_tokens={max_new_tokens} "
+            f"without EOS ({'kept with truncated=True' if keep_truncated else 'dropped'})",
+            stacklevel=2,
+        )
 
     if out_jsonl is not None:
         dest = Path(out_jsonl)
