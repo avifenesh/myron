@@ -1,0 +1,180 @@
+{
+ "name": "LoRA principal input-subspace guard: forgetting in SFT",
+ "date": "2026-12-26",
+ "code": "research/lora-subspace-1226 fe95758 (study script), rules fixed before the runs in experiments/lora_subspace_1226/PREREG.md",
+ "hardware": "DGX Spark (GB10, sm_121)",
+ "setup": {
+  "model": "Qwen/Qwen3-1.7B-Base",
+  "lora": "r16 a32 all-linear",
+  "data": "allenai/tulu-3-sft-mixture, 15,000 rows of at most 512 tokens",
+  "batch_size": 16,
+  "lr": 0.0002,
+  "epochs": 1,
+  "energy": 0.9,
+  "calibration": "16 x 256 tokens of WikiText-2 test, after the 64 scored chunks"
+ },
+ "base_heldout_nll": 2.4489632807371815,
+ "projector": {
+  "groups": 112,
+  "k_mean": 431.57142857142856,
+  "k_frac_mean": 0.14493524460565474,
+  "seconds": 1.4211227893829346
+ },
+ "arms": [
+  {
+   "arm": "principal",
+   "seed": 0,
+   "d_wiki": 0.0013797283172607422,
+   "d_c4": 0.0018214583396911621,
+   "heldout_nll": 1.3019385662576655,
+   "steps": 937,
+   "train_seconds": 1758.8097429275513,
+   "tokens_per_s": 1961.5873825314115,
+   "peak_gib": 24.479761123657227,
+   "max_rel_AP_after_train": 1.1860711168765192e-07
+  },
+  {
+   "arm": "principal",
+   "seed": 1,
+   "d_wiki": 0.0017559528350830078,
+   "d_c4": 0.0014772415161132812,
+   "heldout_nll": 1.2999387105262323,
+   "steps": 937,
+   "train_seconds": 1744.0776138305664,
+   "tokens_per_s": 1978.2313428255372,
+   "peak_gib": 24.462007522583008,
+   "max_rel_AP_after_train": 1.1905616048579759e-07
+  },
+  {
+   "arm": "principal",
+   "seed": 2,
+   "d_wiki": 0.0007475614547729492,
+   "d_c4": 0.000985264778137207,
+   "heldout_nll": 1.300309511423111,
+   "steps": 937,
+   "train_seconds": 1731.4763724803925,
+   "tokens_per_s": 1992.9853244584644,
+   "peak_gib": 24.42269277572632,
+   "max_rel_AP_after_train": 1.202832464741732e-07
+  },
+  {
+   "arm": "random",
+   "seed": 0,
+   "d_wiki": 0.02076554298400879,
+   "d_c4": 0.011961221694946289,
+   "heldout_nll": 1.298617722704297,
+   "steps": 937,
+   "train_seconds": 1750.7879951000214,
+   "tokens_per_s": 1970.5749694741883,
+   "peak_gib": 24.198556900024414,
+   "max_rel_AP_after_train": 1.3183407077121956e-07
+  },
+  {
+   "arm": "random",
+   "seed": 1,
+   "d_wiki": 0.019497334957122803,
+   "d_c4": 0.008680760860443115,
+   "heldout_nll": 1.2984357884952,
+   "steps": 937,
+   "train_seconds": 1746.0250141620636,
+   "tokens_per_s": 1976.0249549779694,
+   "peak_gib": 24.180803298950195,
+   "max_rel_AP_after_train": 1.3216917693625874e-07
+  },
+  {
+   "arm": "random",
+   "seed": 2,
+   "d_wiki": 0.01121973991394043,
+   "d_c4": 0.0069969892501831055,
+   "heldout_nll": 1.2974074139961829,
+   "steps": 937,
+   "train_seconds": 1729.1848602294922,
+   "tokens_per_s": 1995.6264245466614,
+   "peak_gib": 24.141488552093506,
+   "max_rel_AP_after_train": 1.3165261236736114e-07
+  },
+  {
+   "arm": "lora",
+   "seed": 0,
+   "d_wiki": 0.02274000644683838,
+   "d_c4": 0.012528061866760254,
+   "heldout_nll": 1.297270706193351,
+   "steps": 937,
+   "train_seconds": 1791.9224257469177,
+   "tokens_per_s": 1925.3394848060623,
+   "peak_gib": 23.4843692779541
+  },
+  {
+   "arm": "lora",
+   "seed": 1,
+   "d_wiki": 0.0174485445022583,
+   "d_c4": 0.008386731147766113,
+   "heldout_nll": 1.2979807728987474,
+   "steps": 937,
+   "train_seconds": 1733.6363551616669,
+   "tokens_per_s": 1990.1457360002464,
+   "peak_gib": 23.466615676879883
+  },
+  {
+   "arm": "lora",
+   "seed": 2,
+   "d_wiki": 0.012742698192596436,
+   "d_c4": 0.007203161716461182,
+   "heldout_nll": 1.2973662519323956,
+   "steps": 937,
+   "train_seconds": 1735.858878850937,
+   "tokens_per_s": 1987.9536534008364,
+   "peak_gib": 23.427300930023193
+  }
+ ],
+ "mean": {
+  "lora": {
+   "d_wiki": 0.017643749713897705,
+   "d_c4": 0.00937265157699585,
+   "heldout_nll": 1.2975392436748312
+  },
+  "principal": {
+   "d_wiki": 0.0012944142023722331,
+   "d_c4": 0.0014279882113138835,
+   "heldout_nll": 1.300728929402336
+  },
+  "random": {
+   "d_wiki": 0.01716087261835734,
+   "d_c4": 0.009212990601857504,
+   "heldout_nll": 1.2981536417318933
+  }
+ },
+ "criteria": {
+  "1_ratio_principal_le_half_lora": true,
+  "1_lower_in_every_seed_pair": true,
+  "2_heldout_nll_principal_le_lora_plus_0.02": true,
+  "3_random_ge_0.8_lora": true
+ },
+ "verdict": "positive: ship principal as a Myron option, default off",
+ "contingency_run": {
+  "note": "first setting tried: MetaMath, lora seed 0. Its WikiText rise was under 0.02 nats, so the study moved to tulu-3 as the rules say",
+  "d_wiki": 0.006528317928314209,
+  "d_c4": 0.006428420543670654,
+  "gsm8k": 0.742,
+  "steps": 925
+ },
+ "cli_check": {
+  "what": "`myron train` on Qwen3-1.7B-Base, tulu-3, 275 steps of 16, lr 2e-4, seed 0, without and with --subspace-text. The exported adapter was loaded again and scored. The general text is WikiText-2 train; scores use WikiText-2 test and C4. The GPU was shared with another job, so times are not a comparison.",
+  "without": {
+   "d_wiki": -0.003571,
+   "d_c4": 0.005009,
+   "final_loss": 1.3482,
+   "peak_gib": 21.68
+  },
+  "with": {
+   "d_wiki": 0.000268,
+   "d_c4": 0.000693,
+   "final_loss": 1.3505,
+   "peak_gib": 22.71,
+   "input_groups": 112,
+   "mean_protected_share": 0.1486,
+   "bases_gib": 0.7455
+  }
+ },
+ "limits": "One small model and one dataset. Not measured on MoE, on multi-GPU runs beyond a two-process CPU check of the shared bases, or with DoRA (refused)."
+}

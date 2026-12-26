@@ -77,9 +77,12 @@ def train_causal_lm(
     audit_field: str | None = None,
     dtype: torch.dtype = torch.bfloat16,
     gradient_checkpointing: bool | float = True,
+    subspace_text: str | Path | None = None,
+    subspace_energy: float = 0.90,
     seed: int = 42,
 ) -> tuple[StageReceipt, Path | None]:
     """One-call turnkey training & distillation pipeline for any HuggingFace CausalLM (1 GPU or `torchrun` multi-GPU)."""
+    from myron.adapters.subspace import attach_subspace_guard, general_text_chunks
     from myron.backends.torch_cuda.dist import DistContext
     from myron.backends.torch_cuda.runner import CudaEngineRunner
     from myron.data import (
@@ -133,6 +136,19 @@ def train_causal_lm(
         tok = tokenizer if tokenizer is not None else wrapped.tokenizer
         if tok is None:
             raise ValueError("tokenizer is required when passing an in-memory nn.Module to train_causal_lm")
+
+        subspace: dict[str, Any] | None = None
+        if subspace_text is not None:
+            # Plain text, so only the path-level held-out markers apply, not the JSONL row audit.
+            if training_blocked(Path(subspace_text)):
+                raise PermissionError(f"subspace_text is a protected or held-out asset: {subspace_text}")
+            guard = attach_subspace_guard(
+                wrapped.model,
+                general_text_chunks(tok, subspace_text),
+                energy=subspace_energy,
+                forward=wrapped.backbone_fn,
+            )
+            subspace = guard.summary()
 
         eval_slices = (
             build_eval_slices(
@@ -275,6 +291,7 @@ def train_causal_lm(
                         "split_parity_max_err": wrapped.split_parity_max_err,
                         "hub_kernels": wrapped.hub_kernels,
                         "checkpointed_layers": wrapped.checkpointed_layers,
+                        "lora_subspace_guard": subspace,
                         "exported_checkpoint_source": ckpt_source,
                         "peft_adapter_dir": str(exported_peft),
                     },
@@ -385,6 +402,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         audit_field=(args.audit_field or None),
         dtype=dt,
         gradient_checkpointing=(0.0 if args.no_grad_ckpt else args.grad_ckpt_fraction),
+        subspace_text=args.subspace_text,
+        subspace_energy=args.subspace_energy,
         seed=args.seed,
     )
     if int(os.environ.get("RANK", "0")) == 0:
@@ -710,6 +729,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Fraction of decoder layers that keep activation checkpointing (1.0 all, 0.0 none): lower is faster and uses more memory",
+    )
+    p_tr.add_argument(
+        "--subspace-text",
+        default=None,
+        help="Plain text file of general text (4,096 tokens are read). Keeps the LoRA update out of the input directions "
+        "that text uses, so the model forgets less. Off by default",
+    )
+    p_tr.add_argument(
+        "--subspace-energy", type=float, default=0.90,
+        help="Share of the general text's input energy that --subspace-text protects, in (0, 1)",
     )
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.set_defaults(func=_cmd_train)

@@ -4,6 +4,26 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-27 00:10 Jerusalem · LoRA subspace guard: `--subspace-text`
+
+A LoRA update that stays out of the input directions general text uses forgets less (Liu et al., arXiv 2612.02912). Before training, the base model reads 4,096 tokens of general text. For each layer input Myron keeps the top eigenvectors that hold 90% of its energy. LoRA A is projected off them at the start and after every optimizer step, so the update is zero on those directions.
+
+Rules were fixed before the runs (`experiments/lora_subspace_1226/PREREG.md`). Qwen3-1.7B-Base, all-linear r16, 15,000 tulu-3 rows, three seeds an arm, one DGX Spark:
+
+| Arm | WikiText loss rise | C4 loss rise | Held-out tulu loss (base 2.4490) |
+| --- | --- | --- | --- |
+| plain LoRA | 0.0176 | 0.0094 | 1.2975 |
+| guard | 0.0013 | 0.0014 | 1.3007 |
+| random directions, same count | 0.0172 | 0.0092 | 1.2982 |
+
+The random arm shows that the directions matter, not the lost capacity. The task loss is 0.003 higher with the guard. MetaMath was tried first and forgot too little to measure (0.0065 on WikiText), so the study moved to tulu-3 as the rules say.
+
+The option is off by default. Through `myron train` (275 steps, one seed) the C4 rise was 0.0007 with it and 0.0050 without, at final losses of 1.3505 and 1.3482. WikiText moved by +0.0003 with it and -0.0036 without. It takes 1.0 GiB more VRAM. DoRA is refused, because its magnitude changes the output on protected inputs too. A checkpoint resumes only under the same text and energy.
+
+Limits: one small model, one dataset, no MoE run. Receipt: `benchmarks/receipts/lora_subspace_guard_gb10.json`.
+
+---
+
 ## 2026-12-26 17:50 Jerusalem · Correctness audit against TRL, PEFT and reference math
 
 Every training path was checked against a reference: TRL 1.20 (SFT, DPO, GRPO, GKD), PEFT 0.22, HF transformers 5.27, bitsandbytes NF4, and fp64 math. A finding counts only with a test that fails on d6431d5. Tests are in `tests/audit_1226/`. All tests ran on a DGX Spark (GB10, sm_121, CUDA 13, torch 2.15.0+cu132, Triton 3.9).

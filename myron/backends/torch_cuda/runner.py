@@ -20,6 +20,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from myron.adapters.subspace import GUARD_ATTR
 from myron.backends.decay import name_excluded_from_decay
 from myron.backends.torch_cuda.dist import DistContext
 from myron.backends.torch_cuda.finite_update import check_and_clip
@@ -338,6 +339,8 @@ class CudaEngineRunner:
             )
         else:
             payload["rank_rng"] = rank_rng
+        if (guard := getattr(model, GUARD_ATTR, None)) is not None:
+            payload["subspace_guard"] = guard.identity
         if self._resume_identity is not None:
             payload["resume_identity"] = self._resume_identity
         _atomic_torch_save(payload, ckpt_dir / "trainer_state.pt")
@@ -353,6 +356,8 @@ class CudaEngineRunner:
             raise ValueError("Invalid checkpoint payload")
         if payload.get("resume_identity") != self._resume_identity:
             raise ValueError("Cannot resume: input stream or training settings differ from the checkpoint")
+        if payload.get("subspace_guard") != getattr(getattr(model, GUARD_ATTR, None), "identity", None):
+            raise ValueError("Cannot resume: the subspace guard (its text or energy) differs from the checkpoint")
         # Checkpoints written before these keys existed cannot be checked here.
         for key, live in (("world_size", self._world_size), ("grad_accum", self.cfg.grad_accum)):
             saved = payload.get(key)
@@ -616,6 +621,9 @@ class CudaEngineRunner:
                     betas=tuple(self.cfg.adam_betas),
                 )
                 state.optimizer = optimizer
+                guard = getattr(state.model, GUARD_ATTR, None)
+                if guard is not None:
+                    optimizer.register_step_post_hook(lambda *_: guard.project_())
 
                 ema: CpuEmaTracker | DeviceEmaTracker | None = None
                 if self.cfg.ema_decay > 0.0 and self.cfg.torch_device_ema_floor is None and dctx.is_main:
