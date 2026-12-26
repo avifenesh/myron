@@ -972,6 +972,41 @@ def pack_token_budget_batches(
     return batches
 
 
+def plan_epoch_batches(
+    ep_data: list[tuple[list[int], list[bool], str]],
+    epoch: int,
+    *,
+    batch_size: int,
+    max_batch_tokens: int,
+    dp_world_size: int,
+    grad_accum: int,
+) -> list[list[tuple[list[int], list[bool], str]]]:
+    """All micro-batches of one epoch in training order, trimmed to whole optimizer steps.
+
+    Rank r trains on `[r::dp_world_size]`; every `dp_world_size * grad_accum` consecutive entries form
+    one optimizer step. With `max_batch_tokens` a micro-batch holds fewer than `batch_size` rows, so
+    the step count comes from this plan, not from the row count.
+    """
+    ep_data = list(ep_data)
+    ep_shuf_rng = random.Random(20261211 + epoch * 7919)
+    ep_shuf_rng.shuffle(ep_data)
+    mega = batch_size * max(32, dp_world_size * 16)
+    all_batches: list[list[tuple[list[int], list[bool], str]]] = []
+    for i in range(0, len(ep_data), mega):
+        chunk = sorted(ep_data[i : i + mega], key=lambda x: len(x[0]))
+        all_batches.extend(pack_token_budget_batches(chunk, batch_size, max_batch_tokens, drop_incomplete_short=True))
+    step_span = dp_world_size * grad_accum
+    usable = (len(all_batches) // step_span) * step_span
+    if step_span > 1:
+        # Shuffle length-matched groups together so all DP ranks see similar sequence lengths per step.
+        dp_groups = [all_batches[j : j + step_span] for j in range(0, usable, step_span)]
+        ep_shuf_rng.shuffle(dp_groups)
+        return [b_item for grp in dp_groups for b_item in grp]
+    all_batches = all_batches[:usable]
+    ep_shuf_rng.shuffle(all_batches)
+    return all_batches
+
+
 @torch.no_grad()
 def evaluate_validation(
     model: Qwen4TetherModel,
@@ -1243,6 +1278,41 @@ def scale_accumulated_grads(
         if p.grad is not None:
             p.grad.mul_(factor)
     return True
+
+
+def finish_tether_accumulation(
+    model: nn.Module,
+    trunk_items: float,
+    selector_items: float,
+    world_size: int = 1,
+) -> bool:
+    """Divide accumulated Tether grads by the window's global weight sums (see compute_dpace_tether_loss
+    with count_weighted=True): selector parameters by the selector count, everything else by the trunk
+    count. Returns False (grads untouched) when the window has no trunk weight at all.
+    """
+    if trunk_items <= 0:
+        return False
+    selector = getattr(model, "candidate_selector", None)
+    sel_ids = {id(p) for p in selector.parameters()} if selector is not None else set()
+    scale_accumulated_grads([p for p in model.parameters() if id(p) not in sel_ids], trunk_items, world_size)
+    if sel_ids:
+        scale_accumulated_grads(selector.parameters(), selector_items, world_size)
+    return True
+
+
+def tether_total_steps(epoch_plans: list[list[Any]], step_span: int, max_steps: int = 0) -> int:
+    """Optimizer steps the loop takes over `epoch_plans` (from plan_epoch_batches); --max-steps wins."""
+    if max_steps > 0:
+        return max_steps
+    return max(1, sum(len(p) // step_span for p in epoch_plans))
+
+
+def clip_tether_grad_norm(model: nn.Module, max_norm: float = 1.0) -> float:
+    """Clip by the global L2 norm over every parameter that has a gradient; returns the pre-clip norm."""
+    params = [p for p in model.parameters() if p.grad is not None]
+    if not params:
+        return 0.0
+    return float(torch.nn.utils.clip_grad_norm_(params, max_norm).item())
 
 
 def set_trunk_trainable(model: Qwen4TetherModel, trainable: bool) -> None:
@@ -1561,6 +1631,16 @@ def main() -> None:
             slot0_weight_boost=args.slot0_weight_boost,
         )
 
+    split = args.dp_world_size * max(1, int(args.grad_accum_steps))
+    count_weighted = bool(cfg.use_trilinear_selector or cfg.feedback_from_slot0)
+    if split > 1 and not count_weighted:
+        raise ValueError(
+            "Tether with slot-1 token feedback (no --feedback-from-slot0, no selector) cannot split a step "
+            f"over {split} micro-batches/ranks exactly: its base and shortlist losses divide by different "
+            "weight sums on the same parameters. Use --feedback-from-slot0, the trilinear selector, or "
+            "--grad-accum-steps 1 on one GPU."
+        )
+
     capturer = TeacherFeatureCapture(
         target_model,
         cfg.target_kv_layer_ids,
@@ -1702,10 +1782,21 @@ def main() -> None:
         return base_rows
 
     grad_accum = max(1, int(args.grad_accum_steps))
-    sample_ep0 = build_epoch_curriculum(0)
-    global_batch_size = args.batch_size * args.dp_world_size * grad_accum
-    steps_per_epoch = max(1, len(sample_ep0) // global_batch_size)
-    total_steps = args.max_steps if args.max_steps > 0 else (steps_per_epoch * args.epochs)
+    step_span = args.dp_world_size * grad_accum
+
+    def epoch_plan(ep_idx: int) -> list[list[tuple[list[int], list[bool], str]]]:
+        return plan_epoch_batches(
+            build_epoch_curriculum(ep_idx),
+            ep_idx,
+            batch_size=args.batch_size,
+            max_batch_tokens=args.max_batch_tokens,
+            dp_world_size=args.dp_world_size,
+            grad_accum=grad_accum,
+        )
+
+    # The schedule length is the number of optimizer steps the loop really takes over all epochs.
+    epoch_plans = [epoch_plan(ep) for ep in range(args.epochs)]
+    total_steps = tether_total_steps(epoch_plans, step_span, args.max_steps)
     warmup_steps = min(250, max(20, total_steps // 15))
 
     optimizer = build_optimizer(
@@ -1830,38 +1921,15 @@ def main() -> None:
     for epoch in range(args.epochs):
         if epoch < start_epoch:
             continue
-        ep_data = build_epoch_curriculum(epoch)
-        ep_shuf_rng = random.Random(20261211 + epoch * 7919)
-        ep_shuf_rng.shuffle(ep_data)
-        mega = args.batch_size * max(32, args.dp_world_size * 16)
-        all_batches: list[list[tuple[list[int], list[bool], str]]] = []
-        for i in range(0, len(ep_data), mega):
-            chunk = sorted(ep_data[i : i + mega], key=lambda x: len(x[0]))
-            all_batches.extend(
-                pack_token_budget_batches(
-                    chunk,
-                    args.batch_size,
-                    args.max_batch_tokens,
-                    drop_incomplete_short=True,
-                )
-            )
-        step_span = args.dp_world_size * grad_accum
-        usable = (len(all_batches) // step_span) * step_span
-        if step_span > 1:
-            # Shuffle length-matched DP groups together so all DP GPUs process ~identical sequence lengths per step (0 straggler wait!)
-            dp_groups = [all_batches[j : j + step_span] for j in range(0, usable, step_span)]
-            ep_shuf_rng.shuffle(dp_groups)
-            all_batches = [b_item for grp in dp_groups for b_item in grp]
-        else:
-            all_batches = all_batches[:usable]
-            ep_shuf_rng.shuffle(all_batches)
-        rank_batches = all_batches[args.dp_rank : usable : args.dp_world_size]
+        all_batches = epoch_plans[epoch]
+        rank_batches = all_batches[args.dp_rank :: args.dp_world_size]
 
         optimizer.zero_grad(set_to_none=True)
         micro_idx = 0
         t_step0 = time.perf_counter()
         accum_tokens = 0
-        accum_items = 0.0
+        accum_trunk = 0.0
+        accum_sel = 0.0
 
         for b_idx, batch_seqs in enumerate(rank_batches):
             if epoch == start_epoch and b_idx < start_batch:
@@ -1876,7 +1944,8 @@ def main() -> None:
             if micro_idx == 0:
                 t_step0 = time.perf_counter()
                 accum_tokens = 0
-                accum_items = 0.0
+                accum_trunk = 0.0
+                accum_sel = 0.0
                 # RNG streams are functions of (step, rank, batch index) so --resume-from replays them exactly.
                 torch.manual_seed(20261213 + global_step * 7919 + args.dp_rank * 104729)
             step_rng = random.Random(20261212 + epoch * 104729 + args.dp_rank * 131 + b_idx * 1000003)
@@ -1949,47 +2018,31 @@ def main() -> None:
                 feedback_from_slot0=cfg.feedback_from_slot0,
                 slot0_weight_boost=cfg.slot0_weight_boost,
                 inject_missing_gt=True,
+                count_weighted=count_weighted,
             )
-            # Token-weighted accumulation: backprop n_i * mean_i, divide by the window's global count after.
-            n_items = float(b["valid_mask"].sum().item())
-            accum_items += n_items
-            (loss * n_items).backward()
+            # Weight-sum accumulation: backprop each term's unnormalised sum, divide by the window's
+            # global weight sums after, so the step equals one big batch's weighted mean. Slot-1 feedback
+            # runs one micro-batch per step (checked at startup) and backprops its mean as is.
+            accum_trunk += metrics["trunk_count"] if count_weighted else 1.0
+            accum_sel += metrics.get("selector_count", 0.0)
+            loss.backward()
             micro_idx += 1
             if micro_idx < grad_accum:
                 continue
             micro_idx = 0
 
-            global_items = accum_items
+            global_trunk, global_sel = accum_trunk, accum_sel
             if dp_nccl is not None:
-                cnt = torch.tensor([accum_items], dtype=torch.float32, device=device)
+                cnt = torch.tensor([accum_trunk, accum_sel], dtype=torch.float32, device=device)
                 dp_nccl.all_reduce(cnt, out_tensor=cnt)
-                global_items = float(cnt.item())
-            if not scale_accumulated_grads(model.parameters(), global_items, args.dp_world_size):
+                global_trunk, global_sel = float(cnt[0].item()), float(cnt[1].item())
+            if not finish_tether_accumulation(model, global_trunk, global_sel, args.dp_world_size):
                 optimizer.zero_grad(set_to_none=True)
                 if is_master:
                     print(f"[train] step {global_step + 1}: no valid slots in the accumulation window, update skipped", flush=True)
             sync_gradients_dp()
-            if model.candidate_selector is not None:
-                sel_all = list(model.candidate_selector.parameters())
-                sel_ids = {id(p) for p in sel_all}
-                sel_dense = [
-                    p
-                    for n, p in model.candidate_selector.named_parameters()
-                    if "codebook" not in n and p.grad is not None
-                ]
-                sel_codebooks = [
-                    p
-                    for n, p in model.candidate_selector.named_parameters()
-                    if "codebook" in n and p.grad is not None
-                ]
-                backbone_params = [p for p in model.parameters() if id(p) not in sel_ids and p.grad is not None]
-                gn_b = float(torch.nn.utils.clip_grad_norm_(backbone_params, 1.0).item()) if backbone_params else 0.0
-                gn_s = float(torch.nn.utils.clip_grad_norm_(sel_dense, 1.0).item()) if sel_dense else 0.0
-                if sel_codebooks:
-                    torch.nn.utils.clip_grad_value_(sel_codebooks, 1.0)
-                grad_norm = math.hypot(gn_b, gn_s)
-            else:
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+            # One global-norm clip over every trainable parameter, after accumulation and the DP all-reduce.
+            grad_norm = clip_tether_grad_norm(model, 1.0)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             scheduler.step()
