@@ -48,61 +48,48 @@ def tokenize_conversation_with_assistant_mask(
     rec: dict[str, Any],
     max_seq_len: int,
 ) -> tuple[list[int], list[bool]] | None:
-    """Build exact token sequence + boolean mask marking assistant completion positions."""
+    """Tokenize the full conversation render once and mark every assistant turn's tokens.
+
+    Spans come from `myron.data.assistant_token_spans`, so templates that render historic turns differently
+    from the last turn (Qwen3 think blocks) keep every turn boundary intact. Rows that cannot be aligned raise.
+    """
+    from myron.data import assistant_token_spans
+
     effort = rec.get("effort", "off")
-    tpl_base: dict[str, Any] = {"tokenize": True}
+    tpl_kw: dict[str, Any] = {}
     if effort == "off":
-        tpl_base["enable_thinking"] = False
+        tpl_kw["enable_thinking"] = False
     else:
-        tpl_base["enable_thinking"] = True
-        tpl_base["reasoning_effort"] = effort
+        tpl_kw["enable_thinking"] = True
+        tpl_kw["reasoning_effort"] = effort
 
-    msgs_so_far: list[dict[str, str]] = []
+    msgs: list[dict[str, str]] = []
     if rec.get("system"):
-        msgs_so_far.append({"role": "system", "content": rec["system"]})
-
-    prev_len = 0
-    full_ids: list[int] = []
-    asst_mask: list[bool] = []
+        msgs.append({"role": "system", "content": rec["system"]})
 
     turns = rec.get("turns") or []
     if not turns:
         return None
-
     for t in turns:
         u_txt = t.get("user") or ""
         a_content = t.get("assistant_content") or ""
         a_raw = t.get("assistant_raw") or a_content
         if not u_txt or not (a_content or a_raw):
             continue
+        msgs.append({"role": "user", "content": u_txt})
+        msgs.append({"role": "assistant", "content": a_content if a_content else a_raw})
+    if not any(m["role"] == "assistant" for m in msgs):
+        return None
 
-        msgs_so_far.append({"role": "user", "content": u_txt})
-        p_ids = tok.apply_chat_template(list(msgs_so_far), add_generation_prompt=True, **tpl_base)
-        if hasattr(p_ids, "input_ids"):
-            p_ids = p_ids["input_ids"]
-        p_ids = list(p_ids)
-
-        msgs_so_far.append({"role": "assistant", "content": a_content if a_content else a_raw})
-        f_ids = tok.apply_chat_template(list(msgs_so_far), add_generation_prompt=False, **tpl_base)
-        if hasattr(f_ids, "input_ids"):
-            f_ids = f_ids["input_ids"]
-        f_ids = list(f_ids)
-
-        if len(p_ids) < prev_len or len(f_ids) <= len(p_ids):
-            return None
-
-        user_delta = p_ids[prev_len:]
-        asst_delta = f_ids[len(p_ids) :]
-        full_ids.extend(user_delta)
-        asst_mask.extend([False] * len(user_delta))
-        full_ids.extend(asst_delta)
-        asst_mask.extend([True] * len(asst_delta))
-        prev_len = len(f_ids)
-
-        if len(full_ids) >= max_seq_len:
-            full_ids = full_ids[:max_seq_len]
-            asst_mask = asst_mask[:max_seq_len]
-            break
+    full_ids, spans = assistant_token_spans(
+        tok, msgs, chat_template_kwargs=tpl_kw, row_id=str(rec.get("id") or rec.get("conv_id") or "")
+    )
+    asst_mask = [False] * len(full_ids)
+    for s_idx, e_idx in spans:
+        for pos in range(s_idx, e_idx):
+            asst_mask[pos] = True
+    full_ids = full_ids[:max_seq_len]
+    asst_mask = asst_mask[:max_seq_len]
 
     if sum(asst_mask) < 24 or len(full_ids) < 32:
         return None
