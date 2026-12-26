@@ -802,8 +802,22 @@ def chunked_token_logprobs(
     logit_softcap: float | None = None,
     *,
     backend: str = "auto",
+    temperature: float = 1.0,
 ) -> Tensor:
-    """Return per-token log-probabilities [...,] in preallocated tiles (0 [N, V] allocation, 0 tile syncs)."""
+    """Return per-token log-probabilities [...,] in preallocated tiles (0 [N, V] allocation, 0 tile syncs).
+
+    `temperature` scores log_softmax(softcap(h @ W^T) / T), the distribution a sampler at temperature T
+    draws from (TRL's `selective_log_softmax(logits / temperature)`).
+    """
+    temperature = float(temperature)
+    if not temperature > 0.0:
+        raise ValueError(f"chunked_token_logprobs needs temperature > 0, got {temperature}")
+    if temperature != 1.0:
+        # cap_s(z) / T == cap_{s/T}(z / T) and z / T == (h / T) @ W^T, so the tiled kernel stays unchanged
+        # and autograd carries the 1/T factor through the hidden-state scaling.
+        hidden = hidden / temperature
+        if logit_softcap is not None and float(logit_softcap) > 0.0:
+            logit_softcap = float(logit_softcap) / temperature
     return _ChunkedTokenLogprobs.apply(
         hidden, weight, targets, ignore_index, chunk_size, logit_softcap, backend
     )
