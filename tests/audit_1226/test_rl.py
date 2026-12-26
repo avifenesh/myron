@@ -542,3 +542,50 @@ def test_cov_simpo_margin_convention() -> None:
 
     ref = -F.logsigmoid(beta * (avg(batch.chosen_ids, batch.chosen_labels) - avg(batch.rejected_ids, batch.rejected_labels)) - gamma).mean()
     torch.testing.assert_close(loss_m, ref, atol=1e-5, rtol=1e-5)
+
+
+# ============================================================================================
+# fix round 2 (review of the rl fixes)
+# ============================================================================================
+
+
+def test_rl08_hf_rollout_generator_ignores_model_generation_config() -> None:
+    """The recipe scores the full softmax(logits / T). `make_hf_kv_rollout_generator` must not let
+    `model.generation_config` defaults (Qwen3 ships top_k=20) truncate or reshape the sampling
+    distribution: TRL passes top_k / min_p / repetition_penalty explicitly."""
+    transformers = pytest.importorskip("transformers")
+    from myron.recipes.rl_grpo import make_hf_kv_rollout_generator
+
+    vocab, temp = 64, 0.7
+    cfg = transformers.Qwen3Config(
+        vocab_size=vocab, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=64,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(7)
+    model = transformers.Qwen3ForCausalLM(cfg).eval()
+    gc = model.generation_config
+    gc.do_sample, gc.temperature, gc.top_p, gc.top_k = True, 0.6, 0.95, 20
+    gc.min_p, gc.typical_p, gc.repetition_penalty = 0.3, 0.5, 1.5
+    gc.no_repeat_ngram_size, gc.min_new_tokens = 2, 3
+
+    captured: dict[str, object] = {}
+    real_generate = model.generate
+
+    def spy(**kw):
+        out = real_generate(**kw, output_scores=True, return_dict_in_generate=True)
+        captured["scores"] = out.scores
+        return out.sequences
+
+    model.generate = spy  # type: ignore[method-assign]
+    gen = make_hf_kv_rollout_generator(model, pad_token_id=0, eos_token_ids=[63], temperature=temp, top_p=1.0)
+    assert (gen.top_k, gen.min_p, gen.temperature) == (0, None, temp)
+    prompt = torch.tensor([[5, 6, 7, 5], [8, 9, 8, 9]])
+    torch.manual_seed(0)
+    gen(None, None, prompt, 4)
+    scores = captured["scores"]
+    for step, s in enumerate(scores):  # every token stays a candidate at every step
+        assert int(torch.isfinite(s).sum(-1).min()) == vocab, f"step {step}: filtered candidates"
+    with torch.no_grad():
+        first = model(input_ids=prompt).logits[:, -1].float() / temp
+    torch.testing.assert_close(scores[0].float(), first, atol=1e-4, rtol=1e-4)

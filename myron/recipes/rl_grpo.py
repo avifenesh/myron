@@ -272,11 +272,17 @@ def make_hf_kv_rollout_generator(
     eos_token_ids: int | Sequence[int],
     temperature: float = 0.65,
     top_p: float = 0.92,
+    top_k: int = 0,
+    min_p: float | None = None,
 ) -> Callable[[Callable[..., Tensor], Tensor, Tensor, int], Tensor]:
     """Build a fast KV-cached rollout generator folding LoRA/DoRA via `merged_lora(model)` for `OnlineGrpoRecipe`.
 
-    The returned callable exposes `.temperature` and `.pad_token_id`; `OnlineGrpoRecipe` reads them so the
-    logprobs are scored at the sampling temperature and left padding is masked the same way.
+    Every sampling knob is passed explicitly (top_k=0 and min_p=None disable those filters, repetition
+    penalty 1.0, no n-gram ban, no minimum length), so `model.generation_config` defaults such as Qwen3's
+    top_k=20 do not leak into the rollouts, as TRL's HF path does. The returned callable exposes
+    `.temperature`, `.top_p`, `.top_k`, `.min_p` and `.pad_token_id`; `OnlineGrpoRecipe` reads the
+    temperature and pad id so the logprobs are scored at the sampling temperature with the same masking.
+    top_p / top_k / min_p truncation is not part of the scored logprobs (full softmax at T, as in TRL).
     """
     eos_arg = int(eos_token_ids) if isinstance(eos_token_ids, int) else [int(x) for x in eos_token_ids]
 
@@ -300,6 +306,15 @@ def make_hf_kv_rollout_generator(
                     do_sample=(temperature > 0.0),
                     temperature=max(1e-4, temperature),
                     top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    typical_p=1.0,
+                    epsilon_cutoff=0.0,
+                    eta_cutoff=0.0,
+                    repetition_penalty=1.0,
+                    no_repeat_ngram_size=0,
+                    min_new_tokens=0,
+                    min_length=0,
                     pad_token_id=pad_token_id,
                     eos_token_id=eos_arg,
                     use_cache=True,
@@ -314,6 +329,9 @@ def make_hf_kv_rollout_generator(
         return out[:, in_len:]
 
     _gen.temperature = float(temperature)  # type: ignore[attr-defined]
+    _gen.top_p = float(top_p)  # type: ignore[attr-defined]
+    _gen.top_k = int(top_k)  # type: ignore[attr-defined]
+    _gen.min_p = None if min_p is None else float(min_p)  # type: ignore[attr-defined]
     _gen.pad_token_id = int(pad_token_id)  # type: ignore[attr-defined]
     return _gen
 
