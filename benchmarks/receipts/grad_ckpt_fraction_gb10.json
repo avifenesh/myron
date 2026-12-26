@@ -1,0 +1,135 @@
+{
+ "name": "Partial activation checkpointing (--grad-ckpt-fraction), production SFT shape",
+ "date": "2026-12-26",
+ "code": "audit/usage-day-1226 92b447c (fused LoRA epilogue on)",
+ "hardware": "DGX Spark (GB10, sm_121), alone on the GPU: each arm checked idle before start, sampled every 5 s",
+ "software": {
+  "torch": "2.15.0+cu132",
+  "transformers": "5.27.1 (Hub kernels on)"
+ },
+ "shape": {
+  "batch_size": 4,
+  "grad_accum": 2,
+  "max_length": 2048,
+  "chunk_size": 512,
+  "grad_ckpt": true,
+  "lora": "r16 a32 all-linear",
+  "model": "Qwen/Qwen3-1.7B (28 decoder layers)",
+  "steps": 30,
+  "warmup_steps_excluded": 5
+ },
+ "order": "1.0, 0.5, 0.25, 0, 0, 0.25, 0.5, 1.0",
+ "arms": [
+  {
+   "tag": "f100a",
+   "grad_ckpt_fraction": 1.0,
+   "padded_tokens_per_s": 3554.5,
+   "supervised_tokens_per_s": 1831.1,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.9602,
+   "gpu_processes_seen": [
+    "3251752"
+   ]
+  },
+  {
+   "tag": "f50a",
+   "grad_ckpt_fraction": 0.5,
+   "padded_tokens_per_s": 4050.8,
+   "supervised_tokens_per_s": 2086.8,
+   "peak_vram_gib": 13.223,
+   "final_loss": 1.9737,
+   "gpu_processes_seen": [
+    "3261889"
+   ]
+  },
+  {
+   "tag": "f25a",
+   "grad_ckpt_fraction": 0.25,
+   "padded_tokens_per_s": 4301.0,
+   "supervised_tokens_per_s": 2215.7,
+   "peak_vram_gib": 17.516,
+   "final_loss": 1.9725,
+   "gpu_processes_seen": [
+    "3264610"
+   ]
+  },
+  {
+   "tag": "f0a",
+   "grad_ckpt_fraction": 0.0,
+   "padded_tokens_per_s": 4687.9,
+   "supervised_tokens_per_s": 2415.0,
+   "peak_vram_gib": 21.772,
+   "final_loss": 1.948,
+   "gpu_processes_seen": [
+    "3265541"
+   ]
+  },
+  {
+   "tag": "f0b",
+   "grad_ckpt_fraction": 0.0,
+   "padded_tokens_per_s": 4703.4,
+   "supervised_tokens_per_s": 2423.0,
+   "peak_vram_gib": 21.772,
+   "final_loss": 1.9669,
+   "gpu_processes_seen": [
+    "3267255"
+   ]
+  },
+  {
+   "tag": "f25b",
+   "grad_ckpt_fraction": 0.25,
+   "padded_tokens_per_s": 4317.7,
+   "supervised_tokens_per_s": 2224.2,
+   "peak_vram_gib": 17.516,
+   "final_loss": 1.9634,
+   "gpu_processes_seen": [
+    "3267843"
+   ]
+  },
+  {
+   "tag": "f50b",
+   "grad_ckpt_fraction": 0.5,
+   "padded_tokens_per_s": 4040.8,
+   "supervised_tokens_per_s": 2081.6,
+   "peak_vram_gib": 13.223,
+   "final_loss": 1.956,
+   "gpu_processes_seen": [
+    "3268860"
+   ]
+  },
+  {
+   "tag": "f100b",
+   "grad_ckpt_fraction": 1.0,
+   "padded_tokens_per_s": 3514.4,
+   "supervised_tokens_per_s": 1810.5,
+   "peak_vram_gib": 5.172,
+   "final_loss": 1.9527,
+   "gpu_processes_seen": [
+    "3269658"
+   ]
+  }
+ ],
+ "summary": {
+  "1.0": {
+   "best_padded_tokens_per_s": 3554.5,
+   "peak_vram_gib": 5.172,
+   "vs_full_checkpointing_pct": 0.0
+  },
+  "0.5": {
+   "best_padded_tokens_per_s": 4050.8,
+   "peak_vram_gib": 13.223,
+   "vs_full_checkpointing_pct": 14.0
+  },
+  "0.25": {
+   "best_padded_tokens_per_s": 4317.7,
+   "peak_vram_gib": 17.516,
+   "vs_full_checkpointing_pct": 21.5
+  },
+  "0.0": {
+   "best_padded_tokens_per_s": 4703.4,
+   "peak_vram_gib": 21.772,
+   "vs_full_checkpointing_pct": 32.3
+  }
+ },
+ "memory_per_uncheckpointed_layer_gib": 0.593
+}

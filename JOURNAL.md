@@ -37,6 +37,8 @@ transformers 5.27 loads Hub kernels (RMSNorm, SiLU-mul, rotary) by default. On G
 
 Throughput: LoRALinear now accumulates the adapter delta into the base output inside the GEMM (addmm epilogue, beta 1, in place; scaling folded into the [out, r] matrix). Before, the scale and add over full [tokens, out] tensors took about 22% of CUDA time at the production shape. Qwen3-1.7B, r16 all-linear, bs4 x GA2, 2048 tokens, checkpointing, alone on the GB10: up to 3,407 padded tok/s fused vs 2,976 unfused (+14.5%; means +11.3%), same 5.17 GiB peak. Main d6431d5 measured 2,976 in the same session, so the correctness fixes cost nothing. Receipt: `benchmarks/receipts/fused_lora_epilogue_gb10.json`.
 
+Partial activation checkpointing: `--grad-ckpt-fraction f` keeps checkpointing on round(f * L) evenly spread decoder layers (transformers 5.27 checks the flag per layer). Same shape, fused LoRA, alone on the GB10, ABBA: f = 1 gives up to 3,555 tok/s at 5.17 GiB, 0.5 gives 4,051 (+14.0%) at 13.2 GiB, 0.25 gives 4,318 (+21.5%) at 17.5 GiB, 0 gives 4,703 (+32.3%) at 21.8 GiB. Each uncheckpointed layer costs 0.59 GiB at 8,192 tokens per micro-batch. Gradients are identical (CPU test). The default stays 1.0: picking the fraction from a memory probe at startup is the next step, and it has to account for co-located vLLM teachers. Receipt: `benchmarks/receipts/grad_ckpt_fraction_gb10.json`.
+
 Not measured here: multi-GPU DDP on x86 CUDA cards for the token-weighted runner (tested with gloo on CPU and on one GB10), and bitsandbytes NF4 on x86.
 
 ## 2026-12-18 03:40 Jerusalem · Slice 14 · co-serve on one RTX 5090
