@@ -332,7 +332,7 @@ class OnlineOnPolicyDistillRecipe:
         }
         if self.teacher_scorer is None:
             # Self-distillation teacher: the step-0 model, also under a full fine-tune.
-            extra["teacher"] = FrozenReference(model)
+            extra["teacher"] = FrozenReference(model, extra=(lm_head_weight,))
         return TorchTrainState(model=model, extra=extra)
 
     def build_data(

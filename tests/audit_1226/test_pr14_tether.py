@@ -90,7 +90,9 @@ def test_pr14_tether_length_cut_after_think_end_supervises_the_answer():
     from myron.tether.train import tokenize_conversation_with_assistant_mask
 
     tok = _qwen3_tok()
-    enc = lambda txt: tok(txt, add_special_tokens=False)["input_ids"]  # noqa: E731
+    def enc(txt: str) -> list[int]:
+        return tok(txt, add_special_tokens=False)["input_ids"]
+
     think_open = tok.convert_tokens_to_ids("<think>")
     think_end = tok.convert_tokens_to_ids("</think>")
     im_end = tok.convert_tokens_to_ids("<|im_end|>")

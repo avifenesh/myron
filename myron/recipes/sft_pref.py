@@ -71,6 +71,16 @@ class FrozenReference:
         adapter_ids = _adapter_param_ids(model)
         params = [p for p in model.parameters() if p.requires_grad and id(p) not in adapter_ids]
         seen = {id(p) for p in model.parameters()}
+        param_ids = {id(p) for p in params}
+        storage = {p.untyped_storage().data_ptr(): n for n, p in model.named_parameters() if id(p) in param_ids}
+        for t in extra:
+            shared = None if id(t) in seen else storage.get(t.untyped_storage().data_ptr())
+            if shared is not None:
+                raise ValueError(
+                    f"FrozenReference: the head shares storage with the trainable parameter {shared!r} but is not "
+                    "that parameter (a detached view of a tied weight?), so the reference pass would score it live; "
+                    "hand over the parameter itself as lm_head_weight"
+                )
         # A trainable tensor the builder keeps outside the model (for example a separate head) is snapshotted too.
         params += [t for t in extra if t.requires_grad and id(t) not in seen and id(t) not in adapter_ids]
         with torch.no_grad():
@@ -315,7 +325,7 @@ class SftPreferenceRecipe:
         }
         if self.use_ref_dpo:
             # The DPO reference is the step-0 model, also under a full fine-tune.
-            extra["dpo_reference"] = FrozenReference(model)
+            extra["dpo_reference"] = FrozenReference(model, extra=(lm_head_weight,))
         return TorchTrainState(model=model, extra=extra)
 
     def build_data(

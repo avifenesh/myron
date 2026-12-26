@@ -43,6 +43,8 @@ Second review round (PR 14), each fixed with a test that fails first:
 - The Tether ids path rendered a generated `<think>` twice on Qwen3.
 - Behaviour change: the SFT/preference recipe now refuses an optimizer step that mixes preference pairs and SFT tokens, because pairs and tokens have no common unit. The Gemma-3 and Inkling-2 campaign stage B streams now pad each kind to a multiple of grad_accum.
 - Third round: a Tether turn cut by length after `</think>` got no supervision on its answer on Qwen3, which renders `</think>\n\n` first. Fixed; the token cache moves to v8.
+- Third round: a head handed to a frozen reference (GRPO, DPO, self-distillation) as a detached view of a trainable weight, such as `emb.weight.detach()` with a tied embedding, was scored live. It now raises; hand over the parameter itself.
+- Behaviour change: a GRPO run that starts from a loaded adapter and also trains weights outside the adapters now gets, as its KL reference, the adapter-off base plus the starting values of those other weights. Main scored the adapter-off model with the other weights live, and the deep copy in the second round scored the loaded starting point with its adapter on. DPO and self-distillation references behave the same way.
 
 Known limits after PR 14:
 - The mixed-step check in the SFT/preference recipe sees one rank's micro-batches, and the campaign stage B padding counts micro-batches per process, not per world. Under DDP a step can still mix kinds across ranks.

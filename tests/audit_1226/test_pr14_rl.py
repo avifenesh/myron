@@ -472,3 +472,38 @@ def test_pr14_rl_reference_pass_that_raises_restores_the_policy(tmp_path) -> Non
         torch.testing.assert_close(p.detach(), live[n][1], rtol=0, atol=0)
     loss, _ = recipe.forward_and_loss(state, batches[0])  # and the next pass works
     assert torch.isfinite(loss)
+
+
+class _TiedLM(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(16, 24)
+        self.proj = nn.Linear(24, 24)
+
+    def backbone(self, ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        return self.proj(self.emb(ids))
+
+
+@pytest.mark.parametrize("detached", [True, False])
+def test_pr14_rl_reference_refuses_a_head_that_aliases_a_trainable_weight(detached: bool) -> None:
+    """A head handed over as `emb.weight.detach()` (a tied embedding) shares storage with a trainable weight but is
+    not that parameter: the snapshot swap misses it and the reference scored it live. It now raises; the parameter
+    itself is accepted."""
+    from myron.recipes.sft_pref import FrozenReference
+
+    torch.manual_seed(3)
+    m = _TiedLM()
+    head = m.emb.weight.detach() if detached else m.emb.weight
+    recipe = OnlineGrpoRecipe(
+        model_builder=lambda: (m, m.backbone, head),
+        prompt_batches=[GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,))],
+        eval_slices={}, reward_verifier=lambda c, m_: 0.0, group_size=2, gen_len=6, rollout_temperature=1.0,
+        mode="grpo", kl_beta=0.1, chunk_size=8,
+    )
+    if detached:
+        with pytest.raises(ValueError, match="shares storage with the trainable parameter 'emb.weight'"):
+            recipe.build_state(None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="shares storage"):
+            FrozenReference(m, extra=(head,))  # the DPO reference and the self-distillation teacher use this
+    else:
+        assert "frozen_ref" in recipe.build_state(None).extra  # type: ignore[arg-type]
