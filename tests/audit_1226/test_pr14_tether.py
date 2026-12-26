@@ -81,3 +81,27 @@ def test_pr14_tether_generated_think_tag_renders_once_like_raw_text():
     assert mask_a == mask_b
     sup = tok.decode([t for t, m in zip(ids_a, mask_a) if m])
     assert sup.count("<think>") == 1 and r in sup and sup.count(c) == 2, sup
+
+
+def test_pr14_tether_length_cut_after_think_end_supervises_the_answer():
+    """Qwen3 renders `</think>\n\n` before the answer of the last turn. A turn cut by length after `</think>`
+    kept its answer unsupervised: only the generated side's leading newlines were stripped before the text
+    comparison, so no stream prefix matched."""
+    from myron.tether.train import tokenize_conversation_with_assistant_mask
+
+    tok = _qwen3_tok()
+    enc = lambda txt: tok(txt, add_special_tokens=False)["input_ids"]  # noqa: E731
+    think_open = tok.convert_tokens_to_ids("<think>")
+    think_end = tok.convert_tokens_to_ids("</think>")
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    reason = "\nThe user asks for the sum of two and two. Adding two to two gives four, a small whole number.\n"
+    answer = "The answer is four, because adding two more to two"
+    for gen_newlines in ("\n\n", ""):  # the model's own newlines after </think>, or none
+        gen1 = [think_open] + enc(reason) + [think_end] + enc(gen_newlines + answer)
+        rec = {"effort": "high", "turns": [{"user": "What is 2+2?", "assistant_content": "",
+                                            "assistant_reasoning": "", "assistant_raw": "",
+                                            "token_ids": gen1, "finish_reason": "length"}]}
+        ids, mask = tokenize_conversation_with_assistant_mask(tok, rec, 4096)
+        supervised = tok.decode([t for t, m in zip(ids, mask) if m])
+        assert answer in supervised, (gen_newlines, supervised)
+        assert im_end not in [t for t, m in zip(ids, mask) if m]

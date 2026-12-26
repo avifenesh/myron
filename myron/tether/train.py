@@ -141,13 +141,17 @@ def _generated_end(
     gt = tok.decode(g_part, skip_special_tokens=False).rstrip("\ufffd")
     lead = len(gt) - len(gt.lstrip())
     gt = gt[lead:]
+    # Both sides may open with whitespace the other lacks (Qwen3 renders `</think>\n\n` before the answer):
+    # compare the texts after their own leading whitespace.
+    t_text = tok.decode(t_part, skip_special_tokens=False)
+    t_lead = len(t_text) - len(t_text.lstrip())
     bounds: dict[int, int] = {}
     for i in range(max(1, len(g_part) - window), len(g_part) + 1):
         bounds[len(tok.decode(g_part[:i], skip_special_tokens=False)) - lead] = i
     best_text_k = 0
     for k in range(len(t_part), max(0, len(t_part) - window), -1):
-        tt = tok.decode(t_part[:k], skip_special_tokens=False)
-        if not gt.startswith(tt):
+        tt = tok.decode(t_part[:k], skip_special_tokens=False)[t_lead:]
+        if not tt or not gt.startswith(tt):
             continue
         best_text_k = max(best_text_k, k)
         i = bounds.get(len(tt))
@@ -232,7 +236,7 @@ def _init_mp_tok_worker(model_path: str, max_seq_len: int) -> None:
 
 
 # Bump when tokenize_conversation_with_assistant_mask changes what it produces.
-TOK_CACHE_VERSION = "tether-tok-v7-generated-think-once"
+TOK_CACHE_VERSION = "tether-tok-v8-cut-answer-after-think-end"
 
 
 def _tokenizer_fingerprint(tok: Any) -> bytes:
