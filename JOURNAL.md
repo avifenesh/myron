@@ -4,6 +4,39 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-26 17:50 Jerusalem · Correctness audit against TRL, PEFT and reference math
+
+Every training path was checked against a reference: TRL 1.20 (SFT, DPO, GRPO, GKD), PEFT 0.22, HF transformers 5.27, bitsandbytes NF4, and fp64 math. A finding counts only with a test that fails on d6431d5. Tests are in `tests/audit_1226/`. All tests ran on a DGX Spark (GB10, sm_121, CUDA 13, torch 2.15.0+cu132, Triton 3.9).
+
+Confirmed and fixed (about 45 findings), by area:
+
+| Area | Main defects on d6431d5 | Size where measured |
+| --- | --- | --- |
+| Loop | grad accumulation and DDP averaged per-micro-batch and per-rank token means; DDP zero-filled unused grads; MLX AdamW without bias correction; legacy resume restored RNG before the cursor seek; resume across world size or grad_accum unchecked | step-gradient cosine vs token-weighted 0.95 (median), 0.67 worst, on Qwen3-1.7B LoRA tulu batches |
+| Data | multi-turn assistant spans ran into the next user turn on Qwen3-style templates; Tether multi-turn stream dropped later user headers; Tether effort rows dropped the reasoning; replay harvest truncated prompts on the right | 0.95% of supervised tokens wrong on tulu multi-turn rows, 5.65% with think blocks |
+| Preference | `--mode dpo` used mean log-probs, beta 2.0 and an SFT anchor | TRL DPO 0.7689 vs 0.7043 on one batch |
+| Eval gate | slice count was n_batches*16; score was the mean of per-batch means; NaN and missing slices passed; an unknown primary metric fell back silently | |
+| RL | logprobs ignored the sampling temperature; KL added after aggregation; DAPO normaliser per micro-batch; flat groups stayed in the normaliser; biased std; left padding unmasked; HF rollouts inherited the model's top_k | |
+| Distill | ULD scored spans one row late; offline KD tempered only the student; online KD trained past EOS and ignored the softcap; shard rows shifted twice | ULD KL 3.93 on identical byte-level models |
+| LoRA | WiSE-FT of DoRA did not return the base at alpha 0; PEFT rank/alpha patterns and modules_to_save dropped on load; DoRA dropout forward differed from PEFT | |
+| Kernels | Triton row offsets in int32; out-of-vocab targets unchecked; shortlist KL zeroed at -inf teacher log-probs and lost the tail at tiny student mass | |
+| Harvest, regen | `myron harvest` crashed on every call; verified CoT over 220 words rewritten by default; finish_reason ignored; thinking budget on by default; status lock deadlocked when every answer failed verification; dflash2 regen capped thinking at 4,096 tokens and training dropped long rows | 2 of 16 Qwen3-1.7B thinking traces pass 4,096 tokens |
+
+The shared fix for loss normalisation: a recipe may define `loss_item_count(state, batch)`. The runner reads it for every micro-batch of a step before any backward, sums it across ranks, and scales micro-batch i by n_i * world_size / N. The SFT/preference, offline KD, online KD and GRPO recipes implement it. GRPO generates rollouts inside it and caches them on the batch.
+
+Merged on `audit/usage-day-1226`. Each group's tests went from fail to pass. A clean-context review of the merged diff found three regressions, all fixed: the eval CoT stub left supervised on Qwen3 with thinking on, one unalignable row aborting a dataset and hanging Tether ranks, and a JSD inf at K = V. The full suite passes on the merged branch, and so does the audit suite.
+
+Impact on past runs (read-only study):
+- GA/DDP weighting touched the grad_accum > 1 and DDP arms of slices 8, 10 and 11, as a bias below step-to-step SGD noise.
+- The 4,096 regen cap likely touched the Qwen4 agentic DFlash2 drafter. The share of cut rows cannot be told from the record.
+- The other findings touched no recorded run: campaigns fed single-turn rows, Gemma-3, Inkling-2 and Qwen4-compat templates are prefix-consistent, harvests set explicit compaction caps, and no run used `dpo`.
+
+transformers 5.27 loads Hub kernels (RMSNorm, SiLU-mul, rotary) by default. On GB10 they give 43% more throughput, and the parity against fp32 matches plain bf16 (LoRA grad rel-L2 2.97% vs 3.38%). Myron now kernelizes at wrap time, so an offline machine without the kernels fails at load with a clear message.
+
+Throughput: LoRALinear now accumulates the adapter delta into the base output inside the GEMM (addmm epilogue, beta 1, in place; scaling folded into the [out, r] matrix). Before, the scale and add over full [tokens, out] tensors took about 22% of CUDA time at the production shape. Qwen3-1.7B, r16 all-linear, bs4 x GA2, 2048 tokens, checkpointing, alone on the GB10: up to 3,407 padded tok/s fused vs 2,976 unfused (+14.5%; means +11.3%), same 5.17 GiB peak. Main d6431d5 measured 2,976 in the same session, so the correctness fixes cost nothing. Receipt: `benchmarks/receipts/fused_lora_epilogue_gb10.json`.
+
+Not measured here: multi-GPU DDP on x86 CUDA cards for the token-weighted runner (tested with gloo on CPU and on one GB10), and bitsandbytes NF4 on x86.
+
 ## 2026-12-18 03:40 Jerusalem · Slice 14 · co-serve on one RTX 5090
 
 vLLM 0.35 served Qwen3-8B (Myron's own W4A16 GPTQ export) with a live LoRA while `myron coserve train` ran QLoRA beside it on the same card. The trainer imports the served compressed-tensors file into Myron's group-affine codes; on all 252 matrices the decoded weights equal the textbook dequantization bit for bit, so the adapter trains on the exact base the server runs. Parity on 4,096 held-out positions: trainer vs server differs by 0.024 mean |Δ log-prob| with the adapter on (0.026 off), while the adapter itself moves log-probs by 0.45.
