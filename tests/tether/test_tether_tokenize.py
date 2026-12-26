@@ -1,0 +1,133 @@
+"""Tether conversation tokenization against the Qwen4 tokenizer-compat chat template."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def q4tok():
+    tr = pytest.importorskip("transformers")
+    hub = pytest.importorskip("huggingface_hub")
+    path = hub.try_to_load_from_cache("Qwen/Qwen4-35B-A3B", "tokenizer-compat/tokenizer.json")
+    if not isinstance(path, str):
+        pytest.skip("Qwen4 tokenizer-compat files not in the HF cache")
+    return tr.AutoTokenizer.from_pretrained(os.path.dirname(path))
+
+
+R1 = "Two plus two is four. I count two, then two more, and get four. " * 3
+R2 = "Three plus three is six, by the same counting as before. " * 3
+C2 = "The answer is six. Counting three and three more gives six. "
+
+
+def _low_effort_row():
+    # Shaped like the harvest rows: reasoning in `assistant_reasoning`, `assistant_raw` with the harvester's
+    # `<think>\n` prefix. Turn 1 was cut inside its reasoning, so its content is empty.
+    return {
+        "id": "low_2turn",
+        "effort": "low",
+        "system": "",
+        "turns": [
+            {
+                "user": "What is 2+2? Explain the counting.",
+                "assistant_content": "",
+                "assistant_reasoning": R1.strip(),
+                "assistant_raw": "<think>\n" + R1.strip(),
+                "finish_reason": "length",
+            },
+            {
+                "user": "And 3+3?",
+                "assistant_content": C2.strip(),
+                "assistant_reasoning": R2.strip(),
+                "assistant_raw": "<think>\n" + R2.strip() + "\n</think>\n\n" + C2.strip(),
+                "finish_reason": "stop",
+            },
+        ],
+    }
+
+
+def _template_ids(tok, msgs, **kw):
+    out = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=False, **kw)
+    if hasattr(out, "input_ids") or isinstance(out, dict):
+        out = out["input_ids"]
+    return [int(x) for x in out]
+
+
+def test_low_effort_stream_is_the_template_render_with_reasoning_supervised(q4tok):
+    from myron.tether.train import tokenize_conversation_with_assistant_mask
+
+    rec = _low_effort_row()
+    out = tokenize_conversation_with_assistant_mask(q4tok, rec, 8192)
+    assert out is not None, "a turn with empty content but reasoning must stay valid"
+    ids, mask = out
+
+    msgs = [
+        {"role": "user", "content": rec["turns"][0]["user"]},
+        {"role": "assistant", "content": "", "reasoning_content": R1.strip()},
+        {"role": "user", "content": rec["turns"][1]["user"]},
+        {"role": "assistant", "content": C2.strip(), "reasoning_content": R2.strip()},
+    ]
+    assert ids == _template_ids(q4tok, msgs, enable_thinking=True, reasoning_effort="low")
+
+    sup = q4tok.decode([t for t, m in zip(ids, mask) if m])
+    assert R1.strip() in sup and R2.strip() in sup and C2.strip() in sup, sup
+    assert "<think>" not in sup  # the template prefills <think>; it is not generated
+    assert "2+2" not in sup and "3+3" not in sup and "<|im_start|>" not in sup, sup
+
+
+def test_off_effort_stream_unchanged(q4tok):
+    from myron.tether.train import tokenize_conversation_with_assistant_mask
+
+    rec = {
+        "effort": "off",
+        "turns": [
+            {"user": "Hi, introduce yourself.", "assistant_content": "Hello, I am an assistant. " * 4,
+             "assistant_reasoning": "", "assistant_raw": "Hello, I am an assistant. " * 4},
+            {"user": "Thanks!", "assistant_content": "You are welcome, ask anything. " * 4,
+             "assistant_reasoning": "", "assistant_raw": "You are welcome, ask anything. " * 4},
+        ],
+    }
+    ids, mask = tokenize_conversation_with_assistant_mask(q4tok, rec, 8192)
+    msgs = []
+    for t in rec["turns"]:
+        msgs += [{"role": "user", "content": t["user"]}, {"role": "assistant", "content": t["assistant_content"]}]
+    assert ids == _template_ids(q4tok, msgs, enable_thinking=False)
+    sup = q4tok.decode([t for t, m in zip(ids, mask) if m])
+    assert "</think>" not in sup and "Thanks!" not in sup
+
+
+def test_low_effort_reasoning_comes_from_generated_ids_when_text_lost_think_end(q4tok):
+    """Harvest text was decoded without special tokens: `</think>` vanished, the answer sits inside
+    `assistant_reasoning` and `assistant_content` is empty. The generated ids still carry the split."""
+    from myron.tether.train import tokenize_conversation_with_assistant_mask
+
+    def enc(txt):
+        return q4tok(txt, add_special_tokens=False)["input_ids"]
+
+    think_end = q4tok.convert_tokens_to_ids("</think>")
+    im_end = q4tok.convert_tokens_to_ids("<|im_end|>")
+    r1, c1 = R1.strip(), "Four."
+    r2, c2 = R2.strip(), C2.strip()
+    rec = {
+        "effort": "low",
+        "turns": [
+            {"user": "What is 2+2?", "assistant_content": "", "assistant_reasoning": r1 + c1,
+             "assistant_raw": "<think>\n" + r1 + c1, "token_ids": enc(r1) + [think_end] + enc(c1) + [im_end]},
+            {"user": "And 3+3?", "assistant_content": "", "assistant_reasoning": r2 + c2,
+             "assistant_raw": "<think>\n" + r2 + c2, "token_ids": enc(r2) + [think_end] + enc(c2) + [im_end]},
+        ],
+    }
+    ids, mask = tokenize_conversation_with_assistant_mask(q4tok, rec, 8192)
+    msgs = [
+        {"role": "user", "content": "What is 2+2?"},
+        {"role": "assistant", "content": c1, "reasoning_content": r1},
+        {"role": "user", "content": "And 3+3?"},
+        {"role": "assistant", "content": c2, "reasoning_content": r2},
+    ]
+    assert ids == _template_ids(q4tok, msgs, enable_thinking=True, reasoning_effort="low")
+    for t in rec["turns"]:
+        g = t["token_ids"]
+        pos = next(i for i in range(len(ids) - len(g) + 1) if ids[i : i + len(g)] == g)
+        assert all(mask[pos : pos + len(g)])  # every generated token, </think> and <|im_end|> included
