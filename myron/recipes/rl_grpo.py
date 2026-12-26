@@ -960,6 +960,8 @@ class OnlineGrpoRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        """Token-weighted mean log-probability of supervised targets (as SftPreferenceRecipe); count is
+        the number of examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
         if self.slice_evaluator is not None:
             return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
@@ -967,20 +969,24 @@ class OnlineGrpoRecipe:
         lm_head_w = state.extra["lm_head_weight"]
         softcap = state.extra.get("logit_softcap")
         dev = lm_head_w.device
-        tot_nll = 0.0
-        n_b = 0
+        total_nll = 0.0
+        n_tokens = 0
+        n_examples = 0
         for b in batches:
             in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
             lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
-            h = backbone_fn(in_ids[:, :-1])
+            labels = lbls[:, 1:]
             nll = chunked_linear_cross_entropy(
-                h,
+                backbone_fn(in_ids[:, :-1]),
                 lm_head_w,
-                lbls[:, 1:],
+                labels,
                 ignore_index=-100,
                 chunk_size=self.chunk_size,
                 logit_softcap=softcap,
             )
-            tot_nll += float(nll.item())
-            n_b += 1
-        return SliceMetric(score=-(tot_nll / max(1, n_b)), count=max(1, n_b) * 16)
+            n_valid = int((labels != -100).sum().item())
+            total_nll += float(nll.item()) * n_valid
+            n_tokens += n_valid
+            n_examples += int(in_ids.shape[0])
+        mean_logp = -(total_nll / n_tokens) if n_tokens > 0 else float("nan")
+        return SliceMetric(score=mean_logp, count=n_examples)

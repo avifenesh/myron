@@ -261,3 +261,47 @@ def test_pr14_rl_replay_and_policy_terms_normalised_separately(tmp_path) -> None
         torch.testing.assert_close(grads[n], want[n], rtol=1e-5, atol=1e-7)
 
 
+# --------------------------------------------------------------------------------------------
+# 3. RL evaluate_slice: token-weighted, and an empty slice is not a pass
+# --------------------------------------------------------------------------------------------
+
+
+def _eval_recipe():
+    return OnlineGrpoRecipe(
+        model_builder=_lora_builder(),
+        prompt_batches=[GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,))],
+        eval_slices={}, reward_verifier=lambda c, m: 0.0, group_size=2, gen_len=6, rollout_temperature=1.0,
+        mode="grpo", kl_beta=0.0, chunk_size=8,
+    )
+
+
+def test_pr14_rl_evaluate_slice_is_token_weighted() -> None:
+    """8e4658e averaged batch means (count = batches * 16). The slice score is the token mean log-prob."""
+    recipe = _eval_recipe()
+    state = recipe.build_state(None)  # type: ignore[arg-type]
+    model = state.model
+    batches = [_replay_batch(31, [1]), _replay_batch(32, [9, 7, 8])]
+    with torch.no_grad():
+        sums, toks = zip(*(_replay_sum_and_count(model, b) for b in batches))
+        got = recipe.evaluate_slice(state, "s", batches)
+    want = -float(sum(sums)) / float(sum(toks))
+    assert got.score == pytest.approx(want, rel=1e-5)
+    assert got.count == 4  # examples, as SftPreferenceRecipe.evaluate_slice
+
+
+def test_pr14_rl_empty_slice_is_not_a_pass() -> None:
+    from myron.contracts.val_delta import ValDeltaGate
+    from myron.protocol import SliceScores
+
+    recipe = _eval_recipe()
+    state = recipe.build_state(None)  # type: ignore[arg-type]
+    full = [_replay_batch(31, [4, 5])]
+    empty = SftBatch(input_ids=full[0].input_ids, labels=torch.full_like(full[0].labels, -100))
+    with torch.no_grad():
+        m_full = recipe.evaluate_slice(state, "s", full)
+        m_empty = recipe.evaluate_slice(state, "s", [empty])
+    assert math.isnan(m_empty.score)
+    gate = ValDeltaGate()
+    gate.evaluate(SliceScores(step=0, primary=m_full.score, slices={"s": m_full}))
+    dec = gate.evaluate(SliceScores(step=1, primary=m_full.score, slices={"s": m_empty}))
+    assert [b[0] for b in dec.breaches] == ["s"]
