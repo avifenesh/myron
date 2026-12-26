@@ -35,13 +35,20 @@ Limits of the loss-normalisation fix:
 - A loss with several denominators on the same parameters needs one count per term. `loss_item_count` may return a mapping of term to count, and the recipe then returns each term's mean from `forward_and_loss_terms`. The runner normalises each term by its own global count (GRPO uses this for the policy and the SFT replay terms). When a count depends on the model's predictions (for example a prefix objective normalised by visited slots), it still needs a detached count pass whose masks the gradient pass reuses.
 
 Second review round (PR 14), each fixed with a test that fails first:
-- GRPO full fine-tune: the reference froze the policy when the builder returned the same model. It is now an independent deep copy, run through the builder's own backbone.
+- GRPO full fine-tune: the reference froze the policy when the builder returned the same model. It is now a frozen step-0 snapshot of every non-adapter trainable weight, swapped in by pointer for the reference pass (third round: the deep copy run through `functional_call` left the copy inside the policy when a module was reachable under two names, and scored a Parameter held by a closure live).
 - Replay was dropped on steps whose groups were all flat.
 - The distillation and RL eval slices averaged batch means, and an empty slice passed the gate. They are now token-weighted, and an empty slice breaches.
 - DPO full fine-tune and online self-distillation used the policy as their own reference and stayed at ln 2. They now hold a frozen step-0 reference.
 - The Tether token cache keyed on row ids. It now hashes the row content and the tokenizer.
 - The Tether ids path rendered a generated `<think>` twice on Qwen3.
 - Behaviour change: the SFT/preference recipe now refuses an optimizer step that mixes preference pairs and SFT tokens, because pairs and tokens have no common unit. The Gemma-3 and Inkling-2 campaign stage B streams now pad each kind to a multiple of grad_accum.
+- Third round: a Tether turn cut by length after `</think>` got no supervision on its answer on Qwen3, which renders `</think>\n\n` first. Fixed; the token cache moves to v8.
+
+Known limits after PR 14:
+- The mixed-step check in the SFT/preference recipe sees one rank's micro-batches, and the campaign stage B padding counts micro-batches per process, not per world. Under DDP a step can still mix kinds across ranks.
+- The "step-0" frozen reference (DPO, self-distillation, GRPO) is the adapter-off base plus the snapshot of the other trainable weights. A run that starts from a loaded adapter gets the base without that adapter as its reference, not the loaded starting point.
+- After an aborted step, a rollout cache entry left on a prompt batch can supply its replay batch to a later step, so that step trains on a replay batch other than the one the order would give.
+- The Tether ids path strips the model's newlines after `</think>`, matching the Qwen3 family, which renders its own `\n\n`. A template that adds none would lose them. No template in use is affected.
 
 Impact on past runs (read-only study):
 - GA/DDP weighting touched the grad_accum > 1 and DDP arms of slices 8, 10 and 11, as a bias below step-to-step SGD noise.
