@@ -945,13 +945,126 @@ def evaluate_validation(
     return summary
 
 
-def save_tether_checkpoint(model: Qwen4TetherModel, out_dir: Path, step: int, val_summary: dict[str, Any] | None = None) -> None:
+TRAIN_STATE_FILE = "training_state.pt"
+
+
+def _atomic_write(path: Path, write_fn: Callable[[str], None]) -> None:
+    """Write through `write_fn(tmp_path)` and publish with os.replace, so a crash never leaves a partial file."""
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        write_fn(str(tmp))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def save_tether_checkpoint(
+    model: Qwen4TetherModel,
+    out_dir: Path,
+    step: int,
+    val_summary: dict[str, Any] | None = None,
+    train_state: dict[str, Any] | None = None,
+) -> None:
+    """Save inference weights, meta and (optionally) the full training state, each file atomically.
+
+    `training_meta.json` is written last and carries the step; a resume checks that `training_state.pt`
+    has the same step, so a crash between files cannot pair weights and state from different steps.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     model.config.save_pretrained(out_dir)
     state = model.export_inference_state_dict()
-    save_file(state, str(out_dir / "model.safetensors"))
-    meta = {"step": step, "val_summary": val_summary}
-    (out_dir / "training_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    _atomic_write(out_dir / "model.safetensors", lambda f: save_file(state, f))
+    if train_state is not None:
+        if int(train_state["global_step"]) != int(step):
+            raise ValueError(f"train_state step {train_state['global_step']} != checkpoint step {step}")
+        _atomic_write(out_dir / TRAIN_STATE_FILE, lambda f: torch.save(train_state, f))
+    meta = {"step": step, "val_summary": val_summary, "has_train_state": train_state is not None}
+    payload = json.dumps(meta, indent=2)
+    _atomic_write(out_dir / "training_meta.json", lambda f: Path(f).write_text(payload, encoding="utf-8"))
+
+
+def build_tether_train_state(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any,
+    *,
+    global_step: int,
+    epoch: int,
+    next_batch: int,
+    signature: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Everything needed to continue a run exactly: FP32 master weights, AdamW moments, scheduler position,
+    and the data position (epoch, index of the next micro-batch in this rank's epoch order).
+
+    Data order and RNG are pure functions of (epoch, rank, batch index, step), so no RNG state is stored.
+    `signature` holds the settings the data order depends on; resume refuses a mismatch.
+    """
+    return {
+        "model": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "global_step": int(global_step),
+        "epoch": int(epoch),
+        "next_batch": int(next_batch),
+        "signature": dict(signature),
+        "extra": dict(extra or {}),
+    }
+
+
+def load_tether_train_state(
+    ckpt_dir: Path,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any,
+    *,
+    signature: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Restore a state saved by `build_tether_train_state` + `save_tether_checkpoint`.
+
+    Returns None when the checkpoint has no training state (weights-only checkpoint). Returns the dict with
+    `global_step`, `epoch`, `next_batch`, `extra` otherwise. Raises on a step or signature mismatch.
+    """
+    path = Path(ckpt_dir) / TRAIN_STATE_FILE
+    if not path.exists():
+        return None
+    st = torch.load(str(path), map_location="cpu", weights_only=False)
+    meta_p = Path(ckpt_dir) / "training_meta.json"
+    if meta_p.exists():
+        meta_step = int(json.loads(meta_p.read_text(encoding="utf-8"))["step"])
+        if meta_step != int(st["global_step"]):
+            raise ValueError(
+                f"{ckpt_dir}: training_meta.json step {meta_step} != {TRAIN_STATE_FILE} step {st['global_step']}"
+            )
+    diffs = {k: (st["signature"].get(k), v) for k, v in signature.items() if st["signature"].get(k) != v}
+    if diffs:
+        raise ValueError(f"{ckpt_dir}: cannot resume exactly, run settings changed (saved, now): {diffs}")
+    model.load_state_dict(st["model"], strict=True)
+    optimizer.load_state_dict(st["optimizer"])  # casts moments to each param's device
+    scheduler.load_state_dict(st["scheduler"])
+    return {k: st[k] for k in ("global_step", "epoch", "next_batch", "extra")}
+
+
+def scale_accumulated_grads(
+    params: Any,
+    global_items: float,
+    world_size: int = 1,
+) -> bool:
+    """Finish token-weighted gradient accumulation.
+
+    Each micro-batch's mean loss is backpropagated multiplied by its item count n_i (valid slots), so the
+    accumulated gradient is sum_i n_i * grad(mean_i). Dividing by the window's global count N gives the
+    gradient of one big batch's mean (the num_items_in_batch rule). The factor world_size / N pre-compensates
+    the 1/world_size of the DP gradient average. Returns False (grads left untouched) when N == 0.
+    """
+    if global_items <= 0:
+        return False
+    factor = float(world_size) / float(global_items)
+    for p in params:
+        if p.grad is not None:
+            p.grad.mul_(factor)
+    return True
 
 
 def set_trunk_trainable(model: Qwen4TetherModel, trainable: bool) -> None:
@@ -1295,7 +1408,7 @@ def main() -> None:
         )
         if not skipped and loaded == len(model.state_dict()):
             warm_started_v3 = (model.candidate_selector is not None) or cfg.use_gdn_state_readout
-            print(f"[train] Resumed exact weights in FP32 master precision from {args.resume_from} ({loaded} tensors)", flush=True)
+            print(f"[train] Loaded all {loaded} tensors from {args.resume_from}/model.safetensors", flush=True)
         else:
             warm_started_v3 = (model.candidate_selector is not None) or cfg.use_gdn_state_readout
             print(
@@ -1430,11 +1543,49 @@ def main() -> None:
     best_raw_exp_tok = 0.0
     base_dom_exp: dict[str, float] = {}
     base_long_exp: float | None = None
+    base_overall_exp: float | None = None
     global_step = 0
+    start_epoch, start_batch = 0, 0
+    resume_sig = {
+        "dp_world_size": args.dp_world_size,
+        "batch_size": args.batch_size,
+        "grad_accum": grad_accum,
+        "max_batch_tokens": args.max_batch_tokens,
+        "max_seq_len": args.max_seq_len,
+        "epochs": args.epochs,
+        "total_steps": total_steps,
+        "harvest_glob": args.harvest_glob,
+        "prose_upsample": args.prose_upsample,
+        "deep_turn_upsample": args.deep_turn_upsample,
+        "long_ctx_upsample": args.long_ctx_upsample,
+    }
+    resumed: dict[str, Any] | None = None
+    if args.resume_from:
+        resumed = load_tether_train_state(Path(args.resume_from), model, optimizer, scheduler, signature=resume_sig)
+        if resumed is None:
+            print(
+                f"[train] {args.resume_from} has no {TRAIN_STATE_FILE}: continuing from its bf16 inference weights only "
+                "(fresh AdamW, step 0, epoch 0 data order)",
+                flush=True,
+            )
+        else:
+            global_step = int(resumed["global_step"])
+            start_epoch, start_batch = int(resumed["epoch"]), int(resumed["next_batch"])
+            ex = resumed["extra"]
+            best_exp_tok = float(ex.get("best_exp_tok", best_exp_tok))
+            best_raw_exp_tok = float(ex.get("best_raw_exp_tok", best_raw_exp_tok))
+            base_dom_exp = dict(ex.get("base_dom_exp", {}))
+            base_long_exp = ex.get("base_long_exp")
+            base_overall_exp = ex.get("base_overall_exp")
+            print(
+                f"[train] Resumed exact training state from {args.resume_from}: step {global_step}, "
+                f"epoch {start_epoch + 1}, micro-batch {start_batch}, FP32 weights + AdamW moments + LR schedule",
+                flush=True,
+            )
     t_run0 = time.perf_counter()
 
     # Run step-0 baseline validation when warm-starting so we see exact delta from step 0 -> step N!
-    if warm_started_v3 and args.max_steps != 5:
+    if warm_started_v3 and resumed is None and args.max_steps != 5:
         if is_master:
             val0 = evaluate_validation(
                 model,
@@ -1449,6 +1600,7 @@ def main() -> None:
             )
             print(f"[VAL step 0 (warm-start baseline)] {json.dumps(val0)}", flush=True)
             best_exp_tok = val0["overall_expected_tokens_per_cycle"]
+            base_overall_exp = float(best_exp_tok)
             best_raw_exp_tok = best_exp_tok
             base_dom_exp = {
                 d: float(v["expected_tokens_per_cycle"])
@@ -1495,6 +1647,8 @@ def main() -> None:
                 dst.copy_(src)
 
     for epoch in range(args.epochs):
+        if epoch < start_epoch:
+            continue
         ep_data = build_epoch_curriculum(epoch)
         ep_shuf_rng = random.Random(20261211 + epoch * 7919)
         ep_shuf_rng.shuffle(ep_data)
@@ -1521,14 +1675,16 @@ def main() -> None:
             all_batches = all_batches[:usable]
             ep_shuf_rng.shuffle(all_batches)
         rank_batches = all_batches[args.dp_rank : usable : args.dp_world_size]
-        step_rng = random.Random(20261212 + epoch * 104729 + args.dp_rank * 131)
 
         optimizer.zero_grad(set_to_none=True)
         micro_idx = 0
         t_step0 = time.perf_counter()
         accum_tokens = 0
+        accum_items = 0.0
 
-        for batch_seqs in rank_batches:
+        for b_idx, batch_seqs in enumerate(rank_batches):
+            if epoch == start_epoch and b_idx < start_batch:
+                continue
             if global_step >= total_steps:
                 break
             if trunk_frozen and global_step >= args.freeze_trunk_steps:
@@ -1539,6 +1695,10 @@ def main() -> None:
             if micro_idx == 0:
                 t_step0 = time.perf_counter()
                 accum_tokens = 0
+                accum_items = 0.0
+                # RNG streams are functions of (step, rank, batch index) so --resume-from replays them exactly.
+                torch.manual_seed(20261213 + global_step * 7919 + args.dp_rank * 104729)
+            step_rng = random.Random(20261212 + epoch * 104729 + args.dp_rank * 131 + b_idx * 1000003)
             eff_anchors = min(
                 192,
                 max(
@@ -1609,12 +1769,24 @@ def main() -> None:
                 slot0_weight_boost=cfg.slot0_weight_boost,
                 inject_missing_gt=True,
             )
-            (loss / float(grad_accum)).backward()
+            # Token-weighted accumulation: backprop n_i * mean_i, divide by the window's global count after.
+            n_items = float(b["valid_mask"].sum().item())
+            accum_items += n_items
+            (loss * n_items).backward()
             micro_idx += 1
             if micro_idx < grad_accum:
                 continue
             micro_idx = 0
 
+            global_items = accum_items
+            if dp_nccl is not None:
+                cnt = torch.tensor([accum_items], dtype=torch.float32, device=device)
+                dp_nccl.all_reduce(cnt, out_tensor=cnt)
+                global_items = float(cnt.item())
+            if not scale_accumulated_grads(model.parameters(), global_items, args.dp_world_size):
+                optimizer.zero_grad(set_to_none=True)
+                if is_master:
+                    print(f"[train] step {global_step + 1}: no valid slots in the accumulation window, update skipped", flush=True)
             sync_gradients_dp()
             if model.candidate_selector is not None:
                 sel_all = list(model.candidate_selector.parameters())
@@ -1670,7 +1842,6 @@ def main() -> None:
                         device=device,
                     )
                     print(f"[VAL step {global_step}] {json.dumps(val_sum)}", flush=True)
-                    save_tether_checkpoint(model, out_dir / "latest", global_step, val_sum)
                     if val_sum["overall_expected_tokens_per_cycle"] >= best_raw_exp_tok:
                         best_raw_exp_tok = val_sum["overall_expected_tokens_per_cycle"]
                         save_tether_checkpoint(model, out_dir / "best_raw", global_step, val_sum)
@@ -1693,7 +1864,7 @@ def main() -> None:
                     if dom_deltas:
                         ov_delt = round(
                             val_sum["overall_expected_tokens_per_cycle"]
-                            - (sum(base_dom_exp.values()) / max(1, len(base_dom_exp)) if not base_dom_exp else val0["overall_expected_tokens_per_cycle"]),
+                            - (base_overall_exp if base_overall_exp is not None else 0.0),
                             4,
                         )
                         print(
@@ -1705,6 +1876,28 @@ def main() -> None:
                         best_exp_tok = val_sum["overall_expected_tokens_per_cycle"]
                         save_tether_checkpoint(model, out_dir / "best", global_step, val_sum)
                         print(f"[VAL-BEST step {global_step}] Promoted non-regressing best ({best_exp_tok:.3f}) -> {out_dir / 'best'}", flush=True)
+                    save_tether_checkpoint(
+                        model,
+                        out_dir / "latest",
+                        global_step,
+                        val_sum,
+                        train_state=build_tether_train_state(
+                            model,
+                            optimizer,
+                            scheduler,
+                            global_step=global_step,
+                            epoch=epoch,
+                            next_batch=b_idx + 1,
+                            signature=resume_sig,
+                            extra={
+                                "best_exp_tok": best_exp_tok,
+                                "best_raw_exp_tok": best_raw_exp_tok,
+                                "base_dom_exp": base_dom_exp,
+                                "base_long_exp": base_long_exp,
+                                "base_overall_exp": base_overall_exp,
+                            },
+                        ),
+                    )
                 if dp_nccl is not None:
                     sync_v = torch.tensor([best_exp_tok if is_master else 0.0], dtype=torch.float32, device=device)
                     dp_nccl.all_reduce(sync_v, out_tensor=sync_v)
