@@ -32,7 +32,16 @@ Limits of the loss-normalisation fix:
 - Only the SFT/preference, offline KD, online KD and GRPO recipes define `loss_item_count`. These recipes still take the runner's fallback, which weighs every micro-batch of a step equally: `drafter_tether`, `healed_drafter`, `routed_likelihood`, `routed_mtp`, `asr_nbest`, `audio_mm`, `orthogonal_signature` and `qwen_style`. With grad_accum > 1 or DDP and ragged batches, their step is a mean of micro-batch means, not one big batch.
 - The MLX runner reads no counts at all: it weighs micro-batches equally for every recipe.
 - "Matches one big batch" is a correctness claim: the step's gradient equals the gradient of the stated objective over the pooled batch. It is not a measured gain. No run here measured whether pooled weighting improves a downstream metric, for example accepted tokens per cycle for Tether.
-- A loss with several denominators on the same parameters (for example a prefix objective normalised by visited slots, later slots and starts) cannot be made exact with one count per micro-batch. It needs one count per term, and when the counts depend on the model's predictions, a detached count pass whose masks the gradient pass reuses.
+- A loss with several denominators on the same parameters needs one count per term. `loss_item_count` may return a mapping of term to count, and the recipe then returns each term's mean from `forward_and_loss_terms`. The runner normalises each term by its own global count (GRPO uses this for the policy and the SFT replay terms). When a count depends on the model's predictions (for example a prefix objective normalised by visited slots), it still needs a detached count pass whose masks the gradient pass reuses.
+
+Second review round (PR 14), each fixed with a test that fails first:
+- GRPO full fine-tune: the reference froze the policy when the builder returned the same model. It is now an independent deep copy, run through the builder's own backbone.
+- Replay was dropped on steps whose groups were all flat.
+- The distillation and RL eval slices averaged batch means, and an empty slice passed the gate. They are now token-weighted, and an empty slice breaches.
+- DPO full fine-tune and online self-distillation used the policy as their own reference and stayed at ln 2. They now hold a frozen step-0 reference.
+- The Tether token cache keyed on row ids. It now hashes the row content and the tokenizer.
+- The Tether ids path rendered a generated `<think>` twice on Qwen3.
+- Behaviour change: the SFT/preference recipe now refuses an optimizer step that mixes preference pairs and SFT tokens, because pairs and tokens have no common unit. The Gemma-3 and Inkling-2 campaign stage B streams now pad each kind to a multiple of grad_accum.
 
 Impact on past runs (read-only study):
 - GA/DDP weighting touched the grad_accum > 1 and DDP arms of slices 8, 10 and 11, as a bias below step-to-step SGD noise.
