@@ -1861,19 +1861,23 @@ def run_myron_full_chained_arm(
         shift_lbl = lbl_rl[:, 1:]
         valid_mask = shift_lbl != -100
 
+        # Score old / ref / new in the same mode, at the rollout sampling temperature (0.55 above)
+        model.train()
         with torch.no_grad():
             old_lp = chunked_token_logprobs(
-                backbone_fn(shift_ids), lm_head_w, shift_lbl, ignore_index=-100, chunk_size=256
+                backbone_fn(shift_ids), lm_head_w, shift_lbl, ignore_index=-100, chunk_size=256,
+                temperature=0.55,
             )
             with disable_adapters(model):
                 ref_lp = chunked_token_logprobs(
-                    backbone_fn(shift_ids), lm_head_w, shift_lbl, ignore_index=-100, chunk_size=256
+                    backbone_fn(shift_ids), lm_head_w, shift_lbl, ignore_index=-100, chunk_size=256,
+                    temperature=0.55,
                 )
 
-        model.train()
         opt_rl.zero_grad(set_to_none=True)
         new_lp = chunked_token_logprobs(
-            backbone_fn(shift_ids), lm_head_w, shift_lbl, ignore_index=-100, chunk_size=256
+            backbone_fn(shift_ids), lm_head_w, shift_lbl, ignore_index=-100, chunk_size=256,
+            temperature=0.55,
         )
         rl_loss, _ = compute_rl_policy_loss(
             new_token_logprobs=new_lp,

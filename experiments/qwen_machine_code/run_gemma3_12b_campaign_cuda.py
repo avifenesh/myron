@@ -2489,6 +2489,8 @@ def run_myron_full_chained_arm(
             eval_slices=eval_slices,
             reward_verifier=_token_Verifier,
             rollout_generator=rollout_gen,
+            rollout_temperature=0.55,
+            pad_token_id=int(tok.pad_token_id),
             group_size=4,
             gen_len=896,
             mode="gspo",
