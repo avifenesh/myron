@@ -13,13 +13,11 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
-from myron.adapters.lora import disable_adapters
-from myron.backends.torch_cuda.kernels.chunked_head import chunked_linear_cross_entropy
 from myron.backends.torch_cuda.kernels.shortlist_kl import fused_shortlist_topk_kl
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.hf import extract_model_logit_softcap
 from myron.protocol import ParityReport, RunConfig, SliceMetric
-from myron.recipes.sft_pref import SftBatch
+from myron.recipes.sft_pref import FrozenReference, SftBatch, token_mean_logprob_slice
 
 
 _COMPLETION_CACHE_ATTR = "_myron_opd_completion_queue"
@@ -44,7 +42,7 @@ def resolve_eos_token_id(model: nn.Module) -> int | tuple[int, ...] | None:
 class OnPolicyDistillBatch:
     prompt_ids: Tensor  # int64[B, P]
     static_completion_ids: Tensor  # int64[B, C] (off-policy reference completion)
-    teacher_prefix_ids: Tensor | None = None  # Optional privileged context prefix for 0-GiB self-distill
+    teacher_prefix_ids: Tensor | None = None  # Optional privileged context prefix for self-distillation
     completion_mask: Tensor | None = None  # optional bool[B, C]: trained static completion tokens (False on padding)
 
 
@@ -261,7 +259,11 @@ def topk_tail_generalized_jsd(
 
 
 class OnlineOnPolicyDistillRecipe:
-    """Lambda-scheduled GKD / On-Policy Distillation supporting external teachers OR 0-GiB disable_adapters().
+    """Lambda-scheduled GKD / On-Policy Distillation with an external teacher or a frozen self-teacher.
+
+    Without a `teacher_scorer` the teacher is the step-0 student (`FrozenReference`): adapters
+    disabled at 0 GiB for adapter training; under a full fine-tune a snapshot of the trainable
+    weights (one extra copy), so the teacher does not drift with the policy.
 
     Each step trains on a student rollout with probability `lmbda_on_policy`, else on the static
     completion. The divergence follows TRL GKD `generalized_jsd_loss`: `beta=0` forward
@@ -322,15 +324,16 @@ class OnlineOnPolicyDistillRecipe:
                 "OnlineOnPolicyDistillRecipe: no EOS id (eos_token_id unset and the model has no "
                 "generation_config/config eos_token_id); pass eos_token_id or mask_after_eos=False"
             )
-        return TorchTrainState(
-            model=model,
-            extra={
-                "backbone_fn": backbone_fn,
-                "lm_head_weight": lm_head_weight,
-                "logit_softcap": eff_softcap,
-                "eos_token_id": eos,
-            },
-        )
+        extra: dict[str, object] = {
+            "backbone_fn": backbone_fn,
+            "lm_head_weight": lm_head_weight,
+            "logit_softcap": eff_softcap,
+            "eos_token_id": eos,
+        }
+        if self.teacher_scorer is None:
+            # Self-distillation teacher: the step-0 model, also under a full fine-tune.
+            extra["teacher"] = FrozenReference(model)
+        return TorchTrainState(model=model, extra=extra)
 
     def build_data(
         self, cfg: RunConfig
@@ -419,11 +422,17 @@ class OnlineOnPolicyDistillRecipe:
         )
         teacher_full = torch.cat([teacher_prompt, comp_ids], dim=1)
 
-        # Query external teacher scorer OR reuse frozen base weights via disable_adapters() at 0 GiB!
+        # External teacher scorer, else the frozen step-0 model (adapters off, other trainable weights swapped back).
         if self.teacher_scorer is not None:
             tk_ids, tk_lp, t_tail = self.teacher_scorer(teacher_full, comp_len)
         else:
-            with torch.no_grad(), disable_adapters(state.model):
+            teacher = state.extra.get("teacher")
+            if not isinstance(teacher, FrozenReference):
+                raise ValueError(
+                    "OnlineOnPolicyDistillRecipe: no teacher_scorer and the state holds no frozen teacher; "
+                    "build the state with build_state()"
+                )
+            with teacher.active():
                 tk_ids, tk_lp, t_tail = extract_topk_from_model(
                     backbone_fn,
                     lm_head_w,
@@ -485,22 +494,13 @@ class OnlineOnPolicyDistillRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        """Token-weighted mean log-probability of supervised targets; count is the number of
+        examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
         assert state.extra is not None
-        backbone_fn = state.extra["backbone_fn"]
-        lm_head_w = state.extra["lm_head_weight"]
-        softcap = state.extra.get("logit_softcap")
-        tot_nll = 0.0
-        n_b = 0
-        for b in batches:
-            h = backbone_fn(b.input_ids[:, :-1])
-            nll = chunked_linear_cross_entropy(
-                h,
-                lm_head_w,
-                b.labels[:, 1:],
-                ignore_index=-100,
-                chunk_size=self.chunk_size,
-                logit_softcap=softcap,
-            )
-            tot_nll += float(nll.item())
-            n_b += 1
-        return SliceMetric(score=-(tot_nll / max(1, n_b)), count=max(1, n_b) * 16)
+        return token_mean_logprob_slice(
+            state.extra["backbone_fn"],
+            state.extra["lm_head_weight"],
+            batches,
+            chunk_size=self.chunk_size,
+            logit_softcap=state.extra.get("logit_softcap"),
+        )

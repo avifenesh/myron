@@ -330,7 +330,9 @@ def test_cuda_runner_bit_exact_mid_run_kill_and_resume_and_manifest(tmp_path: Pa
         rejected_ids=torch.randint(0, 64, (2, 10)),
         rejected_labels=torch.randint(0, 64, (2, 10)),
     )
-    train_stream = batches[:4] + [pref_batch] + batches[4:]
+    # Two preference batches so with grad_accum=2 every step holds one kind: SftPreferenceRecipe refuses a
+    # step that mixes preference pairs and SFT tokens (no common loss unit).
+    train_stream = batches[:4] + [pref_batch, pref_batch] + batches[4:]
     eval_slices = {"core": batches[:2], "prose": batches[2:4]}
 
     # 1. Uninterrupted 8-step run
