@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -254,6 +255,164 @@ def _find_last_think_end_pos(
     return None
 
 
+def _find_subseq(seq: Sequence[int], sub: Sequence[int], start: int = 0) -> int:
+    m = len(sub)
+    if m == 0:
+        return -1
+    first = sub[0]
+    for i in range(max(0, start), len(seq) - m + 1):
+        if seq[i] == first and list(seq[i : i + m]) == list(sub):
+            return i
+    return -1
+
+
+@dataclass(frozen=True)
+class _TurnMarkers:
+    header_ids: tuple[int, ...]
+    stub_ids: tuple[int, ...]
+    end_ids: tuple[int, ...]
+
+
+def _probe_turn_markers(
+    tokenizer: Any, chat_template_kwargs: Mapping[str, Any] | None
+) -> _TurnMarkers | None:
+    """Derive the assistant header, the generation-prompt prefill and the turn-end text from probe renders.
+
+    header: what render([u], gen=True) and render([u, a, u2]) share beyond render([u]).
+    stub: the rest of the generation prompt (e.g. Qwen3's empty think block with enable_thinking=False).
+    end: the text after the assistant content in render([u, a]).
+    """
+    u = {"role": "user", "content": "MYRONPROBEUSER"}
+    a_txt = "MYRONPROBEASSISTANT"
+    a = {"role": "assistant", "content": a_txt}
+    u2 = {"role": "user", "content": "MYRONPROBEUSERTWO"}
+    kw = chat_template_kwargs
+    try:
+        base = _render_chat_text(tokenizer, [u], add_generation_prompt=False, chat_template_kwargs=kw)
+        gen = _render_chat_text(tokenizer, [u], add_generation_prompt=True, chat_template_kwargs=kw)
+        three = _render_chat_text(tokenizer, [u, a, u2], add_generation_prompt=False, chat_template_kwargs=kw)
+        two = _render_chat_text(tokenizer, [u, a], add_generation_prompt=False, chat_template_kwargs=kw)
+    except Exception:
+        return None
+    if not (gen.startswith(base) and three.startswith(base) and two.startswith(base)):
+        return None
+    lcp = 0
+    for c_gen, c_three in zip(gen, three):
+        if c_gen != c_three:
+            break
+        lcp += 1
+    header = gen[len(base) : lcp]
+    stub = gen[lcp:]
+    a_pos = two.rfind(a_txt)
+    if not header.strip() or a_pos < 0:
+        return None
+    end = two[a_pos + len(a_txt) :]
+    if not end.strip():
+        return None
+    header_ids = tuple(_encode_raw_text(tokenizer, header))
+    end_ids = tuple(_encode_raw_text(tokenizer, end))
+    stub_ids = tuple(_encode_raw_text(tokenizer, stub)) if stub else ()
+    if not header_ids or not end_ids:
+        return None
+    return _TurnMarkers(header_ids=header_ids, stub_ids=stub_ids, end_ids=end_ids)
+
+
+def assistant_token_spans(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
+    row_id: str = "",
+    last_turn_prefix: str = "",
+    last_turn_after_marker: str = "",
+) -> tuple[list[int], list[tuple[int, int]]]:
+    """Tokenize the FULL render of `messages` and return `(ids, spans)`, one `[start, end)` token span per assistant turn.
+
+    Each span covers what the model generates for that turn in the full render (think block if the template
+    renders one, content, the end-of-turn token and the text after it up to the next turn), as TRL's
+    `assistant_only_loss` with Qwen3's training template does. The assistant header and the generation-prompt
+    prefill (e.g. Qwen3's empty think block with `enable_thinking=False`) are excluded.
+
+    Per turn, the prefix renders `render(msgs[:i], gen=True)` / `render(msgs[:i+1])` are used when their tokens
+    are prefixes of the full ids. Templates that render history differently from the last turn (Qwen3 drops
+    historic think blocks and adds an empty one to the last turn) fail that check; the turn is then located in
+    the full ids: after the next assistant header from the previous span end (skipping the prefill stub when
+    present) up to the first turn-end sequence. A turn that cannot be aligned raises ValueError naming `row_id`.
+
+    `last_turn_prefix` is extra text masked at the start of the last assistant turn (eval CoT stub);
+    `last_turn_after_marker` moves the last turn's start after the marker's last occurrence inside the turn.
+    """
+    kw = dict(chat_template_kwargs or {})
+    msgs = [dict(m) for m in messages]
+    full_txt = _render_chat_text(tokenizer, msgs, add_generation_prompt=False, chat_template_kwargs=kw)
+    full_ids = _encode_raw_text(tokenizer, full_txt)
+    asst_idx = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
+    last_asst = asst_idx[-1] if asst_idx else -1
+    markers: _TurnMarkers | None = None
+    markers_probed = False
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    n = len(full_ids)
+
+    for m_i in asst_idx:
+        is_last = m_i == last_asst
+        start_txt = _render_chat_text(tokenizer, msgs[:m_i], add_generation_prompt=True, chat_template_kwargs=kw)
+        end_txt = _render_chat_text(tokenizer, msgs[: m_i + 1], add_generation_prompt=False, chat_template_kwargs=kw)
+        if is_last and last_turn_after_marker and last_turn_after_marker in end_txt:
+            start_txt = end_txt[: end_txt.rfind(last_turn_after_marker) + len(last_turn_after_marker)]
+        elif is_last and last_turn_prefix:
+            start_txt = start_txt + last_turn_prefix
+        s_ids = _encode_raw_text(tokenizer, start_txt)
+        e_ids = _encode_raw_text(tokenizer, end_txt)
+        if (
+            cursor <= len(s_ids) < len(e_ids) <= n
+            and full_ids[: len(e_ids)] == e_ids
+            and e_ids[: len(s_ids)] == s_ids
+        ):
+            spans.append((len(s_ids), len(e_ids)))
+            cursor = len(e_ids)
+            continue
+
+        if not markers_probed:
+            markers = _probe_turn_markers(tokenizer, kw)
+            markers_probed = True
+        if markers is None:
+            raise ValueError(
+                f"row {row_id!r}: chat template renders assistant turn {m_i} differently in the full conversation "
+                "than in its prefix render, and its assistant header / turn end could not be derived from probe renders"
+            )
+        h_pos = _find_subseq(full_ids, markers.header_ids, cursor)
+        if h_pos < 0:
+            raise ValueError(f"row {row_id!r}: assistant header for turn {m_i} not found in the full render")
+        s = h_pos + len(markers.header_ids)
+        if markers.stub_ids and list(full_ids[s : s + len(markers.stub_ids)]) == list(markers.stub_ids):
+            s += len(markers.stub_ids)
+        e_pos = _find_subseq(full_ids, markers.end_ids, s)
+        if e_pos < 0:
+            raise ValueError(f"row {row_id!r}: turn end for assistant turn {m_i} not found in the full render")
+        e = e_pos + len(markers.end_ids)
+        if _find_subseq(full_ids[:e], markers.header_ids, s) >= 0:
+            raise ValueError(f"row {row_id!r}: assistant turn {m_i} span overlaps another assistant header")
+        if is_last and last_turn_after_marker:
+            mk_ids = _encode_raw_text(tokenizer, last_turn_after_marker)
+            last_mk = -1
+            pos = _find_subseq(full_ids[:e], mk_ids, s)
+            while pos >= 0:
+                last_mk = pos
+                pos = _find_subseq(full_ids[:e], mk_ids, pos + 1)
+            if last_mk >= 0:
+                s = last_mk + len(mk_ids)
+        elif is_last and last_turn_prefix:
+            pf_ids = _encode_raw_text(tokenizer, last_turn_prefix)
+            if list(full_ids[s : s + len(pf_ids)]) == pf_ids:
+                s += len(pf_ids)
+        if s >= e:
+            raise ValueError(f"row {row_id!r}: assistant turn {m_i} has an empty span in the full render")
+        spans.append((s, e))
+        cursor = e
+    return full_ids, spans
+
+
 def tokenize_chat_dataset(
     tokenizer: Any,
     rows_or_path: str | Path | Sequence[Mapping[str, Any]],
@@ -367,25 +526,17 @@ def tokenize_chat_dataset(
                 )
                 raw_full_ids = _encode_raw_text(tokenizer, full_txt)
 
-        # Build exact multi-turn assistant mask via incremental prefix rendering
+        row_id = str(row.get("id") or row.get("task_id") or f"row_{idx:05d}")
+        raw_full_ids, spans = assistant_token_spans(
+            tokenizer,
+            msgs,
+            chat_template_kwargs=row_tpl_kw,
+            row_id=row_id,
+            last_turn_prefix=cot_stub_str if (use_stub and not structured_stub) else "",
+            last_turn_after_marker="<|content_text|>" if structured_stub else "",
+        )
         labels = [-100] * len(raw_full_ids)
-        for m_i, m in enumerate(msgs):
-            if m["role"] != "assistant":
-                continue
-            start_txt = _render_chat_text(
-                tokenizer, msgs[:m_i], add_generation_prompt=True, chat_template_kwargs=row_tpl_kw
-            )
-            end_txt = _render_chat_text(
-                tokenizer, msgs[: m_i + 1], add_generation_prompt=False, chat_template_kwargs=row_tpl_kw
-            )
-            if use_stub and m_i == len(msgs) - 1:
-                if structured_stub and "<|content_text|>" in end_txt:
-                    ct_pos = end_txt.rfind("<|content_text|>") + len("<|content_text|>")
-                    start_txt = end_txt[:ct_pos]
-                else:
-                    start_txt = start_txt + cot_stub_str
-            s_idx = len(_encode_raw_text(tokenizer, start_txt))
-            e_idx = min(len(raw_full_ids), len(_encode_raw_text(tokenizer, end_txt)))
+        for s_idx, e_idx in spans:
             for pos in range(s_idx, e_idx):
                 labels[pos] = raw_full_ids[pos]
 
@@ -395,7 +546,6 @@ def tokenize_chat_dataset(
         if act < 1 or len(ids_clip) < 2:
             continue
 
-        row_id = str(row.get("id") or row.get("task_id") or f"row_{idx:05d}")
         s_name = str(row.get("slice") or "default")
         t_type = str(row.get("task_type") or "")
         is_rep = bool(row.get("is_replay", False)) or t_type.startswith("replay_") or s_name.startswith("replay")
@@ -946,12 +1096,20 @@ def harvest_on_policy_replay(
     verifier_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
     default_system: str = "",
     max_new_tokens: int = 1536,
+    max_prompt_length: int | None = None,
+    keep_truncated: bool = False,
     batch_size: int = 16,
     out_jsonl: str | Path | None = None,
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str | None = None,
 ) -> list[dict[str, Any]]:
-    """Harvest Base-Student on-policy replay completions to prevent CoT length collapse and catastrophic forgetting."""
+    """Harvest Base-Student on-policy replay completions to prevent CoT length collapse and catastrophic forgetting.
+
+    Prompts are never truncated: a rendered prompt longer than `max_prompt_length` tokens (None = no limit) is
+    skipped and counted, since cutting either end would drop the system header or the generation prompt.
+    A generation that ends without an EOS token (cut at `max_new_tokens`) gets `truncated=True`; such rows are
+    dropped (and counted) unless `keep_truncated=True`. Each kept row records its `truncated` flag.
+    """
     dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     raw_items = load_jsonl_rows(prompts_or_path)
     owns_model = isinstance(base_model_or_id, (str, Path))
@@ -969,23 +1127,36 @@ def harvest_on_policy_replay(
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     rendered: list[str] = []
+    kept_items: list[dict[str, Any]] = []
+    n_long = 0
     for item in raw_items:
         sys_p = str(item.get("system", default_system) or "")
         msgs = ([{"role": "system", "content": sys_p}] if sys_p else []) + [
             {"role": "user", "content": str(item["prompt"])}
         ]
-        rendered.append(_render_chat_text(tokenizer, msgs, add_generation_prompt=True))
+        txt = _render_chat_text(tokenizer, msgs, add_generation_prompt=True)
+        if max_prompt_length is not None and len(_encode_raw_text(tokenizer, txt)) > int(max_prompt_length):
+            n_long += 1
+            continue
+        rendered.append(txt)
+        kept_items.append(item)
+    if n_long:
+        warnings.warn(
+            f"harvest_on_policy_replay: skipped {n_long}/{len(raw_items)} prompts longer than "
+            f"max_prompt_length={max_prompt_length} tokens",
+            stacklevel=2,
+        )
 
+    gen_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None) or tokenizer.eos_token_id
+    eos_set = {int(x) for x in (gen_eos if isinstance(gen_eos, (list, tuple)) else [gen_eos]) if x is not None}
     out_rows: list[dict[str, Any]] = []
+    n_cut = 0
     try:
         for i0 in range(0, len(rendered), batch_size):
             sub_txt = rendered[i0 : i0 + batch_size]
-            sub_items = raw_items[i0 : i0 + batch_size]
-            enc = tokenizer(
-                sub_txt, return_tensors="pt", padding=True, truncation=True, max_length=1536, add_special_tokens=False
-            ).to(dev)
+            sub_items = kept_items[i0 : i0 + batch_size]
+            enc = tokenizer(sub_txt, return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
             in_l = enc["input_ids"].shape[1]
-            gen_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None) or tokenizer.eos_token_id
             gen_ids = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
@@ -994,8 +1165,14 @@ def harvest_on_policy_replay(
                 eos_token_id=gen_eos,
                 use_cache=True,
             )
-            decoded = tokenizer.batch_decode(gen_ids[:, in_l:], skip_special_tokens=True)
-            for item, resp in zip(sub_items, decoded):
+            new_ids = gen_ids[:, in_l:]
+            decoded = tokenizer.batch_decode(new_ids, skip_special_tokens=True)
+            for r, (item, resp) in enumerate(zip(sub_items, decoded)):
+                cut = not any(int(t) in eos_set for t in new_ids[r].tolist())
+                if cut:
+                    n_cut += 1
+                    if not keep_truncated:
+                        continue
                 if verifier_fn is None or verifier_fn(resp, item):
                     out_rows.append(
                         {
@@ -1005,6 +1182,7 @@ def harvest_on_policy_replay(
                             "response": resp,
                             "slice": str(item.get("slice", "replay")),
                             "is_replay": True,
+                            "truncated": cut,
                             "provenance": "on_policy_base_student",
                         }
                     )
@@ -1015,6 +1193,12 @@ def harvest_on_policy_replay(
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+    if n_cut:
+        warnings.warn(
+            f"harvest_on_policy_replay: {n_cut}/{len(rendered)} generations hit max_new_tokens={max_new_tokens} "
+            f"without EOS ({'kept with truncated=True' if keep_truncated else 'dropped'})",
+            stacklevel=2,
+        )
 
     if out_jsonl is not None:
         dest = Path(out_jsonl)
