@@ -79,6 +79,48 @@ def _sequence_logprob(
     return torch.stack(out_mean, dim=0), torch.stack(out_sum, dim=0)
 
 
+def token_mean_logprob_slice(
+    backbone_fn: Callable[[Tensor], Tensor],
+    lm_head_weight: Tensor,
+    batches: Iterable[SftBatch],
+    chunk_size: int = 2048,
+    logit_softcap: float | None = None,
+) -> SliceMetric:
+    """Eval-slice metric shared by the SFT and distillation recipes.
+
+    Score: mean log-probability over every supervised target token of the slice (total NLL over
+    total tokens, so batches weigh by their tokens). Count: the number of examples, the unit
+    ValDeltaGate's small-slice cutoff is in. A slice with no supervised token scores NaN, which
+    the gate treats as a breach.
+    """
+    dev = lm_head_weight.device
+    total_nll = 0.0
+    n_tokens = 0
+    n_examples = 0
+    for b in batches:
+        in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
+        lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
+        n_examples += int(in_ids.shape[0])
+        labels = lbls[:, 1:]
+        n_valid = int((labels != -100).sum().item())
+        if n_valid == 0:
+            continue
+        hidden = backbone_fn(in_ids[:, :-1])
+        nll = chunked_linear_cross_entropy(
+            hidden,
+            lm_head_weight,
+            labels,
+            ignore_index=-100,
+            chunk_size=chunk_size,
+            logit_softcap=logit_softcap,
+        )
+        total_nll += float(nll.item()) * n_valid
+        n_tokens += n_valid
+    # Negate NLL so higher_is_better=True (-NLL == mean token log-probability) works uniformly
+    mean_logp = -(total_nll / n_tokens) if n_tokens > 0 else float("nan")
+    return SliceMetric(score=mean_logp, count=n_examples)
+
+
 def compute_smpo_loss(
     backbone_fn: Callable[[Tensor], Tensor],
     lm_head_weight: Tensor,
@@ -286,31 +328,10 @@ class SftPreferenceRecipe:
         if self.slice_evaluator is not None:
             return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None
-        backbone_fn = state.extra["backbone_fn"]
-        lm_head_w = state.extra["lm_head_weight"]
-        softcap = state.extra.get("logit_softcap")
-        dev = lm_head_w.device
-
-        total_nll = 0.0
-        n_tokens = 0
-        n_examples = 0
-        for b in batches:
-            in_ids = b.input_ids.to(dev) if b.input_ids.device != dev else b.input_ids
-            lbls = b.labels.to(dev) if b.labels.device != dev else b.labels
-            hidden = backbone_fn(in_ids[:, :-1])
-            labels = lbls[:, 1:]
-            nll = chunked_linear_cross_entropy(
-                hidden,
-                lm_head_w,
-                labels,
-                ignore_index=-100,
-                chunk_size=self.chunk_size,
-                logit_softcap=softcap,
-            )
-            n_valid = int((labels != -100).sum().item())
-            total_nll += float(nll.item()) * n_valid
-            n_tokens += n_valid
-            n_examples += int(in_ids.shape[0])
-        # Negate NLL so higher_is_better=True (-NLL == mean token log-probability) works uniformly
-        mean_logp = -(total_nll / n_tokens) if n_tokens > 0 else float("nan")
-        return SliceMetric(score=mean_logp, count=n_examples)
+        return token_mean_logprob_slice(
+            state.extra["backbone_fn"],
+            state.extra["lm_head_weight"],
+            batches,
+            chunk_size=self.chunk_size,
+            logit_softcap=state.extra.get("logit_softcap"),
+        )

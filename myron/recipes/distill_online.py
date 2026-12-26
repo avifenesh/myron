@@ -14,12 +14,11 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from myron.adapters.lora import disable_adapters
-from myron.backends.torch_cuda.kernels.chunked_head import chunked_linear_cross_entropy
 from myron.backends.torch_cuda.kernels.shortlist_kl import fused_shortlist_topk_kl
 from myron.backends.torch_cuda.runner import TorchTrainState
 from myron.hf import extract_model_logit_softcap
 from myron.protocol import ParityReport, RunConfig, SliceMetric
-from myron.recipes.sft_pref import SftBatch
+from myron.recipes.sft_pref import SftBatch, token_mean_logprob_slice
 
 
 _COMPLETION_CACHE_ATTR = "_myron_opd_completion_queue"
@@ -485,22 +484,13 @@ class OnlineOnPolicyDistillRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
+        """Token-weighted mean log-probability of supervised targets; count is the number of
+        examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
         assert state.extra is not None
-        backbone_fn = state.extra["backbone_fn"]
-        lm_head_w = state.extra["lm_head_weight"]
-        softcap = state.extra.get("logit_softcap")
-        tot_nll = 0.0
-        n_b = 0
-        for b in batches:
-            h = backbone_fn(b.input_ids[:, :-1])
-            nll = chunked_linear_cross_entropy(
-                h,
-                lm_head_w,
-                b.labels[:, 1:],
-                ignore_index=-100,
-                chunk_size=self.chunk_size,
-                logit_softcap=softcap,
-            )
-            tot_nll += float(nll.item())
-            n_b += 1
-        return SliceMetric(score=-(tot_nll / max(1, n_b)), count=max(1, n_b) * 16)
+        return token_mean_logprob_slice(
+            state.extra["backbone_fn"],
+            state.extra["lm_head_weight"],
+            batches,
+            chunk_size=self.chunk_size,
+            logit_softcap=state.extra.get("logit_softcap"),
+        )
