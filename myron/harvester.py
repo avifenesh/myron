@@ -19,6 +19,26 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
 _ANSWER_TAG_MARKERS = ("<hex>", "<code>", "\\boxed{")
+# A server that enforces thinking_budget ends reasoning at the budget and still finishes with "stop".
+# Reasoning that reaches this fraction of the budget is treated as cut by it.
+_BUDGET_REACHED_FRACTION = 0.95
+
+
+def _reasoning_tokens(usage: Mapping[str, Any] | None, reasoning_text: str) -> int:
+    """Reasoning token count from usage.completion_tokens_details, else a high estimate (3 chars per token)."""
+    det = (usage or {}).get("completion_tokens_details") or {}
+    rt = det.get("reasoning_tokens") if isinstance(det, Mapping) else None
+    if rt is not None:
+        return int(rt)
+    return -(-len(reasoning_text) // 3)
+
+
+def _budget_cutoff_reason(budget_sent: int | None, usage: Mapping[str, Any] | None, reasoning_text: str) -> str:
+    if budget_sent is None or budget_sent <= 0 or not reasoning_text:
+        return ""
+    if _reasoning_tokens(usage, reasoning_text) >= _BUDGET_REACHED_FRACTION * budget_sent:
+        return "thinking_budget"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -30,7 +50,8 @@ class ChatCompletionResult:
     completion_tokens: int = 0
     latency_ms: float = 0.0
     top_logprobs: list[dict[str, float]] | None = None
-    # "length" when the server stopped at max_tokens (finish_reason == "length"): the text is truncated.
+    # "length": the server stopped at max_tokens (finish_reason == "length"), the text is truncated.
+    # "thinking_budget": a thinking_budget was sent and the reasoning reached it, so it was cut short.
     cutoff_reason: str = ""
 
     def combined_think_response(self) -> str:
@@ -282,7 +303,8 @@ class OpenAICompatibleHarvestClient:
         self._stats: dict[str, _ModelBanditState] = {m: _ModelBanditState() for m in self.model_cascade}
         self._thinking_budget_cutoffs = 0
         self._rr_counter = 0
-        self._lock = threading.Lock()
+        # Reentrant: best_capable_tok_per_s falls back to max_observed_tok_per_s under the lock.
+        self._lock = threading.RLock()
 
     def set_disabled_models(self, disabled: Sequence[str]) -> None:
         with self._lock:
@@ -409,6 +431,22 @@ class OpenAICompatibleHarvestClient:
 
             return pref_set + rest_set
 
+    def _cutoff_reason(
+        self,
+        finish_reason: str,
+        budget_param_sent: bool,
+        thinking_budget_tokens: int | None,
+        usage: Mapping[str, Any] | None,
+        reasoning_text: str,
+    ) -> str:
+        if finish_reason == "length":
+            return "length"
+        why = _budget_cutoff_reason(thinking_budget_tokens if budget_param_sent else None, usage, reasoning_text)
+        if why:
+            with self._lock:
+                self._thinking_budget_cutoffs += 1
+        return why
+
     def _mark_exhausted(self, model_id: str) -> None:
         with self._lock:
             self._exhausted_models.add(model_id)
@@ -517,6 +555,7 @@ class OpenAICompatibleHarvestClient:
                         p_tok = 0
                         c_tok = 0
                         finish_reason = ""
+                        sse_usage: dict[str, Any] = {}
                         with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
                             for raw_ln in resp:
                                 if cancel_event is not None and cancel_event.is_set():
@@ -535,6 +574,7 @@ class OpenAICompatibleHarvestClient:
                                 ev = json.loads(data_s)
                                 u_ev = ev.get("usage")
                                 if isinstance(u_ev, dict):
+                                    sse_usage = u_ev
                                     p_tok = int(u_ev.get("prompt_tokens", p_tok))
                                     c_tok = int(u_ev.get("completion_tokens", c_tok))
                                 choices = ev.get("choices") or []
@@ -608,7 +648,9 @@ class OpenAICompatibleHarvestClient:
                             completion_tokens=c_tok,
                             latency_ms=round(dt_ms, 2),
                             top_logprobs=None,
-                            cutoff_reason="length" if finish_reason == "length" else "",
+                            cutoff_reason=self._cutoff_reason(
+                                finish_reason, include_budget_param, thinking_budget_tokens, sse_usage, full_r
+                            ),
                         )
 
                     with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
@@ -649,7 +691,10 @@ class OpenAICompatibleHarvestClient:
                         completion_tokens=c_tok,
                         latency_ms=round(dt_ms, 2),
                         top_logprobs=extracted_lp,
-                        cutoff_reason="length" if choice.get("finish_reason") == "length" else "",
+                        cutoff_reason=self._cutoff_reason(
+                            str(choice.get("finish_reason") or ""), include_budget_param, thinking_budget_tokens,
+                            usage, str(msg.get("reasoning_content") or ""),
+                        ),
                     )
                 except InterruptedError:
                     raise
@@ -734,8 +779,10 @@ class HarvestPolicyConfig:
     recompact_overbudget_cache: bool = True
     # Ceiling & runtime control-plane parameters:
     turn_thinking_schedule: tuple[bool, ...] | None = None  # e.g. (False, True) = fast inline speculation -> deep thinking escalation
-    thinking_budget_tokens: int = 900  # <= 0 disables Turn-1 thinking token cap
-    escalation_thinking_budget_tokens: int = 1600  # Turn-2+ thinking token cap
+    # Thinking token caps; <= 0 sends no thinking_budget and applies no client cutoff. Off by default so
+    # teacher reasoning is never cut. A reply whose reasoning a set budget ended is never admitted.
+    thinking_budget_tokens: int = 0  # Turn-1 cap
+    escalation_thinking_budget_tokens: int = 0  # Turn-2+ cap (max with the Turn-1 cap)
     # Per-call wall-clock timeout before failing over; <= 0 disables. Off by default: a full reasoning
     # trace can take minutes, and stalled streams are already cut by min_tok_per_s.
     max_stream_seconds: float = 0.0
@@ -793,7 +840,7 @@ class HarvestedTrace:
     completion_tokens: int = 0
     total_latency_ms: float = 0.0
     failed_attempts: tuple[str, ...] = ()
-    length_cutoffs: int = 0  # teacher calls for this item that stopped at max_tokens (rejected)
+    length_cutoffs: int = 0  # teacher calls cut by max_tokens or by the thinking budget (rejected)
 
 
 @dataclass(frozen=True)
@@ -828,7 +875,7 @@ class HarvestTelemetryReceipt:
     worker_utilization: float = 0.0
     per_model_telemetry: Mapping[str, Any] = field(default_factory=dict)
     control_events_applied: tuple[str, ...] = ()
-    length_cutoffs: int = 0  # teacher calls that stopped at max_tokens; never admitted
+    length_cutoffs: int = 0  # teacher calls cut by max_tokens or the thinking budget; never admitted
     items_with_length_cutoff: int = 0
     effective_caps: Mapping[str, Any] = field(default_factory=dict)
 
@@ -1373,7 +1420,7 @@ class VerifiedDistillHarvester:
             ignore_disabled_for_preferred=bool(self.policy.compaction_models),
         )
         call_latencies.append(res.latency_ms)
-        if res.cutoff_reason == "length":
+        if res.cutoff_reason:
             return verified_resp, False, 1, res.prompt_tokens, res.completion_tokens, res.latency_ms
         cand = _wrap_tagless_derivation_in_think(res.combined_think_response(), fallback_tail=final_tail)
         ok, _ = self.verifier_fn(item, cand)
@@ -1474,7 +1521,7 @@ class VerifiedDistillHarvester:
             )
 
             def _verify_candidate(cand_r: ChatCompletionResult) -> bool:
-                if cand_r.cutoff_reason == "length":
+                if cand_r.cutoff_reason:
                     return False
                 comb_c = _wrap_tagless_derivation_in_think(cand_r.combined_think_response())
                 ok_c, _ = self.verifier_fn(item, comb_c)
@@ -1506,10 +1553,14 @@ class VerifiedDistillHarvester:
             call_lats.append(res.latency_ms)
 
             combined = _wrap_tagless_derivation_in_think(res.combined_think_response())
-            if res.cutoff_reason == "length":
-                # A truncated answer is never admitted, whatever the verifier would say about it.
+            if res.cutoff_reason:
+                # A truncated answer or budget-cut reasoning is never admitted, whatever the verifier says.
                 length_cutoffs += 1
-                ok, v_meta = False, {"reason": "length_cutoff", "max_tokens": self.policy.max_solve_tokens}
+                ok, v_meta = False, {
+                    "reason": f"{res.cutoff_reason}_cutoff",
+                    "max_tokens": self.policy.max_solve_tokens,
+                    "thinking_budget": turn_budget if turn_enable_thinking else None,
+                }
             else:
                 try:
                     ok, v_meta = self.verifier_fn(item, combined)
@@ -1544,7 +1595,7 @@ class VerifiedDistillHarvester:
                     call_lats,
                 )
 
-            failed_attempts.append(f"turn_{turn_idx}_length_cutoff:{combined}" if res.cutoff_reason == "length" else combined)
+            failed_attempts.append(f"turn_{turn_idx}_{res.cutoff_reason}_cutoff:{combined}" if res.cutoff_reason else combined)
             if turn_idx < len(self.policy.temperature_ladder):
                 diag = self.diagnostic_fn(item, combined, v_meta)
                 short_prev = combined.split("</think>")[-1].strip() if "</think>" in combined else combined[-500:]
@@ -1585,7 +1636,7 @@ class VerifiedDistillHarvester:
                 tot_ms += res_g.latency_ms
                 call_lats.append(res_g.latency_ms)
                 comb_g = _wrap_tagless_derivation_in_think(res_g.combined_think_response())
-                if res_g.cutoff_reason == "length":
+                if res_g.cutoff_reason:
                     length_cutoffs += 1
                     ok_g = False
                 else:
