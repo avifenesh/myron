@@ -111,6 +111,10 @@ def test_distill1_uld_span_rows_share_byte_prefix() -> None:
 # Hinton KD tempers both. With K = V (exact support) the recipe must equal the dense reference.
 # ---------------------------------------------------------------------------------------------
 def test_distill2_offline_temperature_tempers_teacher_too() -> None:
+    # Fix chosen: the teacher is tempered at capture time (capture_topk_shards(temperature=T), recorded
+    # in the manifest and carried as OfflineTopKBatch.teacher_temperature). Re-tempering a stored top-K
+    # plus tail is not exact, so a T=1 shard trained at T=2 must raise instead of matching the
+    # dense Hinton reference; the Hinton parity is asserted on a shard captured at T=2.
     torch.manual_seed(1)
     vocab, d, length, temp = 40, 16, 9, 2.0
     z_t = torch.randn(1, length - 1, vocab) * 3.0
@@ -121,13 +125,24 @@ def test_distill2_offline_temperature_tempers_teacher_too() -> None:
     in_ids = torch.randint(0, vocab, (1, length))
     labels = in_ids.clone()
     labels[:, :3] = -100
-    batch = OfflineTopKBatch(input_ids=in_ids, labels=labels, topk_ids=ids, topk_logprobs=t_lp, tail_prob=torch.zeros(1, length - 1))
 
     def backbone(x: torch.Tensor) -> torch.Tensor:
         return h[:, : x.shape[1]]
 
     recipe = OfflineTopKDistillRecipe(lambda: (nn.Linear(1, 1), backbone, head), [], {}, alpha_kl=1.0, temperature=temp)
-    loss, metrics = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch)
+    batch_t1 = OfflineTopKBatch(input_ids=in_ids, labels=labels, topk_ids=ids, topk_logprobs=t_lp, tail_prob=torch.zeros(1, length - 1))
+    with pytest.raises(ValueError, match="temperature"):
+        recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch_t1)
+
+    batch_tT = OfflineTopKBatch(
+        input_ids=in_ids,
+        labels=labels,
+        topk_ids=ids,
+        topk_logprobs=F.log_softmax(z_t / temp, dim=-1),
+        tail_prob=torch.zeros(1, length - 1),
+        teacher_temperature=temp,
+    )
+    loss, metrics = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch_tT)
 
     z_s = h @ head.t()
     valid = labels[:, 1:] != -100
@@ -135,6 +150,42 @@ def test_distill2_offline_temperature_tempers_teacher_too() -> None:
     q_T = F.log_softmax(z_s / temp, dim=-1)
     ref = ((p_T.exp() * (p_T - q_T)).sum(-1) * temp * temp)[valid].mean()
     assert math.isclose(float(loss), float(ref), rel_tol=1e-3), f"recipe={float(loss):.5f} hinton_ref={float(ref):.5f}"
+
+
+def _load_slice9_helpers():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "test_slice9_usability_hf_cli.py"
+    spec = importlib.util.spec_from_file_location("_slice9_helpers", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_distill2_capture_records_temperature_and_load_refuses_mismatch(tmp_path: Path) -> None:
+    import json
+
+    from myron.data import capture_topk_shards, load_offline_topk_batches
+
+    s9 = _load_slice9_helpers()
+    torch.manual_seed(7)
+    tok = s9._DeterministicWordTokenizer()
+    teacher = s9._QwenStyleCausalLM(vocab=128, d=24)
+    rows = [{"id": "a", "prompt": "add two", "response": "<think>1+1</think>2"}]
+    sdir = tmp_path / "shards"
+    temp = 2.0
+    capture_topk_shards(teacher, tok, rows, sdir, top_k=128, batch_size=1, max_length=64, dtype=torch.float32, device="cpu", temperature=temp)
+    assert json.loads((sdir / "shard_manifest.json").read_text())["temperature"] == temp
+    (b,) = load_offline_topk_batches(sdir, tokenizer=tok, temperature=temp)
+    assert b.teacher_temperature == temp
+    with torch.no_grad():
+        z = teacher(input_ids=b.input_ids[:, :-1]).logits.float()
+    ref_lp = F.log_softmax(z / temp, -1)
+    got = torch.full_like(ref_lp, float("-inf")).scatter(-1, b.topk_ids, b.topk_logprobs)
+    assert float((got.exp() - ref_lp.exp()).abs().max()) < 2e-3  # int8 quantization of the shard
+    with pytest.raises(ValueError, match="temperature"):
+        load_offline_topk_batches(sdir, tokenizer=tok, temperature=1.0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -212,6 +263,120 @@ def test_distill4_shard_to_offline_batch_matches_capture_convention(tmp_path: Pa
     got_targets = b.labels[:, 1:][b.labels[:, 1:] != -100].tolist()
     want_targets = labels[:, 1:][labels[:, 1:] != -100].tolist()
     assert got_targets == want_targets, f"decoded KD targets {got_targets} != capture targets {want_targets}"
+
+
+def test_distill1_uld_batched_rows_use_flattened_offsets() -> None:
+    """B=2 with per-row span lists: row 1 must read its own previous-token rows, not row 0's."""
+    torch.manual_seed(10)
+    vocab = 24
+    t_lens = [[3, 2, 4, 1], [1, 4, 2, 3]]
+    s_lens = [[5, 2, 3], [2, 3, 5]]
+    lt, ls = 4, 3
+    f = [F.log_softmax(torch.randn(11, vocab) * 2.0, dim=-1) for _ in range(2)]
+    t_rows = torch.stack([torch.stack([f[b][int(e)] for e in np.cumsum(t_lens[b])[: lt - 1]]) for b in range(2)])
+    s_rows = torch.stack([torch.stack([f[b][int(e)] for e in np.cumsum(s_lens[b])[: ls - 1]]) for b in range(2)])
+    spans = tuple(tuple(align_token_byte_spans(t_lens[b], s_lens[b])) for b in range(2))
+    batch = OfflineTopKBatch(
+        input_ids=torch.randint(0, vocab, (2, ls)),
+        labels=torch.randint(0, vocab, (2, ls)),
+        topk_ids=torch.arange(vocab).expand(2, lt - 1, vocab).clone(),
+        topk_logprobs=t_rows,
+        tail_prob=torch.zeros(2, lt - 1),
+        aligned_spans=spans,
+    )
+    head = torch.eye(vocab)
+
+    def backbone(ids: torch.Tensor) -> torch.Tensor:
+        return s_rows[:, : ids.shape[1]]
+
+    recipe = OfflineTopKDistillRecipe(lambda: (nn.Linear(1, 1), backbone, head), [], {}, alpha_kl=1.0, t2s_vocab_map=torch.arange(vocab))
+    _, metrics = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch)
+    assert metrics["matched_kl"] < 1e-5 and metrics["ot_l1"] < 1e-5, metrics
+
+
+def test_distill3_static_completion_mask_excludes_padding() -> None:
+    torch.manual_seed(12)
+    vocab, d, p_len, c_len = 20, 8, 3, 5
+    emb = nn.Embedding(vocab, d)
+    head = torch.randn(vocab, d) * 0.5
+    t_lp = F.log_softmax(torch.randn(2, c_len, vocab) * 2.0, dim=-1)
+
+    def teacher_scorer(full_ids: torch.Tensor, cl: int):
+        return torch.arange(vocab).expand(2, cl, vocab).clone(), t_lp[:, :cl], torch.zeros(2, cl)
+
+    prompt = torch.randint(4, vocab, (2, p_len))
+    comp = torch.randint(4, vocab, (2, c_len))
+    cmask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
+    recipe = OnlineOnPolicyDistillRecipe(lambda: (emb, emb, head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=0.5)
+    loss, _ = recipe.forward_and_loss(_state(emb, emb, head), OnPolicyDistillBatch(prompt, comp, completion_mask=cmask))
+    h_comp = emb(torch.cat([prompt, comp], 1)[:, :-1])[:, p_len - 1 :]
+    tgt = torch.where(cmask, comp, torch.full_like(comp, -100))
+    ref = fused_shortlist_topk_kl(h_comp, head, tgt, torch.arange(vocab).expand(2, c_len, vocab), t_lp, torch.zeros(2, c_len), alpha_kl=0.5)
+    assert math.isclose(float(loss), float(ref.total_loss), rel_tol=1e-5)
+
+
+# ---------------------------------------------------------------------------------------------
+# FINDING distill-5: the online recipe is documented as OPD (reverse KL) but only had forward KL.
+# `beta` now follows TRL GKD generalized_jsd_loss (0 forward, 1 reverse, else generalized JSD).
+# Static path with K = V and alpha_kl = 1 must equal TRL at T = 1.
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+def test_distill5_online_beta_matches_trl_generalized_jsd(beta: float) -> None:
+    trl_gkd = pytest.importorskip("trl.experimental.gkd.gkd_trainer")
+    torch.manual_seed(13)
+    vocab, d, p_len, c_len = 24, 8, 3, 6
+    student = nn.Embedding(vocab, d)
+    s_head = nn.Parameter(torch.randn(vocab, d) * 0.7)
+    teacher = nn.Embedding(vocab, d)
+    t_head = torch.randn(vocab, d) * 0.7
+
+    def teacher_scorer(full_ids: torch.Tensor, cl: int):
+        with torch.no_grad():
+            lp = F.log_softmax(teacher(full_ids[:, :-1])[:, -cl:] @ t_head.t(), -1)
+        return torch.arange(vocab).expand(2, cl, vocab).clone(), lp, torch.zeros(2, cl)
+
+    prompt = torch.randint(0, vocab, (2, p_len))
+    comp = torch.randint(0, vocab, (2, c_len))
+    cmask = torch.ones(2, c_len, dtype=torch.bool)
+    cmask[0, -2:] = False
+    recipe = OnlineOnPolicyDistillRecipe(
+        lambda: (student, student, s_head), [], {}, teacher_scorer=teacher_scorer, lmbda_on_policy=0.0, alpha_kl=1.0, beta=beta, chunk_size=4
+    )
+    loss, _ = recipe.forward_and_loss(_state(student, student, s_head), OnPolicyDistillBatch(prompt, comp, completion_mask=cmask))
+    g_rec = torch.autograd.grad(loss, s_head)[0]
+
+    full = torch.cat([prompt, comp], 1)
+    s_logits = (student(full[:, :-1]) @ s_head.t())[:, p_len - 1 :]
+    with torch.no_grad():
+        t_logits = (teacher(full[:, :-1]) @ t_head.t())[:, p_len - 1 :]
+    labels = torch.where(cmask, comp, torch.full_like(comp, -100))
+    ref = trl_gkd.GKDTrainer.generalized_jsd_loss(s_logits, t_logits, labels=labels, beta=beta, temperature=1.0)
+    g_ref = torch.autograd.grad(ref, s_head)[0]
+    assert math.isclose(float(loss), float(ref), rel_tol=1e-4), (beta, float(loss), float(ref))
+    torch.testing.assert_close(g_rec, g_ref, rtol=1e-3, atol=1e-6)
+
+
+def test_distill5_bucketed_jsd_beta0_matches_fused_forward_kl() -> None:
+    """K < V: the bucketed generalized-JSD path at beta=0 equals the fused top-K + tail forward KL."""
+    from myron.recipes.distill_online import topk_tail_generalized_jsd
+
+    torch.manual_seed(14)
+    n, d, vocab, k, temp = 10, 8, 50, 6, 1.5
+    h = torch.randn(1, n, d)
+    w = torch.randn(vocab, d) * 0.6
+    z_t = torch.randn(1, n, vocab) * 2.0
+    t_lp, t_ids = F.log_softmax(z_t / temp, -1).topk(k, -1)
+    tail = (1.0 - t_lp.exp().sum(-1)).clamp(min=0.0)
+    tgt = torch.randint(0, vocab, (1, n))
+    tgt[0, :2] = -100
+    tot, _, _ = topk_tail_generalized_jsd(h, w, tgt, t_ids, t_lp, tail, beta=0.0, alpha_kl=0.7, temperature=temp, chunk_size=3)
+    ref = fused_shortlist_topk_kl(h, w, tgt, t_ids, t_lp, tail, alpha_kl=0.7, temperature=temp)
+    assert math.isclose(float(tot), float(ref.total_loss), rel_tol=1e-4)
+
+
+def test_distill5_rollout_temperature_defaults_to_loss_temperature() -> None:
+    r = OnlineOnPolicyDistillRecipe(lambda: None, [], {}, temperature=0.9)  # type: ignore[arg-type,return-value]
+    assert r.rollout_temperature == 0.9
 
 
 # =============================================================================================
