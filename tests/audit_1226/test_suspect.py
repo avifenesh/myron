@@ -314,19 +314,20 @@ def test_s6_full_finetune_reference_is_frozen_initial_model() -> None:
     init, bb0, w0 = build()
     with torch.no_grad():
         want = chunked_token_logprobs(bb0(traj.full_ids[:, :-1]), w0, traj.response_labels[:, 1:], chunk_size=8)
-        got = recipe._score(state, traj, traj.response_labels[:, 1:], prefix="ref_")
+        with state.extra["frozen_ref"].active():
+            got = recipe._score(state, traj, traj.response_labels[:, 1:])
     valid = traj.response_labels[:, 1:] != -100
     torch.testing.assert_close(got[valid], want[valid])
-    assert not any(p.requires_grad for p in state.extra["ref_model"].parameters())
+    assert all(p.requires_grad for p in state.model.parameters())  # the policy itself stays trainable
 
 
 def test_s6_lora_reference_stays_adapter_disabled_base() -> None:
     state = _rl_recipe(_builder(lora=True)).build_state(None)  # type: ignore[arg-type]
-    assert "ref_model" not in state.extra
-    # A trainable weight outside the adapters is not undone by disabling them: keep a frozen copy.
+    assert "frozen_ref" not in state.extra
+    # A trainable weight outside the adapters is not undone by disabling them: keep a frozen snapshot.
     state2 = _rl_recipe(_builder(lora=True, train_head=True)).build_state(None)  # type: ignore[arg-type]
-    assert "ref_model" in state2.extra
-    assert "ref_model" not in _rl_recipe(_builder(lora=False), kl_beta=0.0).build_state(None).extra  # type: ignore[arg-type]
+    assert "frozen_ref" in state2.extra
+    assert "frozen_ref" not in _rl_recipe(_builder(lora=False), kl_beta=0.0).build_state(None).extra  # type: ignore[arg-type]
 
 
 def _trl_soft_overlong(n: int, lmax: int, lcache: int) -> float:

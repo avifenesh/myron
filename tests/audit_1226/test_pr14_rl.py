@@ -91,9 +91,9 @@ def test_pr14_rl_full_finetune_reference_with_as_builder(tie: bool) -> None:
     policy = state.model
     trainable = [n for n, p in policy.named_parameters() if p.requires_grad]
     assert "model.norm.weight" in trainable and any("lora" in n for n in trainable)
-    ref = state.extra["ref_model"]
-    assert ref is not policy
-    assert not any(p.requires_grad for p in ref.parameters())
+    ref = state.extra["frozen_ref"]
+    live_ptrs = {p.data_ptr() for p in policy.parameters()}
+    assert ref.snapshot and not any(frozen.data_ptr() in live_ptrs for _, frozen in ref.snapshot)
 
     g = torch.Generator().manual_seed(3)
     full = torch.randint(0, 64, (2, 9), generator=g)
@@ -113,7 +113,8 @@ def test_pr14_rl_full_finetune_reference_with_as_builder(tie: bool) -> None:
     assert met["kl_div"] > 1e-4
 
     with torch.no_grad():
-        ref_lp = recipe._score(state, traj, labels[:, 1:], prefix="ref_")
+        with ref.active():
+            ref_lp = recipe._score(state, traj, labels[:, 1:])
         pol_lp = recipe._score(state, traj, labels[:, 1:])
         moved_lp = _token_lp(w.backbone_fn, w.lm_head_weight, full, labels)
     torch.testing.assert_close(ref_lp[valid], init_lp[valid])
