@@ -27,38 +27,79 @@ class OfflineTopKBatch:
     topk_ids: Tensor  # int64[B, L-1, K] (aligned to next-token prediction positions 0..L-2)
     topk_logprobs: Tensor  # float32[B, L-1, K]
     tail_prob: Tensor  # float32[B, L-1]
-    aligned_spans: tuple[AlignedSpan, ...] | None = None  # Provided when cross-tokenizer ULD is active
+    # Cross-tokenizer ULD spans in token coordinates: a flat tuple when B == 1, else one tuple per row.
+    aligned_spans: tuple[AlignedSpan, ...] | tuple[tuple[AlignedSpan, ...], ...] | None = None
     token_weights: Tensor | None = None  # optional float32[B, L] per-position payload weights
     token_alpha_kl: Tensor | None = None  # optional float32[B, L] selective per-position KL blend weight in [0, 1]
+    teacher_temperature: float = 1.0  # temperature the teacher log-probs were computed at (shard manifest)
+
+
+def check_teacher_temperature(recipe_temperature: float, teacher_temperature: float, where: str) -> None:
+    """Refuse KD when the stored teacher log-probs were not computed at the recipe temperature.
+
+    Hinton KD tempers both sides. A stored top-K plus tail mass cannot be re-tempered exactly (the
+    tail's shape is unknown), so the teacher must be captured at the training temperature.
+    """
+    if abs(float(recipe_temperature) - float(teacher_temperature)) > 1e-6:
+        raise ValueError(
+            f"{where}: recipe temperature {recipe_temperature} != teacher temperature {teacher_temperature} "
+            "stored with the shards; capture the teacher at the training temperature "
+            "(capture_topk_shards(temperature=...)) or train at the captured one"
+        )
 
 
 def shard_to_offline_batch(
     shard: TopKShard | Path,
     device: torch.device | str = "cpu",
+    next_token: int | None = None,
+    teacher_temperature: float = 1.0,
 ) -> OfflineTopKBatch:
-    """Decode a 962x-compressed bit-packed Top-K safetensors shard into a training batch."""
+    """Decode a single-sequence bit-packed Top-K shard into a training batch.
+
+    Follows the shard contract written by `capture_topk_shards` (see `myron.contracts.shard_format`):
+    `tokens = ids[:-1]`, row t holds the teacher distribution predicting `ids[t+1]`, and
+    `asst_mask[t]` is already target-aligned (`labels[t+1] != -100`). The final input token
+    `ids[-1]` is not stored: pass it as `next_token` to keep the last row. Without it the last row is
+    dropped, which is only allowed when that row is unsupervised.
+
+    Multi-row capture batches are concatenated in the shard without row boundaries; load those with
+    `myron.data.load_offline_topk_batches`, which reads the `[B, L]` sidecar.
+    """
     loaded = load_topk_shard(shard) if isinstance(shard, Path) else shard
     ids_np, logp_np, tail_np = unpack_topk_logits(loaded)
+    mask_np = loaded.asst_mask.astype("bool")
+    toks = torch.from_numpy(loaded.tokens.astype("int64"))
+    if next_token is None:
+        if mask_np.size and bool(mask_np[-1]):
+            raise ValueError(
+                "shard_to_offline_batch: the last shard row is supervised but its target token is not "
+                "stored in the shard; pass next_token=ids[-1] or load via load_offline_topk_batches"
+            )
+        ids_np, logp_np, tail_np, mask_np = ids_np[:-1], logp_np[:-1], tail_np[:-1], mask_np[:-1]
+        in_ids = toks
+    else:
+        in_ids = torch.cat([toks, torch.tensor([int(next_token)], dtype=torch.int64)])
 
-    tok = torch.from_numpy(loaded.tokens.astype("int64")).unsqueeze(0).to(device)
-    mask = torch.from_numpy(loaded.asst_mask.astype("bool")).unsqueeze(0).to(device)
-    labels = torch.where(mask, tok, torch.full_like(tok, -100))
-
-    # Next-token shift: position t predicts token t+1
-    tk_ids = torch.from_numpy(ids_np[:-1]).unsqueeze(0).to(device)
-    tk_lp = torch.from_numpy(logp_np[:-1]).unsqueeze(0).to(device)
-    tail = torch.from_numpy(tail_np[:-1]).unsqueeze(0).to(device)
+    # labels[t+1] = in_ids[t+1] where the target of row t is supervised; position 0 has no row.
+    tgt_mask = torch.cat([torch.zeros(1, dtype=torch.bool), torch.from_numpy(mask_np.copy())])
+    labels = torch.where(tgt_mask, in_ids, torch.full_like(in_ids, -100))
     return OfflineTopKBatch(
-        input_ids=tok,
-        labels=labels,
-        topk_ids=tk_ids,
-        topk_logprobs=tk_lp,
-        tail_prob=tail,
+        input_ids=in_ids.unsqueeze(0).to(device),
+        labels=labels.unsqueeze(0).to(device),
+        topk_ids=torch.from_numpy(ids_np).unsqueeze(0).to(device),
+        topk_logprobs=torch.from_numpy(logp_np).unsqueeze(0).to(device),
+        tail_prob=torch.from_numpy(tail_np).unsqueeze(0).to(device),
+        teacher_temperature=float(teacher_temperature),
     )
 
 
 class OfflineTopKDistillRecipe:
-    """5-hook TaskRecipe training student LoRA/DoRA/Sidecars from offline Top-K shards."""
+    """5-hook TaskRecipe training student LoRA/DoRA/Sidecars from offline Top-K shards.
+
+    `temperature` is the Hinton KD temperature: the KL is between teacher and student both at T,
+    scaled by T^2. The shards must hold teacher log-probs captured at the same T
+    (`OfflineTopKBatch.teacher_temperature`); a mismatch raises instead of tempering one side only.
+    """
 
     def __init__(
         self,
@@ -132,6 +173,7 @@ class OfflineTopKDistillRecipe:
         tk_lp = batch.topk_logprobs.to(dev) if batch.topk_logprobs.device != dev else batch.topk_logprobs
         t_prob = batch.tail_prob.to(dev) if batch.tail_prob.device != dev else batch.tail_prob
 
+        check_teacher_temperature(self.temperature, batch.teacher_temperature, "OfflineTopKDistillRecipe")
         hidden = backbone_fn(in_ids[:, :-1])
         shift_labels = lbls[:, 1:]
 
@@ -141,9 +183,9 @@ class OfflineTopKDistillRecipe:
                 student_lm_head=lm_head_w,
                 student_targets=shift_labels,
                 aligned_spans=batch.aligned_spans,
-                teacher_topk_ids=tk_ids.reshape(-1, tk_ids.shape[-1]),
-                teacher_topk_logprobs=tk_lp.reshape(-1, tk_lp.shape[-1]),
-                teacher_tail_prob=t_prob.reshape(-1),
+                teacher_topk_ids=tk_ids,
+                teacher_topk_logprobs=tk_lp,
+                teacher_tail_prob=t_prob,
                 t2s_vocab_map=self.t2s_vocab_map.to(hidden.device),
                 alpha_uld=self.alpha_kl,
                 temperature=self.temperature,

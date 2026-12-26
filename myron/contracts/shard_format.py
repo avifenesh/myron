@@ -1,4 +1,22 @@
-"""Bit-packed Top-K teacher logprob & sequence safetensors shard contract (~985x smaller vs dense fp16)."""
+"""Bit-packed Top-K teacher logprob & sequence safetensors shard contract (~985x smaller vs dense fp16).
+
+Row convention (the one `myron.data.capture_topk_shards` writes and every reader follows). For a
+sequence `ids[0..L-1]` with SFT `labels` (-100 = unsupervised):
+
+- `tokens = ids[:-1]` (T = L-1 rows): row t is the input token at position t.
+- Row t of the top-K arrays is the teacher distribution after reading `ids[0..t]`, i.e. the one
+  predicting `ids[t+1]` (the same row as the student's `backbone(ids[:-1])[t]`).
+- `asst_mask[t] = labels[t+1] != -100`: already aligned to the target of row t, not to `tokens[t]`.
+- The final token `ids[L-1]` is not stored. A capture batch of B rows is stored flattened
+  (B * (L-1) rows) with a `<file stem>_meta.npz` sidecar holding the exact `[B, L]` input_ids and
+  labels; `myron.data.load_offline_topk_batches` reads it.
+
+`shard_manifest.json` fields read back on load: `format`, `top_k`, `vocab_size`, `logit_softcap`
+(teacher final-logit softcap applied before the log-softmax), `temperature` (teacher log-probs are
+`log_softmax(z / temperature)`; missing means 1.0; the KD recipe refuses a different training
+temperature), `batches` (per-file name, sha256, `[B, L]` shape and replay flags) and provenance
+(`teacher_model`, `source_dataset_sha256`, `thinking`).
+"""
 
 from __future__ import annotations
 
@@ -13,8 +31,8 @@ _MAX_DELTA_NATS = 18.0  # Delta below top-1 logprob clamped to [-18.0, 0.0] nats
 
 @dataclass(frozen=True)
 class TopKShard:
-    tokens: np.ndarray  # int32[T]
-    asst_mask: np.ndarray  # uint8[T]
+    tokens: np.ndarray  # int32[T] input tokens ids[:-1]
+    asst_mask: np.ndarray  # uint8[T] target-aligned: asst_mask[t] = labels[t+1] != -100
     topk_ids_u24: np.ndarray  # uint8[T, K, 3] little-endian 24-bit vocab index
     topk_qdelta: np.ndarray  # uint8[T, K] quantized delta in [0..255] mapping [0..-18.0] nats
     anchor_and_tail: np.ndarray  # float16[T, 2] -> (top1_logprob, residual_tail_prob)

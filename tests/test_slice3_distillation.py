@@ -147,15 +147,16 @@ def test_offline_topk_kd_beats_hard_sft_on_teacher_kl(tmp_path: Path) -> None:
         if i < 12:
             mask_np = np.ones((seq_len,), dtype=np.uint8)
             mask_np[:4] = 0
+            # Capture shard convention: tokens = ids[:-1], row t predicts ids[t+1], mask target-aligned.
             shard = pack_topk_logits(
-                seq_aligned.numpy().astype(np.int32),
-                mask_np,
-                tk_ids.numpy(),
-                tk_lp.numpy(),
+                seq_aligned[:-1].numpy().astype(np.int32),
+                mask_np[1:],
+                tk_ids[:-1].numpy(),
+                tk_lp[:-1].numpy(),
             )
             p_shard = tmp_path / f"s_{i}.safetensors"
             save_topk_shard(shard, p_shard)
-            kd_b = shard_to_offline_batch(p_shard)
+            kd_b = shard_to_offline_batch(p_shard, next_token=int(seq_aligned[-1]))
             kd_batches.append(kd_b)
             sft_batches.append(SftBatch(input_ids=kd_b.input_ids, labels=kd_b.labels))
         else:

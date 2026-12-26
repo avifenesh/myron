@@ -830,8 +830,16 @@ def capture_topk_shards(
     logit_softcap: float | None = None,
     mark_ephemeral: bool = True,
     chat_template_kwargs: Mapping[str, Any] | None = None,
+    temperature: float = 1.0,
 ) -> TopKCaptureReceipt:
-    """One-call offline Top-K bit-packed teacher shard builder (~580x-1016x smaller than fp16 logits, unloading teacher after capture)."""
+    """One-call offline Top-K bit-packed teacher shard builder (~580x-1016x smaller than fp16 logits, unloading teacher after capture).
+
+    Stores `log_softmax(softcap(z) / temperature)` top-K per row; `temperature` must equal the KD
+    temperature the shards will be trained at (it is recorded in the manifest and checked on load).
+    Shard layout follows `myron.contracts.shard_format`: tokens = ids[:-1], target-aligned asst_mask.
+    """
+    if not float(temperature) > 0.0:
+        raise ValueError(f"capture_topk_shards: temperature must be > 0, got {temperature}")
     from myron.contracts.data_governance import (
         EPHEMERAL_DISTILL_MARKER,
         assert_trainable_input,
@@ -925,6 +933,8 @@ def capture_topk_shards(
             if eff_softcap is not None and float(eff_softcap) > 0.0:
                 sc = float(eff_softcap)
                 z_tile = torch.tanh(z_tile / sc) * sc
+            if float(temperature) != 1.0:
+                z_tile = z_tile / float(temperature)
             lp_tile = F.log_softmax(z_tile, dim=-1)
             top_lp, top_id = torch.topk(lp_tile, k=eff_k, dim=-1)
             id_chunks.append(top_id.cpu().numpy().astype(np.int32))
@@ -990,6 +1000,7 @@ def capture_topk_shards(
         "top_k": eff_k,
         "vocab_size": vocab_sz,
         "logit_softcap": eff_softcap,
+        "temperature": float(temperature),
         "total_shard_bytes": total_shard_bytes,
         "compression_ratio_vs_fp16": round(comp_x, 2),
         "elapsed_seconds": elapsed,
@@ -1033,9 +1044,16 @@ def load_offline_topk_batches(
     device: torch.device | str = "cpu",
     verify_hashes: bool = True,
     expected_source_sha256: str | None = None,
+    temperature: float | None = None,
 ) -> list[OfflineTopKBatch]:
-    """Load `capture_topk_shards` output into CPU-streamed `OfflineTopKBatch` objects (0 GiB teacher VRAM)."""
+    """Load `capture_topk_shards` output into CPU-streamed `OfflineTopKBatch` objects (0 GiB teacher VRAM).
+
+    Each batch carries the manifest's capture `temperature` (1.0 for shards written before the field
+    existed) as `teacher_temperature`; the recipe refuses a different KD temperature. Pass the
+    training `temperature` here to fail at load time instead.
+    """
     from myron.contracts.data_governance import assert_trainable_input
+    from myron.recipes.distill_offline import check_teacher_temperature
 
     sdir = Path(shard_dir)
     manifest_p = sdir / "shard_manifest.json"
@@ -1048,6 +1066,9 @@ def load_offline_topk_batches(
     )
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     top_k = int(manifest["top_k"])
+    shard_temp = float(manifest.get("temperature", 1.0))
+    if temperature is not None:
+        check_teacher_temperature(temperature, shard_temp, f"load_offline_topk_batches({sdir})")
     _, think_end_id = _resolve_pad_and_think_end_id(tokenizer) if tokenizer is not None else (0, None)
 
     batches: list[OfflineTopKBatch] = []
@@ -1082,6 +1103,7 @@ def load_offline_topk_batches(
                 tail_prob=torch.from_numpy(u_tail).view(bsz, seq_m1).to(device),
                 token_weights=tok_w.to(device) if tok_w is not None else None,
                 token_alpha_kl=tok_alpha.to(device) if tok_alpha is not None else None,
+                teacher_temperature=shard_temp,
             )
         )
     return batches
