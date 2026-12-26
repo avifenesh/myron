@@ -534,3 +534,41 @@ def test_cov_capture_e2e_alignment_qwen3(tmp_path: Path) -> None:
         ref = _bucket_kl(d_lp, d_tail, d_ids, logq)[valid].mean()
     print(f"e2e recipe KL={float(loss):.5f} dense ref={float(ref):.5f}")
     assert math.isclose(float(loss), float(ref), rel_tol=2e-2)
+
+
+# FIX loop1 for offline KD (`myron train --mode topk_kd`, grad_accum 2 by default): the recipe reports the
+# items its loss averages over, so the runner's n_i/N weighting of micro-batch losses equals one big batch.
+def test_fix_offline_kd_loss_item_count_gives_one_big_batch() -> None:
+    torch.manual_seed(11)
+    vocab, d, length, k = 50, 12, 10, 6
+    h = torch.randn(2, length - 1, d, requires_grad=True)
+    head = (torch.randn(vocab, d) * 0.4).requires_grad_(True)
+    lp_full = F.log_softmax(torch.randn(2, length - 1, vocab) * 2.0, -1)
+    t_lp, t_ids = torch.topk(lp_full, k, -1)
+    t_tail = (1.0 - t_lp.exp().sum(-1)).clamp(min=0.0)
+    in_ids = torch.randint(0, vocab, (2, length))
+    labels = in_ids.clone()
+    labels[0, :7] = -100  # row 0: 3 supervised targets, row 1: 8
+    labels[1, :2] = -100
+    tok_w = torch.rand(2, length) + 0.5
+
+    def run(rows: slice) -> tuple[torch.Tensor, float]:
+        def backbone(x: torch.Tensor) -> torch.Tensor:
+            return h[rows, : x.shape[1]]
+
+        recipe = OfflineTopKDistillRecipe(lambda: (nn.Linear(1, 1), backbone, head), [], {}, alpha_kl=0.4)
+        batch = OfflineTopKBatch(
+            in_ids[rows], labels[rows], t_ids[rows], t_lp[rows], t_tail[rows], token_weights=tok_w[rows]
+        )
+        loss, _ = recipe.forward_and_loss(_state(nn.Linear(1, 1), backbone, head), batch)
+        return loss, recipe.loss_item_count(None, batch)
+
+    (la, na), (lb, nb) = run(slice(0, 1)), run(slice(1, 2))
+    accumulated = la * (na / (na + nb)) + lb * (nb / (na + nb))
+    big, n_big = run(slice(0, 2))
+    assert math.isclose(na + nb, n_big, rel_tol=1e-6)
+    g_acc = torch.autograd.grad(accumulated, (h, head))
+    g_big = torch.autograd.grad(big, (h, head))
+    assert math.isclose(float(accumulated), float(big), rel_tol=1e-5)
+    for a, b in zip(g_acc, g_big):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)

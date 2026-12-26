@@ -543,6 +543,7 @@ _UNSUPPORTED_LORA_CFG_FIELDS = (
     "use_qalora",
     "use_bdlora",
     "lora_bias",
+    "ensure_weight_tying",
 )
 
 _LORA_KEY_SUFFIXES: tuple[tuple[str, str], ...] = (
@@ -912,6 +913,9 @@ def _wise_ft_base_lookup(base: str | Path | nn.Module | Mapping[str, Tensor]) ->
     `base` is the base model module (LoRA-injected or not: `LoRALinear.base` and dequantized 4-bit weights are
     used), a state dict, a local HF model directory, or a Hub id (safetensors read lazily, only the keys needed).
     """
+    # A tied checkpoint stores no lm_head.weight: the head is the input embedding. Modules expose the tied tensor
+    # directly; state dicts and checkpoint files fall back to the embedding when the head is absent.
+    tied_head_keys: list[str] = []
     if isinstance(base, nn.Module):
         modules = dict(base.named_modules())
 
@@ -943,6 +947,8 @@ def _wise_ft_base_lookup(base: str | Path | nn.Module | Mapping[str, Tensor]) ->
             return t.detach().to(device="cpu", dtype=torch.float64) if t is not None else None
 
         raw_get = _get_map
+        if not any(k.endswith("lm_head.weight") for k in base):
+            tied_head_keys = [k for k in base if k.endswith("embed_tokens.weight")]
     else:
         from safetensors import safe_open
 
@@ -971,6 +977,11 @@ def _wise_ft_base_lookup(base: str | Path | nn.Module | Mapping[str, Tensor]) ->
             return t.to(dtype=torch.float64)
 
         raw_get = _get_file
+        cfg_path = base_dir / "config.json"
+        cfg_json = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+        tied = bool(cfg_json.get("tie_word_embeddings", (cfg_json.get("text_config") or {}).get("tie_word_embeddings", False)))
+        if tied and not any(k.endswith("lm_head.weight") for k in key_file):
+            tied_head_keys = [k for k in key_file if k.endswith("embed_tokens.weight")]
 
     def get(key: str) -> Tensor | None:
         cands = [key, f"model.{key}"]
@@ -980,6 +991,8 @@ def _wise_ft_base_lookup(base: str | Path | nn.Module | Mapping[str, Tensor]) ->
             t = raw_get(c)
             if t is not None:
                 return t
+        if key.endswith("lm_head.weight") and len(tied_head_keys) == 1:
+            return raw_get(tied_head_keys[0])
         return None
 
     return get

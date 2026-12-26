@@ -753,3 +753,25 @@ def test_fix_lora05_lora_wise_ft_refuses_dora_and_scales_bias():
     assert torch.equal(out["m.q_proj.lora_A.default.weight"], torch.ones(2, 3))
     with pytest.raises(ValueError, match="DoRA"):
         lora_wise_ft({"m.q_proj.lora_magnitude_vector": torch.ones(4)}, {"attn": 0.5}, lambda k: "attn")
+
+
+# REVIEW fix: a tied checkpoint stores no lm_head.weight. `myron wise-ft --base <dir>` on an adapter with a
+# modules_to_save lm_head must read the head from the tied embedding, and match the merge given the module.
+def test_fix_wise_ft_base_dir_tied_modules_to_save_head(tmp_path) -> None:
+    peft = pytest.importorskip("peft")
+    base = _tiny_qwen3(tied=True)
+    base.save_pretrained(tmp_path / "base")
+    pm = peft.get_peft_model(
+        copy.deepcopy(base),
+        peft.LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"], modules_to_save=["lm_head"], init_lora_weights=False),
+    ).eval()
+    with torch.no_grad():
+        pm.base_model.model.lm_head.modules_to_save["default"].weight.add_(0.5)
+    pm.save_pretrained(str(tmp_path / "ad"))
+    out_mod = merge_peft_wise_ft([tmp_path / "ad"], tmp_path / "m_mod", attn_alpha=0.5, mlp_alpha=0.5, base=copy.deepcopy(base))
+    out_dir = merge_peft_wise_ft([tmp_path / "ad"], tmp_path / "m_dir", attn_alpha=0.5, mlp_alpha=0.5, base=str(tmp_path / "base"))
+    ids = _ids()
+    with torch.no_grad():
+        a = peft.PeftModel.from_pretrained(copy.deepcopy(base), str(out_mod)).eval()(input_ids=ids).logits
+        b = peft.PeftModel.from_pretrained(copy.deepcopy(base), str(out_dir)).eval()(input_ids=ids).logits
+    torch.testing.assert_close(a, b, rtol=0, atol=1e-5)

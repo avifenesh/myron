@@ -228,6 +228,16 @@ class OfflineTopKDistillRecipe:
             "dpace_overlap": float(out.dpace_overlap.mean().item()),
         }
 
+    def loss_item_count(self, state: TorchTrainState, batch: OfflineTopKBatch) -> float:
+        """Items forward_and_loss averages over, for token-weighted accumulation across micro-batches and ranks:
+        the token-weight sum over supervised targets (valid target tokens without weights). The ULD path's CE is
+        a valid-token mean too; its span terms are span means, which this count approximates."""
+        valid = batch.labels[:, 1:] != -100
+        if batch.token_weights is None or (self.t2s_vocab_map is not None and batch.aligned_spans is not None):
+            return float(valid.sum().item())
+        w = batch.token_weights[:, 1:].to(device=valid.device, dtype=torch.float32)
+        return float(w[valid].sum().item())
+
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
