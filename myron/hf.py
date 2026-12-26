@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -302,9 +303,30 @@ def wrap_hf_causal_lm(
     if head_linear.bias is not None and float(head_linear.bias.detach().abs().max().item()) > 0.0:
         raise ValueError("Classifier head has non-zero bias; chunked linear head kernels require bias-free lm_head.")
 
+    backbone_method = getattr(model, "backbone", None) if trunk is model else None
+    if not callable(backbone_method):
+        backbone_method = None
+    backbone_takes_mask = False
+    if backbone_method is not None:
+        try:
+            bb_params = inspect.signature(backbone_method).parameters
+        except (TypeError, ValueError):
+            bb_params = {}
+        backbone_takes_mask = "attention_mask" in bb_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in bb_params.values()
+        )
+
     def backbone_fn(input_ids: Tensor, attention_mask: Tensor | None = None) -> Tensor:
-        if trunk is model and callable(getattr(model, "backbone", None)):
-            return model.backbone(input_ids)  # type: ignore[operator]
+        if backbone_method is not None:
+            if attention_mask is not None:
+                if backbone_takes_mask:
+                    return backbone_method(input_ids, attention_mask=attention_mask)
+                if not bool(attention_mask.bool().all().item()):
+                    raise ValueError(
+                        f"{type(model).__name__}.backbone() takes no attention_mask, but the mask has padded "
+                        "positions; they would be attended. Add an attention_mask argument to backbone()."
+                    )
+            return backbone_method(input_ids)
         call_kw: dict[str, Any] = {"input_ids": input_ids}
         if attention_mask is not None:
             call_kw["attention_mask"] = attention_mask

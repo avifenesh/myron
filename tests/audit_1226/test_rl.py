@@ -542,3 +542,151 @@ def test_cov_simpo_margin_convention() -> None:
 
     ref = -F.logsigmoid(beta * (avg(batch.chosen_ids, batch.chosen_labels) - avg(batch.rejected_ids, batch.rejected_labels)) - gamma).mean()
     torch.testing.assert_close(loss_m, ref, atol=1e-5, rtol=1e-5)
+
+
+# ============================================================================================
+# fix round 2 (review of the rl fixes)
+# ============================================================================================
+
+
+def test_rl08_hf_rollout_generator_ignores_model_generation_config() -> None:
+    """The recipe scores the full softmax(logits / T). `make_hf_kv_rollout_generator` must not let
+    `model.generation_config` defaults (Qwen3 ships top_k=20) truncate or reshape the sampling
+    distribution: TRL passes top_k / min_p / repetition_penalty explicitly."""
+    transformers = pytest.importorskip("transformers")
+    from myron.recipes.rl_grpo import make_hf_kv_rollout_generator
+
+    vocab, temp = 64, 0.7
+    cfg = transformers.Qwen3Config(
+        vocab_size=vocab, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=64,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(7)
+    model = transformers.Qwen3ForCausalLM(cfg).eval()
+    gc = model.generation_config
+    gc.do_sample, gc.temperature, gc.top_p, gc.top_k = True, 0.6, 0.95, 20
+    gc.min_p, gc.typical_p, gc.repetition_penalty = 0.3, 0.5, 1.5
+    gc.no_repeat_ngram_size, gc.min_new_tokens = 2, 3
+
+    captured: dict[str, object] = {}
+    real_generate = model.generate
+
+    def spy(**kw):
+        out = real_generate(**kw, output_scores=True, return_dict_in_generate=True)
+        captured["scores"] = out.scores
+        return out.sequences
+
+    model.generate = spy  # type: ignore[method-assign]
+    gen = make_hf_kv_rollout_generator(model, pad_token_id=0, eos_token_ids=[63], temperature=temp, top_p=1.0)
+    assert (gen.top_k, gen.min_p, gen.temperature) == (0, None, temp)
+    prompt = torch.tensor([[5, 6, 7, 5], [8, 9, 8, 9]])
+    torch.manual_seed(0)
+    gen(None, None, prompt, 4)
+    scores = captured["scores"]
+    for step, s in enumerate(scores):  # every token stays a candidate at every step
+        assert int(torch.isfinite(s).sum(-1).min()) == vocab, f"step {step}: filtered candidates"
+    with torch.no_grad():
+        first = model(input_ids=prompt).logits[:, -1].float() / temp
+    torch.testing.assert_close(scores[0].float(), first, atol=1e-4, rtol=1e-4)
+
+
+class _BackboneMethodLM(nn.Module):
+    """Custom model exposing `.backbone()` and `.head` (the `trunk is model` branch of wrap_hf_causal_lm)."""
+
+    def __init__(self, takes_mask: bool) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(16, 8)
+        self.q_proj = nn.Linear(8, 8)
+        self.head = nn.Linear(8, 16, bias=False)
+        self.seen_masks: list[torch.Tensor | None] = []
+        if takes_mask:
+            self.backbone = self._backbone_masked  # type: ignore[method-assign]
+        else:
+            self.backbone = self._backbone_plain  # type: ignore[method-assign]
+
+    def _backbone_masked(self, ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        self.seen_masks.append(attention_mask)
+        return self.q_proj(self.emb(ids))
+
+    def _backbone_plain(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.q_proj(self.emb(ids))
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.head(self.backbone(ids))
+
+
+def test_rl09_hf_backbone_method_passes_or_rejects_attention_mask() -> None:
+    """wrap_hf_causal_lm's backbone_fn accepted attention_mask and dropped it for `.backbone()` models,
+    so the RL recipe believed left padding was masked when it was not."""
+    from myron.hf import wrap_hf_causal_lm
+
+    ids = torch.tensor([[1, 2, 3, 4]])
+    padded = torch.tensor([[0, 1, 1, 1]])
+
+    m = _BackboneMethodLM(takes_mask=True)
+    w = wrap_hf_causal_lm(m, lora_r=4, lora_targets=("q_proj",), device="cpu", gradient_checkpointing=False,
+                          load_tokenizer=False)
+    m.seen_masks.clear()
+    w.backbone_fn(ids, attention_mask=padded)
+    assert len(m.seen_masks) == 1 and torch.equal(m.seen_masks[0], padded)
+
+    m2 = _BackboneMethodLM(takes_mask=False)
+    w2 = wrap_hf_causal_lm(m2, lora_r=4, lora_targets=("q_proj",), device="cpu", gradient_checkpointing=False,
+                           load_tokenizer=False)
+    w2.backbone_fn(ids, attention_mask=torch.ones_like(ids))  # nothing padded: fine
+    with pytest.raises(ValueError, match="attention_mask"):
+        w2.backbone_fn(ids, attention_mask=padded)
+
+
+def _counting_recipe(calls: list[int]) -> tuple[OnlineGrpoRecipe, GrpoGroupPromptBatch]:
+    batch = GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,))
+    recipe = OnlineGrpoRecipe(
+        model_builder=_tiny_builder(), prompt_batches=[batch], eval_slices={}, reward_verifier=lambda c, m: 0.0,
+        group_size=2, gen_len=4, rollout_temperature=1.0, mode="dapo", kl_beta=0.0, chunk_size=8,
+    )
+    real = recipe._generate_group_rollouts
+
+    def counted(state, b, **k):
+        calls.append(1)
+        traj = real(state, b, **k)
+        return RolloutTrajectoryGroup(
+            traj.full_ids, traj.response_labels, traj.old_token_logprobs, torch.tensor([[1.0, 0.0]]),
+            traj.attention_mask,
+        )
+
+    recipe._generate_group_rollouts = counted  # type: ignore[method-assign]
+    return recipe, batch
+
+
+def test_rl10_cached_rollouts_from_an_older_policy_are_not_reused() -> None:
+    """Rollouts cached by loss_item_count must come from the current policy: after an optimizer step
+    forward_and_loss regenerates instead of training on rollouts of the previous parameters."""
+    calls: list[int] = []
+    recipe, batch = _counting_recipe(calls)
+    state = _state(recipe)
+    state.optimizer = torch.optim.SGD([p for p in state.model.parameters() if p.requires_grad], lr=0.5)
+
+    recipe.loss_item_count(state, batch)
+    loss, _ = recipe.forward_and_loss(state, batch)
+    assert len(calls) == 1  # normal path: the cached rollouts are used
+    loss.backward()
+
+    recipe.loss_item_count(state, batch)  # cached, then the policy moves before the forward
+    state.optimizer.step()
+    state.optimizer.zero_grad(set_to_none=True)
+    recipe.forward_and_loss(state, batch)
+    assert len(calls) == 3
+
+
+def test_rl10b_runner_uses_cached_rollouts(tmp_path) -> None:
+    """CudaEngineRunner calls loss_item_count then forward_and_loss each step: one generation per micro-batch."""
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+    from myron.protocol import RunConfig
+
+    calls: list[int] = []
+    recipe, _ = _counting_recipe(calls)
+    cfg = RunConfig(run_dir=tmp_path / "run", total_steps=2, lr=1e-2, warmup_steps=0, grad_accum=2,
+                    eval_every=0, ckpt_every=0)
+    CudaEngineRunner(cfg).run(recipe)
+    assert len(calls) == 4

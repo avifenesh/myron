@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import inspect
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, Literal, Mapping, Sequence
@@ -52,6 +53,7 @@ class _PreparedRollouts:
     active_groups: int
     resample_rounds: int
     mean_reward: float
+    param_version: tuple[int, int] = (0, 0)  # policy version the rollouts were sampled from
 
 
 _ROLLOUT_CACHE_ATTR = "_myron_prepared_rollouts"
@@ -272,11 +274,17 @@ def make_hf_kv_rollout_generator(
     eos_token_ids: int | Sequence[int],
     temperature: float = 0.65,
     top_p: float = 0.92,
+    top_k: int = 0,
+    min_p: float | None = None,
 ) -> Callable[[Callable[..., Tensor], Tensor, Tensor, int], Tensor]:
     """Build a fast KV-cached rollout generator folding LoRA/DoRA via `merged_lora(model)` for `OnlineGrpoRecipe`.
 
-    The returned callable exposes `.temperature` and `.pad_token_id`; `OnlineGrpoRecipe` reads them so the
-    logprobs are scored at the sampling temperature and left padding is masked the same way.
+    Every sampling knob is passed explicitly (top_k=0 and min_p=None disable those filters, repetition
+    penalty 1.0, no n-gram ban, no minimum length), so `model.generation_config` defaults such as Qwen3's
+    top_k=20 do not leak into the rollouts, as TRL's HF path does. The returned callable exposes
+    `.temperature`, `.top_p`, `.top_k`, `.min_p` and `.pad_token_id`; `OnlineGrpoRecipe` reads the
+    temperature and pad id so the logprobs are scored at the sampling temperature with the same masking.
+    top_p / top_k / min_p truncation is not part of the scored logprobs (full softmax at T, as in TRL).
     """
     eos_arg = int(eos_token_ids) if isinstance(eos_token_ids, int) else [int(x) for x in eos_token_ids]
 
@@ -300,6 +308,15 @@ def make_hf_kv_rollout_generator(
                     do_sample=(temperature > 0.0),
                     temperature=max(1e-4, temperature),
                     top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    typical_p=1.0,
+                    epsilon_cutoff=0.0,
+                    eta_cutoff=0.0,
+                    repetition_penalty=1.0,
+                    no_repeat_ngram_size=0,
+                    min_new_tokens=0,
+                    min_length=0,
                     pad_token_id=pad_token_id,
                     eos_token_id=eos_arg,
                     use_cache=True,
@@ -314,6 +331,9 @@ def make_hf_kv_rollout_generator(
         return out[:, in_len:]
 
     _gen.temperature = float(temperature)  # type: ignore[attr-defined]
+    _gen.top_p = float(top_p)  # type: ignore[attr-defined]
+    _gen.top_k = int(top_k)  # type: ignore[attr-defined]
+    _gen.min_p = None if min_p is None else float(min_p)  # type: ignore[attr-defined]
     _gen.pad_token_id = int(pad_token_id)  # type: ignore[attr-defined]
     return _gen
 
@@ -368,7 +388,9 @@ class OnlineGrpoRecipe:
       `max_resample_rounds` extra generations (metrics `kept_groups` / `target_groups` show any shortfall).
     - `loss_item_count` implements the runner's global-normalisation contract: it generates the batch's
       rollouts, caches them on the batch object, and returns the number of items the loss is a mean over
-      (active tokens for dapo, sequences otherwise). A batch whose count is 0 caches nothing.
+      (active tokens for dapo, sequences otherwise). A batch whose count is 0 caches nothing. Each cached
+      entry carries the policy version it was sampled from; `forward_and_loss` regenerates instead of
+      using an entry from before an optimizer step.
     """
 
     def __init__(
@@ -453,7 +475,26 @@ class OnlineGrpoRecipe:
         self.pad_token_id = None if pad_token_id is None else int(pad_token_id)
         self._replay_cursor = 0
         self._resample_cursor = 0
-        self._last_synced_step = -1
+        self._optimizer_steps = 0
+        self._hooked_optimizer: torch.optim.Optimizer | None = None
+
+    def _on_optimizer_step(self, *_args: object) -> None:
+        self._optimizer_steps += 1
+
+    def _policy_version(self, state: TorchTrainState) -> tuple[int, int]:
+        """(optimizer steps seen, sum of trainable-parameter version counters).
+
+        The first part counts steps of `state.optimizer` through a step hook; the second changes on any
+        in-place update of a trainable parameter, including optimizers the recipe never sees.
+        """
+        opt = state.optimizer
+        if opt is not None and opt is not self._hooked_optimizer:
+            opt.register_step_post_hook(self._on_optimizer_step)
+            self._hooked_optimizer = opt
+        return (
+            self._optimizer_steps,
+            sum(int(p._version) for p in state.model.parameters() if p.requires_grad),
+        )
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
         model, backbone_fn, lm_head_weight = self.model_builder()
@@ -694,7 +735,7 @@ class OnlineGrpoRecipe:
             if queue is None:
                 queue = []
                 object.__setattr__(batch, _ROLLOUT_CACHE_ATTR, queue)
-            queue.append(prepared)
+            queue.append(dataclasses.replace(prepared, param_version=self._policy_version(state)))
         return count
 
     def forward_and_loss(
@@ -705,8 +746,18 @@ class OnlineGrpoRecipe:
         lm_head_w = state.extra["lm_head_weight"]
         softcap = state.extra.get("logit_softcap")
 
+        # Cached rollouts are used only if the policy has not been updated since they were sampled;
+        # entries from an older policy version are dropped and the batch is generated afresh.
         queue = getattr(batch, _ROLLOUT_CACHE_ATTR, None)
-        prepared = queue.pop(0) if queue else self._prepare_rollouts(state, batch)
+        prepared: _PreparedRollouts | None = None
+        if queue:
+            version = self._policy_version(state)
+            while queue and prepared is None:
+                entry = queue.pop(0)
+                if entry.param_version == version:
+                    prepared = entry
+        if prepared is None:
+            prepared = self._prepare_rollouts(state, batch)
         traj = prepared.traj
         shift_labels = traj.response_labels[:, 1:]
         valid_mask = shift_labels != -100
