@@ -63,7 +63,10 @@ def test_zero_variance_group_filtering_and_policy_modes() -> None:
     adv, active = compute_group_advantages(rewards, normalize_by_std=True)
     assert active.tolist() == [True, False]
     assert torch.allclose(adv[1], torch.zeros(4))
-    assert adv[0, 0] > 0.9 and adv[0, 1] < -0.9
+    # TRL: Bessel-corrected group std and eps 1e-4 -> 0.5 / (std([1, 0, 1, 0], unbiased) + 1e-4)
+    expected = 0.5 / (rewards[0].std(unbiased=True).item() + 1e-4)
+    assert adv[0, 0].item() == pytest.approx(expected, rel=1e-5)
+    assert adv[0, 1].item() == pytest.approx(-expected, rel=1e-5)
 
     new_lp = torch.randn(8, 12, requires_grad=True)
     old_lp = new_lp.detach() - 0.05

@@ -187,32 +187,71 @@ def test_rl02_kl_aggregated_like_policy_term(mode: str) -> None:
 # --------------------------------------------------------------------------------------------
 
 
-def test_rl03_dapo_token_mean_across_grad_accum() -> None:
+@pytest.mark.parametrize("mode", ["dapo", "gspo"])
+def test_rl03_dapo_token_mean_across_grad_accum(mode: str) -> None:
     """DAPO eq. (token-level): 1 / sum_i |o_i| over the whole batch; TRL uses num_items_in_batch
-    across the accumulation window. CudaEngineRunner calls forward_and_loss grad_accum times and
-    backprops loss / grad_accum, so with Myron each micro-batch is normalised by its own tokens.
+    across the accumulation window. CudaEngineRunner called forward_and_loss grad_accum times and
+    backpropped loss / grad_accum, so each micro-batch was normalised by its own tokens.
+
+    Fix-round note: the original body compared `la / accum + lb / accum` of compute_rl_policy_loss with
+    the TRL big-batch loss, i.e. it hard-coded the old runner's 1/G scaling, which no recipe-side change
+    can satisfy. The lead's shared contract replaces that scaling: the runner sums
+    `recipe.loss_item_count` over the G micro-batches (N) and backprops loss_i * n_i / N, while
+    forward_and_loss returns the mean over its own items. This test drives the recipe exactly that way
+    and compares the gradient with one TRL big batch.
     """
     torch.manual_seed(2)
+    build = _tiny_builder()
+    batches = [
+        GrpoGroupPromptBatch(prompt_ids=torch.tensor([[1, 2]]), prompt_meta=(0,)),
+        GrpoGroupPromptBatch(prompt_ids=torch.tensor([[3, 4]]), prompt_meta=(1,)),
+    ]
+    recipe = OnlineGrpoRecipe(
+        model_builder=build, prompt_batches=batches, eval_slices={}, reward_verifier=lambda c, m: 0.0,
+        group_size=2, gen_len=10, rollout_temperature=1.0, mode=mode, kl_beta=0.1, chunk_size=8,
+    )
+    state = _state(recipe)
+    model, bb, w = state.model, state.extra["backbone_fn"], state.extra["lm_head_weight"]
+    from myron.backends.torch_cuda.kernels import chunked_token_logprobs
+
     width = 12
-    mask_a = _ragged_mask([2, 3], width)  # short rollouts
-    mask_b = _ragged_mask([12, 11], width)  # long rollouts
-    new_a = torch.randn(2, width).requires_grad_(True)
-    new_b = torch.randn(2, width).requires_grad_(True)
-    adv_a, adv_b = torch.tensor([1.0, -1.0]), torch.tensor([0.7, -0.7])
+    trajs = {}
+    for b, lens, rew in ((batches[0], [2, 3], [1.0, 0.0]), (batches[1], [10, 9], [0.0, 1.0])):
+        full = torch.randint(0, 16, (2, width))
+        labels = full.clone()
+        labels[:, :2] = -100
+        for i, n in enumerate(lens):
+            labels[i, 2 + n :] = -100
+        with torch.no_grad():
+            old = chunked_token_logprobs(bb(full[:, :-1]), w, labels[:, 1:], chunk_size=8) - 0.05
+        trajs[id(b)] = RolloutTrajectoryGroup(full, labels, old, torch.tensor([rew]))
+    recipe._generate_group_rollouts = lambda st, b, **k: trajs[id(b)]  # type: ignore[method-assign]
 
-    accum = 2
-    la, _ = compute_rl_policy_loss(new_a, new_a.detach(), None, mask_a, adv_a, mode="dapo", kl_beta=0.0)
-    lb, _ = compute_rl_policy_loss(new_b, new_b.detach(), None, mask_b, adv_b, mode="dapo", kl_beta=0.0)
-    (la / accum + lb / accum).backward()  # exactly what CudaEngineRunner does
-    g_m = torch.cat([new_a.grad, new_b.grad])
+    params = [p for p in model.parameters() if p.requires_grad]
+    counts = [recipe.loss_item_count(state, b) for b in batches]
+    total = sum(counts)
+    for b, n in zip(batches, counts):
+        loss, _ = recipe.forward_and_loss(state, b)
+        (loss * (n / total)).backward()
+    g_m = [p.grad.clone() for p in params]
+    for p in params:
+        p.grad = None
 
-    new_all = torch.cat([new_a.detach(), new_b.detach()]).requires_grad_(True)
+    full = torch.cat([trajs[id(b)].full_ids for b in batches])
+    labels = torch.cat([trajs[id(b)].response_labels for b in batches])
+    old = torch.cat([trajs[id(b)].old_token_logprobs for b in batches])
+    adv = torch.cat([compute_group_advantages(trajs[id(b)].rewards)[0].reshape(-1) for b in batches])
+    mask = labels[:, 1:] != -100
+    with torch.no_grad(), disable_adapters(model):
+        ref = chunked_token_logprobs(bb(full[:, :-1]), w, labels[:, 1:], chunk_size=8)
+    new = chunked_token_logprobs(bb(full[:, :-1]), w, labels[:, 1:], chunk_size=8)
     ref_loss = trl_grpo_loss(
-        new_all, new_all.detach(), None, torch.cat([mask_a, mask_b]), torch.cat([adv_a, adv_b]),
-        loss_type="dapo", eps_low=0.2, eps_high=0.28, beta=0.0, max_completion_length=width,
+        new, old, ref, mask, adv, loss_type="grpo" if mode == "gspo" else mode, eps_low=0.2,
+        eps_high=0.28, beta=0.1, max_completion_length=width, level="sequence" if mode == "gspo" else "token",
     )
     ref_loss.backward()
-    torch.testing.assert_close(g_m, new_all.grad, atol=1e-6, rtol=1e-5)
+    for gm, p in zip(g_m, params):
+        torch.testing.assert_close(gm, p.grad, atol=1e-6, rtol=1e-5)
 
 
 # --------------------------------------------------------------------------------------------
@@ -234,6 +273,7 @@ def test_rl04_dynamic_sampling_drops_flat_groups_from_normaliser() -> None:
         reward_verifier=lambda c, m: 0.0,
         group_size=4,
         gen_len=6,
+        rollout_temperature=1.0,  # fix-round plumbing: the reference below scores at T=1 (rl01)
         mode="dapo",
         kl_beta=0.0,
         chunk_size=8,
@@ -318,6 +358,8 @@ def test_rl06_left_padded_prompt_logprobs_match_unpadded() -> None:
         eval_slices={},
         reward_verifier=lambda c, m: 0.0,
         rollout_generator=stub_gen,
+        rollout_temperature=1.0,  # fix-round plumbing: an opaque generator must state its temperature
+        pad_token_id=pad,  # fix-round plumbing: the recipe needs the pad id to mask left padding
         group_size=1,
         gen_len=3,
         kl_beta=0.0,
