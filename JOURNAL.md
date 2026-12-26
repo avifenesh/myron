@@ -28,6 +28,12 @@ The shared fix for loss normalisation: a recipe may define `loss_item_count(stat
 
 Merged on `audit/usage-day-1226`. Each group's tests went from fail to pass. The dflash2 normaliser suspected in the first pass is correct (it divides by the rows that produced a loss). Behaviour changes a user will see: Tether v1/v2 slot-1 feedback refuses grad accumulation or more than one GPU (no exact split exists for two denominators on the same parameters); full fine-tune and Tether checkpoints from before the fixes refuse to resume; full fine-tune GRPO with beta > 0 holds a frozen reference copy (twice the weight memory, as in TRL); the clip setting of past Tether v3/v4 selector runs is not the one they ran with. A clean-context review of the merged diff found three regressions, all fixed: the eval CoT stub left supervised on Qwen3 with thinking on, one unalignable row aborting a dataset and hanging Tether ranks, and a JSD inf at K = V. The full suite passes on the merged branch, and so does the audit suite.
 
+Limits of the loss-normalisation fix:
+- Only the SFT/preference, offline KD, online KD and GRPO recipes define `loss_item_count`. These recipes still take the runner's fallback, which weighs every micro-batch of a step equally: `drafter_tether`, `healed_drafter`, `routed_likelihood`, `routed_mtp`, `asr_nbest`, `audio_mm`, `orthogonal_signature` and `qwen_style`. With grad_accum > 1 or DDP and ragged batches, their step is a mean of micro-batch means, not one big batch.
+- The MLX runner reads no counts at all: it weighs micro-batches equally for every recipe.
+- "Matches one big batch" is a correctness claim: the step's gradient equals the gradient of the stated objective over the pooled batch. It is not a measured gain. No run here measured whether pooled weighting improves a downstream metric, for example accepted tokens per cycle for Tether.
+- A loss with several denominators on the same parameters (for example a prefix objective normalised by visited slots, later slots and starts) cannot be made exact with one count per micro-batch. It needs one count per term, and when the counts depend on the model's predictions, a detached count pass whose masks the gradient pass reuses.
+
 Impact on past runs (read-only study):
 - GA/DDP weighting touched the grad_accum > 1 and DDP arms of slices 8, 10 and 11, as a bias below step-to-step SGD noise.
 - The 4,096 regen cap likely touched the Qwen4 agentic DFlash2 drafter. The share of cut rows cannot be told from the record.
