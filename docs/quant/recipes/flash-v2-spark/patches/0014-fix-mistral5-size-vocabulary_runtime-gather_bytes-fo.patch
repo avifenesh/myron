@@ -1,0 +1,26 @@
+From 6ea7b6c920bf8d495205889677ddfaba2ca76d93 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 18:46:54 +0200
+Subject: [PATCH 14/14] fix(mistral5): size vocabulary_runtime gather_bytes for
+ full speculative rows when screened_bf16_proposals is active
+
+---
+ hyperflare_recipes/recipes/mistral5/bootstrap.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 72456df8..dd441aa1 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -258,7 +258,7 @@ def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]
+ 
+ def _uses_vocabulary_parallel_sampling(config: PreparationConfig, world_size: int) -> bool:
+     """True when tensor-parallel speculative rounds sample directly from sharded FP32 logits."""
+-    return bool(config.mtp and world_size > 1)
++    return bool(config.mtp and world_size > 1 and not config.parameters.screened_bf16_proposals)
+ 
+ 
+ def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size: int) -> int:
+-- 
+2.56.0
+

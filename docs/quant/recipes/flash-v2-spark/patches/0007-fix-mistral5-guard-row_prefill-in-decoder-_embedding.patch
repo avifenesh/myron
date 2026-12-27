@@ -1,7 +1,7 @@
 From bc20612f2c3654c40a7288d0079823a47dae4471 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 06:35:35 +0200
-Subject: [PATCH 07/12] fix(mistral5): guard row_prefill in decoder
+Subject: [PATCH 07/14] fix(mistral5): guard row_prefill in decoder
  _embedding_views/forward_embeddings for packed prefill
 
 ---

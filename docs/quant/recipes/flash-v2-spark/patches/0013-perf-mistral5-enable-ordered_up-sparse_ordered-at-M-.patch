@@ -1,0 +1,138 @@
+From 08e418c0b087ad98ee16e0bf35ef50afcd6d89ea Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 18:42:22 +0200
+Subject: [PATCH 13/14] perf(mistral5): enable ordered_up/sparse_ordered at
+ M=24,36,48 and screened BF16 MTP draft head with MXFP8 target lm_head
+
+---
+ .../recipes/mistral5/assets/gb10_order.cu     |  6 +--
+ .../recipes/mistral5/bootstrap.py             | 43 ++++---------------
+ .../recipes/mistral5/compact.py               |  2 +-
+ .../recipes/mistral5/weights.py               | 11 ++++-
+ 4 files changed, 22 insertions(+), 40 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/assets/gb10_order.cu b/hyperflare_recipes/recipes/mistral5/assets/gb10_order.cu
+index eacb4d7d..7eae3185 100644
+--- a/hyperflare_recipes/recipes/mistral5/assets/gb10_order.cu
++++ b/hyperflare_recipes/recipes/mistral5/assets/gb10_order.cu
+@@ -46,10 +46,10 @@ using word = unsigned;
+ using halfword = unsigned short;
+ #define DEVICE __device__ __forceinline__
+ constexpr int rows = 16;
+-constexpr int copies_per_expert = M <= 16 ? 3 : M == 32 ? 2 : 4;
+-constexpr int min_blocks = M <= 16 ? 8 : M == 32 ? 12 : 9;
++constexpr int copies_per_expert = M <= 16 ? 3 : M <= 32 ? 2 : 4;
++constexpr int min_blocks = M <= 16 ? 8 : M <= 32 ? 12 : 9;
+ constexpr int band = M <= 16 ? 64 : 32;
+-static_assert(M == 8 || M == 10 || M == 12 || M == 16 || M == 32 || M == 64);
++static_assert(M == 8 || M == 10 || M == 12 || M == 16 || M == 24 || M == 32 || M == 36 || M == 48 || M == 64);
+ static_assert(STRIDE == 25 || STRIDE == 48);
+ 
+ DEVICE word bf(word code, word e) {
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 6b0f06a9..72456df8 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -562,9 +562,6 @@ class PreparationConfig(BasePreparationConfig):
+     @property
+     def speculative_widths(self) -> tuple[int, ...]:
+         widths = super().speculative_widths
+-        if self.parameters.screened_bf16_proposals and widths[-1] > 4:
+-            # The TP2 deployment can serve any shorter fixed prefix from the same graph catalog.
+-            return tuple(range(1, widths[-1] + 1))
+         if (
+             self.parameters.speculation is not None
+             and self.parameters.speculation.adaptive
+@@ -1742,9 +1739,14 @@ class _SpeculativeContext:
+         self.vocabulary_runtime = vocabulary_runtime
+         self.sampling_runtime = sampling_runtime
+         self.logprob_runtime = logprob_runtime
++        draft_readout = (
++            weights.mtp.draft_head
++            if weights.mtp is not None and isinstance(weights.mtp.draft_head, PackedReadout)
++            else weights.lm_head
++        )
+         proposal_rows = (
+-            weights.lm_head.fixed
+-            if screened_bf16_proposals and coordinator is not None and isinstance(weights.lm_head, PackedReadout)
++            draft_readout.fixed
++            if screened_bf16_proposals and coordinator is not None and isinstance(draft_readout, PackedReadout)
+             else None
+         )
+         self.vocabulary_parallel = (
+@@ -3387,36 +3389,7 @@ def _nvfp4_decode_weights(weights: Mistral5Weights, *, group=None) -> Mistral5We
+             ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts, conv_mxfp8))
+         blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
+ 
+-    mtp = weights.mtp
+-    if mtp is not None:
+-        mtp_attn = mtp.attention
+-        mtp_idx = mtp_attn.indexer
+-        if mtp_idx is not None:
+-            mtp_idx = dataclasses.replace(mtp_idx, wq_b=conv_any_nvfp4(mtp_idx.wq_b))
+-        mtp_attn = dataclasses.replace(
+-            mtp_attn,
+-            qkv_proj=conv_any_nvfp4(mtp_attn.qkv_proj),
+-            wo=conv_any_nvfp4(mtp_attn.wo),
+-            indexer=mtp_idx,
+-        )
+-        mtp_ffn = mtp.ffn
+-        if isinstance(mtp_ffn, UngatedMLPWeights):
+-            mtp_ffn = conv_mlp(mtp_ffn, conv_any_nvfp4)
+-        elif isinstance(mtp_ffn, LatentMoEWeights):
+-            mtp_ffn = dataclasses.replace(
+-                mtp_ffn,
+-                routed_expert_down_proj=conv_any_nvfp4(mtp_ffn.routed_expert_down_proj),
+-                routed_expert_up_proj=conv_any_nvfp4(mtp_ffn.routed_expert_up_proj),
+-                shared_experts=conv_mlp(mtp_ffn.shared_experts, conv_any_nvfp4),
+-            )
+-        mtp = dataclasses.replace(
+-            mtp,
+-            linear=conv_any_nvfp4(mtp.linear),
+-            attention=mtp_attn,
+-            ffn=mtp_ffn,
+-        )
+-
+-    return dataclasses.replace(weights, blocks=tuple(blocks), mtp=mtp)
++    return dataclasses.replace(weights, blocks=tuple(blocks))
+ 
+ 
+ def _prepare_rank_body(
+diff --git a/hyperflare_recipes/recipes/mistral5/compact.py b/hyperflare_recipes/recipes/mistral5/compact.py
+index ecef1a13..71a7576e 100644
+--- a/hyperflare_recipes/recipes/mistral5/compact.py
++++ b/hyperflare_recipes/recipes/mistral5/compact.py
+@@ -577,7 +577,7 @@ class PreparedCompactExperts:
+         self.paired = (max_width == 4096 and n == 512 and 4 <= x.shape[0] <= 6
+                        and ids.shape[1] == 10 and hidden.dtype == torch.bfloat16)
+         self.tile = 16 if x.shape[0] <= 512 else 32 if x.shape[0] <= 1024 else 64
+-        self.wide_verify = (verify and x.shape[0] in (8, 10, 12, 16, 32, 64) and ids.shape[1] == 10
++        self.wide_verify = (verify and x.shape[0] in (8, 10, 12, 16, 24, 32, 36, 48, 64) and ids.shape[1] == 10
+                             and ids.dtype == torch.int32 and x.dtype == hidden.dtype == torch.bfloat16
+                             and x.shape[1] == 1536)
+         # The bank layout arrives inside CoreStorage.transient(). Reserve
+diff --git a/hyperflare_recipes/recipes/mistral5/weights.py b/hyperflare_recipes/recipes/mistral5/weights.py
+index 6f72b3ce..35fb0955 100644
+--- a/hyperflare_recipes/recipes/mistral5/weights.py
++++ b/hyperflare_recipes/recipes/mistral5/weights.py
+@@ -591,7 +591,16 @@ class Mistral5Weights:
+                 readout_logit, norm = loader.load_readout()
+                 if lm_head_quantization in ("bf12", "mxfp8", "nvfp4"):
+                     raw_lm_head = loader.load_lm_head(temporary=True)
+-                    if load_mtp and tether is None and draft_head_quantization is not None:
++                    if load_mtp and tether is None and readout_group is not None:
++                        from .bf16_proposal import proposal_columns
++                        from .split_draft import shared_fixed
++
++                        rows = shared_fixed(raw_lm_head, shard.rank, readout_group)
++                        gain = loader.load_tensor("mtp_norm.weight", temporary=True)
++                        columns = proposal_columns(raw_lm_head, gain, readout_group)
++                        draft_head = PackedReadout.load(raw_lm_head, rows, columns, shard.rank)
++                        del rows, gain, columns
++                    elif load_mtp and tether is None and draft_head_quantization is not None:
+                         mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
+                         draft_head = _quantize_draft_head(
+                             raw_lm_head,
+-- 
+2.56.0
+

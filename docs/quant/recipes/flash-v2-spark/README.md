@@ -5,13 +5,13 @@ Complete reproducible stack for quantizing, exporting, and serving `mistralai/Ne
 ## Base Upstream Revisions
 
 - `NVIDIA/hyperflare-inference`: `4264e26`
-- `local-inference-lab/hyperflare-recipes`: `47494bda` (apply `patches/0001..0012*.patch` cleanly with `git am`)
+- `local-inference-lab/hyperflare-recipes`: `47494bda` (apply `patches/0001..0014*.patch` cleanly with `git am`)
 - `local-inference-lab/flashinfer` (`b12x`): `94cd1e3c7` (apply `b12x-patches/`)
 - Checkpoint: [`Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2`](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2) (`190.64 GiB`, format `myron.flash.mxfp4.2`)
 
 ## What the Rebased Patch Series Contains
 
-### `hyperflare-recipes` (`patches/0001..0012*.patch`)
+### `hyperflare-recipes` (`patches/0001..0014*.patch`)
 
 1. `0001`–`0002`: Dec 23 GB10 Spark optimizations (`01-balanced50` + `02-spark`: 8 `assets/gb10*.cu` kernels, `compact.py`, `compact_matrix.py`, `exact_mx.py`, `gb10.py`, `gdp_projection.py`, `gdp_window.py`, `index_score.py`, `packed_head.py`, `paged_prefill.py`, `row_prefill.py`, `split_draft.py`, `bf16_proposal.py`).
 2. `0003`: Myron v2 (`myron.flash.mxfp4.2`) loader: zero-fallback E8M0 scale decoding (`overflow_rows`/`overflow_high`) and per-module OCP MXFP8 dense tensors.
@@ -19,6 +19,7 @@ Complete reproducible stack for quantizing, exporting, and serving `mistralai/Ne
 4. `0005`: Upstream PR #755 — `--dual-nvfp4-decode` (FP4 decode projections alongside BF16 prefill) and `--lm-head-quantization mxfp8|nvfp4`.
 5. `0006`–`0011`: GB10 compatibility fixes: `close()` attribute guards, `row_prefill` packed-prefill guard, Myron v2 overflow scale VRAM accounting, `mtp_prefill_cap` alignment with `absorb_capacities`, `GDPWindow` `short.config.block_c` argument, and shared BF16 GDP scratch allocation under `--dual-nvfp4-decode`.
 6. `0012`: Extend `--dual-nvfp4-decode` with NVFP4 MTP dense projections and bit-exact lossless BF12+CSR (`BF12CSRProjection`) on all 12 Sparse MQA `qkv_proj`/`wo` projections.
+7. `0013`–`0014`: Core 4 (`nsys`-guided) — enable `ordered_up`/`sparse_ordered` (`gb10_order.cu` + `compact.py`) at `M=24, 36, 48`, pair `--screened-bf16-proposals` (`PackedReadout`/`SplitProposal`) as `draft_head` with MXFP8 target `lm_head`, restore intact MXFP8/BF16 MTP dense layers, and size `vocabulary_runtime` gather capacity for full speculative rows.
 
 ### `flashinfer/experimental/b12x` (`b12x-patches/`)
 
@@ -61,15 +62,25 @@ flare export --checkpoint /path/to/checkpoint-v2-tp2 \
   --prefill-chunk-size 4096 --autotune-effort default --no-compile
 ```
 
+### Core 4 (Super-Ceiling: Dual-NVFP4 Decode + MXFP8 Target `lm_head` + Screened Exact-BF16 MTP Draft Head + `ordered_up` `M=24,36,48`, serve with `--memory-limit=-2G` for full 1M KV)
+
+```bash
+flare export --checkpoint /path/to/checkpoint-v2-tp2 \
+  --recipe mistral5 --max-concurrency 8 --image-concurrency 2 \
+  --packed-prefill --mixed-prefill --mtp-draft-tokens 5 \
+  --dual-nvfp4-decode --lm-head-quantization mxfp8 --screened-bf16-proposals \
+  --prefill-chunk-size 4096 --autotune-effort default --no-compile
+```
+
 ## Measured 2-Spark Results (3-Trial Medians, Vision + c=8 + 1M DCP=2 Enabled)
 
-| Workload | Core 1 (BF12, k=3) | Core 2 Adaptive (k=5) | Core 2 Fixed (k=5, throughput) | Core 3 Adaptive / Fixed (k=5, NVFP4 MTP + BF12 MQA) |
+| Workload | Core 1 (BF12, k=3) | Core 2 Adaptive / Fixed (k=5) | Core 3 Adaptive / Fixed (k=5) | **Core 4 Adaptive / Fixed (k=5, Screened BF16 MTP + `ordered_up`)** |
 | --- | ---: | ---: | ---: | ---: |
-| Short reasoning (`<=192` tok) | `40.33` (best `41.41`) | **`50.22`** (best **`50.29`**) | `42.49` | `47.74` / `44.89` |
-| 10K context (`10,362` tok) | `43.65` (`4.58s` TTFT) | **`52.68`** (best **`54.36`**, `4.46s` TTFT) | `52.76` | `51.81` / `50.12` |
-| `c=1` per-user | `40.62` | `52.14` | `52.77` | `51.32` / **`55.61`** |
-| `c=2` per-user | `36.16` | **`47.32`** | `37.58` | `39.65` / `40.36` |
-| `c=4` per-user / agg | `31.15` / `97.68` | `32.95` / `99.74` | **`33.94`** / **`110.99`** | `32.08` / `90.24` (`98.12` fix) |
-| `c=8` per-user / agg | `23.83` / `123.05` | **`27.46`** / `149.87` | `26.48` / **`166.22`** (best **`171.18`**) | `26.24` / `163.40` (best `170.40`) |
-| **1M context needle** | PASS `30.78 tok/s` (`562.3s`) | **PASS `47.19 tok/s`** (`483.5s`) | — | **PASS `45.59 tok/s` (`455.02s` TTFT)** |
-| Warmed GPU step (`roofline-gb10.json`) | `b1_w1` `49.36 ms` / `b1_w4` `68.07 ms` | `b1_w4` `55.96 ms` / `b1_w6` `68.47 ms` | — | **`b1_w1` `35.58 ms` (`92.1%` read / `94.8%` memcpy ceiling)**, `b1_w4` `55.62 ms`, `b1_w6` **`67.36 ms`**, `b8_w6` **`200.51` GPU tok/s** |
+| Short reasoning (`<=192` tok) | `40.33` (best `41.41`) | `50.22` (`50.29`) / `42.49` | `47.74` / `44.89` | **`52.20` (best `53.84`)** / `48.79` (`52.23`) |
+| 10K context (`10,362` tok) | `43.65` (`4.58s` TTFT) | `52.68` (`54.36`) / `52.76` | `51.81` / `50.12` | **`53.07` (best `57.03`)** / **`53.82`** (`4.48s` TTFT) |
+| `c=1` per-user | `40.62` | `52.14` / `52.77` | `51.32` / `55.61` | **`63.45` (`60.32` agg)** / `58.43` |
+| `c=2` per-user / agg | `36.16` / `69.20` | `47.32` / `66.68` | `39.65` / `62.57` | **`47.08` / `85.73` (best `86.15`)** / `63.34` |
+| `c=4` per-user / agg | `31.15` / `97.68` | `32.95` / `99.74` (`110.99` fix) | `32.08` / `90.24` (`98.12` fix) | `30.34` / `94.16` (`106.52` fix) |
+| `c=8` per-user / agg | `23.83` / `123.05` | `27.46` / `149.87` (**`166.22`**, best **`171.18`** fix) | `26.24` / `163.40` (`170.40`) | `23.10` / `144.36` (`165.48`, best `167.30` fix) |
+| **1M context needle** | PASS `30.78 tok/s` (`562.3s`) | **PASS `47.19 tok/s`** (`483.5s`) | **PASS `45.59 tok/s`** (**`455.02s`**) | **PASS `29.58 tok/s`** (`455.21s` TTFT, `1,008,059` tok) |
+| Warmed GPU step (`roofline-gb10.json`) | `b1_w1` `49.36 ms`, `b1_w4` `68.07 ms` | `b1_w4` `55.96 ms`, `b1_w6` `68.47 ms` | **`b1_w1` `35.58 ms` (`92.1%` read / `94.8%` memcpy)**, `b8_w6` **`200.51` GPU tok/s** | **`b1_w4` `53.34 ms` (`1,190` rnds)**, **`b1_w6` `63.87 ms` (`1,425` rnds)**, **`b2_w4` `64.90 ms` (`91.72` GPU tok/s)**, `b8_w6` `199.85` GPU tok/s |

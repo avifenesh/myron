@@ -1,7 +1,7 @@
 From c0d4a8231e7f28b9db40b8f52e02da493986ab02 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 06:20:41 +0200
-Subject: [PATCH 03/12] feat(mistral5): add Myron v2 compact Flash checkpoint
+Subject: [PATCH 03/14] feat(mistral5): add Myron v2 compact Flash checkpoint
  support
 
 Add Myron v2 (myron.flash.mxfp4.2) loading and budgeting hooks for Mistral 5 Flash TP2 on GB10 while preserving upstream origin/main features.

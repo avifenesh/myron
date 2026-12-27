@@ -1,7 +1,7 @@
 From 986211c5bba645ee3134bb3c1d43dc431d3681f3 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 11:18:29 +0200
-Subject: [PATCH 11/12] fix(mistral5): allocate BF16 GDP gated & intermediate
+Subject: [PATCH 11/14] fix(mistral5): allocate BF16 GDP gated & intermediate
  scratch on shared decode arena when dual_nvfp4_decode is enabled
 
 ---

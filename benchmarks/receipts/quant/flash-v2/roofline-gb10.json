@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-12-27T16:15:00+02:00",
+  "captured_at": "2026-12-27T21:48:00+02:00",
   "cluster": "2x NVIDIA DGX Spark (GB10 SM121, TP=2, dual-rail 200GbE RoCE)",
   "checkpoint": "Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2",
   "memory_bandwidth": {
@@ -925,6 +925,362 @@
           "accepted": 430
         }
       }
+    },
+    "core4_adapt5": {
+      "tag": "gb10-tp2-202612271920",
+      "config": "Dual-NVFP4 decode + screened exact-BF16 MTP draft head + intact MXFP8/BF16 MTP + ordered_up M=24,36,48 + MXFP8 target lm_head, adaptive MTP k=5",
+      "buckets": {
+        "b1_w1": {
+          "batch": 1,
+          "width": 1,
+          "rounds": 19,
+          "gpu_ns_total": 695377274,
+          "ms_per_round": 36.599,
+          "emitted_tokens": 19,
+          "offered_drafts": 0,
+          "accepted_drafts": 0,
+          "tokens_per_round": 1.0,
+          "gpu_tok_s": 27.32
+        },
+        "b1_w2": {
+          "batch": 1,
+          "width": 2,
+          "rounds": 23,
+          "gpu_ns_total": 985709124,
+          "ms_per_round": 42.857,
+          "emitted_tokens": 40,
+          "offered_drafts": 23,
+          "accepted_drafts": 17,
+          "tokens_per_round": 1.739,
+          "gpu_tok_s": 40.58
+        },
+        "b1_w4": {
+          "batch": 1,
+          "width": 4,
+          "rounds": 1190,
+          "gpu_ns_total": 63468741113,
+          "ms_per_round": 53.335,
+          "emitted_tokens": 3342,
+          "offered_drafts": 3521,
+          "accepted_drafts": 2172,
+          "tokens_per_round": 2.808,
+          "gpu_tok_s": 52.66
+        },
+        "b1_w6": {
+          "batch": 1,
+          "width": 6,
+          "rounds": 399,
+          "gpu_ns_total": 26234972346,
+          "ms_per_round": 65.752,
+          "emitted_tokens": 1363,
+          "offered_drafts": 1983,
+          "accepted_drafts": 969,
+          "tokens_per_round": 3.416,
+          "gpu_tok_s": 51.95
+        },
+        "b2_w1": {
+          "batch": 2,
+          "width": 1,
+          "rounds": 1,
+          "gpu_ns_total": 41044415,
+          "ms_per_round": 41.044,
+          "emitted_tokens": 2,
+          "offered_drafts": 0,
+          "accepted_drafts": 0,
+          "tokens_per_round": 2.0,
+          "gpu_tok_s": 48.73
+        },
+        "b2_w2": {
+          "batch": 2,
+          "width": 2,
+          "rounds": 1,
+          "gpu_ns_total": 51494465,
+          "ms_per_round": 51.494,
+          "emitted_tokens": 4,
+          "offered_drafts": 2,
+          "accepted_drafts": 2,
+          "tokens_per_round": 4.0,
+          "gpu_tok_s": 77.68
+        },
+        "b2_w4": {
+          "batch": 2,
+          "width": 4,
+          "rounds": 85,
+          "gpu_ns_total": 5516634990,
+          "ms_per_round": 64.902,
+          "emitted_tokens": 506,
+          "offered_drafts": 486,
+          "accepted_drafts": 350,
+          "tokens_per_round": 5.953,
+          "gpu_tok_s": 91.72
+        },
+        "b2_w6": {
+          "batch": 2,
+          "width": 6,
+          "rounds": 9,
+          "gpu_ns_total": 739202423,
+          "ms_per_round": 82.134,
+          "emitted_tokens": 63,
+          "offered_drafts": 90,
+          "accepted_drafts": 46,
+          "tokens_per_round": 7.0,
+          "gpu_tok_s": 85.23
+        },
+        "b4_w1": {
+          "batch": 4,
+          "width": 1,
+          "rounds": 1,
+          "gpu_ns_total": 48658657,
+          "ms_per_round": 48.659,
+          "emitted_tokens": 4,
+          "offered_drafts": 0,
+          "accepted_drafts": 0,
+          "tokens_per_round": 4.0,
+          "gpu_tok_s": 82.21
+        },
+        "b4_w2": {
+          "batch": 4,
+          "width": 2,
+          "rounds": 84,
+          "gpu_ns_total": 5038295725,
+          "ms_per_round": 59.98,
+          "emitted_tokens": 535,
+          "offered_drafts": 286,
+          "accepted_drafts": 257,
+          "tokens_per_round": 6.369,
+          "gpu_tok_s": 106.19
+        },
+        "b4_w4": {
+          "batch": 4,
+          "width": 4,
+          "rounds": 14,
+          "gpu_ns_total": 1761274202,
+          "ms_per_round": 125.805,
+          "emitted_tokens": 175,
+          "offered_drafts": 168,
+          "accepted_drafts": 120,
+          "tokens_per_round": 12.5,
+          "gpu_tok_s": 99.36
+        },
+        "b4_w6": {
+          "batch": 4,
+          "width": 6,
+          "rounds": 2,
+          "gpu_ns_total": 267682403,
+          "ms_per_round": 133.841,
+          "emitted_tokens": 28,
+          "offered_drafts": 40,
+          "accepted_drafts": 20,
+          "tokens_per_round": 14.0,
+          "gpu_tok_s": 104.6
+        },
+        "b6_w1": {
+          "batch": 6,
+          "width": 1,
+          "rounds": 1,
+          "gpu_ns_total": 58436897,
+          "ms_per_round": 58.437,
+          "emitted_tokens": 6,
+          "offered_drafts": 0,
+          "accepted_drafts": 0,
+          "tokens_per_round": 6.0,
+          "gpu_tok_s": 102.67
+        },
+        "b6_w2": {
+          "batch": 6,
+          "width": 2,
+          "rounds": 2,
+          "gpu_ns_total": 158623070,
+          "ms_per_round": 79.312,
+          "emitted_tokens": 22,
+          "offered_drafts": 12,
+          "accepted_drafts": 11,
+          "tokens_per_round": 11.0,
+          "gpu_tok_s": 138.69
+        },
+        "b6_w4": {
+          "batch": 6,
+          "width": 4,
+          "rounds": 11,
+          "gpu_ns_total": 1209880500,
+          "ms_per_round": 109.989,
+          "emitted_tokens": 160,
+          "offered_drafts": 168,
+          "accepted_drafts": 106,
+          "tokens_per_round": 14.545,
+          "gpu_tok_s": 132.24
+        },
+        "b6_w6": {
+          "batch": 6,
+          "width": 6,
+          "rounds": 1,
+          "gpu_ns_total": 148657791,
+          "ms_per_round": 148.658,
+          "emitted_tokens": 26,
+          "offered_drafts": 30,
+          "accepted_drafts": 20,
+          "tokens_per_round": 26.0,
+          "gpu_tok_s": 174.9
+        },
+        "b8_w1": {
+          "batch": 8,
+          "width": 1,
+          "rounds": 1,
+          "gpu_ns_total": 61495392,
+          "ms_per_round": 61.495,
+          "emitted_tokens": 8,
+          "offered_drafts": 0,
+          "accepted_drafts": 0,
+          "tokens_per_round": 8.0,
+          "gpu_tok_s": 130.09
+        },
+        "b8_w2": {
+          "batch": 8,
+          "width": 2,
+          "rounds": 1,
+          "gpu_ns_total": 91671265,
+          "ms_per_round": 91.671,
+          "emitted_tokens": 15,
+          "offered_drafts": 8,
+          "accepted_drafts": 7,
+          "tokens_per_round": 15.0,
+          "gpu_tok_s": 163.63
+        },
+        "b8_w4": {
+          "batch": 8,
+          "width": 4,
+          "rounds": 21,
+          "gpu_ns_total": 2673786088,
+          "ms_per_round": 127.323,
+          "emitted_tokens": 518,
+          "offered_drafts": 477,
+          "accepted_drafts": 363,
+          "tokens_per_round": 24.667,
+          "gpu_tok_s": 193.73
+        },
+        "b8_w6": {
+          "batch": 8,
+          "width": 6,
+          "rounds": 22,
+          "gpu_ns_total": 3429507546,
+          "ms_per_round": 155.887,
+          "emitted_tokens": 634,
+          "offered_drafts": 865,
+          "accepted_drafts": 466,
+          "tokens_per_round": 28.818,
+          "gpu_tok_s": 184.87
+        }
+      },
+      "mtp_depths": {
+        "d1_mtp": {
+          "offered": 2545,
+          "accepted": 2153
+        },
+        "d2_mtp": {
+          "offered": 2214,
+          "accepted": 1425
+        },
+        "d3_mtp": {
+          "offered": 2198,
+          "accepted": 1022
+        },
+        "d4_mtp": {
+          "offered": 602,
+          "accepted": 200
+        },
+        "d5_mtp": {
+          "offered": 600,
+          "accepted": 126
+        }
+      }
+    },
+    "core4_fixed5": {
+      "tag": "gb10-tp2-202612271920",
+      "config": "Core 4 fixed MTP k=5, throughput policy, --memory-limit=-2G (full 1M KV)",
+      "buckets": {
+        "b1_w6": {
+          "batch": 1,
+          "width": 6,
+          "rounds": 1425,
+          "gpu_ns_total": 91020384847,
+          "ms_per_round": 63.874,
+          "emitted_tokens": 4580,
+          "offered_drafts": 6767,
+          "accepted_drafts": 3183,
+          "tokens_per_round": 3.214,
+          "gpu_tok_s": 50.32
+        },
+        "b2_w6": {
+          "batch": 2,
+          "width": 6,
+          "rounds": 67,
+          "gpu_ns_total": 5386426231,
+          "ms_per_round": 80.394,
+          "emitted_tokens": 391,
+          "offered_drafts": 630,
+          "accepted_drafts": 271,
+          "tokens_per_round": 5.836,
+          "gpu_tok_s": 72.59
+        },
+        "b4_w6": {
+          "batch": 4,
+          "width": 6,
+          "rounds": 52,
+          "gpu_ns_total": 5906071777,
+          "ms_per_round": 113.578,
+          "emitted_tokens": 703,
+          "offered_drafts": 945,
+          "accepted_drafts": 526,
+          "tokens_per_round": 13.519,
+          "gpu_tok_s": 119.03
+        },
+        "b6_w6": {
+          "batch": 6,
+          "width": 6,
+          "rounds": 21,
+          "gpu_ns_total": 2890251786,
+          "ms_per_round": 137.631,
+          "emitted_tokens": 365,
+          "offered_drafts": 540,
+          "accepted_drafts": 264,
+          "tokens_per_round": 17.381,
+          "gpu_tok_s": 126.29
+        },
+        "b8_w6": {
+          "batch": 8,
+          "width": 6,
+          "rounds": 39,
+          "gpu_ns_total": 5934384703,
+          "ms_per_round": 152.164,
+          "emitted_tokens": 1186,
+          "offered_drafts": 1500,
+          "accepted_drafts": 892,
+          "tokens_per_round": 30.41,
+          "gpu_tok_s": 199.85
+        }
+      },
+      "mtp_depths": {
+        "d1_mtp": {
+          "offered": 2117,
+          "accepted": 1758
+        },
+        "d2_mtp": {
+          "offered": 2088,
+          "accepted": 1342
+        },
+        "d3_mtp": {
+          "offered": 2076,
+          "accepted": 950
+        },
+        "d4_mtp": {
+          "offered": 2057,
+          "accepted": 656
+        },
+        "d5_mtp": {
+          "offered": 2044,
+          "accepted": 430
+        }
+      }
     }
   },
   "roofline_summary": {
@@ -946,6 +1302,23 @@
     "core3_b8_w6_rounds": 38,
     "core3_b8_w6_ms": 147.914,
     "core3_b8_w6_tokens_per_round": 29.658,
-    "core3_b8_w6_gpu_tok_s": 200.51
+    "core3_b8_w6_gpu_tok_s": 200.51,
+    "core4_b1_w1_rounds": 19,
+    "core4_b1_w1_ms": 36.599,
+    "core4_b1_w4_rounds": 1190,
+    "core4_b1_w4_ms": 53.335,
+    "core4_b1_w4_gpu_tok_s": 52.66,
+    "core4_b1_w6_rounds": 1425,
+    "core4_b1_w6_ms": 63.874,
+    "core4_b1_w6_gpu_tok_s": 50.32,
+    "core4_b2_w4_rounds": 85,
+    "core4_b2_w4_ms": 64.902,
+    "core4_b2_w4_gpu_tok_s": 91.72,
+    "core4_b4_w6_rounds": 52,
+    "core4_b4_w6_ms": 113.578,
+    "core4_b8_w6_rounds": 39,
+    "core4_b8_w6_ms": 152.164,
+    "core4_b8_w6_tokens_per_round": 30.41,
+    "core4_b8_w6_gpu_tok_s": 199.85
   }
 }

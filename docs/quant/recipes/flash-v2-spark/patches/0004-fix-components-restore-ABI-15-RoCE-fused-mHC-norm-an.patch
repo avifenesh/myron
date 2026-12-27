@@ -1,7 +1,7 @@
 From ec57be4c2d6fc8f2ca06f951f0202a80a264a35e Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 06:21:52 +0200
-Subject: [PATCH 04/12] fix(components): restore ABI-15 RoCE fused mHC norm and
+Subject: [PATCH 04/14] fix(components): restore ABI-15 RoCE fused mHC norm and
  scoped ScratchArena (PR #743)
 
 ---

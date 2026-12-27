@@ -1,7 +1,7 @@
 From 8313a23f343914203510692b15a92179968990b9 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 05:46:16 +0200
-Subject: [PATCH 02/12] spark-dec23: apply 02-spark (recipes)
+Subject: [PATCH 02/14] spark-dec23: apply 02-spark (recipes)
 
 ---
  .../components/selected_attention.py          |  16 +-

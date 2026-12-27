@@ -1,0 +1,9 @@
+{
+  "label": "core4-ordered-screened-bf16-1m-needle",
+  "prompt_tokens": 1008059,
+  "completion_tokens": 127,
+  "ttft_s": 455.21,
+  "decode_tps": 29.58,
+  "passed": true,
+  "reply": "TITAN-SCREENED-C4-1M"
+}

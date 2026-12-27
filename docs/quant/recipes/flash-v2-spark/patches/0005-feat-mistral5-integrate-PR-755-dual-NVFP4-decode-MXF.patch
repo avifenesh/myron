@@ -1,7 +1,7 @@
 From 903b20892cd27fcc59ec37ecffc4aec76162b938 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 06:26:15 +0200
-Subject: [PATCH 05/12] feat(mistral5): integrate PR #755 dual-NVFP4 decode +
+Subject: [PATCH 05/14] feat(mistral5): integrate PR #755 dual-NVFP4 decode +
  MXFP8 lm_head and fix upstream compatibility guards
 
 ---
