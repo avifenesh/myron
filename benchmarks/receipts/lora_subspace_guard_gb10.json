@@ -11,7 +11,8 @@
   "lr": 0.0002,
   "epochs": 1,
   "energy": 0.9,
-  "calibration": "16 x 256 tokens of WikiText-2 test, after the 64 scored chunks"
+  "calibration": "16 x 256 tokens of WikiText-2 test, after the 64 scored chunks",
+  "calibration_note": "The first 73% of the calibration text (12,510 of 17,173 characters) continues the last scored article, 'Ise-class battleship', which holds 25 of the 64 scored chunks. No text is shared. See review_1227 for calibration on another split."
  },
  "base_heldout_nll": 2.4489632807371815,
  "projector": {
@@ -176,5 +177,92 @@
    "bases_gib": 0.7455
   }
  },
- "limits": "One small model and one dataset. Not measured on MoE, on multi-GPU runs beyond a two-process CPU check of the shared bases, or with DoRA (refused)."
+ "limits": "One small model and one dataset. Not measured on MoE, on multi-GPU runs beyond a two-process CPU check of the shared bases, or with DoRA (refused).",
+ "review_1227": {
+  "what": "Repeat with calibration text from another split, to test whether the shared article helped the guard. Same data, steps, seeds and loop (experiments/lora_subspace_1226/repeat_1227.py), activation checkpointing on half of the layers.",
+  "hardware": "NVIDIA L4 24 GB, torch 2.15.0",
+  "arms": [
+   {
+    "arm": "lora",
+    "seed": 0,
+    "steps": 937,
+    "d_wiki": 0.020382463932037354,
+    "d_c4": 0.011006295680999756,
+    "d_wiki_test_chunks_80_to_335": 0.01799650490283966,
+    "d_wiki_validation_256_chunks": 0.020691707730293274,
+    "heldout_nll": 1.2986198314991626
+   },
+   {
+    "arm": "lora",
+    "seed": 1,
+    "steps": 937,
+    "d_wiki": 0.0174868106842041,
+    "d_c4": 0.008215606212615967,
+    "d_wiki_test_chunks_80_to_335": 0.01433996856212616,
+    "d_wiki_validation_256_chunks": 0.014786064624786377,
+    "heldout_nll": 1.2974902144325522
+   },
+   {
+    "arm": "guard",
+    "seed": 0,
+    "steps": 937,
+    "d_wiki": 0.0010250210762023926,
+    "d_c4": 0.0015755295753479004,
+    "d_wiki_test_chunks_80_to_335": 0.0005423575639724731,
+    "d_wiki_validation_256_chunks": 0.0009737461805343628,
+    "heldout_nll": 1.3019729755081972,
+    "calibration": "WikiText-2 train",
+    "max_rel_AP": 1.9385558402973402e-07
+   },
+   {
+    "arm": "guard",
+    "seed": 1,
+    "steps": 937,
+    "d_wiki": 9.173154830932617e-05,
+    "d_c4": 0.0011028647422790527,
+    "d_wiki_test_chunks_80_to_335": 0.0012549757957458496,
+    "d_wiki_validation_256_chunks": 0.0011944174766540527,
+    "heldout_nll": 1.3005081982577678,
+    "calibration": "WikiText-2 train",
+    "max_rel_AP": 1.9347625368482113e-07
+   },
+   {
+    "arm": "guard",
+    "seed": 0,
+    "steps": 937,
+    "d_wiki": 0.0005504488945007324,
+    "d_c4": 0.0014796257019042969,
+    "d_wiki_test_chunks_80_to_335": 0.0003460794687271118,
+    "d_wiki_validation_256_chunks": 0.0008705556392669678,
+    "heldout_nll": 1.3014389985166626,
+    "calibration": "the study's 16 test chunks",
+    "max_rel_AP": 1.8721409844602022e-07
+   }
+  ],
+  "mean_seeds_0_1": {
+   "lora": {
+    "d_wiki": 0.018934637308120728,
+    "d_c4": 0.009610950946807861,
+    "d_wiki_test_chunks_80_to_335": 0.01616823673248291,
+    "d_wiki_validation_256_chunks": 0.017738886177539825,
+    "heldout_nll": 1.2980550229658574
+   },
+   "guard_calibrated_on_train_split": {
+    "d_wiki": 0.0005583763122558594,
+    "d_c4": 0.0013391971588134766,
+    "d_wiki_test_chunks_80_to_335": 0.0008986666798591614,
+    "d_wiki_validation_256_chunks": 0.0010840818285942078,
+    "heldout_nll": 1.3012405868829826
+   }
+  },
+  "overlap": {
+   "shared_8_word_shingles_scored_vs_calibration": "1 of 10,694, a ship measurement",
+   "training_rows_vs_scored_text": 0,
+   "heldout_rows_identical_to_a_training_row": 0,
+   "heldout_rows_with_over_half_of_8_word_shingles_in_training": 123,
+   "heldout_rows": 500
+  },
+  "weak_spot": "The down_proj inputs of layers 2 and 27 put over 90% of their energy in one direction, so the guard protects 1 of 6,144 directions there.",
+  "cli": "myron train on Qwen3-1.7B-Base, 10 steps and a resume to 20: exported adapter |dW P| / |dW| = 3.0e-7 on bases rebuilt in a new process."
+ }
 }
