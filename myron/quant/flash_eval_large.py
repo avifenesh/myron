@@ -551,6 +551,8 @@ def evaluate_arms(
                 for s0 in range(0, total_tok, 8192):
                     s1 = min(s0 + 8192, total_tok)
                     up = F.linear(h_ffn[s0:s1], w1_f)
+                    # Dense/shared FFN matches flash_eval.py and Flare mlp.py (_clamped_relu2_kernel):
+                    # square in fp32 then cast to bf16 (unlike routed moe.py clamped_relu2).
                     act = (16.0 * (up.float() / 16.0).tanh()).relu().square().to(up.dtype)
                     delta_flat[s0:s1] = F.linear(act, w2_f)
                 del h_ffn

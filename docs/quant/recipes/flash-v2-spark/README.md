@@ -5,19 +5,20 @@ Complete reproducible stack for quantizing, exporting, and serving `mistralai/Ne
 ## Base Upstream Revisions
 
 - `NVIDIA/hyperflare-inference`: `4264e26`
-- `local-inference-lab/hyperflare-recipes`: `47494bda` (apply `patches/0001..0011*.patch` cleanly with `git am`)
+- `local-inference-lab/hyperflare-recipes`: `47494bda` (apply `patches/0001..0012*.patch` cleanly with `git am`)
 - `local-inference-lab/flashinfer` (`b12x`): `94cd1e3c7` (apply `b12x-patches/`)
 - Checkpoint: [`Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2`](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2) (`190.64 GiB`, format `myron.flash.mxfp4.2`)
 
 ## What the Rebased Patch Series Contains
 
-### `hyperflare-recipes` (`patches/0001..0011*.patch`)
+### `hyperflare-recipes` (`patches/0001..0012*.patch`)
 
 1. `0001`–`0002`: Dec 23 GB10 Spark optimizations (`01-balanced50` + `02-spark`: 8 `assets/gb10*.cu` kernels, `compact.py`, `compact_matrix.py`, `exact_mx.py`, `gb10.py`, `gdp_projection.py`, `gdp_window.py`, `index_score.py`, `packed_head.py`, `paged_prefill.py`, `row_prefill.py`, `split_draft.py`, `bf16_proposal.py`).
 2. `0003`: Myron v2 (`myron.flash.mxfp4.2`) loader: zero-fallback E8M0 scale decoding (`overflow_rows`/`overflow_high`) and per-module OCP MXFP8 dense tensors.
 3. `0004`: Upstream PR #743 — ABI-15 RoCE fused mHC norm and scoped `ScratchArena`.
 4. `0005`: Upstream PR #755 — `--dual-nvfp4-decode` (FP4 decode projections alongside BF16 prefill) and `--lm-head-quantization mxfp8|nvfp4`.
 5. `0006`–`0011`: GB10 compatibility fixes: `close()` attribute guards, `row_prefill` packed-prefill guard, Myron v2 overflow scale VRAM accounting, `mtp_prefill_cap` alignment with `absorb_capacities`, `GDPWindow` `short.config.block_c` argument, and shared BF16 GDP scratch allocation under `--dual-nvfp4-decode`.
+6. `0012`: Extend `--dual-nvfp4-decode` with NVFP4 MTP dense projections and bit-exact lossless BF12+CSR (`BF12CSRProjection`) on all 12 Sparse MQA `qkv_proj`/`wo` projections.
 
 ### `flashinfer/experimental/b12x` (`b12x-patches/`)
 
@@ -62,13 +63,13 @@ flare export --checkpoint /path/to/checkpoint-v2-tp2 \
 
 ## Measured 2-Spark Results (3-Trial Medians, Vision + c=8 + 1M DCP=2 Enabled)
 
-| Workload | Core 1 (BF12, k=3) | Core 2 Adaptive (k=5) | Core 2 Fixed (k=5, throughput) |
-| --- | ---: | ---: | ---: |
-| Short reasoning (`<=192` tok) | `40.33` (best `41.41`) | **`50.22`** (best **`50.29`**) | `42.49` |
-| 10K context (`10,362` tok) | `43.65` (`4.58s` TTFT) | **`52.68`** (best **`54.36`**, `4.46s` TTFT) | — |
-| `c=1` per-user | `40.62` | `52.14` | **`52.77`** |
-| `c=2` per-user | `36.16` | **`47.32`** | — |
-| `c=4` per-user / agg | `31.15` / `97.68` | `32.95` / `99.74` (best `114.66`) | **`33.94`** / **`110.99`** |
-| `c=8` per-user / agg | `23.83` / `123.05` | **`27.46`** / `149.87` | `26.80` / **`166.22`** (best **`171.18`**, GPU **`207.3`**) |
-| **1M context (`1,005,302` tok) needle** | PASS `30.78 tok/s` (`562.3s`) | **PASS `47.19 tok/s` (`483.5s`)** | — |
-| Plain `width=1` step | `49.92 ms` | **`35.32 ms`** (`95.3%` of `236.7 GB/s` GB10 read ceiling) | `35.32 ms` |
+| Workload | Core 1 (BF12, k=3) | Core 2 Adaptive (k=5) | Core 2 Fixed (k=5, throughput) | Core 3 Adaptive / Fixed (k=5, NVFP4 MTP + BF12 MQA) |
+| --- | ---: | ---: | ---: | ---: |
+| Short reasoning (`<=192` tok) | `40.33` (best `41.41`) | **`50.22`** (best **`50.29`**) | `42.49` | `47.74` / `44.89` |
+| 10K context (`10,362` tok) | `43.65` (`4.58s` TTFT) | **`52.68`** (best **`54.36`**, `4.46s` TTFT) | `52.76` | `51.81` / `50.12` |
+| `c=1` per-user | `40.62` | `52.14` | `52.77` | `51.32` / **`55.61`** |
+| `c=2` per-user | `36.16` | **`47.32`** | `37.58` | `39.65` / `40.36` |
+| `c=4` per-user / agg | `31.15` / `97.68` | `32.95` / `99.74` | **`33.94`** / **`110.99`** | `32.08` / `90.24` (`98.12` fix) |
+| `c=8` per-user / agg | `23.83` / `123.05` | **`27.46`** / `149.87` | `26.48` / **`166.22`** (best **`171.18`**) | `26.24` / `163.40` (best `170.40`) |
+| **1M context needle** | PASS `30.78 tok/s` (`562.3s`) | **PASS `47.19 tok/s`** (`483.5s`) | — | **PASS `45.59 tok/s` (`455.02s` TTFT)** |
+| Warmed GPU step (`roofline-gb10.json`) | `b1_w1` `49.36 ms` / `b1_w4` `68.07 ms` | `b1_w4` `55.96 ms` / `b1_w6` `68.47 ms` | — | **`b1_w1` `35.58 ms` (`92.1%` read / `94.8%` memcpy ceiling)**, `b1_w4` `55.62 ms`, `b1_w6` **`67.36 ms`**, `b8_w6` **`200.51` GPU tok/s** |

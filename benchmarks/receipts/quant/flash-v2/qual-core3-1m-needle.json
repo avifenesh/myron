@@ -1,0 +1,9 @@
+{
+  "label": "core3-nvfp4-mtp-bf12mqa-1m-needle",
+  "prompt_tokens": 1008061,
+  "completion_tokens": 93,
+  "ttft_s": 455.02,
+  "decode_tps": 45.59,
+  "passed": true,
+  "reply": "OBSIDIAN-CEILING-C3-1M"
+}

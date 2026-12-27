@@ -161,3 +161,75 @@ def test_partition_v2_matches_unsharded_experts_with_scale_overflow():
         assert torch.equal(torch.cat([decode(*h[:2]) for h in halves], 0), decode(*target[:2]))
         assert torch.equal(torch.cat([decode(*h[2:]) for h in halves], 1), decode(*target[2:]))
         torch.testing.assert_close(sum(project(x, h) for h in halves), project(x, bank), atol=5e-5, rtol=5e-4)
+
+
+def test_decode_dense_tensor_flare_direct_and_namespaced_mxfp8() -> None:
+    """decode_dense_tensor must dequantize Flare-direct (.qscale_weight / _scale) and namespaced MXFP8."""
+    from myron.quant.flash_v2 import decode_dense_tensor, dequantize_mxfp8, quantize_mxfp8
+
+    class _MemShard:
+        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+            self._t = tensors
+
+        def keys(self):
+            return list(self._t.keys())
+
+        def get_tensor(self, k: str) -> torch.Tensor:
+            return self._t[k]
+
+    rng = torch.Generator().manual_seed(99)
+    w = torch.randn((32, 64), generator=rng, dtype=torch.bfloat16)
+    q, sc = quantize_mxfp8(w)
+    expected = dequantize_mxfp8(q, sc, dtype=torch.bfloat16)
+
+    # 1. Flare-direct .weight + .qscale_weight
+    shard_direct_w = _MemShard({"layers.0.attention.wo.weight": q, "layers.0.attention.wo.qscale_weight": sc})
+    restored_w = decode_dense_tensor(shard_direct_w, "layers.0.attention.wo.weight")
+    assert restored_w.dtype == torch.bfloat16
+    assert torch.equal(restored_w, expected)
+
+    # 2. Flare-direct non-.weight + _scale
+    shard_direct_other = _MemShard({"custom_proj": q, "custom_proj_scale": sc})
+    restored_other = decode_dense_tensor(shard_direct_other, "custom_proj")
+    assert restored_other.dtype == torch.bfloat16
+    assert torch.equal(restored_other, expected)
+
+    # 3. Myron-namespaced ::mxfp8_q + ::mxfp8_scale
+    shard_ns = _MemShard({"layers.0.attention.wo.weight::mxfp8_q": q, "layers.0.attention.wo.weight::mxfp8_scale": sc})
+    restored_ns = decode_dense_tensor(shard_ns, "layers.0.attention.wo.weight")
+    assert restored_ns.dtype == torch.bfloat16
+    assert torch.equal(restored_ns, expected)
+
+
+def test_routed_budget_honors_strict_max_energy_loss() -> None:
+    """allocate() must reject budgets that would exceed caller's max_energy_loss cap."""
+    from myron.quant.flash import allocate
+
+    loss = torch.tensor([[5e-4, 5e-6, 0.0], [8e-4, 4e-6, 0.0]], dtype=torch.float32)
+    sizes = torch.tensor([[100, 200, 300], [100, 200, 300]], dtype=torch.int64)
+    # Budget 250 cannot meet max_loss=1e-5 (needs >= 400); must raise instead of relaxing to 1e-3.
+    with pytest.raises(ValueError, match="worst expert energy loss"):
+        allocate(loss, sizes, budget=250, max_loss=1e-5)
+    chosen, actual_eps = allocate(loss, sizes, budget=450, max_loss=1e-5)
+    assert actual_eps <= 1e-5
+    assert chosen.tolist() == [512, 512]
+
+
+def test_vision_qual_requires_both_colors_and_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_vision_qual must fail when color names match but OCR label transcription misses."""
+    import asyncio
+    from myron.quant import flash_bench_v2
+
+    async def _fake_stream_one(*args, **kwargs):
+        return {
+            "content": "Left is red and right is blue, label is WRONG-99.",
+            "ttft_s": 0.1,
+            "decode_tps": 50.0,
+            "prompt_tokens": 100,
+        }
+
+    monkeypatch.setattr(flash_bench_v2, "_stream_one", _fake_stream_one)
+    res = asyncio.run(flash_bench_v2.run_vision_qual(None, "fake-model"))
+    assert res["passed"] is False
+    assert all(c["passed_colors"] is True and c["passed_label"] is False for c in res["cases"])
+

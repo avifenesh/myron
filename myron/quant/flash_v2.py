@@ -231,10 +231,25 @@ def encode_dense_tensor(key: str, tensor: Tensor, policy: DensePolicy) -> dict[s
 
 
 def decode_dense_tensor(shard, key: str, device: str = "cpu") -> Tensor:
-    """Restore any v2 dense tensor (raw BF16, lossless BF12, or MXFP8 -> BF16)."""
-    keys = shard.keys()
+    """Restore any v2 dense tensor (raw BF16, lossless BF12, or MXFP8 -> BF16).
+
+    Handles both Flare-direct MXFP8 layout (``<base>.weight`` + ``<base>.qscale_weight``,
+    or ``<key>`` + ``<key>_scale``) and Myron-namespaced layout (``<key>::mxfp8_q`` +
+    ``<key>::mxfp8_scale``).
+    """
+    keys = set(shard.keys())
     if key in keys:
-        return shard.get_tensor(key).to(device)
+        t = shard.get_tensor(key).to(device)
+        if t.dtype == torch.float8_e4m3fn:
+            scale_key = (
+                key.removesuffix(".weight") + ".qscale_weight"
+                if key.endswith(".weight")
+                else key + "_scale"
+            )
+            if scale_key in keys:
+                sc = shard.get_tensor(scale_key).to(device)
+                return dequantize_mxfp8(t, sc, dtype=torch.bfloat16)
+        return t
     q_key = f"{key}::mxfp8_q"
     if q_key in keys:
         q = shard.get_tensor(q_key).to(device)
@@ -591,7 +606,7 @@ def convert_and_export_tp2_v2(
 
         if routed_gib is not None:
             budget_bytes = int(routed_gib * GIB)
-            chosen, actual_eps = allocate(loss, sizes, budget_bytes, max_loss=max(max_energy_loss, 1e-3))
+            chosen, actual_eps = allocate(loss, sizes, budget_bytes, max_loss=max_energy_loss)
         else:
             # Choose minimum byte width meeting max_energy_loss for every expert
             cost = sizes.masked_fill(loss > max_energy_loss, torch.iinfo(torch.int64).max)

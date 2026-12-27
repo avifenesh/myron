@@ -1761,7 +1761,7 @@
               <td><a href="#slice17-flash-v2"><code>quant/flash-v2/bench-core2-ceiling.json</code></a></td>
               <td class="col-ours">2 × NVIDIA GB10</td>
               <td>2 × 128 GB</td>
-              <td>Core 2 (Dual-NVFP4 decode + MXFP8 lm_head + adaptive MTP k=5 + 427 autotuned GB10 kernels): up to 50.29 tok/s short (median 50.22), up to 54.36 tok/s at 10K (median 52.68), c=2 47.32 tok/s/user, c=8 up to 154.38 agg tok/s. Plain decode 35.32 ms (95.3% of GB10 read ceiling).</td>
+              <td>Core 2 (Dual-NVFP4 decode + MXFP8 lm_head + adaptive MTP k=5 + 427 autotuned GB10 kernels): up to 50.29 tok/s short (median 50.22), up to 54.36 tok/s at 10K (median 52.68), c=2 47.32 tok/s/user, c=8 up to 154.38 agg tok/s.</td>
               <td><code>d8257029d4eb05b6…</code></td>
             </tr>
             <tr>
@@ -1775,8 +1775,36 @@
               <td><a href="#slice17-flash-v2"><code>quant/flash-v2/bench-core2-fixed5.json</code></a></td>
               <td class="col-ours">2 × NVIDIA GB10</td>
               <td>2 × 128 GB</td>
-              <td>Core 2 fixed MTP k=5 with throughput scheduling: c=1 52.77 tok/s, c=4 33.94 tok/s/user (110.99 agg), c=8 up to 171.18 agg tok/s (median 166.22, 207.3 tok/s pure GPU).</td>
+              <td>Core 2 fixed MTP k=5 with throughput scheduling: c=1 52.77 tok/s, c=4 33.94 tok/s/user (110.99 agg), c=8 26.48 tok/s/user and up to 171.18 agg tok/s (median 166.22).</td>
               <td><code>794488da134250c0…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash-v2"><code>quant/flash-v2/bench-core3-ceiling.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Core 3 (Core 2 + NVFP4 draft_head + NVFP4 MTP dense + bit-exact BF12+CSR SparseMQA, adaptive MTP k=5): Vision and Tool Calling PASS, c=8 up to 170.40 agg tok/s (median 163.40), 10K median 51.81 tok/s, short 47.74 tok/s.</td>
+              <td><code>6ee0ddc7b9e9b338…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash-v2"><code>quant/flash-v2/bench-core3-fixed5.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Core 3 fixed MTP k=5 with throughput scheduling: c=1 median 55.61 tok/s (52.14 agg, up to 52.44), c=2 up to 74.49 agg tok/s, c=8 145.32 agg tok/s.</td>
+              <td><code>929e5647f7f67c41…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash-v2"><code>quant/flash-v2/qual-core3-1m-needle.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Core 3 exact 1,008,061-token (1M) needle retrieval PASS at 45.59 tok/s decode and 455.02 s TTFT (2,215 tok/s sustained 1M prefill).</td>
+              <td><code>9a45256011ec418f…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash-v2"><code>quant/flash-v2/roofline-gb10.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Live GB10 bandwidth (234.27 GB/s read, 227.68 GB/s memcpy) and warmed Flare Prometheus GPU step metrics across Core 1, Core 2 and Core 3: b1_w1 dropped from 49.36 ms to 35.58 ms (22 rounds, 215.87 GB/s sustained, 92.1% of read ceiling and 94.8% of memcpy ceiling), b1_w4 55.62 ms (1,168 rounds), b1_w6 67.36 ms (1,494 rounds), and b8_w6 200.51 GPU tok/s (38 rounds, 29.66 tok/round).</td>
+              <td><code>9f7f4511bb311ae3…</code></td>
             </tr>
           </tbody>
         </table>
@@ -1786,14 +1814,14 @@
         <article class="journal-entry" id="slice17-flash-v2">
           <div class="journal-meta">
             <span>27 December 2026 · Slice 17 v2 · Mistral 5 Flash on Two DGX Sparks</span>
-            <span>Receipts <code>quant/flash-v2/{ablation-v2-116rows,myron-flash-v2,bench-core2-ceiling,qual-core2-1m-needle,bench-core2-fixed5}.json</code></span>
+            <span>Receipts <code>quant/flash-v2/{ablation-v2-116rows,myron-flash-v2,bench-core2-ceiling,bench-core2-fixed5,bench-core3-ceiling,bench-core3-fixed5,qual-core2-1m-needle,qual-core3-1m-needle,roofline-gb10}.json</code></span>
           </div>
           <h3>Mistral 5 Flash v2: Vision, 1M context, c=8 concurrency and the GB10 roofline</h3>
           <p>Download the <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2">Myron v2 TP2 Spark checkpoint</a> (190.64 GiB). It ships the full 422B text model, bit-exact 1.70B Pixtral Vision (275 of 275 tensors, max abs error 0.0) and intact native 3-token MTP in one package for two NVIDIA DGX Sparks.</p>
           <p>Myron v2 (<code>myron.flash.mxfp4.2</code>) fixes three sources of waste from v1. First, exact zero-column trimming runs before ReLU² energy budgeting across all 18,432 routed experts. Second, lossless E8M0 scale packing uses 4-bit low deltas plus sparse overflow lists so outlier rows never force a 512-expert bank back to uncompressed uint8. Third, per-module OCP MXFP8 (normal UE8M0 scales clamped to [1, 254]) compresses GDP, shared experts, dense FFNs and MTP dense weights while keeping Sparse MQA, MoE latent matrices, embeddings, lm_head and Vision lossless on disk.</p>
-          <p>I evaluated seven variants in one streaming pass against the unquantized 422B teacher with exact 8-head FP8 Sparse-DSA (topk 2048) and FP8 block-128 KV on 116 held-out rows across nine domains (115,145 scored positions, 27 rows past 2,048 tokens). The selected balanced MXFP8 build scored 0.004003 nats mean KL (median 0.004252), 97.69% top-1 agreement, 99.99% top-5 agreement and 3.6198 perplexity against 3.6198 native (+0.001%). Quantizing Sparse MQA and MoE latent layers raised tool-calling KL by 36%, so those stay lossless.</p>
-          <p>I rebased our GB10 Spark kernels (8 <code>gb10*.cu</code> files and <code>_gb10_lt.py</code>) onto latest upstream Flare and <code>hyperflare-recipes</code>, added Myron v2 loading, restored RoCE ABI-15 support (PR #743), integrated Dual-NVFP4 decode and MXFP8 <code>lm_head</code> (PR #755), and fixed upstream GB10 AOT guards for Vision SymInt handles, TP2-padded BF12 CSR tables and shared BF16 scratch buffers. Every exported core fits Vision, 8 concurrent sessions, Contract 3 packed/mixed prefill and 1,048,576 KV tokens (4.7 GiB per Spark via DCP=2) inside 121 GiB per Spark.</p>
-          <p>On two DGX Sparks linked by dual-rail 200GbE RoCE, the tuned Core 2 build (Dual-NVFP4 decode, MXFP8 <code>lm_head</code>, MTP k=5 and 427 autotuned GB10 kernels) reaches up to 54.36 tok/s at 10K context (3-trial median 52.68, 4.46 s TTFT) and up to 50.29 tok/s on short reasoning prompts (median 50.22). At 1,005,302 tokens (1M context), it retrieves the exact needle at 47.19 tok/s (483.5 s TTFT, +53.3% over Core 1). With fixed MTP k=5 and throughput scheduling, eight concurrent streams reach up to 171.18 aggregate tok/s (median 166.22, 207.3 tok/s pure GPU). Plain width-1 decode runs in 35.32 ms per step across ~7.97 GB per rank, sustaining 225.7 GB/s or 95.3% of GB10's measured 236.7 GB/s contiguous memory read ceiling.</p>
+          <p>I evaluated seven variants in one streaming pass against the unquantized 422B teacher with exact 8-head FP8 Sparse-DSA (topk 2048) and FP8 block-128 KV on 116 held-out rows across nine domains (115,145 scored positions, 27 rows past 2,048 tokens). The selected balanced MXFP8 build scored 0.004003 nats mean KL (median 0.004252), 97.69% top-1 agreement, 99.99% top-5 agreement and 3.6198 perplexity against 3.6198 native (+0.001%). Quantizing Sparse MQA and MoE latent layers raised tool-calling KL by 35.9% (0.0157 to 0.0214), so those stay lossless.</p>
+          <p>I rebased our GB10 Spark kernels (8 <code>gb10*.cu</code> files and <code>_gb10_lt.py</code>) onto latest upstream Flare and <code>hyperflare-recipes</code>, added Myron v2 loading, restored RoCE ABI-15 support (PR #743), integrated Dual-NVFP4 decode and MXFP8 <code>lm_head</code> (PR #755), extended decode with NVFP4 MTP dense projections and bit-exact BF12+CSR Sparse MQA, and fixed upstream GB10 AOT guards for Vision SymInt handles, TP2-padded BF12 CSR tables and shared BF16 scratch buffers. Every exported core fits Vision, 8 concurrent sessions, Contract 3 packed/mixed prefill and 1,048,576 KV tokens (4.7 GiB per Spark via DCP=2) inside 121 GiB per Spark.</p>
+          <p>On two DGX Sparks linked by dual-rail 200GbE RoCE, Core 2 (Dual-NVFP4 decode, MXFP8 <code>lm_head</code>, MTP k=5 and 427 autotuned GB10 kernels) reaches up to 54.36 tok/s at 10K context (3-trial median 52.68, 4.46 s TTFT), up to 50.29 tok/s on short reasoning (median 50.22), 47.19 tok/s on exact 1,005,302-token (1M) needle retrieval, and up to 171.18 aggregate tok/s at c=8 (median 166.22, 26.48 tok/s/user). Core 3 adds NVFP4 MTP dense projections, an NVFP4 draft head and bit-exact BF12+CSR Sparse MQA: c=1 reaches 55.61 tok/s, c=8 adaptive reaches up to 170.40 agg tok/s (median 163.40), 1M needle TTFT drops to 455.02 s (2,215 tok/s prefill), and warmed GPU steps in <code>roofline-gb10.json</code> hit 35.58 ms at width 1 (22 rounds, 215.87 GB/s sustained, 92.1% of GB10's 234.27 GB/s read ceiling and 94.8% of memcpy ceiling), 55.62 ms at width 4 (1,168 rounds), 67.36 ms at width 6 (1,494 rounds, at the LPDDR5X read floor of ~47 unique routed experts plus 5 MTP drafts), and 200.51 GPU tok/s at batch 8 width 6 (38 rounds).</p>
         </article>
         <article class="journal-entry" id="slice17-flash">
           <div class="journal-meta">

@@ -1,0 +1,239 @@
+From 557a5901fff974c8bcde18f5eb00d53bfc5f42c9 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 15:13:40 +0200
+Subject: [PATCH 12/12] perf(mistral5): extend dual-NVFP4 decode with NVFP4 MTP
+ dense and bit-exact BF12+CSR SparseMQA
+
+---
+ hyperflare_recipes/components/linear.py       |  10 +-
+ .../recipes/mistral5/attention.py             |  20 ++++
+ .../recipes/mistral5/bootstrap.py             | 107 +++++++++++++++---
+ 3 files changed, 118 insertions(+), 19 deletions(-)
+
+diff --git a/hyperflare_recipes/components/linear.py b/hyperflare_recipes/components/linear.py
+index 98ccf520..50a7b809 100644
+--- a/hyperflare_recipes/components/linear.py
++++ b/hyperflare_recipes/components/linear.py
+@@ -83,12 +83,14 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
+         return BlockFP8Projection(source, weight, output, session=session, name=name)
+     if isinstance(weight, TensorFP8Weight):
+         return TensorFP8Projection(source, weight, output, session=session, name=name)
+-    from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
++    from hyperflare_recipes.components.bf12_csr import BF12CSRProjection, is_bf12_csr_weight
+ 
+     if is_bf12_csr_weight(weight):
+-        raise TypeError(
+-            f"{name}: BF12CSRLinearWeight must be prepared through BF12CSRProjection or PreparedVocabularyProjection"
+-        )
++        if bias is not None or source_activation != "identity" or encoded is not None:
++            raise TypeError(
++                f"{name}: BF12CSRLinearWeight does not support bias, source_activation, or pre-encoded inputs"
++            )
++        return BF12CSRProjection(source, weight, output, session=session, name=name)
+     return QuantizedProjection(source, weight, output, session=session, name=name,
+                                workspace=workspace, activation_mode=activation_mode,
+                                source_activation=source_activation, bias=bias,
+diff --git a/hyperflare_recipes/recipes/mistral5/attention.py b/hyperflare_recipes/recipes/mistral5/attention.py
+index f60c68ad..f9f8ec79 100644
+--- a/hyperflare_recipes/recipes/mistral5/attention.py
++++ b/hyperflare_recipes/recipes/mistral5/attention.py
+@@ -1166,6 +1166,8 @@ class PreparedSparseMQA:
+         self.context = context
+         self.last_selected_positions: torch.Tensor | None = None
+ 
++        from hyperflare_recipes.components.bf12_csr import BF12CSRProjection, is_bf12_csr_weight
++
+         if isinstance(weights.qkv_proj, (torch.Tensor, ExactMatrix)):
+             if encoded is not None:
+                 raise ValueError(f"{name}.qkv_proj: unquantized projection does not accept pre-encoded MXFP8 input")
+@@ -1176,6 +1178,16 @@ class PreparedSparseMQA:
+                 session=session,
+                 name=f"{name}.qkv_proj",
+             )
++        elif is_bf12_csr_weight(weights.qkv_proj):
++            if encoded is not None:
++                raise ValueError(f"{name}.qkv_proj: BF12 + CSR projection does not accept pre-encoded MXFP8 input")
++            self.proj_qkv = BF12CSRProjection(
++                source,
++                weights.qkv_proj,
++                scratch.qkv,
++                session=session,
++                name=f"{name}.qkv_proj",
++            )
+         else:
+             self.proj_qkv = QuantizedProjection(
+                 source,
+@@ -1413,6 +1425,14 @@ class PreparedSparseMQA:
+                 session=session,
+                 name=f"{name}.wo",
+             )
++        elif is_bf12_csr_weight(weights.wo):
++            self.proj_out = BF12CSRProjection(
++                attn_flat,
++                weights.wo,
++                scratch.output,
++                session=session,
++                name=f"{name}.wo",
++            )
+         else:
+             self.proj_out = QuantizedProjection(
+                 attn_flat,
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index a0ff8a71..6b0f06a9 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -3234,7 +3234,11 @@ def prepare_rank(
+         release_unused()
+         torch.cuda.empty_cache()
+ 
+-        decode_weights = _nvfp4_decode_weights(weights) if config.dual_nvfp4_decode else weights
++        decode_weights = (
++            _nvfp4_decode_weights(weights, group=group if shard.world_size > 1 else None)
++            if config.dual_nvfp4_decode
++            else weights
++        )
+         return _prepare_rank_body(
+             snapshot,
+             config,
+@@ -3295,20 +3299,25 @@ class _RankCleanup:
+             self.tiered.close()
+ 
+ 
+-def _nvfp4_decode_weights(weights: Mistral5Weights) -> Mistral5Weights:
+-    """Copy block-level MXFP8 projections to NVFP4 for decode and speculative verify only.
++def _nvfp4_decode_weights(weights: Mistral5Weights, *, group=None) -> Mistral5Weights:
++    """Build decode-only compressed weights for decode, speculative verify, and MTP drafting.
+ 
+-    Prefill decoders retain the original MXFP8 weights and scratch sizing.
++    - Block-level MXFP8 projections (GDP, shared experts, dense FFNs) -> NVFP4.
++    - Block-level BF16 SparseMQA ``qkv_proj`` and ``wo`` -> bit-exact lossless BF12+CSR
++      (zero quality loss, 1.16x-1.32x faster on SM121 across M=1..48).
++    - MTP drafter dense projections (MXFP8 or BF16) -> NVFP4 (zero target distribution loss).
++    Prefill decoders retain the original MXFP8/BF16 weights and scratch sizing.
+     """
+     import dataclasses
+     from b12x.gemm.blockscaled import MXFP8LinearWeight
++    from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+     from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+     from .mlp import UngatedMLPWeights
+     from .weights import GDPWeights, LatentMoEWeights, SparseMQAWeights
+ 
+     converted: dict[int, object] = {}
+ 
+-    def conv(weight):
++    def conv_mxfp8(weight):
+         if not isinstance(weight, MXFP8LinearWeight):
+             return weight
+         key = id(weight)
+@@ -3316,30 +3325,98 @@ def _nvfp4_decode_weights(weights: Mistral5Weights) -> Mistral5Weights:
+             converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
+         return converted[key]
+ 
+-    def conv_mlp(mlp):
++    def conv_any_nvfp4(weight):
++        """Convert MXFP8 or aligned contiguous BF16 weights to NVFP4 (used for MTP drafter)."""
++        if isinstance(weight, MXFP8LinearWeight):
++            return conv_mxfp8(weight)
++        if (
++            isinstance(weight, torch.Tensor)
++            and weight.ndim == 2
++            and weight.dtype == torch.bfloat16
++            and weight.is_contiguous()
++            and weight.shape[0] % 64 == 0
++            and weight.shape[1] % 128 == 0
++        ):
++            key = id(weight)
++            if key not in converted:
++                converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
++            return converted[key]
++        return weight
++
++    def conv_bf12_lossless(weight):
++        """Pack aligned contiguous BF16 matrix into bit-exact lossless BF12+CSR on SM120/SM121."""
++        if (
++            isinstance(weight, torch.Tensor)
++            and weight.device.type == "cuda"
++            and weight.ndim == 2
++            and weight.dtype == torch.bfloat16
++            and weight.is_contiguous()
++            and weight.shape[0] % 16 == 0
++            and weight.shape[1] % 128 == 0
++        ):
++            from b12x.gemm import bf12_csr_gemv
++
++            if bf12_csr_gemv.is_supported(weight.device):
++                key = id(weight)
++                if key not in converted:
++                    converted[key] = pack_bf12_csr_head(weight, group=group)
++                return converted[key]
++        return weight
++
++    def conv_mlp(mlp, fn=conv_mxfp8):
+         if not isinstance(mlp, UngatedMLPWeights):
+             return mlp
+-        return dataclasses.replace(mlp, w1=conv(mlp.w1), w2=conv(mlp.w2))
++        return dataclasses.replace(mlp, w1=fn(mlp.w1), w2=fn(mlp.w2))
+ 
+     blocks = []
+     for block in weights.blocks:
+         mixer = block.mixer
+         if isinstance(mixer, GDPWeights):
+-            mixer = dataclasses.replace(mixer, wqkv_gate=conv(mixer.wqkv_gate), wo=conv(mixer.wo))
++            mixer = dataclasses.replace(mixer, wqkv_gate=conv_mxfp8(mixer.wqkv_gate), wo=conv_mxfp8(mixer.wo))
+         elif isinstance(mixer, SparseMQAWeights):
+             indexer = mixer.indexer
+             if indexer is not None:
+-                indexer = dataclasses.replace(indexer, wq_b=conv(indexer.wq_b))
+-            mixer = dataclasses.replace(
+-                mixer, qkv_proj=conv(mixer.qkv_proj), wo=conv(mixer.wo), indexer=indexer
+-            )
++                indexer = dataclasses.replace(indexer, wq_b=conv_mxfp8(indexer.wq_b))
++            qkv = conv_mxfp8(mixer.qkv_proj) if isinstance(mixer.qkv_proj, MXFP8LinearWeight) else conv_bf12_lossless(mixer.qkv_proj)
++            wo = conv_mxfp8(mixer.wo) if isinstance(mixer.wo, MXFP8LinearWeight) else conv_bf12_lossless(mixer.wo)
++            mixer = dataclasses.replace(mixer, qkv_proj=qkv, wo=wo, indexer=indexer)
+         ffn = block.ffn
+         if isinstance(ffn, UngatedMLPWeights):
+-            ffn = conv_mlp(ffn)
++            ffn = conv_mlp(ffn, conv_mxfp8)
+         elif isinstance(ffn, LatentMoEWeights):
+-            ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
++            ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts, conv_mxfp8))
+         blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
+-    return dataclasses.replace(weights, blocks=tuple(blocks))
++
++    mtp = weights.mtp
++    if mtp is not None:
++        mtp_attn = mtp.attention
++        mtp_idx = mtp_attn.indexer
++        if mtp_idx is not None:
++            mtp_idx = dataclasses.replace(mtp_idx, wq_b=conv_any_nvfp4(mtp_idx.wq_b))
++        mtp_attn = dataclasses.replace(
++            mtp_attn,
++            qkv_proj=conv_any_nvfp4(mtp_attn.qkv_proj),
++            wo=conv_any_nvfp4(mtp_attn.wo),
++            indexer=mtp_idx,
++        )
++        mtp_ffn = mtp.ffn
++        if isinstance(mtp_ffn, UngatedMLPWeights):
++            mtp_ffn = conv_mlp(mtp_ffn, conv_any_nvfp4)
++        elif isinstance(mtp_ffn, LatentMoEWeights):
++            mtp_ffn = dataclasses.replace(
++                mtp_ffn,
++                routed_expert_down_proj=conv_any_nvfp4(mtp_ffn.routed_expert_down_proj),
++                routed_expert_up_proj=conv_any_nvfp4(mtp_ffn.routed_expert_up_proj),
++                shared_experts=conv_mlp(mtp_ffn.shared_experts, conv_any_nvfp4),
++            )
++        mtp = dataclasses.replace(
++            mtp,
++            linear=conv_any_nvfp4(mtp.linear),
++            attention=mtp_attn,
++            ffn=mtp_ffn,
++        )
++
++    return dataclasses.replace(weights, blocks=tuple(blocks), mtp=mtp)
+ 
+ 
+ def _prepare_rank_body(
+-- 
+2.56.0
+

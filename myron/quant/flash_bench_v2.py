@@ -247,7 +247,7 @@ async def run_vision_qual(client: AsyncOpenAI, model: str) -> dict[str, Any]:
             "prompt_tokens": res["prompt_tokens"],
             "reply": res["content"].strip()[:200],
         })
-    return {"passed": all(x["passed_colors"] for x in out), "cases": out}
+    return {"passed": all(x["passed_colors"] and x["passed_label"] for x in out), "cases": out}
 
 
 async def run_tool_qual(client: AsyncOpenAI, model: str) -> dict[str, Any]:

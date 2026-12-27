@@ -1,7 +1,7 @@
 From 3c045ace25a114c60af57b8b129985b4903eaa3e Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 06:29:43 +0200
-Subject: [PATCH 06/11] fix(mistral5): guard close() attributes and align
+Subject: [PATCH 06/12] fix(mistral5): guard close() attributes and align
  dual-NVFP4 test params
 
 ---
