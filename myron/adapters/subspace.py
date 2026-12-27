@@ -8,6 +8,7 @@ Modules that read the same input tensor (q/k/v, gate/up) share one covariance an
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -37,6 +38,11 @@ def lora_modules(model: nn.Module) -> dict[str, LoRALinear]:
     return {n: m for n, m in model.named_modules() if isinstance(m, LoRALinear)}
 
 
+def _input_key(x: Tensor) -> tuple[int, int]:
+    """Identity of an input's content within one forward pass: an in-place change gives a new version."""
+    return id(x), 0 if x.is_inference() else x._version
+
+
 @torch.no_grad()
 def collect_input_covariances(
     model: nn.Module,
@@ -46,48 +52,58 @@ def collect_input_covariances(
 ) -> tuple[dict[str, str], dict[str, Tensor]]:
     """Accumulate E[x x^T] of every LoRA module's input over `batches` of token ids, in fp32.
 
-    Returns (group_of, covariances): modules that received the same input tensor in a forward pass
-    share the group named after the first of them. `forward` replaces `model(input_ids=ids)`, for example
+    Returns (group_of, covariances): modules that read the same input tensors in every forward pass share the
+    group named after the first of them. A module that received no token is in neither. The first sweep over
+    `batches` finds the groups, the second accumulates. `forward` replaces `model(input_ids=ids)`, for example
     with a backbone pass that skips the head.
     """
+    batches = list(batches)
+    reads: dict[str, list[tuple[int, int, int]]] = {}
     group_of: dict[str, str] = {}
     sums: dict[str, Tensor] = {}
     counts: dict[str, int] = {}
-    seen_this_pass: dict[int, str] = {}
     # Inputs stay referenced for the whole pass so a freed tensor's id cannot be reused by another input.
     alive: list[Tensor] = []
 
-    def make_hook(name: str):
-        def hook(_mod: nn.Module, args: tuple) -> None:
-            x = args[0]
-            alive.append(x)
-            key = id(x)
-            if name not in group_of:
-                group_of[name] = seen_this_pass.get(key, name)
-            group = group_of[name]
-            seen_this_pass.setdefault(key, group)
-            if group != name:
-                return
-            x2 = x.reshape(-1, x.shape[-1]).float()
-            if group not in sums:
-                sums[group] = torch.zeros(x2.shape[1], x2.shape[1], device=x2.device, dtype=torch.float32)
-                counts[group] = 0
-            sums[group].addmm_(x2.t(), x2)
-            counts[group] += x2.shape[0]
+    def record(name: str, x: Tensor, step: int) -> None:
+        alive.append(x)
+        reads.setdefault(name, []).append((step, *_input_key(x)))
 
-        return hook
+    def accumulate(name: str, x: Tensor, _step: int) -> None:
+        if group_of[name] != name:
+            return
+        x2 = x.reshape(-1, x.shape[-1]).float()
+        if name not in sums:
+            sums[name] = torch.zeros(x2.shape[1], x2.shape[1], device=x2.device, dtype=torch.float32)
+            counts[name] = 0
+        sums[name].addmm_(x2.t(), x2)
+        counts[name] += x2.shape[0]
 
-    handles = [m.register_forward_pre_hook(make_hook(n)) for n, m in modules.items()]
+    def sweep(visit: Callable[[str, Tensor, int], None]) -> None:
+        step = 0
+
+        def make_hook(name: str):
+            # An expert that no token was routed to is still called, with an empty input.
+            return lambda _mod, args: visit(name, args[0], step) if args[0].numel() else None
+
+        handles = [m.register_forward_pre_hook(make_hook(n)) for n, m in modules.items()]
+        try:
+            for step, ids in enumerate(batches):
+                forward(ids) if forward is not None else model(input_ids=ids)
+                alive.clear()
+        finally:
+            for h in handles:
+                h.remove()
+
     was_training = model.training
     model.eval()
     try:
-        for ids in batches:
-            seen_this_pass.clear()
-            forward(ids) if forward is not None else model(input_ids=ids)
-            alive.clear()
+        sweep(record)
+        first: dict[tuple[tuple[int, int, int], ...], str] = {}
+        for name, seen in reads.items():
+            group_of[name] = first.setdefault(tuple(seen), name)
+        sweep(accumulate)
     finally:
-        for h in handles:
-            h.remove()
         model.train(was_training)
     return group_of, {g: s / float(counts[g]) for g, s in sums.items()}
 
@@ -106,6 +122,8 @@ def principal_projectors(
         evals, evecs = torch.linalg.eigh(cov.float())
         evals = evals.flip(0).clamp(min=0.0)
         evecs = evecs.flip(1)
+        if not float(evals.sum()) > 0.0:
+            raise ValueError(f"the general text gives {g} an all-zero or non-finite input")
         frac = evals.cumsum(0) / evals.sum()
         k = int(torch.searchsorted(frac, torch.tensor(energy, dtype=frac.dtype, device=frac.device)).item()) + 1
         bases[g] = evecs[:, :k].float().contiguous()
@@ -134,6 +152,7 @@ def project_lora_a_(modules: Mapping[str, LoRALinear], projectors: SubspaceProje
 
 
 GUARD_ATTR = "_myron_subspace_guard"
+DEFAULT_ENERGY = 0.90  # the value the study in experiments/lora_subspace_1226 measured
 
 
 @dataclass
@@ -148,6 +167,20 @@ class SubspaceGuard:
     def project_(self) -> None:
         project_lora_a_(self.modules, self.projectors)
 
+    def check(self, model: nn.Module, optimizer: torch.optim.Optimizer | None = None) -> None:
+        """Raise when training could move the model along a protected direction without the guard seeing it."""
+        guarded = {id(p) for m in self.modules.values() for p in (m.lora_a, m.lora_b)}
+        loose = [n for n, p in model.named_parameters() if p.requires_grad and id(p) not in guarded]
+        if loose:
+            raise ValueError(
+                f"the subspace guard covers LoRA A and B only, but {len(loose)} other parameters train, first: {loose[0]}"
+            )
+        if optimizer is not None:
+            stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+            missed = [n for n, m in self.modules.items() if m.lora_a.requires_grad and id(m.lora_a) not in stepped]
+            if missed:
+                raise ValueError(f"the optimizer does not hold {len(missed)} guarded LoRA A weights, first: {missed[0]}")
+
     def summary(self) -> dict[str, float | int | None]:
         ranks = list(self.projectors.ranks().values())
         dims = [int(p.shape[0]) for p in self.projectors.bases.values()]
@@ -160,16 +193,53 @@ class SubspaceGuard:
         }
 
 
-def general_text_chunks(tokenizer: Any, path: str | Path, n_chunks: int = 16, chunk_tokens: int = 256) -> Tensor:
-    """First n_chunks * chunk_tokens token ids of a UTF-8 text file, as [n_chunks, chunk_tokens]."""
+def find_subspace_guard(model: nn.Module) -> SubspaceGuard | None:
+    """The guard attached to the model or to a module inside it (a recipe may wrap the guarded model)."""
+    found = {id(g): g for m in model.modules() if (g := m.__dict__.get(GUARD_ATTR)) is not None}
+    if len(found) > 1:
+        raise ValueError("one model holds several subspace guards")
+    return next(iter(found.values()), None)
+
+
+CALIBRATION_CHUNKS, CHUNK_TOKENS = 16, 256
+
+
+def read_general_text(
+    tokenizer: Any, path: str | Path, n_chunks: int = CALIBRATION_CHUNKS, chunk_tokens: int = CHUNK_TOKENS
+) -> tuple[Tensor, str]:
+    """The first n_chunks * chunk_tokens token ids of a plain UTF-8 text file, as [n_chunks, chunk_tokens], and the
+    text they came from. The file is opened once, so a pipe works."""
     need = n_chunks * chunk_tokens
+    if Path(path).suffix.lower() in (".json", ".jsonl"):
+        raise ValueError(f"{path} is JSON; the subspace guard reads plain text, and JSON syntax is not general text")
     # 64 bytes a token is far above any real tokenizer's average, so a huge corpus file is not read whole.
-    with open(path, encoding="utf-8", errors="ignore") as f:
-        text = f.read(need * 64)
-    ids = tokenizer.encode(text, add_special_tokens=False)[:need]
+    with open(path, "rb") as f:
+        raw = f.read(need * 64)
+    # Only text before the first undecodable or NUL byte counts. Skipping such bytes would calibrate on the noise a
+    # compressed or UTF-16 file decodes to; a file cut inside its last character loses only that character.
+    flaw = ""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        text, flaw = raw[: exc.start].decode("utf-8"), f" before byte {exc.start}, where it stops being UTF-8"
+    if "\0" in text:
+        text, flaw = text[: text.index("\0")], " before its first NUL character"
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def encode(chars: int) -> list[int]:
+        return tokenizer.encode(text[:chars], add_special_tokens=False)
+
+    ids = encode(len(text))
     if len(ids) < need:
-        raise ValueError(f"{path} holds {len(ids)} tokens; the subspace guard needs {need} tokens of general text")
-    return torch.tensor(ids, dtype=torch.long).view(n_chunks, chunk_tokens)
+        raise ValueError(f"{path} holds {len(ids)} tokens{flaw}; the subspace guard needs {need} tokens of general text")
+    used = bisect.bisect_left(range(len(text)), need, key=lambda chars: len(encode(chars)))
+    return torch.tensor(ids[:need], dtype=torch.long).view(n_chunks, chunk_tokens), text[:used]
+
+
+def general_text_chunks(
+    tokenizer: Any, path: str | Path, n_chunks: int = CALIBRATION_CHUNKS, chunk_tokens: int = CHUNK_TOKENS
+) -> Tensor:
+    return read_general_text(tokenizer, path, n_chunks, chunk_tokens)[0]
 
 
 @torch.no_grad()
@@ -177,7 +247,7 @@ def attach_subspace_guard(
     model: nn.Module,
     chunks: Tensor,
     *,
-    energy: float = 0.90,
+    energy: float = DEFAULT_ENERGY,
     forward: Callable[[Tensor], Any] | None = None,
     batch_size: int = 16,
 ) -> SubspaceGuard:
@@ -203,6 +273,7 @@ def attach_subspace_guard(
         _share_bases(projectors)
     digest = hashlib.sha256(chunks.cpu().numpy().tobytes()).hexdigest()[:16]
     guard = SubspaceGuard(modules, projectors, tokens=int(chunks.numel()), identity=f"{energy}:{digest}")
+    guard.check(model)
     guard.project_()
     setattr(model, GUARD_ATTR, guard)
     return guard

@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from myron.adapters.subspace import GUARD_ATTR
+from myron.adapters.subspace import find_subspace_guard
 from myron.backends.decay import name_excluded_from_decay
 from myron.backends.torch_cuda.dist import DistContext
 from myron.backends.torch_cuda.finite_update import check_and_clip
@@ -339,7 +339,7 @@ class CudaEngineRunner:
             )
         else:
             payload["rank_rng"] = rank_rng
-        if (guard := getattr(model, GUARD_ATTR, None)) is not None:
+        if (guard := find_subspace_guard(model)) is not None:
             payload["subspace_guard"] = guard.identity
         if self._resume_identity is not None:
             payload["resume_identity"] = self._resume_identity
@@ -356,7 +356,8 @@ class CudaEngineRunner:
             raise ValueError("Invalid checkpoint payload")
         if payload.get("resume_identity") != self._resume_identity:
             raise ValueError("Cannot resume: input stream or training settings differ from the checkpoint")
-        if payload.get("subspace_guard") != getattr(getattr(model, GUARD_ATTR, None), "identity", None):
+        guard = find_subspace_guard(model)
+        if payload.get("subspace_guard") != (guard.identity if guard is not None else None):
             raise ValueError("Cannot resume: the subspace guard (its text or energy) differs from the checkpoint")
         # Checkpoints written before these keys existed cannot be checked here.
         for key, live in (("world_size", self._world_size), ("grad_accum", self.cfg.grad_accum)):
@@ -621,8 +622,9 @@ class CudaEngineRunner:
                     betas=tuple(self.cfg.adam_betas),
                 )
                 state.optimizer = optimizer
-                guard = getattr(state.model, GUARD_ATTR, None)
+                guard = find_subspace_guard(state.model)
                 if guard is not None:
+                    guard.check(state.model, optimizer)
                     optimizer.register_step_post_hook(lambda *_: guard.project_())
 
                 ema: CpuEmaTracker | DeviceEmaTracker | None = None

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -24,11 +25,25 @@ from myron.contracts.data_governance import (
     verify_asset,
 )
 from myron.contracts.jsonl_audit import run_leak_audit
+from myron.contracts.leak_guard import normalize_text
 from myron.contracts.library_bridge import training_blocked
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, StageReceipt
 
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
+
+
+def _refuse_eval_text(general_text: str, eval_jsonl: str | Path, shingle_k: int, audit_field: str | None) -> None:
+    """The guard protects what the model does on its general text, so eval rows inside that text would score as kept."""
+    sentences = re.split(r"\n|(?<=[.?!])\s+", general_text)
+    # A sentence of a few words (a heading, "Yes.") says nothing about a leak, and a separator line has no text at all.
+    pieces = [general_text, *(s for s in sentences if len(normalize_text(s).split()) >= 4)]
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = Path(tmp) / "general_text.jsonl"
+        # Sentence by sentence finds an eval question shorter than a shingle, the whole text finds longer passages.
+        rows.write_text("".join(json.dumps({"text": s}) + "\n" for s in pieces), encoding="utf-8")
+        if not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed:
+            raise RuntimeError("LeakageGuard blocked training: subspace_text shares text with eval_jsonl")
 
 
 def train_causal_lm(
@@ -78,11 +93,15 @@ def train_causal_lm(
     dtype: torch.dtype = torch.bfloat16,
     gradient_checkpointing: bool | float = True,
     subspace_text: str | Path | None = None,
-    subspace_energy: float = 0.90,
+    subspace_energy: float | None = None,
     seed: int = 42,
 ) -> tuple[StageReceipt, Path | None]:
     """One-call turnkey training & distillation pipeline for any HuggingFace CausalLM (1 GPU or `torchrun` multi-GPU)."""
-    from myron.adapters.subspace import attach_subspace_guard, general_text_chunks
+    from myron.adapters.subspace import (
+        DEFAULT_ENERGY,
+        attach_subspace_guard,
+        read_general_text,
+    )
     from myron.backends.torch_cuda.dist import DistContext
     from myron.backends.torch_cuda.runner import CudaEngineRunner
     from myron.data import (
@@ -119,6 +138,12 @@ def train_causal_lm(
                 f"shingle_hits={audit.shingle_hits}, group_overlap={audit.train_val_group_overlap}"
             )
 
+    if subspace_text is None:
+        if subspace_energy is not None:
+            raise ValueError("subspace_energy does nothing without subspace_text")
+    elif training_blocked(Path(subspace_text)):
+        raise PermissionError(f"subspace_text is a protected or held-out asset: {subspace_text}")
+
     dctx = DistContext.detect_and_init()
     try:
         wrapped = wrap_hf_causal_lm(
@@ -139,13 +164,13 @@ def train_causal_lm(
 
         subspace: dict[str, Any] | None = None
         if subspace_text is not None:
-            # Plain text, so only the path-level held-out markers apply, not the JSONL row audit.
-            if training_blocked(Path(subspace_text)):
-                raise PermissionError(f"subspace_text is a protected or held-out asset: {subspace_text}")
+            chunks, general_text = read_general_text(tok, subspace_text)
+            if isinstance(eval_jsonl, (str, Path)):
+                _refuse_eval_text(general_text, eval_jsonl, int(audit_shingle_k), audit_field or None)
             guard = attach_subspace_guard(
                 wrapped.model,
-                general_text_chunks(tok, subspace_text),
-                energy=subspace_energy,
+                chunks,
+                energy=DEFAULT_ENERGY if subspace_energy is None else subspace_energy,
                 forward=wrapped.backbone_fn,
             )
             subspace = guard.summary()
@@ -737,8 +762,8 @@ def build_parser() -> argparse.ArgumentParser:
         "that text uses, so the model forgets less. Off by default",
     )
     p_tr.add_argument(
-        "--subspace-energy", type=float, default=0.90,
-        help="Share of the general text's input energy that --subspace-text protects, in (0, 1)",
+        "--subspace-energy", type=float, default=None,
+        help="Share of the general text's input energy that --subspace-text protects, in (0, 1). Default 0.90",
     )
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.set_defaults(func=_cmd_train)
