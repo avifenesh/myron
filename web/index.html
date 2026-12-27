@@ -1821,6 +1821,13 @@
               <td><code>1a14a40bae9ce50e…</code></td>
             </tr>
             <tr>
+              <td><a href="#slice17-flash-v2"><code>quant/flash-v2/nsys-core3-profile.json</code></a></td>
+              <td class="col-ours">2 × NVIDIA GB10</td>
+              <td>2 × 128 GB</td>
+              <td>Node-level nsys CUDA graph profile of Core 3 (11,990.9 ms capture, 99.3% GPU busy, 1.07x overlap): NVFP4 draft_head averaged 1.72 ms across 468 calls and Triton _up took 2,012.3 ms (15.7% of summed kernel time), motivating Core 4's screened exact-BF16 MTP draft head and ordered_up at M=24, 36 and 48.</td>
+              <td><code>f5c1a442b6519267…</code></td>
+            </tr>
+            <tr>
               <td><a href="#slice17-flash-v2"><code>quant/flash-v2/roofline-gb10.json</code></a></td>
               <td class="col-ours">2 × NVIDIA GB10</td>
               <td>2 × 128 GB</td>
@@ -1835,7 +1842,7 @@
         <article class="journal-entry" id="slice17-flash-v2">
           <div class="journal-meta">
             <span>27 December 2026 · Slice 17 v2 · Mistral 5 Flash on Two DGX Sparks</span>
-            <span>Receipts <code>quant/flash-v2/{ablation-v2-116rows,myron-flash-v2,bench-core2-ceiling,bench-core2-fixed5,bench-core3-ceiling,bench-core3-fixed5,bench-core4-ceiling,bench-core4-fixed5,qual-core2-1m-needle,qual-core3-1m-needle,qual-core4-1m-needle,roofline-gb10}.json</code></span>
+            <span>Receipts <code>quant/flash-v2/{ablation-v2-116rows,myron-flash-v2,bench-core2-ceiling,bench-core2-fixed5,bench-core3-ceiling,bench-core3-fixed5,bench-core4-ceiling,bench-core4-fixed5,qual-core2-1m-needle,qual-core3-1m-needle,qual-core4-1m-needle,nsys-core3-profile,roofline-gb10}.json</code></span>
           </div>
           <h3>Mistral 5 Flash v2: Vision, 1M context, c=8 concurrency and the GB10 roofline</h3>
           <p>Download the <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2">Myron v2 TP2 Spark checkpoint</a> (190.64 GiB). It ships the full 422B text model, bit-exact 1.70B Pixtral Vision (275 of 275 tensors, max abs error 0.0) and intact native 3-token MTP in one package for two NVIDIA DGX Sparks.</p>

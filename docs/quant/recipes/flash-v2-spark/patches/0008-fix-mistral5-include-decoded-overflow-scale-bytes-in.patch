@@ -1,7 +1,7 @@
 From 50f24b384eca289a8d66f99c307009ba6a7f7192 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 06:46:35 +0200
-Subject: [PATCH 08/14] fix(mistral5): include decoded overflow scale bytes in
+Subject: [PATCH 08/15] fix(mistral5): include decoded overflow scale bytes in
  Myron v2 device_bytes budget
 
 ---

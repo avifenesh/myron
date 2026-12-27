@@ -1,7 +1,7 @@
 From 557a5901fff974c8bcde18f5eb00d53bfc5f42c9 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 15:13:40 +0200
-Subject: [PATCH 12/14] perf(mistral5): extend dual-NVFP4 decode with NVFP4 MTP
+Subject: [PATCH 12/15] perf(mistral5): extend dual-NVFP4 decode with NVFP4 MTP
  dense and bit-exact BF12+CSR SparseMQA
 
 ---

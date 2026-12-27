@@ -1,7 +1,7 @@
 From 6ea7b6c920bf8d495205889677ddfaba2ca76d93 Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 18:46:54 +0200
-Subject: [PATCH 14/14] fix(mistral5): size vocabulary_runtime gather_bytes for
+Subject: [PATCH 14/15] fix(mistral5): size vocabulary_runtime gather_bytes for
  full speculative rows when screened_bf16_proposals is active
 
 ---

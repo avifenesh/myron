@@ -1,7 +1,7 @@
 From 08e418c0b087ad98ee16e0bf35ef50afcd6d89ea Mon Sep 17 00:00:00 2001
 From: Avi Fenesh <aviarchi1994@gmail.com>
 Date: Sun, 27 Dec 2026 18:42:22 +0200
-Subject: [PATCH 13/14] perf(mistral5): enable ordered_up/sparse_ordered at
+Subject: [PATCH 13/15] perf(mistral5): enable ordered_up/sparse_ordered at
  M=24,36,48 and screened BF16 MTP draft head with MXFP8 target lm_head
 
 ---

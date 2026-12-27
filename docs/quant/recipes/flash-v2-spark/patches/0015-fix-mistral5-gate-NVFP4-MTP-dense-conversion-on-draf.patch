@@ -1,0 +1,80 @@
+From cf9877ddb140853909875654f0cb8b2c8c7a850b Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 21:55:38 +0200
+Subject: [PATCH 15/15] fix(mistral5): gate NVFP4 MTP dense conversion on
+ --draft-head-quantization nvfp4 so Core 2/3/4 all reproduce
+
+---
+ .../recipes/mistral5/bootstrap.py             | 42 +++++++++++++++++--
+ 1 file changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index dd441aa1..bf77e72b 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -3237,7 +3237,14 @@ def prepare_rank(
+         torch.cuda.empty_cache()
+ 
+         decode_weights = (
+-            _nvfp4_decode_weights(weights, group=group if shard.world_size > 1 else None)
++            _nvfp4_decode_weights(
++                weights,
++                group=group if shard.world_size > 1 else None,
++                convert_mtp=bool(
++                    config.draft_head_quantization == "nvfp4"
++                    and not config.parameters.screened_bf16_proposals
++                ),
++            )
+             if config.dual_nvfp4_decode
+             else weights
+         )
+@@ -3301,7 +3308,7 @@ class _RankCleanup:
+             self.tiered.close()
+ 
+ 
+-def _nvfp4_decode_weights(weights: Mistral5Weights, *, group=None) -> Mistral5Weights:
++def _nvfp4_decode_weights(weights: Mistral5Weights, *, group=None, convert_mtp: bool = False) -> Mistral5Weights:
+     """Build decode-only compressed weights for decode, speculative verify, and MTP drafting.
+ 
+     - Block-level MXFP8 projections (GDP, shared experts, dense FFNs) -> NVFP4.
+@@ -3389,7 +3396,36 @@ def _nvfp4_decode_weights(weights: Mistral5Weights, *, group=None) -> Mistral5We
+             ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts, conv_mxfp8))
+         blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
+ 
+-    return dataclasses.replace(weights, blocks=tuple(blocks))
++    mtp = weights.mtp
++    if convert_mtp and mtp is not None:
++        mtp_attn = mtp.attention
++        mtp_idx = mtp_attn.indexer
++        if mtp_idx is not None:
++            mtp_idx = dataclasses.replace(mtp_idx, wq_b=conv_any_nvfp4(mtp_idx.wq_b))
++        mtp_attn = dataclasses.replace(
++            mtp_attn,
++            qkv_proj=conv_any_nvfp4(mtp_attn.qkv_proj),
++            wo=conv_any_nvfp4(mtp_attn.wo),
++            indexer=mtp_idx,
++        )
++        mtp_ffn = mtp.ffn
++        if isinstance(mtp_ffn, UngatedMLPWeights):
++            mtp_ffn = conv_mlp(mtp_ffn, conv_any_nvfp4)
++        elif isinstance(mtp_ffn, LatentMoEWeights):
++            mtp_ffn = dataclasses.replace(
++                mtp_ffn,
++                routed_expert_down_proj=conv_any_nvfp4(mtp_ffn.routed_expert_down_proj),
++                routed_expert_up_proj=conv_any_nvfp4(mtp_ffn.routed_expert_up_proj),
++                shared_experts=conv_mlp(mtp_ffn.shared_experts, conv_any_nvfp4),
++            )
++        mtp = dataclasses.replace(
++            mtp,
++            linear=conv_any_nvfp4(mtp.linear),
++            attention=mtp_attn,
++            ffn=mtp_ffn,
++        )
++
++    return dataclasses.replace(weights, blocks=tuple(blocks), mtp=mtp)
+ 
+ 
+ def _prepare_rank_body(
+-- 
+2.56.0
+
