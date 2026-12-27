@@ -24,7 +24,7 @@ from myron.contracts.data_governance import (
     seal_asset,
     verify_asset,
 )
-from myron.contracts.jsonl_audit import run_leak_audit
+from myron.contracts.jsonl_audit import _items, run_leak_audit
 from myron.contracts.leak_guard import normalize_text
 from myron.contracts.library_bridge import training_blocked
 from myron.contracts.val_delta import ValDeltaGate
@@ -35,15 +35,15 @@ _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
 
 def _refuse_eval_text(general_text: str, eval_jsonl: str | Path, shingle_k: int, audit_field: str | None) -> None:
     """The guard protects what the model does on its general text, so eval rows inside that text would score as kept."""
-    sentences = re.split(r"\n|(?<=[.?!])\s+", general_text)
-    # A sentence of a few words (a heading, "Yes.") says nothing about a leak, and a separator line has no text at all.
-    pieces = [general_text, *(s for s in sentences if len(normalize_text(s).split()) >= 4)]
     with tempfile.TemporaryDirectory() as tmp:
         rows = Path(tmp) / "general_text.jsonl"
-        # Sentence by sentence finds an eval question shorter than a shingle, the whole text finds longer passages.
-        rows.write_text("".join(json.dumps({"text": s}) + "\n" for s in pieces), encoding="utf-8")
-        if not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed:
-            raise RuntimeError("LeakageGuard blocked training: subspace_text shares text with eval_jsonl")
+        rows.write_text(json.dumps({"text": general_text}) + "\n", encoding="utf-8")
+        shared = not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed
+    # The audit sees one long row, so it misses eval prompts shorter than a shingle. Under four words a match is chance.
+    held = f" {normalize_text(general_text)} "
+    prompts = (p for item in _items(Path(eval_jsonl), audit_field) for p in item.exact)
+    if shared or any(len(p.split()) >= 4 and f" {p} " in held for p in prompts):
+        raise RuntimeError("LeakageGuard blocked training: subspace_text shares text with eval_jsonl")
 
 
 def train_causal_lm(

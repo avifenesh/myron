@@ -329,7 +329,7 @@ def test_subspace_arguments_fail_before_the_model_loads(tmp_path):
         train_causal_lm("no-such-model", out_dir=tmp_path / "run", subspace_text=general)
 
 
-@pytest.mark.parametrize("where", ["a passage", "a short question", "after the tokens"])
+@pytest.mark.parametrize("where", ["a passage", "a short question", "a wrapped quote", "after the tokens"])
 def test_general_text_must_not_hold_the_eval_rows(tmp_path, where):
     from test_slice9_usability_hf_cli import (
         _DeterministicWordTokenizer,
@@ -339,9 +339,11 @@ def test_general_text_must_not_hold_the_eval_rows(tmp_path, where):
     from myron.cli import train_causal_lm
 
     passage = "the ferry left the old harbour before dawn and nobody on the pier saw which way it turned after the light"
-    scored = passage if where != "a short question" else "which way did the ferry turn"
+    short = "Tom has 3 apples. Which way did the ferry turn"
+    scored = short if where in ("a short question", "a wrapped quote") else passage
+    copy = f'"{scored}?" she asked.'.replace("did the", "did\nthe") if where == "a wrapped quote" else f"Nobody knew. {scored}? They asked again."
     filler = "some other words here.\n* * *\nYes.\n" * 300
-    text = filler + passage if where == "after the tokens" else f"{filler[:1000]}\nNobody knew. {scored}? They asked again.\n{filler}"
+    text = filler + passage if where == "after the tokens" else f"{filler[:1000]}\n{copy}\n{filler}"
     (tmp_path / "general.txt").write_text(text, encoding="utf-8")
     (tmp_path / "eval.jsonl").write_text("".join(json.dumps({"prompt": p, "response": "north", "slice": "s"}) + "\n" for p in (scored, "yes")))
     (tmp_path / "train.jsonl").write_text(json.dumps({"prompt": "q", "response": "answer"}) + "\n")

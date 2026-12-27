@@ -8,28 +8,28 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 The result holds. The guard option was merged after an automated pass only, so it was reviewed again, with a repeat of the study on another GPU.
 
-One weakness in the study: its calibration text follows the 64 scored WikiText chunks, and its first 73% continues the last scored article. That article holds 25 of the 64 chunks. No text is shared, but the topic is. The repeat calibrates on WikiText-2 train instead (seeds 0 and 1, one L4, same data, steps and loop):
+One weakness in the study: its calibration text follows the 64 scored WikiText chunks, and its first 73% continues the last scored article. That article holds 25 of the 64 chunks. The two parts share the topic and one 8-word span, a ship measurement. The repeat calibrates on WikiText-2 train instead (two of the three seeds, one L4, same data, steps and loop):
 
-| Loss rise | plain LoRA | guard, calibrated on the train split |
+| Mean of seeds 0 and 1 | plain LoRA | guard, calibrated on the train split |
 | --- | --- | --- |
-| 64 scored WikiText chunks | 0.0189 | 0.0006 |
-| 256 later test chunks | 0.0162 | 0.0009 |
-| 256 validation chunks | 0.0177 | 0.0011 |
-| 64 C4 chunks | 0.0096 | 0.0013 |
-| held-out tulu loss | 1.2981 | 1.3012 |
+| rise, 64 scored WikiText chunks | 0.0189 | 0.0006 |
+| rise, 256 later test chunks | 0.0162 | 0.0009 |
+| rise, 256 validation chunks | 0.0177 | 0.0011 |
+| rise, 64 C4 chunks | 0.0096 | 0.0013 |
+| held-out tulu loss (base 2.4497) | 1.2981 | 1.3012 |
 
-The shared article did not flatter the guard. Two limits stay. 123 of the 500 held-out tulu rows share over half of their 8-word spans with training rows, so the held-out loss is partly a template score. The down_proj inputs of layers 2 and 27 put over 90% of their energy in one direction, so the guard protects one of 6,144 directions there.
+So the reduction does not depend on the shared article. One seed with the study's own calibration rose 0.0006 on the scored chunks, against 0.0010 for the same seed with the train split. That is too few runs to say whether the article helped a little. Two limits stay. 123 of the 500 held-out tulu rows share over half of their 8-word spans with training rows, so the held-out loss is partly a template score. The down_proj inputs of layers 2 and 27 put over 90% of their energy in one direction, so the guard protects one of 6,144 directions there.
 
-The projection holds. |dW P| / |dW| is at most 3.1e-7 on the GPU with fused and foreach AdamW, activation checkpointing, a 4-bit base, and `myron train` with a resume. On CPU it is below 1e-5 with SGD, Muon, gradient accumulation, DPO, EMA, WiSE-FT and two gloo ranks. The forward pass casts A to bf16, which leaves about 1e-3. Runs without the option write the same checkpoint, adapter and log as before the feature.
+The projection holds. |dW P| / |dW| is at most 3.1e-7 on the L4: `myron train` with a resume on the full model, and short runs of its first 6 layers with fused and foreach AdamW, activation checkpointing and a 4-bit base. On CPU a toy model stays below 1e-5 with SGD, Muon, gradient accumulation, DPO, EMA, WiSE-FT and two gloo ranks. The forward pass casts A to bf16, which leaves about 1e-3. Without the option, toy SFT and DPO runs write the same checkpoint, adapter and log as before the feature.
 
 Fixed, each with a test that failed first:
 
 - `--subspace-energy` without `--subspace-text` did nothing. It is an error now.
-- A gzip, UTF-16, Latin-1 or JSON file was read with its bad bytes dropped, and the guard was built on the noise. Such files are refused.
-- The general text could be the run's own `--eval-jsonl`. Shared text is refused.
+- A gzip, UTF-16 or Latin-1 file was read with its bad bytes dropped, and the guard was built on what was left. A `.json` or `.jsonl` file was read as raw lines. All are refused.
+- The general text could be the run's own `--eval-jsonl`. A shared 12-word span, or a whole eval prompt of four words or more, is refused.
 - A guard on a model that a recipe wraps, or an optimizer that steps other tensors, trained without the guard. The runner finds the first and refuses the second.
 - Other trainable weights beside the LoRA are refused, because the guard does not cover them.
-- Two layers were given one covariance when their first inputs were the same tensor. An input changed in place, or a layer used in two places, got the wrong one. Qwen3 bases do not change.
+- Two layers were given one covariance when their first inputs were the same tensor. An input changed in place, or a layer used in two places, got the wrong one. The bases of the 6-layer Qwen3 did not change.
 - An expert that got no token crashed the eigensolver. The error names it now.
 
 `myron train` can reach the first three. The others need custom code or another model. Receipt: `review_1227` in `benchmarks/receipts/lora_subspace_guard_gb10.json`. Script: `experiments/lora_subspace_1226/repeat_1227.py`.

@@ -12,7 +12,7 @@
   "epochs": 1,
   "energy": 0.9,
   "calibration": "16 x 256 tokens of WikiText-2 test, after the 64 scored chunks",
-  "calibration_note": "The first 73% of the calibration text (12,510 of 17,173 characters) continues the last scored article, 'Ise-class battleship', which holds 25 of the 64 scored chunks. No text is shared. See review_1227 for calibration on another split."
+  "calibration_note": "The first 73% of the calibration text (12,510 of 17,173 characters) continues the last scored article, 'Ise-class battleship', which holds 25 of the 64 scored chunks. They share one 8-word span, a ship measurement. See review_1227 for calibration on another split."
  },
  "base_heldout_nll": 2.4489632807371815,
  "projector": {
@@ -179,7 +179,7 @@
  },
  "limits": "One small model and one dataset. Not measured on MoE, on multi-GPU runs beyond a two-process CPU check of the shared bases, or with DoRA (refused).",
  "review_1227": {
-  "what": "Repeat with calibration text from another split, to test whether the shared article helped the guard. Same data, steps, seeds and loop (experiments/lora_subspace_1226/repeat_1227.py), activation checkpointing on half of the layers.",
+  "what": "Repeat with calibration text from another split, to test whether the shared article helped the guard. Same data, steps and loop, seeds 0 and 1 (seed 0 only for the study's calibration), activation checkpointing on half of the layers. experiments/lora_subspace_1226/repeat_1227.py is the script after a tidy-up; the tidied file itself ran for 2 steps only.",
   "hardware": "NVIDIA L4 24 GB, torch 2.15.0",
   "arms": [
    {

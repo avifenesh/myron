@@ -2974,7 +2974,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       label: ["LoRA subspace", "guard"],
       short: "18 · LoRA guard",
       title: "Slice 18 [MEASURED · OFF BY DEFAULT] · LoRA Subspace Guard: Less Forgetting in SFT",
-      ships: "myron train --subspace-text FILE. The base model reads 4,096 tokens of general text once. For each layer input, Myron keeps the directions that hold 90% of the energy and projects LoRA A off them at the start and after every optimizer step. DoRA, other trainable weights, and general text that is not plain UTF-8 or overlaps the eval file are refused. A checkpoint resumes only under the same text and energy.",
+      ships: "myron train --subspace-text FILE. The base model reads 4,096 tokens of general text once. For each layer input, Myron keeps the directions that hold 90% of the energy and projects LoRA A off them at the start and after every optimizer step. DoRA, other trainable weights, and general text that is not plain UTF-8 or holds eval prompts are refused. A checkpoint resumes only under the same text and energy.",
       gate: "MEASURED on one DGX Spark (Qwen3-1.7B-Base, tulu-3, three seeds an arm): the WikiText loss rise fell from 0.0176 to 0.0013 and the C4 rise from 0.0094 to 0.0014. Held-out task loss rose by 0.003. Random directions of the same count gave no gain. A repeat on an L4 with calibration text from another WikiText split (two seeds) gave 0.0189 to 0.0006 and 0.0096 to 0.0013. Not tested on MoE or larger models. Receipt: benchmarks/receipts/lora_subspace_guard_gb10.json.",
     },
   ];
