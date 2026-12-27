@@ -678,7 +678,6 @@ def convert_and_export_tp2_v2(
             with safe_open(path, framework="pt") as sh:
                 for k in sh.keys():
                     weight_map[k] = name
-                    total_bytes += sh.get_slice(k).get_shape().__len__() * 0  # updated below via payload
             total_bytes += info["payload_bytes"]
             print(f"[v2] layer {layer:02d} packed: rank0={ranks[0]/GIB:.2f} GiB rank1={ranks[1]/GIB:.2f} GiB", flush=True)
 
