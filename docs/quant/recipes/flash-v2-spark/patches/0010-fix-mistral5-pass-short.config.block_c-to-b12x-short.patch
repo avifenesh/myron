@@ -1,0 +1,29 @@
+From 94328aa92a500631b5222a7567cdc9044ff8c8ee Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 07:56:05 +0200
+Subject: [PATCH 10/11] fix(mistral5): pass short.config.block_c to b12x
+ short_conv _state_args in GDPWindow
+
+---
+ hyperflare_recipes/recipes/mistral5/gdp_window.py | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/gdp_window.py b/hyperflare_recipes/recipes/mistral5/gdp_window.py
+index 7dc6f78e..0adb0c69 100644
+--- a/hyperflare_recipes/recipes/mistral5/gdp_window.py
++++ b/hyperflare_recipes/recipes/mistral5/gdp_window.py
+@@ -105,8 +105,9 @@ class GDPWindow:
+             or rec.k.stride(0) != q.channels or rec.v.stride(0) != q.channels
+         ):
+             raise ValueError("Incompatible single-sequence GDP window bindings")
+-        channels = q.channels // 128
+-        args = _state_args(q)
++        block_c = getattr(getattr(short, "config", None), "block_c", 128)
++        channels = (q.channels + block_c - 1) // block_c
++        args = _state_args(q, block_c)
+         self.history = short.programs[1][(1, channels, 1)]
+         self.history_args = (
+             conv.conv_state, conv.state_slot_ids, conv.state_is_fresh, conv.num_accepted_tokens,
+-- 
+2.56.0
+

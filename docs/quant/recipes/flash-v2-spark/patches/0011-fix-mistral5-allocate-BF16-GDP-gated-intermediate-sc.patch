@@ -1,0 +1,47 @@
+From 986211c5bba645ee3134bb3c1d43dc431d3681f3 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 11:18:29 +0200
+Subject: [PATCH 11/11] fix(mistral5): allocate BF16 GDP gated & intermediate
+ scratch on shared decode arena when dual_nvfp4_decode is enabled
+
+---
+ hyperflare_recipes/recipes/mistral5/bootstrap.py | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 2d3ba560..a0ff8a71 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -3798,11 +3798,15 @@ def _prepare_rank_body(
+             session=session,
+             device=device,
+         )
+-        prefill_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
+-            min_shared_tokens,
+-            activation_mode="auto",
+-            session=session,
+-            device=device,
++        prefill_all_fused = (
++            weights_support_mxfp8
++            and not config.dual_nvfp4_decode
++            and uses_quantized_dense_activation(
++                min_shared_tokens,
++                activation_mode="auto",
++                session=session,
++                device=device,
++            )
+         )
+         prefill_gdp_mx, prefill_gdp_bf16 = decoder_gdp_gated_scratch_flags(
+             weights,
+@@ -3812,6 +3816,8 @@ def _prepare_rank_body(
+             session=session,
+             device=device,
+         )
++        if config.dual_nvfp4_decode:
++            prefill_gdp_bf16 = True
+         shared_logit_rows = max(1, config.packed_prefill_max_batch, config.mixed_max_samples)
+         shared_full_logit_rows = max(
+             1,
+-- 
+2.56.0
+

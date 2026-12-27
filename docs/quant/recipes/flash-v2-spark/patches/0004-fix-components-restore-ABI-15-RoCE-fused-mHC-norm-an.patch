@@ -1,0 +1,943 @@
+From ec57be4c2d6fc8f2ca06f951f0202a80a264a35e Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 06:21:52 +0200
+Subject: [PATCH 04/11] fix(components): restore ABI-15 RoCE fused mHC norm and
+ scoped ScratchArena (PR #743)
+
+---
+ .../components/_roce_mhc_post_y_norm_cute.py  |  71 +++---
+ hyperflare_recipes/components/mhc_overlap.py  |   9 +-
+ hyperflare_recipes/components/moe.py          |  36 +--
+ .../test_fused_mhc_allreduce_wiring.py        |  26 ++-
+ .../test_roce_mhc_post_y_norm_cute_cuda.py    | 210 ++++++------------
+ .../test_deepseek41_moe_sm_reservation.py     |  69 ++++--
+ 6 files changed, 203 insertions(+), 218 deletions(-)
+
+diff --git a/hyperflare_recipes/components/_roce_mhc_post_y_norm_cute.py b/hyperflare_recipes/components/_roce_mhc_post_y_norm_cute.py
+index b5c84968..97b9a732 100644
+--- a/hyperflare_recipes/components/_roce_mhc_post_y_norm_cute.py
++++ b/hyperflare_recipes/components/_roce_mhc_post_y_norm_cute.py
+@@ -11,7 +11,7 @@ One launch replaces a standalone ``RoceOneshotAllReduce`` (with optional BF16
+ input addend) followed by ``ClusterMhcPostYNorm`` (with optional bit-exact
+ MXFP8 quantization and SM90+ programmatic dependent launch), eliminating the
+ second kernel launch and the intermediate ``[tokens, hidden]`` BF16 HBM
+-round-trip while speaking the rail-agnostic ABI-16 RoCE wire protocol
++round-trip while speaking the unchanged ABI-15 RoCE wire protocol
+ (``KIND_ONESHOT = 0``):
+ 
+ 1. stage: each CTA stages its assigned token rows (``row = bidx, bidx + gdim, ...``)
+@@ -112,6 +112,7 @@ from ignition.components.roce._cute_intrinsics import (
+     ld_relaxed_gpu_u64,
+     ld_relaxed_sys_v4_u32,
+     spin_until_eq_acquire_gpu_u64,
++    spin_until_eq_acquire_sys_u64,
+     st_global_v4_u32,
+     st_release_gpu_u64,
+     st_relaxed_sys_u32,
+@@ -121,9 +122,7 @@ from ignition.components.roce._cute_intrinsics import (
+ from ignition.components.roce._oneshot_cute import (
+     GPU_WAKE_SLEEP_NS,
+     HOST_POLL_SLEEP_NS,
+-    MAX_RAILS,
+     PACK_BYTES,
+-    wait_slot_flags,
+ )
+ 
+ _SmemAllocator = (
+@@ -385,7 +384,7 @@ def _prefetch_range_until_ready_seq(
+ 
+ 
+ def _mhc_launch_geometry(
+-    hidden: int, world_size: int
++    hidden: int, world_size: int, hca_count: int
+ ) -> tuple[int, int, int]:
+     """Return ``(packs_per_thread, pass_packs, threads)`` for one CTA-per-row launch.
+ 
+@@ -402,7 +401,7 @@ def _mhc_launch_geometry(
+     packs_per_thread = (packs + MAX_FUSED_THREADS - 1) // MAX_FUSED_THREADS
+     raw_pass_packs = (packs + packs_per_thread - 1) // packs_per_thread
+     pass_packs = ((raw_pass_packs + 31) // 32) * 32
+-    min_wait_threads = ((int(world_size) * MAX_RAILS + 31) // 32) * 32
++    min_wait_threads = ((int(world_size) * int(hca_count) + 31) // 32) * 32
+     threads = max(pass_packs, min_wait_threads)
+     if threads > 1024:
+         raise ValueError(
+@@ -435,7 +434,7 @@ def _mhc_grid_blocks(
+ 
+ 
+ class RoceOneshotMhcPostYNormLaunch:
+-    """Fused ABI-16 rail-agnostic RoCE one-shot all-reduce + lagged mHC post-Y RMSNorm [+ MXFP8]."""
++    """Fused ABI-15 RoCE one-shot all-reduce + lagged mHC post-Y RMSNorm [+ MXFP8]."""
+ 
+     def __init__(
+         self,
+@@ -446,6 +445,7 @@ class RoceOneshotMhcPostYNormLaunch:
+         norm_is_bf16: bool,
+         slots: int,
+         flag_stride: int,
++        hca_count: int,
+         *,
+         has_addend: bool = False,
+         emit_mxfp8: bool = False,
+@@ -476,13 +476,18 @@ class RoceOneshotMhcPostYNormLaunch:
+         self._slots = int(slots)
+         if self._slots != 2:
+             raise ValueError(
+-                f"fused RoCE mHC PostYNorm requires ABI-16 slots == 2, got {slots}"
++                f"fused RoCE mHC PostYNorm requires ABI-15 slots == 2, got {slots}"
+             )
+         self._flag_stride = int(flag_stride)
+         if self._flag_stride <= 0:
+             raise ValueError(
+                 f"fused RoCE mHC PostYNorm requires positive flag_stride, got {flag_stride}"
+             )
++        self._hca_count = int(hca_count)
++        if self._hca_count <= 0:
++            raise ValueError(
++                f"fused RoCE mHC PostYNorm requires positive hca_count, got {hca_count}"
++            )
+         self._has_addend = bool(has_addend)
+         self._emit_mxfp8 = bool(emit_mxfp8)
+         self._use_pdl = bool(use_pdl)
+@@ -490,10 +495,10 @@ class RoceOneshotMhcPostYNormLaunch:
+         self._wait_sinkhorn_flag = bool(wait_sinkhorn_flag)
+         self._has_l2_prefetch = bool(has_l2_prefetch)
+         self._packs_per_thread, self._pass_packs, self._threads = _mhc_launch_geometry(
+-            self._hidden, self._world_size
++            self._hidden, self._world_size, self._hca_count
+         )
+         self._num_warps = self._threads // 32
+-        self._poll_warps = (self._world_size * MAX_RAILS + 31) // 32
++        self._poll_warps = (self._world_size * self._hca_count + 31) // 32
+         self._m1_prefetch_workers = (
+             min(8, max(0, self._num_warps - 1)) if self._poll_warps == 1 else 0
+         )
+@@ -860,21 +865,26 @@ class RoceOneshotMhcPostYNormLaunch:
+         poison_ptr: Int64,
+         spin_limit: Uint32,
+     ) -> None:
+-        """Poll active per-peer/per-rail host RDMA arrival flags and latch timeout poison."""
+-        wait_slot_flags(
+-            tidx,
+-            self._world_size,
+-            self._rank,
+-            self._slots,
+-            self._flag_stride,
+-            flag_base,
+-            slot,
+-            seq,
+-            ctrl_base,
+-            poison_ptr,
+-            spin_limit,
+-            sleep_ns=HOST_POLL_SLEEP_NS,
+-        )
++        """Poll per-peer/per-HCA host RDMA arrival flags and latch timeout poison."""
++        if tidx < Int32(self._world_size * self._hca_count):
++            peer = tidx // Int32(self._hca_count)
++            hca = tidx - peer * Int32(self._hca_count)
++            if peer != Int32(self._rank):
++                flag_addr = flag_base + (
++                    (Int64(peer) * Int64(self._slots) + slot)
++                    * Int64(self._hca_count)
++                    + Int64(hca)
++                ) * Int64(self._flag_stride)
++                timed_out = spin_until_eq_acquire_sys_u64(
++                    flag_addr, seq, spin_limit, sleep_ns=HOST_POLL_SLEEP_NS
++                )
++                if timed_out != Uint32(0):
++                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
++                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
++                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
++                    fence_sc_sys()
++                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
++                    st_release_gpu_u64(poison_ptr, seq)
+ 
+     @cute.jit
+     def _wait_sinkhorn_done(
+@@ -1325,6 +1335,7 @@ def _process_key(
+     norm_dtype_name: str,
+     slots: int,
+     flag_stride: int,
++    hca_count: int,
+     has_addend: bool,
+     emit_mxfp8: bool,
+     release_dependents: bool,
+@@ -1341,6 +1352,7 @@ def _process_key(
+         str(norm_dtype_name),
+         int(slots),
+         int(flag_stride),
++        int(hca_count),
+         bool(has_addend),
+         bool(emit_mxfp8),
+         bool(release_dependents) and bool(use_pdl),
+@@ -1359,6 +1371,7 @@ def launcher_process_key(
+     norm_dtype: str | torch.dtype,
+     slots: int,
+     flag_stride: int,
++    hca_count: int,
+     device_index: int,
+     *,
+     has_addend: bool = False,
+@@ -1377,6 +1390,7 @@ def launcher_process_key(
+         _normalize_norm_dtype(norm_dtype),
+         slots,
+         flag_stride,
++        hca_count,
+         has_addend,
+         emit_mxfp8,
+         release_dependents,
+@@ -1395,6 +1409,7 @@ def is_launcher_prepared(
+     norm_dtype: str | torch.dtype,
+     slots: int,
+     flag_stride: int,
++    hca_count: int,
+     device_index: int,
+     *,
+     has_addend: bool = False,
+@@ -1414,6 +1429,7 @@ def is_launcher_prepared(
+             norm_dtype,
+             slots,
+             flag_stride,
++            hca_count,
+             device_index,
+             has_addend=has_addend,
+             emit_mxfp8=emit_mxfp8,
+@@ -1435,6 +1451,7 @@ def get_launcher(
+     norm_dtype: str | torch.dtype,
+     slots: int,
+     flag_stride: int,
++    hca_count: int,
+     device_index: int,
+     *,
+     has_addend: bool = False,
+@@ -1469,6 +1486,7 @@ def get_launcher(
+         norm_dtype_name,
+         slots,
+         flag_stride,
++        hca_count,
+         device_index,
+         has_addend=has_addend,
+         emit_mxfp8=emit_mxfp8,
+@@ -1486,6 +1504,7 @@ def get_launcher(
+         norm_is_bf16,
+         slots,
+         flag_stride,
++        hca_count,
+         has_addend=has_addend,
+         emit_mxfp8=emit_mxfp8,
+         release_dependents=release_b,
+@@ -1501,6 +1520,7 @@ def get_launcher(
+         norm_dtype_name,
+         int(slots),
+         int(flag_stride),
++        int(hca_count),
+         bool(has_addend),
+         bool(emit_mxfp8),
+         release_b,
+@@ -1508,7 +1528,6 @@ def get_launcher(
+         wait_sinkhorn_b,
+         int(HOST_POLL_SLEEP_NS),
+         int(GPU_WAKE_SLEEP_NS),
+-        int(MAX_RAILS),
+         has_l2_prefetch_b,
+     )
+     raise_if_kernel_resolution_frozen(
+@@ -1551,7 +1570,7 @@ def get_launcher(
+         Int32(1),
+         current_cuda_stream(),
+         compile_spec=KernelCompileSpec.from_key(
+-            "comm.roce.oneshot_mhc_post_y_norm", 7, cache_key
++            "comm.roce.oneshot_mhc_post_y_norm", 6, cache_key
+         ),
+     )
+ 
+diff --git a/hyperflare_recipes/components/mhc_overlap.py b/hyperflare_recipes/components/mhc_overlap.py
+index 972aea51..33408ed0 100644
+--- a/hyperflare_recipes/components/mhc_overlap.py
++++ b/hyperflare_recipes/components/mhc_overlap.py
+@@ -273,6 +273,7 @@ def _roce_mhc_launcher_args(
+         norm_dtype,
+         int(runtime._layout.slots),
+         int(runtime._layout.flag_stride),
++        int(runtime.rail_count),
+         device_index,
+     )
+     kwargs = {
+@@ -317,7 +318,6 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
+     host_sleep = getattr(_roce_oneshot_cute, "HOST_POLL_SLEEP_NS", None)
+     gpu_sleep = getattr(_roce_oneshot_cute, "GPU_WAKE_SLEEP_NS", None)
+     pack_bytes = getattr(_roce_oneshot_cute, "PACK_BYTES", None)
+-    max_rails = getattr(_roce_oneshot_cute, "MAX_RAILS", None)
+     if (
+         type(host_sleep) is not int
+         or host_sleep < 0
+@@ -325,9 +325,6 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
+         or gpu_sleep < 0
+         or type(pack_bytes) is not int
+         or pack_bytes != 16
+-        or type(max_rails) is not int
+-        or max_rails <= 0
+-        or not callable(getattr(_roce_oneshot_cute, "wait_slot_flags", None))
+     ):
+         return False
+     for name in _ROCE_REQUIRED_INTRINSICS:
+@@ -408,7 +405,7 @@ def _roce_geometry_supported(
+ 
+     try:
+         _roce_mhc_post_y_norm_cute._mhc_launch_geometry(
+-            hidden_i, int(runtime.world_size)
++            hidden_i, int(runtime.world_size), int(runtime.rail_count)
+         )
+     except ValueError:
+         return False
+@@ -1859,7 +1856,7 @@ class PreparedFusedMhcAllReducePostYNorm:
+     slot_bias in {0, 1})`` (CUDA graph capture) so graph capture performs zero
+     compilation and tracks the live channel epoch identically to
+     ``PCIeOneshotAllReduce``; RoCE runtimes pre-compile and load one
+-    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-16
++    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-15
+     double-buffered pinned slots.
+     """
+ 
+diff --git a/hyperflare_recipes/components/moe.py b/hyperflare_recipes/components/moe.py
+index 820781af..5935429b 100644
+--- a/hyperflare_recipes/components/moe.py
++++ b/hyperflare_recipes/components/moe.py
+@@ -454,32 +454,40 @@ def resolve_moe_reserve_sms(
+     *,
+     exact_reserve_sms: bool = False,
+     allow_none: bool = False,
++    plan=None,
+ ) -> int:
+     """Resolve cooperative SM reservation for a routed-experts builder.
+ 
+-    By default, inherits ``workspace.reserve_sms_floor`` (both arena-wide
+-    ``min_reserve_sms`` and prior parallel overlaps). When
+-    ``exact_reserve_sms=True``, callers with per-layer overlap schedules keep
+-    their declared reservation above the arena-wide ``min_reserve_sms`` floor
+-    (probing public ``min_reserve_sms`` before ``_min_reserve_sms``) without
+-    inheriting unrelated layers' parallel overlaps; ``ScratchArena`` still
+-    enforces bidirectional per-plan safety on ``register_cooperative_plan`` and
+-    ``register_parallel``.
++    Scopes ``ScratchArena`` SM reservations to the arena-wide
++    ``min_reserve_sms`` floor plus any ``register_parallel(..., reserve_sms=...)``
++    edge actually touching ``plan`` (unless ``exact_reserve_sms=True``), without
++    inheriting unrelated layers' parallel overlaps from ``reserve_sms_floor``.
++    ``ScratchArena`` continues to enforce bidirectional per-plan safety on
++    ``register_cooperative_plan`` and ``register_parallel``.
+     """
+     if reserve_sms is None and allow_none:
+         reserve_sms = 0
+     if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+         raise ValueError("reserve_sms must be a non-negative integer")
+     if isinstance(workspace, ScratchArena):
+-        if exact_reserve_sms and workspace.overlap:
+-            for attr in ("min_reserve_sms", "_min_reserve_sms"):
+-                if hasattr(workspace, attr):
+-                    return max(reserve_sms, int(getattr(workspace, attr)))
++        if not workspace.overlap:
++            return reserve_sms
++        floor = None
++        for attr in ("min_reserve_sms", "_min_reserve_sms"):
++            if hasattr(workspace, attr):
++                floor = int(getattr(workspace, attr))
++                break
++        if floor is None:
+             raise AttributeError(
+                 "ScratchArena exposes neither min_reserve_sms nor _min_reserve_sms; "
+-                "cannot resolve exact_reserve_sms safely"
++                "cannot resolve reserve_sms safely"
+             )
+-        return workspace.resolve_reserve_sms(reserve_sms)
++        edge_floor = (
++            int(workspace.parallel_reserve_sms(plan))
++            if (plan is not None and not exact_reserve_sms and hasattr(workspace, "parallel_reserve_sms"))
++            else 0
++        )
++        return max(reserve_sms, floor, edge_floor)
+     return reserve_sms
+ 
+ 
+diff --git a/tests/components/test_fused_mhc_allreduce_wiring.py b/tests/components/test_fused_mhc_allreduce_wiring.py
+index d5113c0a..5c3a5c6a 100644
+--- a/tests/components/test_fused_mhc_allreduce_wiring.py
++++ b/tests/components/test_fused_mhc_allreduce_wiring.py
+@@ -1825,14 +1825,14 @@ def test_roce_fused_mhc_geometry_and_grid_blocks():
+         _mhc_launch_geometry,
+     )
+ 
+-    assert _mhc_launch_geometry(4096, 4) == (1, 512, 512)
+-    assert _mhc_launch_geometry(4128, 4) == (2, 288, 288)
+-    assert _mhc_launch_geometry(5120, 4) == (2, 320, 320)
+-    assert _mhc_launch_geometry(7168, 4) == (2, 448, 448)
+-    assert _mhc_launch_geometry(8192, 4) == (2, 512, 512)
+-    assert _mhc_launch_geometry(32, 16) == (1, 32, 32)
++    assert _mhc_launch_geometry(4096, 4, 2) == (1, 512, 512)
++    assert _mhc_launch_geometry(4128, 4, 2) == (2, 288, 288)
++    assert _mhc_launch_geometry(5120, 4, 2) == (2, 320, 320)
++    assert _mhc_launch_geometry(7168, 4, 2) == (2, 448, 448)
++    assert _mhc_launch_geometry(8192, 4, 2) == (2, 512, 512)
++    assert _mhc_launch_geometry(32, 16, 4) == (1, 32, 64)
+     with pytest.raises(ValueError, match="divisible by 32"):
+-        _mhc_launch_geometry(48, 4)
++        _mhc_launch_geometry(48, 4, 2)
+ 
+     assert _mhc_grid_blocks(1, 8) == 1
+     assert _mhc_grid_blocks(2, 8) == 2
+@@ -1846,13 +1846,15 @@ def test_roce_fused_mhc_geometry_and_grid_blocks():
+     assert _mhc_grid_blocks(6, 6) == 4
+ 
+     with pytest.raises(ValueError, match="norm_eps"):
+-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, -1e-6, True, 2, 128)
++        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, -1e-6, True, 2, 128, 2)
+     with pytest.raises(ValueError, match="norm_eps"):
+-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, float("nan"), True, 2, 128)
++        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, float("nan"), True, 2, 128, 2)
+     with pytest.raises(ValueError, match="slots"):
+-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 4, 128)
++        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 4, 128, 2)
+     with pytest.raises(ValueError, match="flag_stride"):
+-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 0)
++        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 0, 2)
++    with pytest.raises(ValueError, match="hca_count"):
++        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 128, 0)
+ 
+ 
+ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
+@@ -1879,7 +1881,7 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
+         with pytest.raises(ValueError, match="live RoCE one-shot runtime"):
+             roce_prepare_mhc_post_y_norm(non_roce, 5120, 1e-6, torch.bfloat16)
+ 
+-    for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES", "MAX_RAILS", "wait_slot_flags"):
++    for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES"):
+         with monkeypatch.context() as patch:
+             patch.delattr(_oneshot_cute, attr)
+             assert _is_roce_fused_mhc_runtime(live) is False
+diff --git a/tests/components/test_roce_mhc_post_y_norm_cute_cuda.py b/tests/components/test_roce_mhc_post_y_norm_cute_cuda.py
+index ac62025d..78c324b2 100644
+--- a/tests/components/test_roce_mhc_post_y_norm_cute_cuda.py
++++ b/tests/components/test_roce_mhc_post_y_norm_cute_cuda.py
+@@ -14,7 +14,6 @@ from types import SimpleNamespace
+ import pytest
+ import torch
+ 
+-from ignition.components.roce._cute_intrinsics import CTRL16_ACTIVE_RAILS, ROCE_MAX_RAILS
+ from ignition.components.roce._proxy import Layout
+ from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
+ 
+@@ -48,7 +47,7 @@ def _host_to_device_ptr(host_ptr: int) -> int:
+ 
+ 
+ class _SimulatedRoceRegion:
+-    """Pinned host ABI-16 RoCE region + device counters for single-GPU kernel tests."""
++    """Pinned host ABI-15 RoCE region + device counters for single-GPU kernel tests."""
+ 
+     def __init__(
+         self,
+@@ -89,7 +88,6 @@ class _SimulatedRoceRegion:
+         ctrl_off = self.layout.ctrl_off
+         self.ctrl_u64 = self.region[ctrl_off : ctrl_off + 16].view(torch.uint64).numpy()
+         self.ctrl_u32 = self.region[ctrl_off : ctrl_off + 64].view(torch.uint32).numpy()
+-        self.ctrl_u32[CTRL16_ACTIVE_RAILS // 4] = self.hca_count
+ 
+     def counter_addresses(self, grid_blocks: int) -> tuple[int, int]:
+         cls = int(grid_blocks).bit_length() - 1
+@@ -112,7 +110,7 @@ class _SimulatedRoceRegion:
+     def write_peer_flag(self, peer: int, slot: int, hca: int, seq: int) -> None:
+         off = (
+             self.layout.flag_off
+-            + ((peer * self.layout.slots + slot) * ROCE_MAX_RAILS + hca)
++            + ((peer * self.layout.slots + slot) * self.hca_count + hca)
+             * self.layout.flag_stride
+         )
+         self.region[off : off + 8].view(torch.uint64).numpy()[0] = seq
+@@ -195,6 +193,48 @@ def _unfused_mhc_post_y_norm_reference(
+     return out, y, a_values, a_scales
+ 
+ 
++def _compile_matched_sinkhorn_reference(
++    ordinal: int,
++    hidden: int,
++    rms_eps: float,
++    hc_eps: float,
++    sinkhorn_iters: int,
++):
++    """Compile a non-signaling Sinkhorn reference with the concurrent-consumer CTA grid.
++
++    For token counts up to 8, the fused read-only Sinkhorn kernel
++    (``ReadOnlyFnFusedM18``) reduces ``hidden // 32`` K-tiles across its launch
++    grid. When GPU completion-flag signaling (``has_done_flag=True``) is enabled
++    on GPUs with 40 to 127 active SMs (such as 48-SM SM121), the SM-budget grid
++    heuristic (``readonly_fn_fused_m18_grid_ctas`` with
++    ``concurrent_consumer=True``) reserves 16 SMs instead of 8, which can
++    select fewer CTAs and more K-tiles per CTA (for example, 32 instead of 40
++    CTAs at ``hidden = 5120`` on 48-SM SM121). Passing that CTA count as
++    ``m8_grid_ctas`` keeps the FP32 K-reduction tree identical between the
++    non-signaling reference and the signaling kernel under test so bit-exact
++    ``torch.equal`` assertions remain valid across all active SM counts.
++    """
++    from b12x.norm.mhc import (
++        compile_readonly_fn_sinkhorn,
++        readonly_fn_fused_m18_grid_ctas,
++    )
++    from b12x.preparation import get_active_sm_count
++
++    active_sms = int(get_active_sm_count(ordinal))
++    concurrent_m8_ctas = readonly_fn_fused_m18_grid_ctas(
++        hidden, active_sms, concurrent_consumer=True
++    )
++    return compile_readonly_fn_sinkhorn(
++        ordinal,
++        hidden,
++        rms_eps,
++        hc_eps,
++        sinkhorn_iters,
++        m8_grid_ctas=concurrent_m8_ctas,
++        has_done_flag=False,
++    )
++
++
+ def _build_mock_roce_runtime(
+     region: _SimulatedRoceRegion,
+     *,
+@@ -263,7 +303,7 @@ def test_fused_mhc_post_y_norm_parity_against_unfused_b12x(
+ 
+     # Cover single-block (tokens=1), multi-block exact (2, 4, 8), non-power-of-two
+     # padded grids (3 -> 4, 5 -> 8, 7 -> 8), and multi-row-per-CTA (16) while
+-    # alternating ABI-16 slots 1 and 0.
++    # alternating ABI-15 slots 1 and 0.
+     token_seq = (1, 2, 3, 4, 5, 7, 8, 16)
+     max_nbytes = max(token_seq) * hidden * 2
+     slot_bytes = ((max_nbytes + 4095) // 4096) * 4096
+@@ -283,6 +323,7 @@ def test_fused_mhc_post_y_norm_parity_against_unfused_b12x(
+         norm_dtype,
+         region.layout.slots,
+         region.layout.flag_stride,
++        hca_count,
+         0,
+         has_addend=has_addend,
+         emit_mxfp8=emit_mxfp8,
+@@ -531,6 +572,7 @@ def test_fused_mhc_unaligned_norm_weight_and_aliasing_safety(norm_dtype: torch.d
+         norm_dtype,
+         region.layout.slots,
+         region.layout.flag_stride,
++        hca_count,
+         0,
+         has_addend=True,
+         emit_mxfp8=True,
+@@ -728,6 +770,7 @@ def test_fused_mhc_cross_rank_bit_identical():
+             torch.bfloat16,
+             region.layout.slots,
+             region.layout.flag_stride,
++            hca_count,
+             0,
+             has_addend=True,
+             emit_mxfp8=True,
+@@ -822,6 +865,7 @@ def test_fused_mhc_timeout_and_poison_propagation(
+         torch.bfloat16,
+         region.layout.slots,
+         region.layout.flag_stride,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=True,
+@@ -1178,6 +1222,7 @@ def test_fused_mhc_partial_pass_tail_and_zero_row_mxfp8():
+         torch.bfloat16,
+         region.layout.slots,
+         region.layout.flag_stride,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=True,
+@@ -1329,6 +1374,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
+         torch.bfloat16,
+         2,
+         128,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=False,
+@@ -1345,6 +1391,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
+         "bfloat16",
+         2,
+         128,
++        hca_count,
+         CompileJob.DEVICE_ORDINAL,
+         has_addend=False,
+         emit_mxfp8=False,
+@@ -1363,6 +1410,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
+         torch.bfloat16,
+         2,
+         128,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=False,
+@@ -1395,6 +1443,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
+         torch.bfloat16,
+         2,
+         128,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=False,
+@@ -1453,6 +1502,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
+         torch.bfloat16,
+         2,
+         128,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=False,
+@@ -1473,6 +1523,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
+         torch.bfloat16,
+         2,
+         128,
++        hca_count,
+         0,
+         has_addend=False,
+         emit_mxfp8=False,
+@@ -1679,7 +1730,7 @@ def test_roce_fused_mhc_concurrent_sinkhorn_flag_graph_100_replays(
+     if torch.cuda.get_device_capability(0)[0] < 12:
+         pytest.skip("fused mHC all-reduce requires SM120 or newer")
+ 
+-    from b12x.norm.mhc import compile_readonly_fn_sinkhorn, split_lagged_partials_shape
++    from b12x.norm.mhc import split_lagged_partials_shape
+     from b12x.preparation import PreparationSession, load_programs
+     from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+     from hyperflare_recipes.components.mhc_overlap import SplitLaggedMHC
+@@ -1723,8 +1774,8 @@ def test_roce_fused_mhc_concurrent_sinkhorn_flag_graph_100_replays(
+     dummy_post = torch.ones((tokens, 4), dtype=torch.float32, device=device)
+     dummy_comb = torch.eye(4, dtype=torch.float32, device=device).expand(tokens, -1, -1).contiguous()
+ 
+-    ref_sink_runner = compile_readonly_fn_sinkhorn(
+-        0, hidden, rms_eps, hc_eps, sinkhorn_iters, has_done_flag=False
++    ref_sink_runner = _compile_matched_sinkhorn_reference(
++        0, hidden, rms_eps, hc_eps, sinkhorn_iters
+     )
+     load_programs(ref_sink_runner)
+     ref_partials = torch.empty(
+@@ -1937,8 +1988,8 @@ def test_roce_fused_mhc_sinkhorn_both_arrival_orders_stress(
+     sink_runner = compile_readonly_fn_sinkhorn(
+         0, hidden, rms_eps, hc_eps, sinkhorn_iters, has_done_flag=True
+     )
+-    sink_ref_runner = compile_readonly_fn_sinkhorn(
+-        0, hidden, rms_eps, hc_eps, sinkhorn_iters, has_done_flag=False
++    sink_ref_runner = _compile_matched_sinkhorn_reference(
++        0, hidden, rms_eps, hc_eps, sinkhorn_iters
+     )
+     roce_launcher = roce_prepare_mhc_post_y_norm(
+         rt,
+@@ -2263,10 +2314,10 @@ def test_roce_fused_mhc_wait_sinkhorn_flag_launcher_validation_and_sm_guard(monk
+     device = torch.device("cuda", 0)
+     torch.cuda.set_device(device)
+     launcher_wait = get_launcher(
+-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=True
++        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 2, 0, wait_sinkhorn_flag=True
+     )
+     launcher_nowait = get_launcher(
+-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=False
++        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 2, 0, wait_sinkhorn_flag=False
+     )
+ 
+     dummy_args = (
+@@ -2476,7 +2527,7 @@ def test_roce_fused_mhc_l2_prefetch_timeout_no_deadlock_cuda(tokens: int):
+         world_size=4, hca_count=2, slot_bytes=slot_bytes, max_blocks=DEFAULT_BLOCKS, device=device
+     )
+     launcher = get_launcher(
+-        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 0,
++        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 2, 0,
+         has_addend=False, emit_mxfp8=False, release_dependents=False, has_l2_prefetch=True,
+     )
+     x = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+@@ -2562,136 +2613,3 @@ def test_standalone_l2_prefetch_side_stream_cuda_graph_and_compile():
+             assert torch.equal(g_out, anchor + 1.0)
+         finally:
+             graph.reset()
+-
+-
+-def test_fused_mhc_abi16_single_compiled_kernel_reuses_cubin_across_2_and_1_rails(monkeypatch):
+-    """One compiled ABI-16 fused mHC launcher runs bit-identically on 2-rail and 1-rail regions."""
+-    if torch.cuda.get_device_capability(0)[0] < 12:
+-        pytest.skip("fused mHC all-reduce requires SM120 or newer")
+-
+-    from b12x._lib import compiler as b12x_compiler
+-
+-    device = torch.device("cuda", 0)
+-    torch.cuda.set_device(device)
+-    world_size = 4
+-    rank = 1
+-    hidden = 5120
+-    tokens = 1
+-    norm_eps = 1e-6
+-    nbytes = tokens * hidden * 2
+-    grid_blocks = _mhc_grid_blocks(tokens, DEFAULT_BLOCKS)
+-    assert grid_blocks == 1
+-
+-    region_2rail = _SimulatedRoceRegion(
+-        world_size=world_size, hca_count=2, device=device
+-    )
+-    region_1rail = _SimulatedRoceRegion(
+-        world_size=world_size, hca_count=1, device=device
+-    )
+-
+-    launcher = get_launcher(
+-        world_size,
+-        rank,
+-        hidden,
+-        norm_eps,
+-        torch.bfloat16,
+-        region_2rail.layout.slots,
+-        region_2rail.layout.flag_stride,
+-        0,
+-        has_addend=False,
+-        emit_mxfp8=False,
+-        release_dependents=False,
+-        use_pdl=True,
+-    )
+-
+-    gen = torch.Generator(device="cpu").manual_seed(1616)
+-    raw_inputs = [
+-        torch.randn((tokens, hidden), generator=gen).to(torch.bfloat16)
+-        for _ in range(world_size)
+-    ]
+-    res = torch.randn((tokens, 4, hidden), generator=gen).to(torch.bfloat16).to(device)
+-    prev_post = torch.randn((tokens, 4), generator=gen, dtype=torch.float32).to(device)
+-    prev_comb = torch.randn((tokens, 4, 4), generator=gen, dtype=torch.float32).to(device)
+-    pre_mix = torch.randn((tokens, 4), generator=gen, dtype=torch.float32).to(device)
+-    norm_w = (0.75 + 0.25 * torch.randn((hidden,), generator=gen)).to(
+-        dtype=torch.bfloat16, device=device
+-    )
+-    x_gpu = raw_inputs[rank].to(device)
+-
+-    # 1. Run on 2-rail region (both hca=0 and hca=1 flags set).
+-    for peer in range(world_size):
+-        if peer == rank:
+-            continue
+-        region_2rail.write_peer_payload(peer, 1, raw_inputs[peer])
+-        region_2rail.write_peer_flag(peer, 1, 0, 1)
+-        region_2rail.write_peer_flag(peer, 1, 1, 1)
+-    out_2rail = torch.empty_like(res)
+-    y_2rail = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+-    s2, t2 = region_2rail.counter_addresses(grid_blocks)
+-    launcher(
+-        x_gpu.data_ptr(), res.data_ptr(), prev_post.data_ptr(), prev_comb.data_ptr(),
+-        pre_mix.data_ptr(), norm_w.data_ptr(), out_2rail.data_ptr(), y_2rail.data_ptr(),
+-        tokens, nbytes,
+-        region_2rail.recv_base, region_2rail.flag_base, region_2rail.send_base,
+-        region_2rail.ctrl_base, region_2rail.slot_bytes,
+-        region_2rail.epoch_address, s2, t2, region_2rail.ready_address,
+-        region_2rail.poison_address, 100_000, grid_blocks,
+-    )
+-    torch.cuda.synchronize(device)
+-    assert int(region_2rail.ctrl_u64[1]) == 0
+-    assert int(region_2rail.counters_u64[0].item()) == 1
+-
+-    # 2. Forbid compilation and replay the exact same launcher on a 1-rail region
+-    #    (CTRL16_ACTIVE_RAILS == 1, writing only hca=0 flags while leaving hca=1 at 0).
+-    def _forbid_compile(*args, **kwargs):
+-        raise AssertionError("ABI-16 launcher must not recompile when switching 2-rail -> 1-rail")
+-
+-    monkeypatch.setattr(b12x_compiler, "compile", _forbid_compile)
+-    for peer in range(world_size):
+-        if peer == rank:
+-            continue
+-        region_1rail.write_peer_payload(peer, 1, raw_inputs[peer])
+-        region_1rail.write_peer_flag(peer, 1, 0, 1)
+-    out_1rail = torch.empty_like(res)
+-    y_1rail = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+-    s1, t1 = region_1rail.counter_addresses(grid_blocks)
+-    launcher(
+-        x_gpu.data_ptr(), res.data_ptr(), prev_post.data_ptr(), prev_comb.data_ptr(),
+-        pre_mix.data_ptr(), norm_w.data_ptr(), out_1rail.data_ptr(), y_1rail.data_ptr(),
+-        tokens, nbytes,
+-        region_1rail.recv_base, region_1rail.flag_base, region_1rail.send_base,
+-        region_1rail.ctrl_base, region_1rail.slot_bytes,
+-        region_1rail.epoch_address, s1, t1, region_1rail.ready_address,
+-        region_1rail.poison_address, 100_000, grid_blocks,
+-    )
+-    torch.cuda.synchronize(device)
+-    assert int(region_1rail.ctrl_u64[1]) == 0
+-    assert int(region_1rail.counters_u64[0].item()) == 1
+-    assert torch.equal(out_1rail.cpu().view(torch.uint8), out_2rail.cpu().view(torch.uint8))
+-    assert torch.equal(y_1rail.cpu().view(torch.uint8), y_2rail.cpu().view(torch.uint8))
+-
+-    # 3. Verify a 2-rail region with only hca=0 flags still times out waiting on rail 1.
+-    region_2rail_miss = _SimulatedRoceRegion(
+-        world_size=world_size, hca_count=2, device=device
+-    )
+-    for peer in range(world_size):
+-        if peer == rank:
+-            continue
+-        region_2rail_miss.write_peer_payload(peer, 1, raw_inputs[peer])
+-        region_2rail_miss.write_peer_flag(peer, 1, 0, 1)
+-    out_miss = torch.full_like(res, 5.0)
+-    y_miss = torch.full((tokens, hidden), 5.0, dtype=torch.bfloat16, device=device)
+-    sm, tm = region_2rail_miss.counter_addresses(grid_blocks)
+-    launcher(
+-        x_gpu.data_ptr(), res.data_ptr(), prev_post.data_ptr(), prev_comb.data_ptr(),
+-        pre_mix.data_ptr(), norm_w.data_ptr(), out_miss.data_ptr(), y_miss.data_ptr(),
+-        tokens, nbytes,
+-        region_2rail_miss.recv_base, region_2rail_miss.flag_base, region_2rail_miss.send_base,
+-        region_2rail_miss.ctrl_base, region_2rail_miss.slot_bytes,
+-        region_2rail_miss.epoch_address, sm, tm, region_2rail_miss.ready_address,
+-        region_2rail_miss.poison_address, 64, grid_blocks,
+-    )
+-    torch.cuda.synchronize(device)
+-    assert int(region_2rail_miss.ctrl_u64[1]) == 1
+-    assert int(region_2rail_miss.ctrl_u32[13]) == 1
+-    assert int(region_2rail_miss.counters_u64[0].item()) == 0
+diff --git a/tests/recipes/test_deepseek41_moe_sm_reservation.py b/tests/recipes/test_deepseek41_moe_sm_reservation.py
+index c493e6cc..ade8ab80 100644
+--- a/tests/recipes/test_deepseek41_moe_sm_reservation.py
++++ b/tests/recipes/test_deepseek41_moe_sm_reservation.py
+@@ -289,13 +289,27 @@ def test_decode_layer_keeps_zero_reserve_sms_with_active_arena_parallel(monkeypa
+     )
+     assert capacities[-1].reserve_sms == 6
+ 
+-    # Non-pipelined prefill keeps arena-floor inheritance for packed Engram block-0 prefetch overlap.
+-    decoder.PreparedLayer(
++    # Scoped ScratchArena reservations do not leak unrelated parallel edges into
++    # non-pipelined prefill when reserve_sms=None/0, while explicit reserve_sms=4
++    # (passed by PreparedDecoder for packed Engram block-0 prefetch) is honored and
++    # registering an unreserved prefill expert plan in a parallel edge still fails closed.
++    prefill_layer = decoder.PreparedLayer(
+         3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+         shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
+-        session=object(), name="layer3_prefill_inherit", workspace=arena, carry=False, defer_post=True,
++        session=object(), name="layer3_prefill_scoped", workspace=arena, carry=False, defer_post=True,
++    )
++    assert capacities[-1].reserve_sms == 0
++    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
++        arena.register_parallel(SimpleNamespace(name="engram_blk0"), prefill_layer.experts.plan, reserve_sms=4)
++
++    prefill_overlapped = decoder.PreparedLayer(
++        4, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
++        shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
++        session=object(), name="layer4_prefill_explicit", workspace=arena, carry=False, defer_post=True,
++        reserve_sms=4,
+     )
+     assert capacities[-1].reserve_sms == 4
++    arena.register_parallel(SimpleNamespace(name="engram_blk0"), prefill_overlapped.experts.plan, reserve_sms=4)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -657,11 +671,35 @@ def test_resolve_moe_reserve_sms_edge_cases():
+         moe.resolve_moe_reserve_sms(arena, None)
+     assert moe.resolve_moe_reserve_sms(arena, None, allow_none=True) == 0
+ 
+-    # overlap=False delegates to workspace.resolve_reserve_sms() without dropping caller floor.
++    # overlap=False returns caller reserve_sms without inheriting min_reserve_sms.
+     no_overlap = ScratchArena("cpu", overlap=False, min_reserve_sms=6)
++    assert moe.resolve_moe_reserve_sms(no_overlap, 0, exact_reserve_sms=False) == 0
++    assert moe.resolve_moe_reserve_sms(no_overlap, 6, exact_reserve_sms=False) == 6
+     assert moe.resolve_moe_reserve_sms(no_overlap, 0, exact_reserve_sms=True) == 0
+     assert moe.resolve_moe_reserve_sms(no_overlap, 6, exact_reserve_sms=True) == 6
+ 
++    # Unrelated parallel edges on an overlap arena do not leak into serial MoE calls,
++    # while per-plan edges apply when plan is supplied and exact_reserve_sms=False.
++    scoped = ScratchArena("cpu", overlap=True)
++    gather_plan = SimpleNamespace(name="attn_gather")
++    attn_plan = SimpleNamespace(name="attn_proj")
++    serial_moe_plan = SimpleNamespace(name="serial_decode_moe")
++    scoped.register_parallel(gather_plan, attn_plan, reserve_sms=4)
++    assert scoped.reserve_sms_floor == 4
++    assert moe.resolve_moe_reserve_sms(scoped, 0) == 0
++    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=serial_moe_plan) == 0
++    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=gather_plan) == 4
++    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=gather_plan, exact_reserve_sms=True) == 0
++    scoped.register_cooperative_plan(serial_moe_plan, reserve_sms=0)
++    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
++        scoped.register_parallel(SimpleNamespace(name="roce_gather"), serial_moe_plan, reserve_sms=4)
++
++    # Explicit arena-wide min_reserve_sms still dominates both default and exact calls.
++    floored = ScratchArena("cpu", overlap=True, min_reserve_sms=6)
++    assert moe.resolve_moe_reserve_sms(floored, 0) == 6
++    assert moe.resolve_moe_reserve_sms(floored, 8) == 8
++    assert moe.resolve_moe_reserve_sms(floored, 0, exact_reserve_sms=True) == 6
++
+     # Dual-probe prefers public min_reserve_sms before private _min_reserve_sms.
+     class PublicFloorArena(ScratchArena):
+         @property
+@@ -669,11 +707,14 @@ def test_resolve_moe_reserve_sms_edge_cases():
+             return 8
+ 
+     pub_arena = PublicFloorArena("cpu", min_reserve_sms=2)
++    assert moe.resolve_moe_reserve_sms(pub_arena, 0) == 8
+     assert moe.resolve_moe_reserve_sms(pub_arena, 0, exact_reserve_sms=True) == 8
+ 
+     # Missing both attributes fails closed with AttributeError rather than silently dropping floor.
+     broken = ScratchArena.__new__(ScratchArena)
+     broken.overlap = True
++    with pytest.raises(AttributeError, match="min_reserve_sms"):
++        moe.resolve_moe_reserve_sms(broken, 0)
+     with pytest.raises(AttributeError, match="min_reserve_sms"):
+         moe.resolve_moe_reserve_sms(broken, 0, exact_reserve_sms=True)
+ 
+@@ -928,7 +969,7 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
+     def _stub_plan(name: str):
+         return SimpleNamespace(name=name, memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
+ 
+-    def _capture(exact_reserve_sms: bool):
++    def _capture(reserve_sms: int, exact_reserve_sms: bool):
+         arena = ScratchArena(device, overlap=True)
+         arena.register_parallel(_stub_plan("prev_gather"), _stub_plan("prev_router"), reserve_sms=4)
+         out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+@@ -944,9 +985,9 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
+         op = moe.PreparedRoutedExperts(
+             x, experts, ids, probs, out,
+             session=session, name="experts", workspace=arena,
+-            reserve_sms=0, exact_reserve_sms=exact_reserve_sms,
++            reserve_sms=reserve_sms, exact_reserve_sms=exact_reserve_sms,
+         )
+-        assert op.reserve_sms == (0 if exact_reserve_sms else 4)
++        assert op.reserve_sms == reserve_sms
+         session.tune(show_progress=False)
+         arena.release_preparation()
+         op()
+@@ -957,8 +998,8 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
+         torch.cuda.synchronize(device)
+         return session, arena, graph, out
+ 
+-    s_base, a_base, g_base, out_base = _capture(False)
+-    s_exact, a_exact, g_exact, out_exact = _capture(True)
++    s_base, a_base, g_base, out_base = _capture(4, False)
++    s_exact, a_exact, g_exact, out_exact = _capture(0, True)
+     try:
+         for _ in range(3):
+             x.normal_(0, 0.25)
+@@ -1043,7 +1084,7 @@ def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
+ 
+     decode_shared_stream = side_streams.side_stream(device, "ds41-decode-shared", low_priority=True)
+ 
+-    def _capture(exact_reserve_sms: bool):
++    def _capture(reserve_sms: int, exact_reserve_sms: bool):
+         arena = ScratchArena(device, overlap=True)
+         arena.register_parallel(_stub_plan("prev_gather"), _stub_plan("prev_router"), reserve_sms=4)
+         out_routed = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+@@ -1060,9 +1101,9 @@ def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
+         op = moe.PreparedRoutedExperts(
+             x, experts, ids, probs, out_routed,
+             session=session, name="experts", workspace=arena,
+-            reserve_sms=0, exact_reserve_sms=exact_reserve_sms,
++            reserve_sms=reserve_sms, exact_reserve_sms=exact_reserve_sms,
+         )
+-        assert op.reserve_sms == (0 if exact_reserve_sms else 4)
++        assert op.reserve_sms == reserve_sms
+         shared_mlp = PreparedMLP(
+             x, sh_weights, sh_scratch.gate_up, sh_scratch.intermediate, sh_scratch.output,
+             session=session, name="shared", workspace=arena,
+@@ -1094,8 +1135,8 @@ def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
+         torch.cuda.synchronize(device)
+         return session, arena, graph, g_routed, g_shared, (op, shared_mlp, concurrent_shared, sh_scratch)
+ 
+-    s_base, a_base, g_base, routed_base, shared_base, _keep_base = _capture(False)
+-    s_exact, a_exact, g_exact, routed_exact, shared_exact, _keep_exact = _capture(True)
++    s_base, a_base, g_base, routed_base, shared_base, _keep_base = _capture(4, False)
++    s_exact, a_exact, g_exact, routed_exact, shared_exact, _keep_exact = _capture(0, True)
+     try:
+         for _ in range(3):
+             x.normal_(0, 0.25)
+-- 
+2.56.0
+

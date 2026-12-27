@@ -1,0 +1,9 @@
+{
+  "target_tokens": 955000,
+  "actual_prompt_tokens": 1005302,
+  "needle_found": true,
+  "reply": "TITANIUM-1M-SPARK",
+  "ttft_s": 562.316797343,
+  "decode_tps": 30.78005297271756,
+  "completion_tokens": 91
+}

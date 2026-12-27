@@ -1,0 +1,38 @@
+From dbe7191fb84948ddedf863de5f3e023c2685d72d Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 07:48:27 +0200
+Subject: [PATCH 09/11] fix(mistral5): align mtp_prefill_cap with
+ absorb_capacities for full prefill_chunk_size
+
+---
+ hyperflare_recipes/recipes/mistral5/bootstrap.py | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 87cf8994..2d3ba560 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -3605,8 +3605,10 @@ def _prepare_rank_body(
+                 max((b for b, _ in config.speculative_shapes), default=1),
+                 max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
+             )
++            absorb_caps = _absorb_capacities(config, slots)
+             mtp_prefill_cap = max(
+-                min(config.prefill_chunk_size, 1024) if model_cfg.partitions else config.prefill_chunk_size,
++                config.prefill_chunk_size,
++                max(absorb_caps),
+                 sample_rows,
+                 config.mixed_max_tokens,
+             )
+@@ -3629,7 +3631,7 @@ def _prepare_rank_body(
+                     logprob_runtime=logprob_collective,
+                     max_prefill_tokens=mtp_prefill_cap,
+                     decode_batch_capacities=_decode_batch_capacities(config, slots),
+-                    absorb_capacities=_absorb_capacities(config, slots),
++                    absorb_capacities=absorb_caps,
+                     max_verify_tokens=max_verify_tokens,
+                     min_verify_tokens=min((b * w for b, w in config.speculative_shapes), default=1),
+                     draft_batches=tuple(sorted({b for b, width in config.speculative_shapes if width > 1})),
+-- 
+2.56.0
+

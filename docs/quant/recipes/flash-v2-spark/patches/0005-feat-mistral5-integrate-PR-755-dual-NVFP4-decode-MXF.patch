@@ -1,0 +1,432 @@
+From 903b20892cd27fcc59ec37ecffc4aec76162b938 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 06:26:15 +0200
+Subject: [PATCH 05/11] feat(mistral5): integrate PR #755 dual-NVFP4 decode +
+ MXFP8 lm_head and fix upstream compatibility guards
+
+---
+ .../recipes/mistral5/bootstrap.py             | 75 +++++++++++++++++--
+ .../recipes/mistral5/decoder.py               |  6 +-
+ hyperflare_recipes/recipes/mistral5/gdp.py    |  4 +-
+ hyperflare_recipes/recipes/mistral5/recipe.py | 32 ++++++--
+ .../recipes/mistral5/weights.py               | 27 ++++---
+ tests/mistral5/test_dual_nvfp4_and_lm_head.py | 61 +++++++++++++++
+ 6 files changed, 176 insertions(+), 29 deletions(-)
+ create mode 100644 tests/mistral5/test_dual_nvfp4_and_lm_head.py
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 7bf8c5e2..87cf8994 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -413,7 +413,7 @@ def _collective_runtimes(
+             vocab_gather_rows * (VOCABULARY // world_size) * 4,
+             sample_rows * 256 * 4,
+         )
+-        if model_cfg.partition_embedding:
++        if getattr(model_cfg, "partition_embedding", False):
+             gather_bytes = max(gather_bytes, max_tokens * (model_cfg.dim // world_size) * 2)
+         dsa_cfg = getattr(model_cfg, "dsa", None)
+         if config.context_parallel and dsa_cfg is not None:
+@@ -579,6 +579,10 @@ class PreparationConfig(BasePreparationConfig):
+     def lm_head_quantization(self) -> str | None:
+         return self.parameters.lm_head_quantization.lm_head_quantization
+ 
++    @property
++    def dual_nvfp4_decode(self) -> bool:
++        return bool(self.parameters.dual_nvfp4_decode)
++
+     @property
+     def mtp(self) -> bool:
+         return (
+@@ -642,13 +646,13 @@ class PreparationConfig(BasePreparationConfig):
+     @property
+     def prefill_capacities(self) -> tuple[int, ...]:
+         capacities = prefill_capacities(self.prefill_chunk_size)
+-        small = tuple(n for n in (64, 128) if n < capacities[0])
+         if self.parameters.screened_bf16_proposals and self.prefill_chunk_size in (8192, 12288, 16384):
++            small = tuple(n for n in (64, 128) if n < capacities[0])
+             # Fill the gaps where a small overrun would double the scheduled
+             # rows or force an extra pass through every layer.
+             prompt_rows = range(2048, self.prefill_chunk_size, 1024)
+             return tuple(sorted({*small, *capacities, 192, 384, 768, 1536, *prompt_rows}))
+-        return small + capacities
++        return capacities
+ 
+     @property
+     def batch_capacities(self) -> tuple[int, ...]:
+@@ -698,9 +702,9 @@ class PreparationConfig(BasePreparationConfig):
+             raise ValueError(
+                 f"gdp_quantization must be None, 'mxfp8', or 'mxfp8-a16', got {self.gdp_quantization!r}"
+             )
+-        if self.lm_head_quantization not in (None, "bf12"):
++        if self.lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
+             raise ValueError(
+-                f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
++                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {self.lm_head_quantization!r}"
+             )
+         if self.expert_scale_compression not in (None, "csf"):
+             raise ValueError(
+@@ -1678,7 +1682,7 @@ class _MTPCollectives:
+         op = self._vocab_ag.get(rows)
+         if op is None:
+             raise KeyError(f"no prepared MTP vocab all-gather for {rows} rows")
+-        if rows in self._restore_proposals:
++        if rows in getattr(self, "_restore_proposals", ()):
+             gathered = op(local_logits)
+             return self._restore_proposals[rows](gathered, out)
+         return op(local_logits, out)
+@@ -2993,6 +2997,9 @@ def _preparation_identities(
+     if config.lm_head_quantization is not None:
+         tuning_payload["lm_head_quantization"] = config.lm_head_quantization
+         forward_namespace["lm_head_quantization"] = config.lm_head_quantization
++    if config.dual_nvfp4_decode:
++        tuning_payload["dual_nvfp4_decode"] = True
++        forward_namespace["dual_nvfp4_decode"] = True
+     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+     identity = hashlib.sha256(
+         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
+@@ -3227,6 +3234,7 @@ def prepare_rank(
+         release_unused()
+         torch.cuda.empty_cache()
+ 
++        decode_weights = _nvfp4_decode_weights(weights) if config.dual_nvfp4_decode else weights
+         return _prepare_rank_body(
+             snapshot,
+             config,
+@@ -3243,6 +3251,7 @@ def prepare_rank(
+             vision_weights=vision_weights,
+             tiered=tiered,
+             cleanup=cleanup,
++            decode_weights=decode_weights,
+         )
+     except BaseException:
+         cleanup.close()
+@@ -3286,6 +3295,53 @@ class _RankCleanup:
+             self.tiered.close()
+ 
+ 
++def _nvfp4_decode_weights(weights: Mistral5Weights) -> Mistral5Weights:
++    """Copy block-level MXFP8 projections to NVFP4 for decode and speculative verify only.
++
++    Prefill decoders retain the original MXFP8 weights and scratch sizing.
++    """
++    import dataclasses
++    from b12x.gemm.blockscaled import MXFP8LinearWeight
++    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
++    from .mlp import UngatedMLPWeights
++    from .weights import GDPWeights, LatentMoEWeights, SparseMQAWeights
++
++    converted: dict[int, object] = {}
++
++    def conv(weight):
++        if not isinstance(weight, MXFP8LinearWeight):
++            return weight
++        key = id(weight)
++        if key not in converted:
++            converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
++        return converted[key]
++
++    def conv_mlp(mlp):
++        if not isinstance(mlp, UngatedMLPWeights):
++            return mlp
++        return dataclasses.replace(mlp, w1=conv(mlp.w1), w2=conv(mlp.w2))
++
++    blocks = []
++    for block in weights.blocks:
++        mixer = block.mixer
++        if isinstance(mixer, GDPWeights):
++            mixer = dataclasses.replace(mixer, wqkv_gate=conv(mixer.wqkv_gate), wo=conv(mixer.wo))
++        elif isinstance(mixer, SparseMQAWeights):
++            indexer = mixer.indexer
++            if indexer is not None:
++                indexer = dataclasses.replace(indexer, wq_b=conv(indexer.wq_b))
++            mixer = dataclasses.replace(
++                mixer, qkv_proj=conv(mixer.qkv_proj), wo=conv(mixer.wo), indexer=indexer
++            )
++        ffn = block.ffn
++        if isinstance(ffn, UngatedMLPWeights):
++            ffn = conv_mlp(ffn)
++        elif isinstance(ffn, LatentMoEWeights):
++            ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
++        blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
++    return dataclasses.replace(weights, blocks=tuple(blocks))
++
++
+ def _prepare_rank_body(
+     snapshot: Path,
+     config: PreparationConfig,
+@@ -3303,7 +3359,10 @@ def _prepare_rank_body(
+     vision_weights,
+     tiered: TieredMoeAttachment,
+     cleanup: _RankCleanup,
++    decode_weights: Mistral5Weights | None = None,
+ ) -> PreparedModel:
++    if decode_weights is None:
++        decode_weights = weights
+     with phase(progress, "Allocate model state and collectives"):
+         has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
+         if has_global_kv_tap:
+@@ -3553,7 +3612,7 @@ def _prepare_rank_body(
+             )
+             with verification_rows():
+                 spec_ctx = _SpeculativeContext(
+-                    weights,
++                    decode_weights,
+                     pool,
+                     requests,
+                     inputs,
+@@ -3977,7 +4036,7 @@ def _prepare_rank_body(
+                     )
+                     with verification_rows():
+                         decoder = PreparedMistral5Decoder(
+-                            weights,
++                            decode_weights,
+                             pool,
+                             meta,
+                             mode="decode",
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index e659c91a..b075cdc5 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -931,9 +931,9 @@ def decoder_needs_tiered_prefill_acc(
+ 
+ 
+ def _is_mxfp8_weight(weight) -> bool:
+-    from .exact_mx import ExactMX
++    from b12x.gemm.blockscaled import MXFP8LinearWeight
+ 
+-    return not isinstance(weight, (torch.Tensor, ExactMatrix, ExactMX))
++    return isinstance(weight, MXFP8LinearWeight)
+ 
+ 
+ def _steer_residual_update(
+@@ -1903,7 +1903,7 @@ class PreparedMistral5Decoder:
+ 
+     def close(self) -> None:
+         """Deregister side-stream closures so deleted decoders release pinned MoE, MQA, and DCP tasks."""
+-        if self.row_prefill is not None:
++        if getattr(self, "row_prefill", None) is not None:
+             self.row_prefill.close()
+         for block in self.blocks:
+             if block.routed_task is not None:
+diff --git a/hyperflare_recipes/recipes/mistral5/gdp.py b/hyperflare_recipes/recipes/mistral5/gdp.py
+index 0ca981a5..b2c532eb 100644
+--- a/hyperflare_recipes/recipes/mistral5/gdp.py
++++ b/hyperflare_recipes/recipes/mistral5/gdp.py
+@@ -1353,10 +1353,10 @@ class PreparedGDP:
+                     set_binding=lambda binding: setattr(self, "recurrent_binding", binding),
+                 )
+ 
+-        from .exact_mx import ExactMX
++        from b12x.gemm.blockscaled import MXFP8LinearWeight
+ 
+         self.o_norm_weight = weights.o_norm.view(self.local_heads, self.v_head_dim)
+-        wo_is_quantized = not isinstance(weights.wo, (torch.Tensor, ExactMX))
++        wo_is_quantized = isinstance(weights.wo, MXFP8LinearWeight)
+         use_gated_mx = (
+             wo_is_quantized
+             and scratch.gated_mx is not None
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 41a499e2..386a4f6d 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -271,8 +271,12 @@ def _inspect_replacement(metadata, checkpoint):
+         # The fixed cost includes replicated text tensors. A TP2 column shard
+         # removes half the BF16 table from each rank, including plain decode.
+         saved = cfg.vocab_size * cfg.dim if cfg.partition_embedding else 0
+-        plain = replace(plain, weight_offsets=(delta, -delta), graph_bytes=plain.graph_bytes - saved)
+-        spec = replace(spec, weight_offsets=(delta, -delta), graph_bytes=spec.graph_bytes - saved)
++        if hasattr(plain, "weight_offsets"):
++            plain = replace(plain, weight_offsets=(delta, -delta), graph_bytes=plain.graph_bytes - saved)
++            spec = replace(spec, weight_offsets=(delta, -delta), graph_bytes=spec.graph_bytes - saved)
++        else:
++            plain = replace(plain, graph_bytes=plain.graph_bytes - saved)
++            spec = replace(spec, graph_bytes=spec.graph_bytes - saved)
+     return replace(
+         checkpoint,
+         alias="mistral5-flash",
+@@ -664,11 +668,11 @@ class LMHeadQuantizationParameters(ParameterGroup):
+     lm_head_quantization: str | None = param(
+         None,
+         flag="--lm-head-quantization",
+-        choices=("bf12",),
++        choices=("bf12", "mxfp8", "nvfp4"),
+         scope=ParameterScope.TARGET_WEIGHT,
+         default_label="checkpoint precision",
+-        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
+-        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
++        help="pack target lm_head as bit-exact BF12 + CSR (SM120/SM121), MXFP8 (~50% bandwidth),"
++        " or NVFP4 (~25% bandwidth, higher KLD); reduces bandwidth-bound vocabulary projection",
+         status_label=lambda v: f"lm_head {v}" if v else None,
+     )
+ 
+@@ -697,6 +701,17 @@ class Mistral5Parameters(RecipeParameters):
+     )
+     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
++    dual_nvfp4_decode: bool = param(
++        False,
++        flag="--dual-nvfp4-decode",
++        group="advanced options",
++        scope=ParameterScope.TARGET_WEIGHT,
++        help=(
++            "keep MXFP8 dense projections for prefill while also storing NVFP4 copies for"
++            " decode and speculative verification; halves dense decode bandwidth"
++        ),
++        status_label=lambda v: "dual NVFP4 decode" if v else None,
++    )
+     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+     screened_bf16_proposals: bool = param(
+         False,
+@@ -919,8 +934,13 @@ class Mistral5Parameters(RecipeParameters):
+         elif gdp_q == "mxfp8-a16" and context.world_size == 2:
+             for rows, cols in ((15360, 5632), (5632, 1280)):
+                 weights_bytes -= 40 * (rows * cols * 2 - mxfp8_packed_bytes(rows, cols))
+-        if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
++        lm_fmt = self.lm_head_quantization.lm_head_quantization
++        if lm_fmt == "bf12" and context.world_size is not None:
+             weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
++        elif lm_fmt in ("mxfp8", "nvfp4") and context.world_size is not None:
++            bf16_head = (_VOCAB_SIZE * hidden_size * 2) // max(1, context.world_size)
++            quant_head = _draft_head_bytes(lm_fmt, context.world_size, hidden_size=hidden_size)
++            weights_bytes = max(0, weights_bytes - max(0, bf16_head - quant_head))
+         if self.uses_low_vram_host_mapped_weights(context):
+             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
+             world = max(1, context.world_size or 1)
+diff --git a/hyperflare_recipes/recipes/mistral5/weights.py b/hyperflare_recipes/recipes/mistral5/weights.py
+index e594d8f9..6f72b3ce 100644
+--- a/hyperflare_recipes/recipes/mistral5/weights.py
++++ b/hyperflare_recipes/recipes/mistral5/weights.py
+@@ -548,9 +548,9 @@ class Mistral5Weights:
+             )
+         if quantize_gdp and gdp_quantization is None:
+             gdp_quantization = "mxfp8-a16"
+-        if lm_head_quantization not in (None, "bf12"):
++        if lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
+             raise ValueError(
+-                f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
++                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {lm_head_quantization!r}"
+             )
+         if expert_scale_compression not in (None, "csf"):
+             raise ValueError(
+@@ -589,9 +589,7 @@ class Mistral5Weights:
+                 else:
+                     embedding = loader.load_embeddings()
+                 readout_logit, norm = loader.load_readout()
+-                if lm_head_quantization == "bf12":
+-                    from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+-
++                if lm_head_quantization in ("bf12", "mxfp8", "nvfp4"):
+                     raw_lm_head = loader.load_lm_head(temporary=True)
+                     if load_mtp and tether is None and draft_head_quantization is not None:
+                         mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
+@@ -601,9 +599,18 @@ class Mistral5Weights:
+                             norm_weight=mtp_norm,
+                         )
+                         del mtp_norm
+-                    lm_head: torch.Tensor | PackedReadout | object = pack_bf12_csr_head(
+-                        raw_lm_head, group=group if shard.world_size > 1 else None
+-                    )
++                    if lm_head_quantization == "bf12":
++                        from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
++
++                        lm_head: torch.Tensor | PackedReadout | object = pack_bf12_csr_head(
++                            raw_lm_head, group=group if shard.world_size > 1 else None
++                        )
++                    else:
++                        lm_head = _quantize_draft_head(
++                            raw_lm_head,
++                            lm_head_quantization,
++                            norm_weight=norm,
++                        )
+                     del raw_lm_head
+                 elif readout_group is not None:
+                     from .bf16_proposal import proposal_columns
+@@ -619,7 +626,7 @@ class Mistral5Weights:
+                     del raw_head, rows, gain, columns
+                 else:
+                     lm_head = loader.load_lm_head()
+-            if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
++            if lm_head_quantization in ("bf12", "mxfp8", "nvfp4") and torch.device(device).type == "cuda":
+                 gc.collect()
+                 torch.cuda.empty_cache()
+             # Group 4 MoE blocks per transient scope to bound repacking scratch without per-block MemPool churn.
+@@ -1517,7 +1524,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
+         """Load packed MXFP4 routed experts sharded along ``expert_hidden_dim / tp``."""
+         self._require_open()
+         moe_cfg = self.config.moe
+-        widths = dict(self.config.compact_widths).get(prefix)
++        widths = dict(getattr(self.config, "compact_widths", ())).get(prefix)
+         if widths is not None:
+             if expert_ids is not None or not prepare_b12x:
+                 raise ValueError("compact Flash requires the complete rank-local expert bank")
+diff --git a/tests/mistral5/test_dual_nvfp4_and_lm_head.py b/tests/mistral5/test_dual_nvfp4_and_lm_head.py
+new file mode 100644
+index 00000000..d2a051b4
+--- /dev/null
++++ b/tests/mistral5/test_dual_nvfp4_and_lm_head.py
+@@ -0,0 +1,61 @@
++"""CPU unit tests for Mistral 5 --dual-nvfp4-decode and MXFP8/NVFP4 --lm-head-quantization."""
++from __future__ import annotations
++
++import pytest
++import torch
++
++from hyperflare_recipes.recipes.mistral5.bootstrap import (
++    PreparationConfig,
++    _preparation_identities,
++)
++from hyperflare_recipes.recipes.mistral5.decoder import _is_mxfp8_weight
++from hyperflare_recipes.recipes.mistral5.recipe import (
++    LMHeadQuantizationParameters,
++    Mistral5Parameters,
++)
++
++
++def test_lm_head_quantization_accepts_bf12_mxfp8_nvfp4() -> None:
++    for fmt in (None, "bf12", "mxfp8", "nvfp4"):
++        params = Mistral5Parameters(
++            lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization=fmt)
++        )
++        cfg = PreparationConfig(parameters=params)
++        assert cfg.lm_head_quantization == fmt
++
++    with pytest.raises(ValueError, match="lm_head_quantization"):
++        PreparationConfig(
++            parameters=Mistral5Parameters(
++                lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="int4")
++            )
++        )
++
++
++def test_dual_nvfp4_decode_default_and_identity_separation() -> None:
++    base_cfg = PreparationConfig(parameters=Mistral5Parameters())
++    assert base_cfg.dual_nvfp4_decode is False
++
++    dual_cfg = PreparationConfig(parameters=Mistral5Parameters(dual_nvfp4_decode=True))
++    assert dual_cfg.dual_nvfp4_decode is True
++
++    mxfp8_cfg = PreparationConfig(
++        parameters=Mistral5Parameters(
++            dual_nvfp4_decode=True,
++            lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="mxfp8"),
++        )
++    )
++
++    t0, ns0, i0 = _preparation_identities({"dim": 3072}, ["h0"], base_cfg, 2)
++    t1, ns1, i1 = _preparation_identities({"dim": 3072}, ["h0"], dual_cfg, 2)
++    t2, ns2, i2 = _preparation_identities({"dim": 3072}, ["h0"], mxfp8_cfg, 2)
++
++    assert ns0 == {}
++    assert ns1 == {"dual_nvfp4_decode": True}
++    assert ns2 == {"dual_nvfp4_decode": True, "lm_head_quantization": "mxfp8"}
++    assert len({t0, t1, t2}) == 3
++    assert len({i0, i1, i2}) == 3
++
++
++def test_is_mxfp8_weight_rejects_non_mxfp8_objects() -> None:
++    assert _is_mxfp8_weight(torch.zeros(4, 4)) is False
++    assert _is_mxfp8_weight(object()) is False
+-- 
+2.56.0
+

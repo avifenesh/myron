@@ -1,0 +1,94 @@
+From 3c045ace25a114c60af57b8b129985b4903eaa3e Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 06:29:43 +0200
+Subject: [PATCH 06/11] fix(mistral5): guard close() attributes and align
+ dual-NVFP4 test params
+
+---
+ .../recipes/mistral5/decoder.py               |  6 +++---
+ tests/mistral5/test_dual_nvfp4_and_lm_head.py | 21 ++++++++++++-------
+ 2 files changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index b075cdc5..473c895d 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -1906,11 +1906,11 @@ class PreparedMistral5Decoder:
+         if getattr(self, "row_prefill", None) is not None:
+             self.row_prefill.close()
+         for block in self.blocks:
+-            if block.routed_task is not None:
++            if getattr(block, "routed_task", None) is not None:
+                 block.routed_task.close()
+-            if block.shared_reduction is not None:
++            if getattr(block, "shared_reduction", None) is not None:
+                 block.shared_reduction.close()
+-            if block.route_transfer is not None:
++            if getattr(block, "route_transfer", None) is not None:
+                 block.route_transfer.close()
+             if hasattr(block.mixer, "close"):
+                 block.mixer.close()
+diff --git a/tests/mistral5/test_dual_nvfp4_and_lm_head.py b/tests/mistral5/test_dual_nvfp4_and_lm_head.py
+index d2a051b4..ec6a901c 100644
+--- a/tests/mistral5/test_dual_nvfp4_and_lm_head.py
++++ b/tests/mistral5/test_dual_nvfp4_and_lm_head.py
+@@ -1,6 +1,8 @@
+ """CPU unit tests for Mistral 5 --dual-nvfp4-decode and MXFP8/NVFP4 --lm-head-quantization."""
+ from __future__ import annotations
+ 
++from dataclasses import replace
++
+ import pytest
+ import torch
+ 
+@@ -10,36 +12,39 @@ from hyperflare_recipes.recipes.mistral5.bootstrap import (
+ )
+ from hyperflare_recipes.recipes.mistral5.decoder import _is_mxfp8_weight
+ from hyperflare_recipes.recipes.mistral5.recipe import (
++    RECIPE,
+     LMHeadQuantizationParameters,
+-    Mistral5Parameters,
+ )
+ 
+ 
+ def test_lm_head_quantization_accepts_bf12_mxfp8_nvfp4() -> None:
+     for fmt in (None, "bf12", "mxfp8", "nvfp4"):
+-        params = Mistral5Parameters(
+-            lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization=fmt)
++        params = replace(
++            RECIPE.parameters,
++            lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization=fmt),
+         )
+         cfg = PreparationConfig(parameters=params)
+         assert cfg.lm_head_quantization == fmt
+ 
+     with pytest.raises(ValueError, match="lm_head_quantization"):
+         PreparationConfig(
+-            parameters=Mistral5Parameters(
+-                lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="int4")
++            parameters=replace(
++                RECIPE.parameters,
++                lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="int4"),
+             )
+         )
+ 
+ 
+ def test_dual_nvfp4_decode_default_and_identity_separation() -> None:
+-    base_cfg = PreparationConfig(parameters=Mistral5Parameters())
++    base_cfg = PreparationConfig(parameters=RECIPE.parameters)
+     assert base_cfg.dual_nvfp4_decode is False
+ 
+-    dual_cfg = PreparationConfig(parameters=Mistral5Parameters(dual_nvfp4_decode=True))
++    dual_cfg = PreparationConfig(parameters=replace(RECIPE.parameters, dual_nvfp4_decode=True))
+     assert dual_cfg.dual_nvfp4_decode is True
+ 
+     mxfp8_cfg = PreparationConfig(
+-        parameters=Mistral5Parameters(
++        parameters=replace(
++            RECIPE.parameters,
+             dual_nvfp4_decode=True,
+             lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="mxfp8"),
+         )
+-- 
+2.56.0
+

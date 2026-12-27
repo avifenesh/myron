@@ -1,0 +1,42 @@
+From bc20612f2c3654c40a7288d0079823a47dae4471 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 06:35:35 +0200
+Subject: [PATCH 07/11] fix(mistral5): guard row_prefill in decoder
+ _embedding_views/forward_embeddings for packed prefill
+
+---
+ hyperflare_recipes/recipes/mistral5/decoder.py | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index 473c895d..61b938b4 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -1661,12 +1661,13 @@ class PreparedMistral5Decoder:
+ 
+     def _embedding_views(self, embeddings):
+         streams = self.scratch.streams
+-        if self.row_prefill is None:
++        row_prefill = getattr(self, "row_prefill", None)
++        if row_prefill is None:
+             return embeddings, streams
+         # At entry the three values are identical. Use a read-only
+         # broadcast for the full grid and expand just the local rows
+         # into independent storage for subsequent in-place writes.
+-        return embeddings[self.row_prefill.rows], embeddings[:, None, :].expand(-1, streams.shape[1], -1)
++        return embeddings[row_prefill.rows], embeddings[:, None, :].expand(-1, streams.shape[1], -1)
+ 
+     def forward_embeddings(
+         self,
+@@ -1716,7 +1717,7 @@ class PreparedMistral5Decoder:
+         last_idx = len(self.blocks) - 1
+         token_scale = meta.steering_scale
+ 
+-        row_prefill = self.row_prefill
++        row_prefill = getattr(self, "row_prefill", None)
+         for idx, block in enumerate(self.blocks):
+             spec = block.spec
+             side_outputs: list[torch.Tensor] | None = None
+-- 
+2.56.0
+

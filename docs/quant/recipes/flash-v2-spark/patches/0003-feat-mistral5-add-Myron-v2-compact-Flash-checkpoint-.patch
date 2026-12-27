@@ -1,0 +1,528 @@
+From c0d4a8231e7f28b9db40b8f52e02da493986ab02 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 06:20:41 +0200
+Subject: [PATCH 03/11] feat(mistral5): add Myron v2 compact Flash checkpoint
+ support
+
+Add Myron v2 (myron.flash.mxfp4.2) loading and budgeting hooks for Mistral 5 Flash TP2 on GB10 while preserving upstream origin/main features.
+
+- Decode optional sparse high-nibble overflow rows (up_scale_overflow_rows, down_scale_overflow_rows) via decode_scales_v2 in compact.py and weights.py, passing zero-overflow banks through unchanged and guarding scale staging.
+- Load pre-quantized OCP MXFP8 dense weights (float8_e4m3fn + uint8 UE8M0 qscale_weight) directly into MXFP8LinearWeight in weights.py alongside the BF16 + FP32 qscale_weight path, covering GDP, Sparse MQA, dense FFN, shared experts, MoE latent projections, and MTP dense projections.
+- Wire gdp_activation_mode through decoder.py and bootstrap.py so --gdp-quantization mxfp8-a16 keeps BF16 activations on GDP while --gdp-quantization mxfp8 uses upstream auto/fused MXFP8 activations.
+- Deduplicate PreparationConfig.speculative_widths (preserving both tiered offload width-3 and screened proposal prefix widths) and RECIPE.verification_rows.
+---
+ .../recipes/mistral5/bootstrap.py             |  28 +--
+ .../recipes/mistral5/compact.py               |  40 ++++
+ .../recipes/mistral5/decoder.py               |  18 +-
+ hyperflare_recipes/recipes/mistral5/recipe.py |   5 +-
+ .../recipes/mistral5/weights.py               | 177 ++++++++++++++++--
+ 5 files changed, 229 insertions(+), 39 deletions(-)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 165e127a..7bf8c5e2 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -561,16 +561,19 @@ class PreparationConfig(BasePreparationConfig):
+ 
+     @property
+     def speculative_widths(self) -> tuple[int, ...]:
+-        base = super().speculative_widths
++        widths = super().speculative_widths
++        if self.parameters.screened_bf16_proposals and widths[-1] > 4:
++            # The TP2 deployment can serve any shorter fixed prefix from the same graph catalog.
++            return tuple(range(1, widths[-1] + 1))
+         if (
+             self.parameters.speculation is not None
+             and self.parameters.speculation.adaptive
+             and self.parameters.speculation.draft_tokens == 3
+             and self.tiered_moe_offload.enabled
+-            and 3 not in base
++            and 3 not in widths
+         ):
+-            return tuple(sorted((*base, 3)))
+-        return base
++            return tuple(sorted((*widths, 3)))
++        return widths
+ 
+     @property
+     def lm_head_quantization(self) -> str | None:
+@@ -583,14 +586,6 @@ class PreparationConfig(BasePreparationConfig):
+             and max(self.speculative_widths, default=1) > 1
+         )
+ 
+-    @property
+-    def speculative_widths(self) -> tuple[int, ...]:
+-        widths = super().speculative_widths
+-        if self.parameters.screened_bf16_proposals and widths[-1] > 4:
+-            # The TP2 deployment can serve any shorter fixed prefix from the same graph catalog.
+-            return tuple(range(1, widths[-1] + 1))
+-        return widths
+-
+     @property
+     def max_draft_tokens(self) -> int:
+         if not self.mtp:
+@@ -1725,6 +1720,7 @@ class _SpeculativeContext:
+         max_conv_batch: int | None = None,
+         max_record_slots: int | None = None,
+         screened_bf16_proposals: bool = False,
++        gdp_activation_mode: str | None = None,
+     ) -> None:
+         device = pool.backing.device
+         blocks = int(inputs.page_tables.shape[1])
+@@ -1761,6 +1757,7 @@ class _SpeculativeContext:
+         self.page_tokens = page_tokens
+         self.offload_overlap = bool(offload_overlap)
+         self.mtp_local_window = mtp_local_window
++        self.gdp_activation_mode = gdp_activation_mode
+         self.has_paged_mtp = mtp_local_window is None and weights.tether is None
+         self.collectives = dict(
+             runtime=runtime,
+@@ -1901,7 +1898,7 @@ class _SpeculativeContext:
+             weights,
+             min_verify_tokens,
+             max_verify_tokens,
+-            activation_mode="auto",
++            activation_mode="auto" if gdp_activation_mode is None else gdp_activation_mode,
+             session=session,
+             device=device,
+         )
+@@ -2010,6 +2007,7 @@ class _PreparedSpeculativeRound:
+             max_width=width,
+             gdp_records=self.gdp_records,
+             gather_logits=not self.vocabulary_parallel,
++            gdp_activation_mode=ctx.gdp_activation_mode,
+             runtime=ctx.runtime,
+             vocabulary_runtime=ctx.vocabulary_runtime,
+             coordinator=ctx.coordinator,
+@@ -3536,6 +3534,7 @@ def _prepare_rank_body(
+             vision_rotary = build_pixtral_rotary_cache(vision_weights.spec, device)
+             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+ 
++        gdp_activation_mode = "a16" if config.gdp_quantization == "mxfp8-a16" else None
+         spec_ctx: _SpeculativeContext | None = None
+         if config.mtp:
+             mixed_spec_records = max(
+@@ -3584,6 +3583,7 @@ def _prepare_rank_body(
+                     max_conv_batch=max_conv_batch,
+                     max_record_slots=max(max_verify_tokens, mixed_spec_records),
+                     screened_bf16_proposals=config.parameters.screened_bf16_proposals,
++                    gdp_activation_mode=gdp_activation_mode,
+                 )
+             if has_paged_mtp:
+                 assert spec_ctx.draft_tables is not None
+@@ -3811,6 +3811,7 @@ def _prepare_rank_body(
+                 scratch=cap_scratch,
+                 name=f"prefill{cap}",
+                 stream_overlap=prefill_stream_overlap,
++                gdp_activation_mode=gdp_activation_mode,
+                 indexer_supertile_k=prefill_indexer_supertile_k,
+                 runtime=prefill_runtime,
+                 vocabulary_runtime=vocabulary_collective,
+@@ -3985,6 +3986,7 @@ def _prepare_rank_body(
+                             moe_workspace=workspaces.moe,
+                             name=name,
+                             stream_overlap=config.stream_overlap,
++                            gdp_activation_mode=gdp_activation_mode,
+                             runtime=collective,
+                             vocabulary_runtime=vocabulary_collective,
+                             coordinator=coordinator,
+diff --git a/hyperflare_recipes/recipes/mistral5/compact.py b/hyperflare_recipes/recipes/mistral5/compact.py
+index 0a00a79d..ecef1a13 100644
+--- a/hyperflare_recipes/recipes/mistral5/compact.py
++++ b/hyperflare_recipes/recipes/mistral5/compact.py
+@@ -18,6 +18,46 @@ from ignition.preparation.rebuild_manifest import weight_container
+ from ignition.preparation.triton import launch_triton, prepare_triton
+ 
+ 
++def decode_scales_v2(
++    packed: torch.Tensor,
++    *,
++    group: int,
++    overflow_rows: torch.Tensor | None = None,
++    overflow_high: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Reconstruct full uint8 E8M0 scales from Myron v2 4-bit delta packing plus sparse high nibbles."""
++    if packed.dtype != torch.uint8:
++        raise ValueError(f"Expected uint8 packed scales, got {packed.dtype}")
++    if group == 128:
++        width = 1536
++        if packed.shape[-1] != 780:
++            raise ValueError(f"Expected 780-byte packed down_scale, got {tuple(packed.shape)}")
++        low_bytes = packed[..., : width // 2].reshape(-1, 64)
++        base = packed[..., width // 2 :].reshape(-1, 1)
++        delta = torch.cat((low_bytes & 15, low_bytes >> 4), dim=-1)
++    elif group == 48:
++        width = 48
++        if packed.shape[-1] != 25:
++            raise ValueError(f"Expected 25-byte packed up_scale, got {tuple(packed.shape)}")
++        rows = packed.reshape(-1, 25)
++        low_bytes = rows[:, :-1]
++        delta = torch.stack((low_bytes & 15, low_bytes >> 4), dim=-1).flatten(-2)
++        base = rows[:, -1:]
++    else:
++        raise ValueError(f"Unsupported Myron v2 scale group size: {group}")
++    if overflow_rows is not None:
++        if overflow_high is None:
++            raise ValueError("overflow_rows requires matching overflow_high tensor")
++        ov_rows = overflow_rows.long()
++        if group == 128:
++            hi = torch.cat((overflow_high & 15, overflow_high >> 4), dim=-1)
++        else:
++            hi = torch.stack((overflow_high & 15, overflow_high >> 4), dim=-1).flatten(-2)
++        delta = delta.clone()
++        delta[ov_rows] |= hi << 4
++    return (delta + base).reshape(*packed.shape[:-1], width).contiguous()
++
++
+ def _low_exponents(scales):
+     """Can the pair conversion use a replicated sign bit as a zero byte?"""
+     if scales.shape[-1] == 1536:
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index 09b49792..e659c91a 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -994,6 +994,7 @@ class PreparedMistral5Decoder:
+         compute_logits: bool = True,
+         gather_logits: bool = True,
+         activation_mode: str = "auto",
++        gdp_activation_mode: str | None = None,
+         indexer_supertile_k: int = 0,
+         runtime=None,
+         vocabulary_runtime=None,
+@@ -1082,15 +1083,22 @@ class PreparedMistral5Decoder:
+         any_mxfp8 = decoder_weights_have_mxfp8_inputs(weights)
+         has_tiered_moe = decoder_weights_have_tiered_moe(weights)
+         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
++        eff_gdp_activation_mode = activation_mode if gdp_activation_mode is None else gdp_activation_mode
+         use_fused_mxfp8 = _should_emit_fused_mxfp8(
+             self.tokens,
+             activation_mode=activation_mode,
+             session=session,
+             device=self.device,
+         )
++        use_fused_gdp_mxfp8 = _should_emit_fused_mxfp8(
++            self.tokens,
++            activation_mode=eff_gdp_activation_mode,
++            session=session,
++            device=self.device,
++        )
+         gdp_blocks = [b for b in weights.blocks if b.spec.is_gdp]
+         use_mxfp8_gdp_wo = (
+-            use_fused_mxfp8
++            use_fused_gdp_mxfp8
+             and workspace is not None
+             and any(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+         )
+@@ -1232,11 +1240,9 @@ class PreparedMistral5Decoder:
+             ).compiled
+ 
+         def _block_mixer_emit_mxfp8(block_w: BlockWeights) -> bool:
+-            if not use_fused_mxfp8:
+-                return False
+             if block_w.spec.is_sparse_mqa:
+-                return _is_mxfp8_weight(block_w.mixer.qkv_proj)
+-            return _is_mxfp8_weight(block_w.mixer.wqkv_gate)
++                return use_fused_mxfp8 and _is_mxfp8_weight(block_w.mixer.qkv_proj)
++            return use_fused_gdp_mxfp8 and _is_mxfp8_weight(block_w.mixer.wqkv_gate)
+ 
+         def _block_shortcut_read(block_w: BlockWeights) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+             if block_w.spec.is_moe and block_w.spec.has_shortcut_moe:
+@@ -1328,7 +1334,7 @@ class PreparedMistral5Decoder:
+                     mixed_partitions=mixed_gdp_partitions,
+                     workspace=workspace,
+                     encoded=mixer_mx_rows if mixer_emit_mxfp8 else None,
+-                    activation_mode=activation_mode,
++                    activation_mode=eff_gdp_activation_mode,
+                     runtime=runtime,
+                     residual_reduce=residual_reduce,
+                     coordinator=coordinator,
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index ba1833d7..41a499e2 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -1052,11 +1052,10 @@ RECIPE = Recipe(
+     ),
+     context=1_048_576,
+     page_tokens=64,
+-    # One recurrent row per slot. continuation_layout includes the convolution
+-    # rollback history and the MTP trailing pages inside the row itself.
+-    verification_rows=0,
+     max_images=4,
+     image_bytes=_NANO_VISION_SLOT_BYTES,
++    # One recurrent row per slot. continuation_layout includes the convolution
++    # rollback history and the MTP trailing pages inside the row itself.
+     verification_rows=0,
+     # Reserve continuation memory for the supported eight-token verification capacity (max_draft_tokens=7).
+     ranks=MappingProxyType(
+diff --git a/hyperflare_recipes/recipes/mistral5/weights.py b/hyperflare_recipes/recipes/mistral5/weights.py
+index 5fddda09..e594d8f9 100644
+--- a/hyperflare_recipes/recipes/mistral5/weights.py
++++ b/hyperflare_recipes/recipes/mistral5/weights.py
+@@ -41,7 +41,7 @@ from ignition.preparation.persistent import (
+ from ignition.preparation.rebuild_manifest import weight_container
+ from ignition.preparation.tensor_metadata import record_numeric_tensor
+ 
+-from .compact import CompactExperts, DeferredCompactExperts
++from .compact import CompactExperts, DeferredCompactExperts, decode_scales_v2
+ from .compact_matrix import ExactMatrix, eligible, materialize
+ from .packed_head import PackedReadout
+ from .exact_mx import ExactMX, materialize_mx, supports_mx
+@@ -203,6 +203,54 @@ def mxfp8_scale_exponents(scale: torch.Tensor, *, validate: bool = True) -> torc
+     return exp.to(torch.uint8)
+ 
+ 
++def pack_prequantized_mxfp8(
++    qweight: torch.Tensor,
++    e8m0: torch.Tensor,
++    *,
++    allocate=None,
++    retain_scale_rows: bool = True,
++    validate_scales: bool = True,
++    copy_inputs: bool = True,
++) -> MXFP8LinearWeight:
++    """Pack pre-quantized OCP MXFP8 (``float8_e4m3fn`` + ``uint8`` UE8M0 scales) into ``MXFP8LinearWeight``."""
++    from b12x.gemm.blockscaled import pack_weight
++
++    if qweight.ndim != 2 or qweight.dtype != torch.float8_e4m3fn or not qweight.is_cuda:
++        raise ValueError(
++            f"Expected 2D CUDA float8_e4m3fn weight, got {qweight.dtype} {tuple(qweight.shape)} on {qweight.device}"
++        )
++    if e8m0.ndim != 2 or e8m0.dtype != torch.uint8 or e8m0.device != qweight.device:
++        raise ValueError("Expected 2D CUDA uint8 UE8M0 qscale_weight on the weight device")
++    rows, cols = (int(d) for d in qweight.shape)
++    if cols % 32 != 0 or tuple(e8m0.shape) != (rows, cols // 32):
++        raise ValueError(
++            f"Incompatible MXFP8 weight shape {tuple(qweight.shape)} and qscale_weight shape {tuple(e8m0.shape)}"
++        )
++    if validate_scales and bool(torch.any(e8m0 == 255).item()):
++        raise ValueError("MXFP8 qscale_weight contains reserved UE8M0 NaN exponent 255")
++
++    if copy_inputs and allocate is not None:
++        w_buf = allocate((rows, cols), dtype=torch.float8_e4m3fn, device=qweight.device)
++        w_buf.copy_(qweight)
++        s_buf = allocate((rows, cols // 32), dtype=torch.uint8, device=qweight.device)
++        s_buf.copy_(e8m0)
++    else:
++        w_buf = qweight.contiguous()
++        s_buf = e8m0.contiguous()
++
++    packed = pack_weight(
++        w_buf,
++        s_buf,
++        recipe="mxfp8",
++        allocate=allocate,
++        retain_scale_rows=retain_scale_rows,
++    )
++    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
++        if plane is not None:
++            record_numeric_tensor(plane)
++    return packed
++
++
+ def quantize_bf16_with_qscale_to_mxfp8(
+     weight: torch.Tensor,
+     qscale: torch.Tensor,
+@@ -674,10 +722,14 @@ class Mistral5Weights:
+                     bool(item.users) and all(op.max_width in (3584, 4096) for op in item.users)
+                     and torch.cuda.get_device_capability(device) == (12, 1)
+                 )
+-                stage_scales = native and part.down_bytes == 780
++                stage_scales = native and part.down_bytes == 780 and part.down_overflow == 0
+                 # The packed source and materialized destination overlap only
+                 # while loading this bank, before the graph binds its planes.
+-                extra = len(part.widths) * part.groups * 1536 if stage_scales else 0
++                extra = 0
++                if stage_scales or part.down_overflow > 0:
++                    extra += len(part.widths) * part.groups * 1536
++                if part.up_overflow > 0:
++                    extra += sum(part.widths) * 48
+                 expected = part.payload + extra
+                 free = device_memory_info(device)[0]
+                 if free < expected + reserve_bytes:
+@@ -1041,16 +1093,34 @@ class Mistral5WeightLoader(DirectWeightLoader):
+         if not all(has_scales):
+             raise ValueError(f"Mixed qscale_weight presence in linear group: {prefixes}")
+ 
++        first_w = self._sources[f"{prefixes[0]}.weight"]
++        first_s = self._sources[f"{prefixes[0]}.qscale_weight"]
++        prequantized = first_w.dtype == torch.float8_e4m3fn and first_s.dtype == torch.uint8
++
+         w_slices = []
+         s_slices = []
+         for prefix, row_range in zip(prefixes, ranges, strict=True):
+             w_src = self._sources[f"{prefix}.weight"]
+             s_src = self._sources[f"{prefix}.qscale_weight"]
+-            if w_src.ndim != 2 or w_src.dtype != torch.bfloat16:
+-                raise ValueError(f"{prefix}.weight: expected 2D BF16 matrix, got {w_src.dtype} {tuple(w_src.shape)}")
+-            n, k = (int(d) for d in w_src.shape)
+-            if k % 32 != 0 or s_src.ndim != 2 or s_src.dtype != torch.float32 or tuple(s_src.shape) != (n, k // 32):
+-                raise ValueError(f"{prefix}.qscale_weight: expected FP32 {(n, k // 32)}, got {s_src.dtype} {tuple(s_src.shape)}")
++            n, k = (int(d) for d in w_src.shape) if w_src.ndim == 2 else (0, 0)
++            if prequantized:
++                if w_src.ndim != 2 or w_src.dtype != torch.float8_e4m3fn:
++                    raise ValueError(
++                        f"{prefix}.weight: expected 2D float8_e4m3fn matrix, got {w_src.dtype} {tuple(w_src.shape)}"
++                    )
++                if k % 32 != 0 or s_src.ndim != 2 or s_src.dtype != torch.uint8 or tuple(s_src.shape) != (n, k // 32):
++                    raise ValueError(
++                        f"{prefix}.qscale_weight: expected U8 {(n, k // 32)}, got {s_src.dtype} {tuple(s_src.shape)}"
++                    )
++            else:
++                if w_src.ndim != 2 or w_src.dtype != torch.bfloat16:
++                    raise ValueError(
++                        f"{prefix}.weight: expected 2D BF16 matrix, got {w_src.dtype} {tuple(w_src.shape)}"
++                    )
++                if k % 32 != 0 or s_src.ndim != 2 or s_src.dtype != torch.float32 or tuple(s_src.shape) != (n, k // 32):
++                    raise ValueError(
++                        f"{prefix}.qscale_weight: expected FP32 {(n, k // 32)}, got {s_src.dtype} {tuple(s_src.shape)}"
++                    )
+             r0, r1 = _aligned_range(row_range, n, 1)
+             c0, c1 = _aligned_range(column_range, k, 32)
+             w_slices.append(w_src[r0:r1, c0:c1])
+@@ -1061,6 +1131,27 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             raise ValueError("Fused MXFP8 linear group projections must share input width")
+         total_rows = sum(w.shape[0] for w in w_slices)
+ 
++        allocate = None if temporary else persistent_empty
++        if prequantized:
++            alloc = torch.empty if temporary else persistent_empty
++            qweight = alloc((total_rows, cols), dtype=torch.float8_e4m3fn, device=self.device)
++            e8m0 = alloc((total_rows, cols // 32), dtype=torch.uint8, device=self.device)
++            offset = 0
++            for w_part, s_part in zip(w_slices, s_slices, strict=True):
++                stop = offset + w_part.shape[0]
++                self._copy(qweight[offset:stop], w_part, numeric=False)
++                self._copy(e8m0[offset:stop], s_part, numeric=False)
++                offset = stop
++            self._session.flush()
++            return pack_prequantized_mxfp8(
++                qweight,
++                e8m0,
++                allocate=allocate,
++                retain_scale_rows=True,
++                validate_scales=self.validate_scales,
++                copy_inputs=False,
++            )
++
+         # Stage BF16 + FP32 inputs temporarily on GPU, then pack into persistent MXFP8 storage.
+         bf16_stage = torch.empty((total_rows, cols), dtype=torch.bfloat16, device=self.device)
+         scale_stage = torch.empty((total_rows, cols // 32), dtype=torch.float32, device=self.device)
+@@ -1071,7 +1162,6 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             self._copy(scale_stage[offset:stop], s_part, numeric=False)
+             offset = stop
+         self._session.flush()
+-        allocate = None if temporary else persistent_empty
+         return quantize_bf16_with_qscale_to_mxfp8(
+             bf16_stage,
+             scale_stage,
+@@ -1217,9 +1307,17 @@ class Mistral5WeightLoader(DirectWeightLoader):
+                 w, allocate=None if temporary else persistent_empty, rows_per_chunk=1024
+             )
+ 
+-        if quantize_mxfp8:
++        qkv_prefixes = (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate")
++        prequant_qkv = all(self._has_qscale(p) for p in qkv_prefixes)
++        if prequant_qkv:
++            wqkv_gate = self.load_mxfp8_linear_group(
++                qkv_prefixes,
++                row_ranges=(q_range, k_range, v_range, o_range),
++                temporary=temporary,
++            )
++        elif quantize_mxfp8:
+             wqkv_bf16 = self.load_bf16_linear_group(
+-                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
++                qkv_prefixes,
+                 row_ranges=(q_range, k_range, v_range, o_range),
+                 temporary=True,
+             )
+@@ -1227,7 +1325,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             del wqkv_bf16
+         else:
+             wqkv_gate = self.load_bf16_linear_group(
+-                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
++                qkv_prefixes,
+                 row_ranges=(q_range, k_range, v_range, o_range),
+                 temporary=temporary,
+             )
+@@ -1236,7 +1334,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             row_ranges=(head_range, beta_range),
+             temporary=temporary,
+         )
+-        if quantize_mxfp8:
++        if self._has_qscale(f"{attn}.wo"):
++            wo = self.load_mxfp8_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
++        elif quantize_mxfp8:
+             wo_bf16 = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
+             wo = convert(wo_bf16)
+             del wo_bf16
+@@ -1425,10 +1525,53 @@ class Mistral5WeightLoader(DirectWeightLoader):
+                 if temporary or not self.config.partitions:
+                     raise ValueError("deferred Flash loading requires persistent rank partitions")
+                 return DeferredCompactExperts(prefix)
++            ep = f"{prefix}.compact.{self.shard.rank}"
+             fields = ("offsets", "up", "up_scale", "down", "down_scale", "groups")
+-            names = tuple(f"{prefix}.compact.{self.shard.rank}.{key}" for key in fields)
++            names = tuple(f"{ep}.{key}" for key in fields)
+             partition = dict(self.config.partitions).get(prefix)
+-            if stage_scales:
++            has_up_ov = f"{ep}.up_scale_overflow_rows" in self._sources
++            has_dn_ov = f"{ep}.down_scale_overflow_rows" in self._sources
++            if has_up_ov or has_dn_ov:
++                offsets, up, down, groups = self.load_tensors(
++                    (names[0], names[1], names[3], names[5]), temporary=temporary
++                )
++                if has_up_ov:
++                    up_packed, up_ov_rows, up_ov_hi = self.load_tensors(
++                        (names[2], f"{ep}.up_scale_overflow_rows", f"{ep}.up_scale_overflow_high"),
++                        temporary=True,
++                    )
++                    up_full = decode_scales_v2(
++                        up_packed, group=48, overflow_rows=up_ov_rows, overflow_high=up_ov_hi
++                    )
++                    del up_packed, up_ov_rows, up_ov_hi
++                    up_scale = up_full if temporary else persistent_copy(up_full)
++                    if not temporary:
++                        record_numeric_tensor(up_scale)
++                    del up_full
++                else:
++                    up_scale = self.load_tensor(names[2], temporary=temporary)
++                if has_dn_ov:
++                    dn_packed, dn_ov_rows, dn_ov_hi = self.load_tensors(
++                        (names[4], f"{ep}.down_scale_overflow_rows", f"{ep}.down_scale_overflow_high"),
++                        temporary=True,
++                    )
++                    dn_full = decode_scales_v2(
++                        dn_packed, group=128, overflow_rows=dn_ov_rows, overflow_high=dn_ov_hi
++                    )
++                    del dn_packed, dn_ov_rows, dn_ov_hi
++                    down_scale = dn_full if temporary else persistent_copy(dn_full)
++                    if not temporary:
++                        record_numeric_tensor(down_scale)
++                    del dn_full
++                    stage_scales = False
++                elif stage_scales:
++                    if temporary or partition is None or partition[self.shard.rank].down_bytes != 780:
++                        raise ValueError("Scale staging requires a persistent packed rank partition")
++                    down_scale = self.load_tensor(names[4], temporary=True)
++                else:
++                    down_scale = self.load_tensor(names[4], temporary=temporary)
++                bank = CompactExperts(offsets, up, up_scale, down, down_scale, groups)
++            elif stage_scales:
+                 if temporary or partition is None or partition[self.shard.rank].down_bytes != 780:
+                     raise ValueError("Scale staging requires a persistent packed rank partition")
+                 planes = self.load_tensors((*names[:4], names[5]))
+@@ -1567,9 +1710,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             if self.config.moe.use_load_balancing_bias
+             else None
+         )
+-        down_proj = self.load_bf16_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
++        down_proj = self.load_mxfp8_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
+         latent_norm = self.load_tensor(f"{prefix}.routed_expert_norm.weight", temporary=temporary)
+-        up_proj = self.load_bf16_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
++        up_proj = self.load_mxfp8_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
+         shared = self.load_dense_ffn(
+             prefix,
+             subpath="shared_experts",
+-- 
+2.56.0
+

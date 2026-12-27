@@ -1,0 +1,32 @@
+From 50f24b384eca289a8d66f99c307009ba6a7f7192 Mon Sep 17 00:00:00 2001
+From: Avi Fenesh <aviarchi1994@gmail.com>
+Date: Sun, 27 Dec 2026 06:46:35 +0200
+Subject: [PATCH 08/11] fix(mistral5): include decoded overflow scale bytes in
+ Myron v2 device_bytes budget
+
+---
+ hyperflare_recipes/recipes/mistral5/recipe.py | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 386a4f6d..75168e81 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -251,6 +251,14 @@ def _inspect_replacement(metadata, checkpoint):
+     myron_v2 = raw.get("myron_v2")
+     if isinstance(myron_v2, dict) and "total_payload_bytes" in myron_v2 and "vision_bytes" in myron_v2:
+         total = int(myron_v2["total_payload_bytes"]) - int(myron_v2["vision_bytes"])
++        if cfg.partitions:
++            # Overflow banks decode compact 4-bit scales to full uint8 in device RAM.
++            for _, pair in cfg.partitions:
++                for part in pair:
++                    if part.down_overflow > 0:
++                        total += part.groups * 512 * max(0, 1536 - part.down_bytes) - part.down_overflow * 68
++                    if part.up_overflow > 0:
++                        total += sum(part.widths) * max(0, 48 - part.up_bytes) - part.up_overflow * 28
+         if "mtp_bytes" in myron_v2:
+             draft = int(myron_v2["mtp_bytes"])
+     else:
+-- 
+2.56.0
+

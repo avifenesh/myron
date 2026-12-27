@@ -1222,3 +1222,45 @@ I ran plain decode on [the same two signed cores used for 8K timing](benchmarks/
 ## 2026-12-20 22:40 Jerusalem · Slice 17 · BF16 reader control
 
 On the two GB10s, [both readers ran the original signed BF16 core](benchmarks/receipts/quant/flash/native-reader-control.json). All 144 teacher observations matched byte for byte. Each reader matched 92/92 cold replay choices, and the four short answer texts were identical. Six of 12 non-warmup sampled streams differed. Changing the reader alone did not reproduce the replay failures on this core; one launch per reader cannot separate reader effects on sampled continuations from launch-to-launch variation.
+
+## 2026-12-27 08:30 Jerusalem · Slices F2-1, F2-2, F2-4 · Mistral 5 Flash v2 2-Spark quant, 116-row 7-arm ablation, and Hyperflare main rebase
+
+Confirmed no DFlash drafter exists on Hugging Face for Mistral 5 Flash 422B (DFlash2 exists only for Nano 95B), so v2 keeps native 3-token MTP with all 512 MTP routed experts intact (measured average 5.8 dead neurons/expert vs thousands in early trunk layers).
+
+Built `myron/quant/flash_v2.py` (`myron.flash.mxfp4.2`), `myron/quant/flash_eval_large.py` (exact 8-head FP8 Sparse-DSA `topk=2048` + fused Triton GDP recurrence matching PyTorch to `1.49e-8` at 461 ms for `[16, 3072, 40, 128]`), `myron/quant/flash_eval_corpus.py`, `myron/quant/flash_ablate_v2.py`, and `myron/quant/flash_bench_v2.py` (`9/9` unit tests passing).
+
+Ran a single-pass streaming 7-arm ablation on `spark-cb33` (NVIDIA GB10, CUDA 13.2, PyTorch 2.14.1+cu132) over 116 held-out rows (`115,145` exact 262,144-vocab positions across 9 domains including 27 long-context `>2,048`-token Sparse-DSA rows, `benchmarks/receipts/quant/flash-v2/ablation-v2-116rows.json`, elapsed 3,072.7s):
+
+- `eps0_lossless_dense`: mean KL `0.001754` (med `0.001684`), Top-1 `98.57%`, Top-5 `99.99%`, PPL `3.6198 -> 3.6178` (`-0.055%`).
+- `eps0_gdp_mxfp8`: mean KL `0.003181` (med `0.003076`), Top-1 `97.97%`, Top-5 `99.99%`, PPL `3.6198 -> 3.6219` (`+0.057%`).
+- `eps0_balanced_mxfp8` (GDP + shared experts + dense FFN + MTP dense in OCP MXFP8; Sparse MQA, MoE latent up/down, `lm_head`, embeddings lossless): mean KL `0.003889` (med `0.004069`), Top-1 `97.64%`, Top-5 `99.99%`, PPL `3.6198 -> 3.6200` (`+0.006%`).
+- `eps1e5_balanced_mxfp8` (selected champion): mean KL `0.004003` (med `0.004252`), Top-1 `97.69%`, Top-5 `99.99%`, PPL `3.6198 -> 3.6198` (`+0.001%`).
+- `eps0_full_trunk_mxfp8`: mean KL `0.005100`, Top-1 `97.42%`; `+lmhead_mxfp8`: `0.005472`, Top-1 `97.17%`; `eps1e4_full_trunk_mxfp8`: `0.005429`, Top-1 `97.32%`.
+
+Keeping Sparse MQA and MoE latent projections lossless saved 36% KL on structured tool calling (`0.0157` vs `0.0214`) while `eps=1e-5` saved ~3 GiB at `+0.00011` KL and `+0.001%` ΔPPL. Packed `checkpoint-v2-tp2` on `spark-cb33` (`190.64 GiB` total: `161.46 GiB` balanced 50/50 routed MXFP4 with zero-fallback lossless scale overflow, `20.17 GiB` dense, `5.84 GiB` MTP, `3.16 GiB` lossless Pixtral Vision). Verified bit-exact Vision parity (`275/275` tensors, `max_abs_error=0.0`), `4,443/4,443` Flare tensor inventory, and `SHA256SUMS`.
+
+Rebased `01-balanced50` + `02-spark` (8 `gb10*.cu` kernels + `_gb10_lt.py`) onto `NVIDIA/hyperflare-inference@4264e26`, `local-inference-lab/hyperflare-recipes@47494bda`, and `local-inference-lab/flashinfer@94cd1e3c7`, integrating PR #743 (RoCE ABI-15) and PR #755 (`--dual-nvfp4-decode` + MXFP8 `lm_head`) and fixing two GB10 `b12x` bugs (`varlen/api.py` `SymInt` fake_impl for Vision AOT; `bf12_csr_gemv/_weight.py` TP2 padded `csr_col_val` validation). Verified 457/457 CPU tests + live GB10 CUDA tests (Vision AOT + 1540x1540 CUDA graphs, CSF, Packed Prefill, DCP, GB10 kernels) on `spark-b23d`. Measured GB10 `b23d` LPDDR5X read ceiling `236.7 GB/s`, TP2 `lm_head` at `M=4`: BF16 `6.33 ms`, lossless BF12+CSR `4.53 ms` (`1.39x`, `244 GB/s`), MXFP8-A16 `3.39 ms` (`1.87x`, `225 GB/s`).
+
+First 2-Spark export (`Vision + c=8 + Packed/Mixed Prefill + DCP=2 2.33M KV + MTP k=3 + BF12`) passed kernel prep (`111.5s`), weight load (`80.1s`, `104.8 GB/rank`), and rank-1 graph capture (`22.85s`) with only `863 MiB` free because `[memory] reserve` defaulted to `0`, wedging `spark-cb33` in a GB10 unified-memory livelock during serialization. Added `[memory] reserve = "6G"`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.5`, and `systemd-run --user --scope -p MemoryMax=115G -p MemorySwapMax=0` for the retry once `spark-cb33` was power-cycled.
+
+## 2026-12-27 12:45 Jerusalem · Slices F2-3, F2-5 · Live 2-Spark Full-Capability Qualification, Hardware-Ceiling Tuning, and Hugging Face Publication
+
+Completed full 2-Spark RoCE export (`gb10-tp2-cluster`, 2x 200GbE RoCE MTU 9000, `1,048,576` KV tokens allocated in `4.7 GiB`/Spark via DCP=2, full Pixtral Vision `image_concurrency=2`, `max_concurrency=8`, Contract 3 `--packed-prefill` + `--mixed-prefill`, `temperature=1.0`, `top_p=1.0`, `min_p=0.005`) and pushed decode to the GB10 LPDDR5X hardware roofline across two cores:
+
+- **Core 1 (`gb10-tp2-202612270849`: lossless BF12+CSR `lm_head`, MTP `k=3`, `--autotune-effort off`, `prefill_chunk=4096`, `bench-core1-bf12.json`, `qual-v2-full-bf12.json`, `qual-v2-1m-needle.json`):**
+  - Cold boot: `49.3s` (`97.9 GiB`/rank loaded in `10.8s`, `77` graphs).
+  - Pixtral Vision (`512x384` + `1024x768` colors + OCR): `PASS` (`0.72s` / `1.50s` TTFT, `44.15 tok/s`). OpenAI Tool Calling: `PASS` (`0.30s` TTFT, `47.22 tok/s`).
+  - 3-trial medians: Short `40.33 tok/s` (`280.5 ms` TTFT); 10K (`10,362` tok) `43.65 tok/s` (`4.58 s` TTFT); `c=1/2/4/8` per-user `40.62 / 36.16 / 31.15 / 23.83 tok/s`, aggregate E2E `37.94 / 69.20 / 97.68 / 123.05 tok/s` (best `143.45`).
+  - Long-context needle retrieval: `69,021` tok `PASS` (`43.78 tok/s`), `275,981` tok `PASS` (`43.06 tok/s`), **`1,005,302` tok (1M) `PASS` (`30.78 tok/s`, `562.3s` TTFT)**.
+  - GPU round timing (`width=1 / width=4`): `49.92 ms` / `69.04 ms` (`2.815` tok/round).
+
+- **Core 2 (`gb10-tp2-202612271018`: `--dual-nvfp4-decode`, `--lm-head-quantization mxfp8`, `--mtp-draft-tokens 5`, `--autotune-effort default` racing 427 GB10 kernel tactics, `86` graphs, `1,381` kernels, `bench-core2-ceiling.json`, `bench-core2-fixed5.json`, `qual-core2-1m-needle.json`):**
+  - Fixed `bootstrap.py` shared-scratch BF16 allocation (`prefill_all_fused` + `prefill_gdp_bf16`) for `--dual-nvfp4-decode` and lowered `[memory] reserve` to `4G` so all 36 deferred banks + NVFP4 decode copies fit cleanly (`100.6 GiB`/rank loaded in `9.5s`, `4.7 GiB` 1M KV).
+  - Adaptive MTP `k=5` (3-trial medians): Short **`50.22 tok/s`** (best `50.29`, `+27.7%` vs Dec 23 `39.34`); 10K **`52.68 tok/s`** (best **`54.36`**, `4.46 s` TTFT); `c=1/2/4/8` per-user **`52.14 / 47.32 / 32.95 / 27.46 tok/s`**, aggregate E2E `46.77 / 66.68 / 99.74 / 149.87 tok/s` (best `154.38`).
+  - **1,005,302-token (1M) needle retrieval on Core 2: `PASS` (`COBALT-CEILING-1M`), **`47.19 tok/s`** (`+53.3%` vs Core 1), `483.5s` TTFT (`2,079 tok/s` sustained 1M prefill).** Vision (`512x384` + `1024x768`) & Tool Calling: `PASS`.
+  - Fixed MTP `k=5` + `--scheduler-policy throughput` (3-trial medians): `c=1` **`52.77 tok/s`**; `c=4` **`33.94` per-user / `110.99` agg**; `c=8` **`166.22 tok/s`** median agg (best **`171.18 tok/s`**, pure GPU `batch=8, width=6`: **`207.3 tok/s`** at `30.44` tok/round). Adaptive `k=5` remains faster on short high-reasoning single-stream (`50.22` vs `42.49 tok/s`).
+  - **Hardware roofline proof:** Plain `width=1` step dropped from `49.92 ms -> 35.32 ms` for `~7.97 GB/rank` (`~225.7 GB/s` sustained = **`95.3%`** of measured `236.7 GB/s` GB10 contiguous read ceiling, including 104 RoCE all-reduces). Speculative `width=4` dropped from `69.04 ms -> 56.00 ms` (`91.1%` of read ceiling).
+
+Published `checkpoint-v2-tp2` (`190.64 GiB`, with `SHA256SUMS`, `myron-flash-v2.json`, `ablation-v2-116rows.json`, `benchmarks/*.json`, `README.md`, `LICENSE.md`) to Hugging Face (`Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2`). Released `sparklock` cleanly on both Sparks.
+
+

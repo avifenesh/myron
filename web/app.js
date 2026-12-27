@@ -2961,12 +2961,12 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     },
     {
       id: 17,
-      status: "MEASURED",
+      status: "SHIPPED",
       label: ["Mistral 5 Flash", "Two DGX Sparks"],
       short: "17 · Mistral 5 Flash",
-      title: "Slice 17 [MEASURED] · Mistral 5 Flash on two DGX Sparks",
-      ships: "Myron keeps the original MXFP4 values and scale groups while choosing a width for each of 18,432 experts. The packed text weights occupy 191.71 GiB. I trained Tether drafts and tested them in a modified Flare engine.",
-      gate: "On 12 cold LongBench requests with 8,192 input tokens each, MXFP8 GDP weights with BF16 inputs and banded expert launches reached 26.88 decode tokens/s, compared with 20.83 for the BF16 reference. Plain decode on that exact core matched 91 of the required 92 replay choices. The tuned 1,024-token core reduced median time to first token to 12.58 seconds but matched only 89/92. On 48 short prompts, the earlier split reached 14.06 with Tether and 12.15 plain.",
+      title: "Slice 17 [MEASURED & SHIPPED] · Mistral 5 Flash v2 on two DGX Sparks",
+      ships: "Myron v2 (myron.flash.mxfp4.2) trims zero columns before ReLU² energy budgeting, packs E8M0 scales without fallback, applies balanced per-module MXFP8 to GDP, shared experts and dense FFNs, and keeps Sparse MQA, MoE latent matrices, lm_head, embeddings and Pixtral Vision lossless (190.64 GiB TP2 with native 3-token MTP).",
+      gate: "116-row held-out ablation (115,145 tokens, 9 domains) against the unquantized 422B teacher: KL 0.004003 nats, 97.69% top-1, 99.99% top-5, perplexity 3.6198 vs 3.6198 (+0.001%), bit-exact Vision (275/275 tensors). Live on 2x DGX Sparks (rebased Flare + Dual-NVFP4 decode + MXFP8 lm_head + MTP k=5 + 427 autotuned GB10 kernels): up to 54.36 tok/s at 10K (median 52.68), 50.29 tok/s short (median 50.22), 47.19 tok/s at 1,005,302 tokens (1M needle PASS), up to 171.18 agg tok/s at c=8 (median 166.22, 207.3 tok/s pure GPU), and 35.32 ms plain decode (95.3% of GB10's 236.7 GB/s read ceiling).",
     },
     {
       id: 18,

@@ -1,0 +1,9 @@
+{
+  "target_tokens": 955000,
+  "actual_prompt_tokens": 1005302,
+  "needle_found": true,
+  "reply": "COBALT-CEILING-1M",
+  "ttft_s": 483.4928744580002,
+  "decode_tps": 47.18682300839105,
+  "completion_tokens": 86
+}

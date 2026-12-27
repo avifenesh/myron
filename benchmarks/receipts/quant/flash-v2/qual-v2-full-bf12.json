@@ -1,0 +1,112 @@
+{
+  "model": "NemoChonk-Flash-422B-A24B-Preview",
+  "base_url": "http://127.0.0.1:19876/v1",
+  "timestamp": 1798361704.96665,
+  "vision": {
+    "passed": true,
+    "cases": [
+      {
+        "id": "vis_512",
+        "resolution": "512x384",
+        "passed_colors": true,
+        "passed_label": true,
+        "ttft_s": 0.7159811910000826,
+        "decode_tps": 32.55481386024403,
+        "prompt_tokens": 316,
+        "reply": "Left: red rectangle. Right: blue rectangle.  \nLabel: **CODE-42**"
+      },
+      {
+        "id": "vis_1024",
+        "resolution": "1024x768",
+        "passed_colors": true,
+        "passed_label": true,
+        "ttft_s": 1.4959450629999083,
+        "decode_tps": 44.15105196847178,
+        "prompt_tokens": 1100,
+        "reply": "Left: **red** rectangle  \nRight: **blue** rectangle  \nLabel: **SPARK-V2**"
+      }
+    ]
+  },
+  "tool_calling": {
+    "passed": true,
+    "tool_calls": [
+      {
+        "id": "call_31552f03fc50a4fdf4cb254035ce9bc7",
+        "name": "get_gpu_stats",
+        "arguments": "{\"host\": \"spark-cb33\"}"
+      }
+    ],
+    "ttft_s": 0.30003631800013864,
+    "decode_tps": 47.21748934261212
+  },
+  "concurrency": [
+    {
+      "concurrency": 1,
+      "wall_s": 1.9646123319998878,
+      "total_generated_tokens": 34,
+      "aggregate_e2e_tps": 17.306213264674724,
+      "per_user_median_decode_tps": 41.20345143083237,
+      "per_user_min_decode_tps": 41.20345143083237,
+      "per_user_max_decode_tps": 41.20345143083237,
+      "ttft_median_s": 1.1636283269999694,
+      "ttft_max_s": 1.1636283269999694,
+      "prompt_tokens_avg": 1647
+    },
+    {
+      "concurrency": 2,
+      "wall_s": 3.2203005100000155,
+      "total_generated_tokens": 113,
+      "aggregate_e2e_tps": 35.08989289946715,
+      "per_user_median_decode_tps": 31.39097761991663,
+      "per_user_min_decode_tps": 23.61276967786766,
+      "per_user_max_decode_tps": 39.1691855619656,
+      "ttft_median_s": 1.2360234185000536,
+      "ttft_max_s": 1.5091960510001172,
+      "prompt_tokens_avg": 1647
+    },
+    {
+      "concurrency": 4,
+      "wall_s": 4.819802623999976,
+      "total_generated_tokens": 270,
+      "aggregate_e2e_tps": 56.01889144911203,
+      "per_user_median_decode_tps": 22.357674609367216,
+      "per_user_min_decode_tps": 13.898774820521348,
+      "per_user_max_decode_tps": 34.15281816849953,
+      "ttft_median_s": 1.347660762999908,
+      "ttft_max_s": 2.4179577479999352,
+      "prompt_tokens_avg": 1647
+    },
+    {
+      "concurrency": 8,
+      "wall_s": 8.37651543700008,
+      "total_generated_tokens": 580,
+      "aggregate_e2e_tps": 69.24120230687691,
+      "per_user_median_decode_tps": 14.286412047825195,
+      "per_user_min_decode_tps": 7.431198750627485,
+      "per_user_max_decode_tps": 26.670272182662895,
+      "ttft_median_s": 1.9122413970000025,
+      "ttft_max_s": 5.252582668000059,
+      "prompt_tokens_avg": 1647
+    }
+  ],
+  "long_context": [
+    {
+      "target_tokens": 65536,
+      "actual_prompt_tokens": 69021,
+      "needle_found": true,
+      "reply": "COBALT-7491-SPARK",
+      "ttft_s": 28.903629963999947,
+      "decode_tps": 43.777858917474056,
+      "completion_tokens": 40
+    },
+    {
+      "target_tokens": 262144,
+      "actual_prompt_tokens": 275981,
+      "needle_found": true,
+      "reply": "COBALT-7491-SPARK",
+      "ttft_s": 125.06342088600013,
+      "decode_tps": 43.06072656487487,
+      "completion_tokens": 73
+    }
+  ]
+}
