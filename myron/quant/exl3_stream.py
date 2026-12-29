@@ -17,17 +17,29 @@ Encapsulates architecture-safe invariants learned across DeepSeek-V4.1 and Qwen4
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
+
+from .artifacts import sha
 
 if TYPE_CHECKING:
     import torch
+
+# Bump when the same inputs would give other calibration rows, another panel or other decision ids.
+_CAL_EVAL_FORMAT = 2
+
+
+def _bundled_text_dir() -> str:
+    from exllamav3.conversion import calibration_data as cd
+
+    return os.path.join(os.path.dirname(os.path.abspath(cd.__file__)), "standard_cal_data")
 
 
 def get_clean_exl3_text_rows(tokenizer, rows: int, columns: int = 2048) -> List["torch.Tensor"]:
     """Pull multi-domain text rows from ExLlamaV3's bundled standard sources while EXCLUDING uniform `random_data`."""
     from exllamav3.conversion import calibration_data as cd
 
-    data_dir = os.path.join(os.path.dirname(os.path.abspath(cd.__file__)), "standard_cal_data")
+    data_dir = _bundled_text_dir()
     files = [
         ("c4.utf8", 20, cd.shuffle_lines),
         ("code.utf8", 25, cd.split_raw),
@@ -134,6 +146,37 @@ def render_chat_record(record: dict, qwen4_enc, exl_tok, max_len: int = 2048) ->
     return ids_all, score_pos
 
 
+def tensors_sha256(tensors: Sequence["torch.Tensor"]) -> str:
+    digest = hashlib.sha256()
+    for t in tensors:
+        digest.update(f"{t.dtype}{tuple(t.shape)}".encode())
+        digest.update(t.cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def require_same_inputs(path: str, recorded: Optional[dict], inputs: dict) -> None:
+    """Refuse a cached file that was built from anything but `inputs`, so one work directory never mixes two runs."""
+    if recorded is None:
+        raise ValueError(f"Cannot verify the inputs of {path}; choose a fresh work directory")
+    changed = sorted(k for k in {*recorded, *inputs} if recorded.get(k) != inputs.get(k))
+    if changed:
+        raise ValueError(f"Cache inputs changed ({', '.join(changed)}) since {path} was written; choose a fresh work directory")
+
+
+def _cal_eval_inputs(tok_dir: str, eval_jsonl: str, cal_chat_jsonl: Optional[str], **sizes: int) -> dict:
+    """Everything the calibration rows, the panel and the decision ids are made from, with files by content."""
+    tokenizer = [Path(tok_dir, name) for name in
+                 ("config.json", "tokenizer.json", "tokenizer_config.json", "added_tokens.json", "encoding_qwen4.py")]
+    return {
+        "format": _CAL_EVAL_FORMAT,
+        "tokenizer": {p.name: sha(p) for p in tokenizer if p.is_file()},
+        "text_sources": {p.name: sha(p) for p in sorted(Path(_bundled_text_dir()).glob("*.utf8"))},
+        "eval_jsonl": sha(Path(eval_jsonl)),
+        "cal_chat_jsonl": None if cal_chat_jsonl is None else sha(Path(cal_chat_jsonl)),
+        **sizes,
+    }
+
+
 def build_disjoint_cal_and_chat_eval(
     tok_dir: str,
     eval_jsonl: str,
@@ -146,12 +189,25 @@ def build_disjoint_cal_and_chat_eval(
     eval_max_len: int = 2048,
 ) -> dict:
     """Build strictly SHA-256-disjoint calibration rows `[N_cal, cal_cols]` and a stratified multi-domain assistant-scored
-    evaluation panel from real conversation JSONL files (zero overlap with ExLlamaV3 `standard_cal_data` or calibration)."""
+    evaluation panel from real conversation JSONL files (zero overlap with ExLlamaV3 `standard_cal_data` or calibration).
+
+    `N_cal` is `cal_text_rows + cal_chat_rows`, or `cal_text_rows` alone when `cal_chat_jsonl` is None. A chat file that
+    does not exist or cannot fill its rows is an error. The result is cached in `out_cache_pt` with a record of its
+    inputs (`payload["inputs"]`), and a later call with other inputs raises instead of returning it."""
     import torch
     from exllamav3 import Config, Tokenizer
 
+    for use, path in (("evaluation", eval_jsonl), ("chat calibration", cal_chat_jsonl)):
+        if path is not None and not os.path.isfile(path):
+            raise FileNotFoundError(f"No {use} file at {path!r}")
+    inputs = _cal_eval_inputs(
+        tok_dir, eval_jsonl, cal_chat_jsonl, cal_text_rows=cal_text_rows, cal_chat_rows=cal_chat_rows,
+        cal_cols=cal_cols, eval_per_domain=eval_per_domain, eval_max_len=eval_max_len,
+    )
     if os.path.exists(out_cache_pt):
-        return torch.load(out_cache_pt, map_location="cpu")
+        payload = torch.load(out_cache_pt, map_location="cpu")
+        require_same_inputs(out_cache_pt, payload.get("inputs"), inputs)
+        return payload
 
     cfg = Config.from_directory(tok_dir)
     exl_tok = Tokenizer.from_config(cfg)
@@ -196,15 +252,16 @@ def build_disjoint_cal_and_chat_eval(
     # 2) Build clean non-random multi-domain text rows + disjoint packed chat calibration rows
     text_rows = get_clean_exl3_text_rows(exl_tok, cal_text_rows, columns=cal_cols)
     chat_packed: List[torch.Tensor] = []
-    if cal_chat_jsonl and os.path.exists(cal_chat_jsonl) and cal_chat_rows > 0:
+    chat_rows = 0 if cal_chat_jsonl is None else cal_chat_rows
+    if chat_rows > 0:
         buf: List[int] = []
         src_paths = [cal_chat_jsonl]
-        if cal_chat_jsonl != eval_jsonl and os.path.exists(eval_jsonl):
+        if cal_chat_jsonl != eval_jsonl:
             src_paths.append(eval_jsonl)
         for sp in src_paths:
             with open(sp, "r", encoding="utf8") as f:
                 for line in f:
-                    if len(chat_packed) >= cal_chat_rows:
+                    if len(chat_packed) >= chat_rows:
                         break
                     r = json.loads(line)
                     user_first = next((m.get("content", "") for m in r.get("messages", []) if m.get("role") == "user"), "")
@@ -215,13 +272,23 @@ def build_disjoint_cal_and_chat_eval(
                     if len(ids) < 32:
                         continue
                     buf.extend(ids)
-                    while len(buf) >= cal_cols and len(chat_packed) < cal_chat_rows:
+                    while len(buf) >= cal_cols and len(chat_packed) < chat_rows:
                         chat_packed.append(torch.tensor([buf[:cal_cols]], dtype=torch.long))
                         buf = buf[cal_cols:]
-            if len(chat_packed) >= cal_chat_rows:
+            if len(chat_packed) >= chat_rows:
                 break
+    if (len(text_rows), len(chat_packed)) != (cal_text_rows, chat_rows):
+        raise ValueError(
+            f"Calibration needs {cal_text_rows} text rows and {chat_rows} chat rows of {cal_cols} tokens, found "
+            f"{len(text_rows)} and {len(chat_packed)} (chat file: {cal_chat_jsonl})"
+        )
 
     cal_ids = torch.cat(text_rows + chat_packed, dim=0).to(torch.long).contiguous()
+    print(
+        f"[exl3_stream] Calibration {tuple(cal_ids.shape)}: {len(text_rows)} text rows and {len(chat_packed)} chat rows. "
+        f"Panel: {len(eval_seqs)} conversations {dom_counts}",
+        flush=True,
+    )
     payload = {
         "cal_ids": cal_ids,
         "eval_seqs": eval_seqs,
@@ -229,9 +296,11 @@ def build_disjoint_cal_and_chat_eval(
         "eval_domains": eval_domains,
         "decision_token_ids": sorted(dec_ids),
         "eval_domain_counts": dom_counts,
+        "inputs": inputs,
     }
     os.makedirs(os.path.dirname(os.path.abspath(out_cache_pt)), exist_ok=True)
-    torch.save(payload, out_cache_pt)
+    torch.save(payload, out_cache_pt + ".tmp")
+    os.replace(out_cache_pt + ".tmp", out_cache_pt)
     return payload
 
 

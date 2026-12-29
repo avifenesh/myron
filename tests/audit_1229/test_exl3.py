@@ -194,3 +194,175 @@ def test_panel_chat_rows_and_decision_ids_carry_control_tokens(corpus):
     chat_rows = payload["cal_ids"][corpus["cal_text_rows"]:]
     assert int((chat_rows == ids["<|im_start|>"]).sum()) > 0
     assert payload["decision_token_ids"] == sorted(v for t, v in ids.items() if t != "<|im_start|>")
+
+
+# ---------------------------------------------------------------------------
+# Q4-2, L4-4, Q4-5: the calibration/evaluation cache ignored its inputs, and a missing or short chat file silently
+# shrank the calibration set.
+# ---------------------------------------------------------------------------
+
+
+def test_unchanged_inputs_reuse_the_cached_rows(corpus, tmp_path, monkeypatch):
+    from myron.quant import exl3_stream
+
+    first = exl3_stream.build_disjoint_cal_and_chat_eval(**corpus)
+    monkeypatch.setattr(exl3_stream, "render_chat_record", None)  # a cache hit renders nothing
+    moved = tmp_path / "moved.jsonl"
+    os.replace(corpus["cal_chat_jsonl"], moved)
+    again = exl3_stream.build_disjoint_cal_and_chat_eval(**{**corpus, "cal_chat_jsonl": str(moved)})
+    assert torch.equal(first["cal_ids"], again["cal_ids"])
+    assert again["inputs"]["cal_chat_jsonl"] == hashlib.sha256(moved.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("changed", ["eval_jsonl", "cal_chat_jsonl", "no chat file", "tokenizer", "text_sources",
+                                     "cal_text_rows", "cal_chat_rows", "cal_cols", "eval_per_domain", "eval_max_len"])
+def test_cached_rows_are_refused_when_an_input_changed(corpus, tmp_path, changed):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    build_disjoint_cal_and_chat_eval(**corpus)
+    rerun = dict(corpus)
+    if changed in ("eval_jsonl", "cal_chat_jsonl"):
+        rerun[changed] = write_jsonl(tmp_path / "other.jsonl", [conversation(50 + i) for i in range(6)])
+    elif changed == "no chat file":
+        rerun["cal_chat_jsonl"] = None
+    elif changed == "tokenizer":
+        hf = chatml_backend()
+        hf.add_tokens(["zz"])
+        hf.save(os.path.join(corpus["tok_dir"], "tokenizer.json"))
+    elif changed == "text_sources":
+        (tmp_path / "exllamav3" / "standard_cal_data" / "wiki.utf8").write_text("9")
+    else:
+        rerun[changed] = {"cal_text_rows": 5, "cal_chat_rows": 3, "cal_cols": 32, "eval_per_domain": 1,
+                          "eval_max_len": 128}[changed]
+    with pytest.raises(ValueError, match="inputs changed") as refused:
+        build_disjoint_cal_and_chat_eval(**rerun)
+    assert (changed if changed != "no chat file" else "cal_chat_jsonl") in str(refused.value)
+
+
+def test_a_cache_without_an_input_record_is_refused(corpus):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    os.makedirs(os.path.dirname(corpus["out_cache_pt"]))
+    torch.save({"cal_ids": torch.zeros(8, 64, dtype=torch.long)}, corpus["out_cache_pt"])
+    with pytest.raises(ValueError, match="Cannot verify"):
+        build_disjoint_cal_and_chat_eval(**corpus)
+
+
+def test_an_interrupted_save_does_not_block_the_next_run(corpus, monkeypatch):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    def cut(payload, path):
+        Path(path).write_bytes(b"PK\x03\x04 half a file")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", cut)
+        with pytest.raises(OSError, match="No space"):
+            build_disjoint_cal_and_chat_eval(**corpus)
+    assert build_disjoint_cal_and_chat_eval(**corpus)["cal_ids"].shape == (8, 64)
+
+
+@pytest.mark.parametrize("path", ["chat_cal.jsnol", ""])
+def test_a_chat_calibration_path_that_does_not_exist_is_an_error(corpus, path):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    with pytest.raises(FileNotFoundError, match="chat calibration"):
+        build_disjoint_cal_and_chat_eval(**{**corpus, "cal_chat_jsonl": path})
+    assert not os.path.exists(corpus["out_cache_pt"])
+
+
+def test_a_short_chat_file_is_an_error(corpus, tmp_path):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    short = write_jsonl(tmp_path / "short.jsonl", [conversation(i) for i in (100, 101)])  # one row each
+    with pytest.raises(ValueError, match="4 text rows and 4 chat rows of 64 tokens, found 4 and 2"):
+        build_disjoint_cal_and_chat_eval(**{**corpus, "cal_chat_jsonl": short})
+    assert not os.path.exists(corpus["out_cache_pt"])
+
+
+def test_calibration_without_a_chat_file_says_so(corpus, capsys):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    payload = build_disjoint_cal_and_chat_eval(**{**corpus, "cal_chat_jsonl": None})
+    assert payload["cal_ids"].shape == (4, 64)
+    assert "4 text rows and 0 chat rows" in capsys.readouterr().out
+
+
+class LanguageModelStandIn:
+    """One block over a fixed embedding, enough for the BF16 reference and the sensitivity probe to run on CPU."""
+
+    loads = 0
+
+    @classmethod
+    def from_config(cls, cfg):
+        return cls()
+
+    def __init__(self):
+        self.table = torch.randn(300, 300, generator=torch.Generator().manual_seed(0))
+        mlp = SimpleNamespace(forward=lambda x, params, out_dtype=None: x)
+        self.modules = [SimpleNamespace(key="model.language_model.layers.0", modules=[mlp])]
+
+    def load(self, **kwargs):
+        type(self).loads += 1
+
+    def unload(self):
+        pass
+
+    def forward(self, ids, params):
+        return self.modules[0].modules[-1].forward(self.table[ids[0]], params)[None]
+
+
+def test_bf16_reference_and_sensitivity_are_refused_for_other_inputs(exl3, tmp_path, monkeypatch):
+    from myron.quant.qwen4_4090_proof import compute_bf16_chat_eval_ref_and_alpha
+
+    exl3.Model = LanguageModelStandIn
+    monkeypatch.setattr(LanguageModelStandIn, "loads", 0)
+    (tmp_path / "bf16").mkdir()
+    (tmp_path / "bf16" / "config.json").write_text("{}")
+    cal = torch.arange(6 * 32).reshape(6, 32)
+    seqs, masks = [torch.arange(40), torch.arange(50)], [torch.ones(39, dtype=torch.uint8), torch.ones(49, dtype=torch.uint8)]
+    ref, alpha = str(tmp_path / "ref.pt"), str(tmp_path / "alpha.json")
+
+    def run(cal=cal, seqs=seqs, masks=masks, **kwargs):
+        return compute_bf16_chat_eval_ref_and_alpha(str(tmp_path / "bf16"), cal, seqs, masks, ref, alpha, **kwargs)
+
+    measured = run()
+    assert run() == measured and LanguageModelStandIn.loads == 1
+
+    for changed in (dict(cal=cal + 1), dict(sigma=0.2)):
+        with pytest.raises(ValueError, match="inputs changed .*alpha.json"):
+            run(**changed)
+    for changed in (dict(seqs=[seqs[0], seqs[1] + 1]), dict(masks=[masks[0], masks[1] * 0])):
+        with pytest.raises(ValueError, match="inputs changed .*ref.pt"):
+            run(**changed)
+    (tmp_path / "bf16" / "config.json").write_text('{"other": true}')
+    with pytest.raises(ValueError, match="inputs changed"):
+        run()
+
+    Path(alpha).write_text(json.dumps({"alpha": {"0": 0.123}}))  # written before inputs were recorded
+    (tmp_path / "bf16" / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="Cannot verify .*alpha.json"):
+        run()
+
+
+def test_proof_script_requires_chat_calibration_and_reports_its_inputs(corpus, tmp_path, monkeypatch):
+    from myron.quant import gpu_lease, qwen4_4090_proof
+
+    monkeypatch.setattr(gpu_lease, "lease_gpu", lambda gpu: contextlib.nullcontext("GPU-stand-in"))
+    monkeypatch.setattr(qwen4_4090_proof, "compute_bf16_chat_eval_ref_and_alpha", lambda *a: {0: 1.0})
+    monkeypatch.setattr(qwen4_4090_proof, "build_drinkme_qwen4_4090", lambda **kwargs: {})
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.delenv("DRINKME_QWEN4_CAL_JSONL", raising=False)
+    os.rename(corpus["tok_dir"], tmp_path / "turboderp_4.17bpw")
+    argv = ["--bf16", str(tmp_path / "bf16"), "--comp-dir", str(tmp_path), "--work-dir", str(tmp_path / "work"),
+            "--eval-jsonl", corpus["eval_jsonl"], "--out-ckpt", str(tmp_path / "out"), "--gpus", "0"]
+    with pytest.raises(SystemExit):
+        qwen4_4090_proof.main(argv)
+
+    chat = tmp_path / "long.jsonl"
+    write_jsonl(chat, [{"messages": [{"role": "user", "content": f"{i} " + "q" * 2100}]} for i in range(72)])
+    assert qwen4_4090_proof.main([*argv, "--cal-chat-jsonl", str(chat)]) == 0
+    inputs = json.loads((tmp_path / "work" / "qwen4_fidelity.json").read_text())["inputs"]
+    assert inputs["calibration_shape"] == [144, 2048]
+    assert inputs["cal_chat_jsonl"] == {"path": str(chat), "sha256": hashlib.sha256(chat.read_bytes()).hexdigest()}
+    assert inputs["eval_jsonl"]["path"] == corpus["eval_jsonl"]

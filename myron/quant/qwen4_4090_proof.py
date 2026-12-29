@@ -19,6 +19,13 @@ if TYPE_CHECKING:
     import torch
 
 
+def source_signature(root) -> Dict[str, str]:
+    root = Path(root)
+    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+            for name in ("config.json", "model.safetensors.index.json", "MANIFEST.sha256")
+            if (root / name).is_file()}
+
+
 def compute_bf16_chat_eval_ref_and_alpha(
     bf16_dir: str,
     cal_ids: "torch.Tensor",
@@ -30,9 +37,18 @@ def compute_bf16_chat_eval_ref_and_alpha(
 ) -> Dict[int, float]:
     import torch
     from exllamav3 import Config, Model
+    from .exl3_stream import require_same_inputs, tensors_sha256
 
+    sub_ids = cal_ids[:12, :512].contiguous()
+    source = source_signature(bf16_dir)
+    ref_inputs = {"bf16": source, "panel": tensors_sha256([*eval_seqs, *eval_masks])}
+    alpha_inputs = {"bf16": source, "calibration": tensors_sha256([sub_ids]), "sigma": sigma}
     need_ref = not os.path.exists(ref_out_pt)
     need_alpha = not os.path.exists(alpha_out_json)
+    if not need_ref:
+        require_same_inputs(ref_out_pt, torch.load(ref_out_pt, map_location="cpu").get("inputs"), ref_inputs)
+    if not need_alpha:
+        require_same_inputs(alpha_out_json, json.load(open(alpha_out_json)).get("inputs"), alpha_inputs)
     if not need_ref and not need_alpha:
         raw = json.load(open(alpha_out_json))["alpha"]
         return {int(k): float(v) for k, v in raw.items()}
@@ -65,7 +81,8 @@ def compute_bf16_chat_eval_ref_and_alpha(
                 del logits, lg_sel, lps
         mean_nll = nll_sum / max(1, tot_scored)
         torch.save(
-            {"top_ids": top_ids_list, "top_lps": top_lps_list, "nll": nll_list, "mean_nll": mean_nll, "scored_positions": tot_scored},
+            {"top_ids": top_ids_list, "top_lps": top_lps_list, "nll": nll_list, "mean_nll": mean_nll, "scored_positions": tot_scored,
+             "inputs": ref_inputs},
             ref_out_pt,
         )
         print(
@@ -81,7 +98,6 @@ def compute_bf16_chat_eval_ref_and_alpha(
         return {int(k): float(v) for k, v in raw.items()}
 
     t_a0 = time.time()
-    sub_ids = cal_ids[:12, :512].contiguous()
     blocks = [m for m in model.modules if m.key.startswith("model.language_model.layers.") and ".ple" not in m.key]
     with torch.inference_mode():
         clean_lps = []
@@ -122,7 +138,8 @@ def compute_bf16_chat_eval_ref_and_alpha(
             print(f"  [alpha_qwen4] layer {l:2d} ({'QSA' if (l + 1) % 4 == 0 else 'GDN'}): alpha={alpha[l]:.5f}", flush=True)
 
     with open(alpha_out_json, "w") as f:
-        json.dump({"sigma": sigma, "tokens": int(sub_ids.numel()), "alpha": {str(k): v for k, v in alpha.items()}}, f, indent=2)
+        json.dump({"sigma": sigma, "tokens": int(sub_ids.numel()), "alpha": {str(k): v for k, v in alpha.items()},
+                   "inputs": alpha_inputs}, f, indent=2)
     print(f"[qwen4_4090] Measured 40-layer alpha_qwen4 in {time.time() - t_a0:.1f}s", flush=True)
     model.unload()
     torch.cuda.empty_cache()
@@ -276,12 +293,6 @@ def build_drinkme_qwen4_4090(
     for l in range(40):
         gu, kd = layer_plan[l]
         print(f"  L{l:02d} ({'QSA' if (l+1)%4==0 else 'GDN'} | alpha={alpha[l]:.4f}): K_gu={gu}, K_down={kd} (avg={pair_bpw(gu, kd):.3f} bpw)", flush=True)
-
-    def source_signature(root):
-        root = Path(root)
-        return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-                for name in ("config.json", "model.safetensors.index.json", "MANIFEST.sha256")
-                if (root / name).is_file()}
 
     bind_build_inputs(Path(out_ckpt_dir), {
         "bf16": source_signature(bf16_dir), "backbone": source_signature(non_moe_base_dir),
@@ -812,7 +823,7 @@ def main(argv=None) -> int:
     ap.add_argument("--comp-dir", default=os.environ.get("DRINKME_QWEN4_COMP_DIR", ""), required=not bool(os.environ.get("DRINKME_QWEN4_COMP_DIR")))
     ap.add_argument("--work-dir", default=os.environ.get("DRINKME_QWEN4_WORK_DIR", "./runs/qwen4_4090"))
     ap.add_argument("--eval-jsonl", default=os.environ.get("DRINKME_QWEN4_EVAL_JSONL", ""), required=not bool(os.environ.get("DRINKME_QWEN4_EVAL_JSONL")))
-    ap.add_argument("--cal-chat-jsonl", default=os.environ.get("DRINKME_QWEN4_CAL_JSONL", ""))
+    ap.add_argument("--cal-chat-jsonl", default=os.environ.get("DRINKME_QWEN4_CAL_JSONL", ""), required=not bool(os.environ.get("DRINKME_QWEN4_CAL_JSONL")))
     ap.add_argument("--out-ckpt", default=os.environ.get("DRINKME_QWEN4_OUT_CKPT", "./checkpoints/Qwen4-35B-A3B-EXL3-24GB"))
     ap.add_argument("--v1-ablation-ckpt", default=os.environ.get("DRINKME_QWEN4_V1_CKPT", ""))
     ap.add_argument("--gpus", default="0,1,2,3")
@@ -845,7 +856,7 @@ def main(argv=None) -> int:
         cache_data = build_disjoint_cal_and_chat_eval(
             tok_dir=td_417,
             eval_jsonl=args.eval_jsonl,
-            cal_chat_jsonl=args.cal_chat_jsonl or None,
+            cal_chat_jsonl=args.cal_chat_jsonl,
             out_cache_pt=os.path.join(args.work_dir, "clean_cal144_and_chat_eval_qwen4.pt"),
             cal_text_rows=72,
             cal_chat_rows=72,
@@ -912,6 +923,11 @@ def main(argv=None) -> int:
         report = {
             "model": "Qwen/Qwen4-35B-A3B",
             "hardware_target": args.door_label,
+            "inputs": {
+                "calibration_shape": list(cal_ids.shape),
+                "cal_chat_jsonl": {"path": args.cal_chat_jsonl, "sha256": cache_data["inputs"]["cal_chat_jsonl"]},
+                "eval_jsonl": {"path": args.eval_jsonl, "sha256": cache_data["inputs"]["eval_jsonl"]},
+            },
             "eval_panel": {
                 "conversations": len(eval_seqs),
                 "scored_assistant_positions": sum(int(m.sum().item()) for m in eval_masks),
