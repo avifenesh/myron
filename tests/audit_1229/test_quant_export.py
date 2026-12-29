@@ -352,3 +352,36 @@ def test_a_full_disk_points_to_files_of_kept_or_killed_runs(lab, tmp_path, monke
     (out / ".work" / "run-killed").mkdir(parents=True)
     assert cli.main(command) == 2
     assert f"delete what earlier runs left in {out / '.work'}" in capsys.readouterr().err
+
+
+# --- Q10-2: a model from the Hub keeps its chat templates
+
+
+def test_a_hub_model_keeps_its_chat_templates(lab, tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.utils import filter_repo_objects
+    repo, snapshot, out = lab.model("repo"), tmp_path / "snapshot", tmp_path / "exports"
+    templates = {"default": "{% for m in messages %}<u>{{ m['content'] }}{% endfor %}", "tool_use": "{{ tools }}"}
+    tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
+    tokenizer.chat_template = templates
+    tokenizer.save_pretrained(repo)
+    unread = ("pytorch_model.bin", "model-Q4_K_M.gguf", "onnx/model.onnx", "original/consolidated.00.pth")
+    for name in ("README.md", *unread):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text(name)
+
+    def download(model, *, revision, **patterns):
+        files = [p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()]
+        for name in filter_repo_objects(files, **patterns):
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(repo / name, snapshot / name)
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    monkeypatch.setattr(huggingface_hub, "HfApi",
+                        lambda: SimpleNamespace(model_info=lambda *args, **kwargs: SimpleNamespace(sha="abc")))
+    assert lab.export("org/repo", "fp8,gguf-q8_0", out) == 0
+    assert transformers.AutoTokenizer.from_pretrained(out / "fp8").chat_template == templates
+    assert "with chat template" in (out / "gguf-q8_0" / "repo-Q8_0.gguf").read_text()
+    assert (snapshot / "README.md").exists()
+    assert not any((snapshot / name).exists() for name in unread)

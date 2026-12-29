@@ -10,6 +10,10 @@ import time
 
 from . import calib, formats, receipt, verdict
 
+# Weights in formats the export does not read. All other files of a repository are downloaded: a list of wanted
+# files silently loses the ones it does not know, as it lost chat_template.jinja.
+UNREAD_WEIGHTS = ["*.bin", "*.pt", "*.pth", "*.ckpt", "*.h5", "*.msgpack", "*.ot", "*.onnx", "*.onnx_data*",
+                  "*.gguf", "*.tflite", "*.nemo", "*.npz", "*.mlmodel"]
 
 def build_parser():
     p = argparse.ArgumentParser(prog="myron quant export", description=__doc__.strip())
@@ -44,9 +48,7 @@ def _source(model, revision):
         return path, None, str(path)
     from huggingface_hub import HfApi, snapshot_download
     sha = HfApi().model_info(model, revision=revision).sha
-    local = snapshot_download(model, revision=sha, allow_patterns=[
-        "*.json", "*.safetensors", "*.model", "*.txt", "*.py", "tokenizer*", "*.tiktoken"])
-    return Path(local), sha, model
+    return Path(snapshot_download(model, revision=sha, ignore_patterns=UNREAD_WEIGHTS)), sha, model
 
 
 def run(args):
