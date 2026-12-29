@@ -274,10 +274,11 @@ def test_rclone_one_way_check_failure_never_purges_local_files(tmp_path: Path) -
 
     def _fake_run(cmd: list[str], **_kwargs):
         calls.append(cmd)
-        rc = 0 if "copy" in cmd else 1  # Fail `rclone check --one-way`!
+        rc = 0 if "copy" in cmd else 3 if "lsf" in cmd else 1  # The version is new, and `rclone check --one-way` fails!
         cp = mock.Mock()
         cp.returncode = rc
         cp.stderr = "1 differences found" if rc else ""
+        cp.stdout = ""
         return cp
 
     with (

@@ -607,3 +607,29 @@ def test_R1_4_kill_before_any_step_leaves_a_whole_asset_or_a_restorable_stub(tmp
     assert len(killed) > 5  # three payload files, the archive and the marker change the asset
     seen = [_assert_whole_or_restorable(root, before) for root in killed]
     assert seen[0] == "verified" and seen[-1] == "sealed_stub"
+
+
+# ---------------------------------------------------------------------------
+# R1-5: a failed `rclone lsf` was read as "nothing there", and the copy then replaced a published version.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [1, 5, 7])
+def test_R1_5_failed_listing_stops_before_anything_is_copied(tmp_path, rclone, code):
+    ds, remote = tmp_path / "ds", tmp_path / "remotes" / "lib" / "datasets" / "imm" / "v1"
+    _jsonl(ds / "train.jsonl", [{"id": "1", "prompt": "q", "response": "original"}])
+    dg.mark_asset(ds, asset_id="imm", kind="datasets")
+    assert dg.seal_asset(ds, remote_root="fake:lib").verified_remote  # the first seal lists a directory that is not there
+    published = {n: sha256_file(remote / n) for n in _names(remote)}
+
+    _jsonl(ds / "train.jsonl", [{"id": "1", "prompt": "q", "response": "changed"}])
+    dg.mark_asset(ds, asset_id="imm", kind="datasets")
+    with pytest.raises(ValueError, match="Immutable remote target"):
+        dg.seal_asset(ds, remote_root="fake:lib", purge_local_payload=True)
+    rclone.exits["lsf"] = code
+    rclone.verbs.clear()
+    with pytest.raises(RuntimeError, match=rf"lsf failed \(exit {code}\).*injected lsf failure"):
+        dg.seal_asset(ds, remote_root="fake:lib", purge_local_payload=True)
+    assert rclone.verbs == ["lsf"]
+    assert {n: sha256_file(remote / n) for n in _names(remote)} == published
+    assert dg.verify_asset(ds).status == "verified"

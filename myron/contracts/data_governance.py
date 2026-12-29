@@ -1283,7 +1283,12 @@ def seal_asset(
                 [rclone_bin, "lsf", "--files-only", "--recursive", remote_uri],
                 low_priority=low_priority,
             )
-            if ls_res.returncode == 0 and isinstance(ls_res.stdout, str) and ls_res.stdout.strip():
+            # rclone exits with 3 when the directory does not exist. Any other failure leaves open what is there.
+            if ls_res.returncode not in (0, 3):
+                raise RuntimeError(
+                    f"rclone lsf failed (exit {ls_res.returncode}), so '{remote_uri}' may hold this version already; nothing was copied: {ls_res.stderr.strip()}"
+                )
+            if ls_res.stdout.strip():
                 with tempfile.TemporaryDirectory() as td:
                     rem_man_tmp = Path(td) / "MANIFEST.json"
                     cp_m = _run_remote_cmd(
