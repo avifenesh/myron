@@ -616,9 +616,10 @@ def test_R1_4_stopped_purge_leaves_a_whole_asset_or_a_restorable_stub(tmp_path, 
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-def test_R1_4_read_only_payload_stays_whole_and_can_be_sealed_once_writable(tmp_path):
+@pytest.mark.parametrize("extra", ["extra", "data/extra"])
+def test_R1_4_read_only_payload_stays_whole_and_can_be_sealed_once_writable(tmp_path, extra):
     ds = tmp_path / "ds"
-    _jsonl(ds / "extra" / "part3.jsonl", [{"id": "3", "prompt": "q", "response": "a"}])
+    _jsonl(ds / extra / "part3.jsonl", [{"id": "3", "prompt": "q", "response": "a"}])
     before = _three_part_dataset(ds)
     (ds / "data").chmod(0o555)
     try:
@@ -792,8 +793,12 @@ def test_R1_9_overwrite_leaves_the_remote_equal_to_the_local_asset(tmp_path, mon
     assert _names(remote) == _names(ds) and dg.verify_asset(remote).errors == []
 
 
-@pytest.mark.parametrize("remote_root", ["fake:lib", "archive"])
-@pytest.mark.parametrize("field", [{"version": " "}, {"version": ".."}, {"asset_id": " "}, {"asset_id": "../ow"}])
+@pytest.mark.parametrize("remote_root", ["fake:lib", "archive"], ids=["rclone", "local"])
+@pytest.mark.parametrize(
+    "field",
+    [{"version": " "}, {"version": ".."}, {"asset_id": " "}, {"asset_id": "../ow"}],
+    ids=["blank_version", "parent_version", "blank_id", "parent_id"],
+)
 def test_R1_9_overwrite_cannot_reach_beyond_one_version(tmp_path, monkeypatch, rclone, remote_root, field):
     monkeypatch.chdir(tmp_path)
     ds = tmp_path / "ds"

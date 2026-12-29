@@ -1159,15 +1159,11 @@ def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any]) -> dict[str, Any]:
     """
     root = root.resolve()
     keep = [n for n in ("MANIFEST.json", "README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER) if (root / n).is_file()]
-    payload = [
-        fp
-        for base, _, names in os.walk(root)
-        for name in names
-        if (fp := Path(base) / name).relative_to(root).as_posix() not in keep
-    ]
-    for folder in {fp.parent for fp in payload}:
-        if not os.access(folder, os.W_OK | os.X_OK):
-            raise PermissionError(f"Cannot purge '{root}': no permission to delete files in '{folder}'")
+    payload: list[Path] = []
+    for base, _, names in os.walk(root):
+        if not os.access(base, os.W_OK | os.X_OK):
+            raise PermissionError(f"Cannot purge '{root}': no permission to delete from '{base}'")
+        payload += [fp for name in names if (fp := Path(base) / name).relative_to(root).as_posix() not in keep]
     stage = Path(tempfile.mkdtemp(prefix=f".{root.name}.seal-", dir=str(root.parent)))
 
     def publish(doc: dict[str, Any]) -> dict[str, Any]:
@@ -1510,7 +1506,7 @@ def is_ephemeral_asset(asset_dir: str | Path) -> bool:
                 files = doc["manifest"]["files"] if library else doc["files"]
                 if any(str(rec["path"]).startswith(prefix) for rec in files):
                     return False
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
             return False  # an unreadable manifest may be claiming these files
     return True
 
@@ -1652,18 +1648,18 @@ def _ephemeral_candidate(
     """What a purge of a directory with an EPHEMERAL-DISTILL marker would free, or None while its files have to stay."""
     try:
         files = _ephemeral_files(root) if is_ephemeral_asset(root) else []
-    except (AttributeError, KeyError, TypeError, ValueError):
+        size = sum(fp.stat().st_size for fp in files)
+        changed_s = max(fp.stat().st_mtime for fp in (root / EPHEMERAL_DISTILL_MARKER, *files))
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
         return None  # its manifest does not say what belongs to it
-    if not files:
-        return None
     consumed = clean_consumed and bool(_consumed_runs(root))
-    age_h = (now_s - max(fp.stat().st_mtime for fp in (root / EPHEMERAL_DISTILL_MARKER, *files))) / 3600.0
-    if not consumed and (max_age_hours is None or age_h < max_age_hours):
+    age_h = (now_s - changed_s) / 3600.0
+    if not files or not (consumed or (max_age_hours is not None and age_h >= max_age_hours)):
         return None
     return CleanupCandidate(
         path=str(root),
         reason="consumed_ephemeral_distillation" if consumed else f"expired_ephemeral_distillation_{age_h:.1f}h",
-        reclaimable_bytes=sum(fp.stat().st_size for fp in files),
+        reclaimable_bytes=size,
         priority=1 if consumed else 3,
     )
 
