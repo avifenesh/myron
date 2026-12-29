@@ -33,6 +33,7 @@ class _Item:
     raw_hex: str
     nonspeech: bool
     protected: bool
+    unread: tuple[str, ...]
 
 
 def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
@@ -48,7 +49,7 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 raise ValueError(f"Invalid JSONL object at line {line_no}")
             text = read_row(row)
             named = row.get(audit_field) if audit_field else row.get("audit_text") or row.get("spec_text")
-            spec = read_row({"prompt": named}).inputs
+            spec = read_row({"prompt": named}).inputs if named else []
             raw_hex = str(row.get("raw_hex") or row.get("gcc_ref_hex") or "").strip()
             exact = {normalize_text(v) for v in text.inputs + spec} - {""}
             if len(text.inputs) > 1:
@@ -73,6 +74,7 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 raw_hex,
                 bool(row.get("is_nonspeech") and (text.inputs or text.outputs)),
                 row_is_held_out(row),
+                () if focused else text.unread,
             )
     if not read:
         raise ValueError("Empty audit input")
@@ -111,9 +113,10 @@ def run_leak_audit(
 
     Responses, reasoning, system prompts and tool turns can copy a held-out task. Shared short
     answer labels alone are insufficient evidence. Response-to-response checks use complete
-    k-word spans, and so do held-out system prompts and tool turns. The same system prompt on
-    both sides is a setting, not a leak. Count each training row at most once per criterion.
-    Empty or unreadable inputs raise.
+    k-word spans, and so do held-out system prompts, tool turns and columns the guard does not
+    know. The same system prompt on both sides is a setting, not a leak. A row whose question sits
+    in an unknown column is unauditable and fails the audit: name the column with `audit_field`.
+    Count each training row at most once per criterion. Empty or unreadable inputs raise.
     """
     if not train_paths or not eval_paths:
         raise ValueError("Provide both training and evaluation inputs")
@@ -121,6 +124,8 @@ def run_leak_audit(
     exact: set[str] = set()
     content, settings = _HeldOutSpans(shingle_k), _HeldOutSpans(shingle_k)
     explicit: set[bytes] = set()
+    unread: Counter[str] = Counter()
+    unauditable = 0
     hex_guard = LeakageGuard(shingle_k=hex_shingle_k)
 
     def long(texts: list[str]) -> list[str]:
@@ -128,6 +133,8 @@ def run_leak_audit(
 
     for ep in eval_paths:
         for item in _items(Path(ep), audit_field):
+            unauditable += bool(item.unread)
+            unread.update(item.unread)
             if item.group:
                 groups.add(item.group)
             exact.update(item.exact)
@@ -152,6 +159,8 @@ def run_leak_audit(
         blocked |= training_blocked(Path(tp))
         for item in _items(Path(tp), audit_field):
             total += 1
+            unauditable += bool(item.unread)
+            unread.update(item.unread)
             blocked |= item.protected
             nonspeech_hits += item.nonspeech
             groups_hit += item.group in groups
@@ -167,7 +176,7 @@ def run_leak_audit(
                 or any(map(system_leaks, item.system))
             )
     return AuditReceipt(
-        passed=not any((blocked, groups_hit, shingle_hits, exact_hits, nonspeech_hits)),
+        passed=not any((blocked, groups_hit, shingle_hits, exact_hits, nonspeech_hits, unauditable)),
         total_rows=total,
         train_val_group_overlap=groups_hit,
         shingle_hits=shingle_hits,
@@ -175,4 +184,6 @@ def run_leak_audit(
         pcm_md5_hits=0,
         nonspeech_nonempty_hits=nonspeech_hits,
         never_train_marker_found=blocked,
+        unauditable_rows=unauditable,
+        unread_fields=dict(unread),
     )

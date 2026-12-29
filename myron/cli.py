@@ -404,7 +404,8 @@ def train_causal_lm(
         if not audit.passed:
             raise RuntimeError(
                 f"Pre-flight LeakageGuard blocked training: exact_hits={audit.exact_text_hits}, "
-                f"shingle_hits={audit.shingle_hits}, group_overlap={audit.train_val_group_overlap}"
+                f"shingle_hits={audit.shingle_hits}, group_overlap={audit.train_val_group_overlap}, "
+                f"unauditable_rows={audit.unauditable_rows} (unread fields: {', '.join(audit.unread_fields) or 'none'})"
             )
 
     if subspace_text is None:

@@ -6,9 +6,10 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any
 
 import numpy as np
 
@@ -187,21 +188,59 @@ _COLUMNS = {
         ("system", "system_prompt", "system_message", "tools", "functions", "chat_template_kwargs"), "system"
     ),
 }
+_CHATS = ("messages", "conversations", "conversation", "turns")
+# Chat roles, and the keys of a Tether turn.
 _WRITERS = {
     **dict.fromkeys(("user", "human"), "inputs"),
-    **dict.fromkeys(("assistant", "gpt", "model"), "outputs"),
+    **dict.fromkeys(
+        ("assistant", "gpt", "model", "assistant_content", "assistant_reasoning", "assistant_raw"), "outputs"
+    ),
     **dict.fromkeys(("system", "developer"), "system"),
 }
+# Columns that place or describe a row, and media. They hold no text to compare.
+_LABELS = frozenset(
+    {
+        "id",
+        "group_id",
+        "task_id",
+        "split",
+        "role",
+        "slice",
+        "language",
+        "lang",
+        "license",
+        "licence",
+        "provenance",
+        "url",
+        "drive_tag",
+        "never_train",
+        "held_out",
+        "audio",
+        "audio_id",
+        "audio_md5",
+        "pcm_md5",
+        "image",
+        "images",
+        "video",
+    }
+)
+# One ASCII token is a label, a number or a path. Any other text could be the task itself.
+_TOKEN_RE = re.compile(r"[\w.:/@-]+", flags=re.ASCII)
 
 
 @dataclass(frozen=True)
 class RowText:
-    """The text of one row by writer, without duplicates. `other` holds tool results."""
+    """The text of one row by writer, without duplicates.
+
+    `other` holds tool results and columns the guard does not know. `unread` names those columns
+    when the row has no question the guard knows, because then nothing says which one is the task.
+    """
 
     inputs: list[str]
     outputs: list[str]
     system: list[str]
     other: list[str]
+    unread: tuple[str, ...]
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -228,6 +267,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     `messages`. Text inside a list or an object is read as text, never as the Python repr.
     """
     found: dict[str, list[str]] = {"inputs": [], "outputs": [], "system": [], "other": []}
+    speakers: set[str] = set()
 
     def add(value: Any, writer: str) -> None:
         if isinstance(value, str):
@@ -235,7 +275,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
                 found[writer].append(text)
                 if text[0] in "{[":
                     # Tool arguments and results are often JSON in a string, with every line break escaped.
-                    add(_decoded(text), "other")
+                    add(_decoded(text), "system" if writer == "system" else "other")
         elif isinstance(value, (list, tuple)):
             for item in value:
                 add(item, writer)
@@ -250,6 +290,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
 
     def add_message(msg: Mapping[str, Any]) -> None:
         writer = _WRITERS.get(str(msg.get("role", msg.get("from"))).lower(), "other")
+        speakers.add(writer)
         for key, value in msg.items():
             if key in ("content", "value"):
                 # A turn is one text, however many parts it has. A part without text is a tool result or media.
@@ -264,15 +305,48 @@ def read_row(row: Mapping[str, Any]) -> RowText:
             elif key not in ("role", "from"):
                 add(value, "other" if writer == "inputs" else writer)
 
-    for column, writer in _COLUMNS.items():
-        if column in row:
-            value = row[column]
-            add(str(value) if isinstance(value, (int, float)) else value, writer)
-    for msg in row.get("messages") or []:
-        if not isinstance(msg, Mapping):
+    def add_turn(turn: Any, column: str) -> None:
+        if column == "messages" and not isinstance(turn, Mapping):
             raise ValueError("Expected a JSON object for each chat message")
-        add(msg, "other")
-    return RowText(*(list(dict.fromkeys(found[writer])) for writer in ("inputs", "outputs", "system", "other")))
+        if isinstance(turn, Mapping) and not ("role" in turn or "from" in turn):
+            for key, value in turn.items():
+                writer = _WRITERS.get(key, "other")
+                speakers.add(writer)
+                add(value, writer)
+        elif isinstance(turn, str) and column == "turns":
+            speakers.add("inputs")
+            add(turn, "inputs")
+        else:
+            add(turn, "other")
+
+    for column, writer in _COLUMNS.items():
+        value = row.get(column)
+        if value is not None:
+            if writer == "inputs":
+                speakers.add(writer)
+            add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer)
+    unknown: dict[str, list[str]] = {}
+    for column, value in row.items():
+        if column in _COLUMNS or column in _LABELS:
+            continue
+        before = len(found["other"])
+        chat = None
+        if column in _CHATS:
+            chat = _decoded(value) if isinstance(value, str) else value
+        if isinstance(chat, (list, tuple)):
+            for turn in chat:
+                add_turn(turn, column)
+        else:
+            add(value, "other")
+        unknown[column] = found["other"][before:]
+    unread: tuple[str, ...] = ()
+    if speakers.isdisjoint(("inputs", "outputs")):
+        unread = tuple(
+            column
+            for column, texts in unknown.items()
+            if any(_WORD_RE.search(s) and not _TOKEN_RE.fullmatch(s) for s in texts)
+        )
+    return RowText(*(list(dict.fromkeys(texts)) for texts in found.values()), unread)
 
 
 def text_fields(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -294,6 +368,7 @@ class AuditReceipt:
     disallowed_licenses: Mapping[str, int] = field(default_factory=dict)
     unauditable_rows: int = 0
     invalid_audio_hashes: int = 0
+    unread_fields: Mapping[str, int] = field(default_factory=dict)
 
 
 class LeakageGuard:
@@ -368,6 +443,7 @@ class LeakageGuard:
         nonspeech_nonempty = 0
         banned_group_hits = 0
         unauditable = 0
+        unread: dict[str, int] = {}
         total = 0
 
         for row in rows:
@@ -394,6 +470,9 @@ class LeakageGuard:
                     bad_lic[lic] = bad_lic.get(lic, 0) + 1
 
             text = read_row(row)
+            unauditable += bool(text.unread)
+            for column in text.unread:
+                unread[column] = unread.get(column, 0) + 1
             spoken = text.inputs + text.outputs
             if spoken and row.get("is_nonspeech", False):
                 nonspeech_nonempty += 1
@@ -407,7 +486,7 @@ class LeakageGuard:
             if audio_key is None:
                 audio_key = row.get("audio")
             if audio_key is None and "audio_md5" not in row and "pcm_md5" not in row:
-                if not (grp or spoken or self.allowed_licenses is not None
+                if not (grp or spoken or text.unread or self.allowed_licenses is not None
                         or "never_train" in row or "held_out" in row):
                     unauditable += 1
                 continue
@@ -460,4 +539,5 @@ class LeakageGuard:
             disallowed_licenses=bad_lic,
             unauditable_rows=unauditable,
             invalid_audio_hashes=invalid_audio,
+            unread_fields=unread,
         )

@@ -5,6 +5,8 @@ import random
 
 import pytest
 
+from myron.cli import main, train_causal_lm
+from myron.contracts import LeakageGuard
 from myron.contracts.jsonl_audit import run_leak_audit
 from myron.data import normalize_chat_messages
 
@@ -124,6 +126,14 @@ def test_the_same_system_prompt_on_both_sides_is_no_leak(tmp_path, rows):
     assert _audit(tmp_path, train, held).passed
 
 
+@pytest.mark.parametrize("stored", [lambda value: value, json.dumps], ids=["objects", "JSON strings"])
+def test_the_same_tools_on_both_sides_are_no_leak(tmp_path, stored):
+    lookup = {"name": "lookup", "description": "Look a word up in the shared dictionary. " + _filler(1, 40)}
+    chat = [{"role": "system", "content": _filler(2, 40)}, USER, REPLY]
+    held = {"id": "e1", "tools": stored([lookup]), "messages": stored([*chat[:1], {"role": "user", "content": TASK}])}
+    assert _audit(tmp_path, [{"id": "t1", "tools": stored([lookup]), "messages": stored(chat)}], [held]).passed
+
+
 def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
     held = {
         "id": "e1",
@@ -133,3 +143,94 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
     }
     row = {"id": "t1", "prompt": "Name a team from Colorado", "response": "Denver Broncos"}
     assert _audit(tmp_path, [row], [held]).passed
+
+
+# R2-6: rows whose text the guard does not read
+
+
+@pytest.mark.parametrize(
+    "held,columns",
+    [
+        ({"id": "e1", "problem": TASK, "solution": "x"}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "solution": "x", "answer": "42"}, {"problem": 1}),
+        ({"task_id": "e1", "level": 5, "expression": "12 + 7 = ?"}, {"expression": 1}),
+        ({"id": "e1", "messages": [{"speaker": "A", "said": SHORT}]}, {"messages": 1}),
+    ],
+    ids=["long", "beside an answer", "arithmetic", "chat without roles"],
+)
+def test_a_row_without_a_known_question_is_not_certified(tmp_path, held, columns):
+    clean = {"id": "t1", "prompt": "Sort a list of numbers", "response": "ok"}
+    for train, evals in (([clean], [held]), ([held], [clean])):
+        receipt = _audit(tmp_path, train, evals)
+        assert not receipt.passed
+        assert receipt.unauditable_rows == 1 and receipt.unread_fields == columns
+
+
+def test_naming_the_field_audits_the_row(tmp_path):
+    leak = {"id": "t1", "prompt": TASK, "response": "x"}
+    for held in ({"id": "e1", "problem": TASK, "solution": "x"}, {"problem": TASK, "solution": "x"}):
+        assert _audit(tmp_path, [leak], [held]).unauditable_rows == 1
+        receipt = _audit(tmp_path, [leak], [held], audit_field="problem")
+        assert receipt.exact_text_hits == 1 and receipt.unauditable_rows == 0 and receipt.unread_fields == {}
+
+
+def test_the_cli_and_the_preflight_name_the_unread_columns(tmp_path, capsys):
+    train = _write(tmp_path / "train.jsonl", [{"id": "t1", "prompt": TASK, "response": "x"}])
+    held = _write(tmp_path / "eval.jsonl", [{"id": "e1", "problem": SHORT, "solution": "x"}])
+    assert main(["audit-leak", "--train-jsonl", str(train), "--eval-jsonl", str(held)]) == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["unauditable_rows"] == 1 and receipt["unread_fields"] == {"problem": 1}
+    with pytest.raises(RuntimeError, match="LeakageGuard blocked training.*problem"):
+        train_causal_lm(tmp_path / "no model", out_dir=tmp_path / "run", train_jsonl=train, eval_jsonl=held)
+
+
+def test_a_column_beside_a_known_question_is_compared(tmp_path):
+    held = {"id": "q1", "context": TASK, "question": "Who signed it?"}
+    receipt = _audit(tmp_path, [{"id": "t1", "prompt": "Read this. " + TASK, "response": "ok"}], [held])
+    assert not receipt.passed and receipt.shingle_hits == 1 and receipt.unauditable_rows == 0
+    draft = {"id": "t1", "prompt": "Sort a list of numbers", "response": "ok", "drafts": ["Hm.", TASK]}
+    receipt = _audit(tmp_path, [draft], [{"id": "e1", "prompt": TASK}])
+    assert not receipt.passed and receipt.shingle_hits == 1
+
+
+@pytest.mark.parametrize(
+    "chat",
+    [
+        {"system": "", "turns": [{"user": TASK, "assistant_content": "Sure.", "token_ids": [7, 8]}]},
+        {"turns": [TASK, "Now make it shorter"]},
+        {"conversations": [{"from": "human", "value": TASK}, {"from": "gpt", "value": "Sure."}]},
+        {"conversation": [{"role": "user", "content": TASK}, {"role": "assistant", "content": "Sure."}]},
+        {"messages": json.dumps([{"role": "user", "content": TASK}])},
+    ],
+    ids=["Tether", "MT-Bench", "ShareGPT", "WildChat", "messages as a JSON string"],
+)
+def test_other_chat_layouts_are_read(tmp_path, chat):
+    row = {"id": "c1", **chat}
+    for train, held in (([row], [{"id": "e1", "prompt": TASK}]), ([{"id": "t1", "prompt": TASK}], [row])):
+        receipt = _audit(tmp_path, train, held)
+        assert not receipt.passed and receipt.exact_text_hits == 1 and receipt.unauditable_rows == 0
+
+
+@pytest.mark.parametrize("message", ["hello", None, ["user", "hello"]])
+def test_a_message_must_be_an_object(tmp_path, message):
+    with pytest.raises(ValueError, match="JSON object for each chat message"):
+        _audit(tmp_path, [{"id": "t1", "messages": [USER, message]}], [{"id": "e1", "prompt": TASK}])
+
+
+def test_the_mixed_audit_reports_unread_rows_too():
+    receipt = LeakageGuard().audit_rows([{"id": "t1", "problem": SHORT}, {"id": "t2", "prompt": SHORT, "topic": "map work"}])
+    assert not receipt.passed and receipt.unauditable_rows == 1 and receipt.unread_fields == {"problem": 1}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"group_id": 0},
+        {"group_id": "a", "speaker": "spk_01", "seconds": 3.5, "audio_filepath": "clips/spk_01/0001.wav"},
+        {"group_id": "a", "license": "CC BY 4.0", "language": "Modern Standard Arabic", "text": ""},
+    ],
+    ids=["group only", "labels", "empty text"],
+)
+def test_rows_without_text_stay_legal(tmp_path, row):
+    assert _audit(tmp_path, [row], [{"group_id": "b"}]).passed
+    assert LeakageGuard().audit_rows([row]).passed
