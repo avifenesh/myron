@@ -531,3 +531,37 @@ def test_a_gguf_that_fails_its_gate_is_kept_with_its_repair_attempts(lab, tmp_pa
     assert made["verdict"]["verdict"] == "FAIL" and len(made["repair"]) == 2
     assert sorted(contents(tmp_path / "gguf-q8_0")) == ["model-A-Q8_0.gguf", "myron-export.json"]
     assert lab.llama_calls().count("base logits") == 1
+
+
+# --- L4-5: text that may not be trained on is no calibration text either
+
+
+@pytest.mark.parametrize("mark", [dict(held_out=True), dict(never_train=True), dict(split="test"), "a.jsonl", "a.txt"],
+                         ids=["held_out", "never_train", "test split", "marked folder", "marked folder, plain text"])
+def test_protected_text_is_refused_as_calibration(lab, tmp_path, capsys, mark):
+    folder, out = tmp_path / "evals" / "mine", tmp_path / "exports"
+    path = folder / "v1" / (mark if isinstance(mark, str) else "a.jsonl")
+    path.parent.mkdir(parents=True)
+    rows = [json.loads(line) for line in lab.cal.read_text().splitlines()]
+    if isinstance(mark, str):
+        (folder / "NEVER-TRAIN.txt").touch()
+    else:
+        rows[-1].update(mark)
+    path.write_text("\n\n".join(r["text"] for r in rows) if path.suffix == ".txt"
+                    else "".join(json.dumps(r) + "\n" for r in rows))
+    assert lab.export(lab.model("model-A"), "gguf-q4_k_m", out, cal=path) == 2
+    assert str(path) in capsys.readouterr().err
+    assert lab.llama_calls() == [] and not out.exists()
+
+
+def test_calibration_rows_and_protected_heldout_text_are_accepted(lab, tmp_path):
+    def marked(path, **mark):
+        return "".join(json.dumps({**json.loads(line), **mark}) + "\n" for line in path.read_text().splitlines())
+
+    folder = tmp_path / "eval"
+    folder.mkdir()
+    (folder / "NEVER-TRAIN.txt").touch()
+    (folder / "held.jsonl").write_text(marked(lab.held, held_out=True))
+    (tmp_path / "rows.jsonl").write_text(marked(lab.cal, split="calibration"))
+    assert lab.export(lab.model("model-A"), "gguf-q4_k_m", tmp_path / "exports", cal=tmp_path / "rows.jsonl",
+                      held=folder / "held.jsonl") == 0

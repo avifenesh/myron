@@ -116,6 +116,8 @@ def run(args):
         raise ValueError("Sizes must be positive")
     if not args.no_gate and any(f.engine == "vllm" for f in fmts) and not args.vllm_python:
         raise ValueError("compressed-tensors gates need --vllm-python (a vLLM environment), or pass --no-gate")
+    if args.calibration:
+        calib.check_calibration(args.calibration)
     src, sha, name = _source(args.model, args.revision)
     cal_texts, held_texts, data = _texts(args)
     source, gpu = dict(source=name, source_revision=sha), receipt.gpu()
@@ -290,7 +292,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         run(args)
-    except ValueError as exc:
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except RuntimeError as exc:

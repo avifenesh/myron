@@ -9,21 +9,46 @@ DEFAULT_CALIBRATION = ("HuggingFaceH4/ultrachat_200k", None, "train_sft")
 DEFAULT_HELDOUT = ("Salesforce/wikitext", "wikitext-2-raw-v1", "test")
 
 
+def _rows(path):
+    with path.open(encoding="utf-8") as lines:
+        for n, line in enumerate(lines, 1):
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path.name} line {n}: expected a JSON object")
+                yield n, row
+
+
 def read_texts(path, field="text"):
     """Texts from a JSONL file (one object per line, `field` holds the text) or a plain text file."""
     path = Path(path)
     if path.suffix == ".jsonl":
         texts = []
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if not line.strip():
-                continue
-            row = json.loads(line)
+        for n, row in _rows(path):
             if not isinstance(row.get(field), str) or not row[field].strip():
                 raise ValueError(f"{path.name} line {n}: expected a nonempty string in {field!r}")
             texts.append(row[field])
         return texts
     text = path.read_text(encoding="utf-8")
     return [t for t in text.split("\n\n") if t.strip()]
+
+
+def check_calibration(path):
+    """Refuse a calibration file that training may not read: a quantizer is fitted on it. That covers files below
+    a NEVER-TRAIN, held-out or sealed marker and rows marked as held out. Rows set aside for calibration pass."""
+    from myron.contracts.leak_guard import row_is_held_out
+    from myron.contracts.library_bridge import training_blocked
+    path = Path(path)
+    if training_blocked(path):
+        raise PermissionError(f"Calibration on {path} refused: it belongs to a NEVER-TRAIN, held-out or sealed asset")
+    if path.suffix != ".jsonl":
+        return
+    for n, row in _rows(path):
+        # The guard counts "calibration" among the held-out roles. Here it is the intended use.
+        row = {k: v for k, v in row.items()
+               if k not in ("split", "role") or str(v).strip().lower() not in ("calibrate", "calibration")}
+        if row_is_held_out(row):
+            raise PermissionError(f"Calibration on {path} refused: line {n} is marked as held out or never-train")
 
 
 def hub_texts(name, config, split, limit, revision=None):
