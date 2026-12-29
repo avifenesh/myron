@@ -87,8 +87,15 @@ def _decode(W, Grid, Y, G: tl.constexpr, BITS: tl.constexpr, ROWS: tl.constexpr)
     tl.store(Y + idx, _unpack(W, idx, BITS) * step[:, None] + bias[:, None])
 
 
+def _check_stored(w, grid):
+    # The kernels read any dtype, and a grid rounded to BF16 decodes to other weights without an error.
+    if w.dtype != torch.uint8 or grid.dtype != torch.float16:
+        raise ValueError(f"Expected uint8 codes and an FP16 grid, got {w.dtype} and {grid.dtype}")
+
+
 def decode(w, grid, bits, group):
     """One temporary matrix for a cuBLAS call; never retained for backward."""
+    _check_stored(w, grid)
     out = torch.empty((*w.shape[:-1], w.shape[-1] * (8 // bits)), device=w.device, dtype=torch.bfloat16)
     with torch.cuda.device(w.device):
         _decode[(out.numel() // 1024,)](w, grid, out, group, bits, 1024 // group)
@@ -151,6 +158,7 @@ def dispatch(ids, experts):
 
 
 def grouped(x, w, grid, bits, group, schedule, transpose=False):
+    _check_stored(w, grid)
     experts, outputs, packed = w.shape
     inputs = packed * (8 // bits)
     if (group not in (64, 128) or inputs % 64 or outputs % 64 or x.dtype != torch.bfloat16

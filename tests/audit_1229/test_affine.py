@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn as nn
 
 MODULES = ("kernels", "weights", "qwen", "checkpoint")
 
@@ -169,3 +170,83 @@ def test_q9_3_pack_keeps_large_weights_whose_bias_and_step_fit(affine, bits, ref
     # FP16 grid and of the BF16 result.
     bound = (w.amax(1) - w.amin(1)) / steps / 2 + w.abs().amax(1) * 2**-8
     assert torch.all(error.square().mean(1).sqrt() <= bound)
+
+
+# ---------------------------------------------------------------------------
+# Q9-2: the (step, bias) grid is a floating parameter, so model.to(torch.bfloat16) rounded it from 11 to 8
+# significant bits. The kernels read a grid of any dtype, so the frozen base changed without an error.
+# Reached by: any model-wide cast of a base from checkpoint.load, load_base or coserve's load_base.
+# ---------------------------------------------------------------------------
+
+
+CASTS = {
+    "to_bf16": (lambda m: m.to(torch.bfloat16), torch.bfloat16),
+    "bfloat16": (nn.Module.bfloat16, torch.bfloat16),
+    "float": (nn.Module.float, torch.float32),
+    "type_fp16": (lambda m: m.type(torch.float16), torch.float16),
+}
+
+
+def _frozen_model(affine):
+    """One ordinary layer, one packed matrix and one packed expert bank."""
+    def pack(bits, *shape):
+        return affine.weights.Packed.pack(affine.put(_normal(*shape)), bits, 64)
+
+    return nn.ModuleDict({
+        "plain": nn.Linear(4, 4, dtype=torch.float64),
+        "dense": pack(8, 16, 128),
+        "experts": affine.weights.Routed(pack(8, 3, 128, 64), pack(4, 3, 64, 64)),
+    })
+
+
+def _run_frozen(model, part):
+    """The output and the input gradient of the packed matrix or of the expert bank."""
+    device = model["dense"].codes.device
+    x = _normal(5, 128 if part == "dense" else 64, scale=1.0).to(device).requires_grad_()
+    if part == "dense":
+        y = model["dense"](x)
+    else:
+        ids = torch.tensor([[0, 2], [2, 1], [0, 1], [1, 0], [2, 0]], device=device)
+        y = model["experts"](x, ids, torch.full(ids.shape, 0.5, dtype=torch.bfloat16, device=device))
+    return {"output": y.detach(), "input gradient": torch.autograd.grad(y.float().square().sum(), x)[0]}
+
+
+@pytest.mark.parametrize("cast,dtype", CASTS.values(), ids=CASTS)
+def test_q9_2_a_model_wide_cast_leaves_packed_weights_as_stored(affine, cast, dtype):
+    model = _frozen_model(affine)
+    stored = {k: t.clone() for k, t in model.state_dict().items() if k.endswith((".codes", ".grid"))}
+    assert len(stored) == 6
+    before = {part: _run_frozen(model, part) for part in ("dense", "experts")}
+    assert cast(model) is model
+    assert model["plain"].weight.dtype == dtype
+    for part, results in before.items():
+        for name, t in _run_frozen(model, part).items():
+            assert torch.equal(t, results[name]), f"the cast changed the {name} of {part}"
+    state = model.state_dict()
+    for key, t in stored.items():
+        assert state[key].dtype == t.dtype, f"{key} became {state[key].dtype}"
+        assert torch.equal(state[key], t), f"{key} changed"
+
+
+def test_q9_2_packed_weights_follow_a_device_move_without_the_cast(affine):
+    layer = affine.weights.Packed.pack(affine.put(_normal(16, 128)), 8, 64)
+    codes, grid = layer.codes.detach().cpu().clone(), layer.grid.detach().cpu().clone()
+    layer.to("cpu", torch.bfloat16)
+    assert (layer.codes.device.type, layer.grid.device.type) == ("cpu", "cpu")
+    assert (layer.codes.dtype, layer.grid.dtype) == (torch.uint8, torch.float16)
+    assert torch.equal(layer.codes, codes) and torch.equal(layer.grid, grid)
+    layer.to("meta", torch.bfloat16)
+    assert (layer.codes.device.type, layer.grid.device.type) == ("meta", "meta")
+    assert (layer.codes.dtype, layer.grid.dtype) == (torch.uint8, torch.float16)
+
+
+@pytest.mark.parametrize("part", ["dense", "experts"])
+@pytest.mark.parametrize("name", ["codes", "grid"])
+def test_q9_2_kernels_refuse_storage_that_was_cast_in_place(affine, part, name):
+    """PEFT's cast_mixed_precision_params assigns p.data for every frozen parameter; no module method sees it."""
+    model = _frozen_model(affine)
+    layer = model["dense"] if part == "dense" else model["experts"].gate_up_proj
+    p = getattr(layer, name)
+    p.data = p.data.to(torch.bfloat16)
+    with pytest.raises(ValueError, match="uint8 codes and an FP16 grid"):
+        _run_frozen(model, part)

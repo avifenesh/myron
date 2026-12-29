@@ -27,6 +27,10 @@ class _Frozen(torch.autograd.Function):
 
 
 class Packed(nn.Module):
+    """A frozen matrix or expert bank: uint8 codes and one FP16 (step, bias) pair per group.
+
+    Both tensors are the stored checkpoint. They follow the module to another device, never to another dtype.
+    """
     def __init__(self, w, grid, bits, group):
         super().__init__()
         if (bits not in (4, 8) or group not in (16, 32, 64, 128)
@@ -47,6 +51,16 @@ class Packed(nn.Module):
     @classmethod
     def pack(cls, x, bits, group, refit=2):
         return cls(*encode(x.detach(), bits, group, refit), bits, group)
+
+    def _apply(self, fn, recurse=True):
+        # model.to(torch.bfloat16) reaches every floating parameter and would round the grid to 8 significant bits.
+        stored = self.codes, self.grid
+
+        def place(t):
+            out = fn(t)
+            return t.to(out.device) if out.dtype != t.dtype and any(t is s for s in stored) else out
+
+        return super()._apply(place, recurse)
 
     def forward(self, x, schedule=None):
         if (x.dtype != torch.bfloat16 or x.device != self.codes.device
