@@ -98,9 +98,17 @@ def _atomic_save_safetensors(path: Path, arrays: Mapping[str, Any], metadata: di
 
 
 def _model_arrays(model: Any) -> dict[str, Any]:
+    """What training changes in a model: its trainable weights and the running statistics of BatchNorm."""
+    import mlx.nn as nn
     from mlx.utils import tree_flatten
 
-    return dict(tree_flatten(model.trainable_parameters()))
+    arrays = dict(tree_flatten(model.trainable_parameters()))
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.BatchNorm):
+            for stat in ("running_mean", "running_var"):
+                if stat in mod:
+                    arrays[f"{name}.{stat}" if name else stat] = mod[stat]
+    return arrays
 
 
 def _checkpoint_arrays(model: Any, opt: Any) -> dict[str, Any]:
@@ -178,9 +186,10 @@ def _restore_rng(saved: Mapping[str, Any]) -> None:
 class MlxEngineRunner:
     """Native MLX twin sharing RunConfig, ParityGate, and ValDeltaGate contracts.
 
-    ckpt/latest/trainer_state.safetensors is one file, published atomically: trainable weights, optimizer state, step,
-    data cursor, gate, and the global Python, NumPy and MLX generators. A resume continues that run, or refuses when
-    the model, the optimizer or grad_accum differs.
+    ckpt/latest/trainer_state.safetensors is one file, published atomically: trainable weights, BatchNorm statistics,
+    optimizer state, step, data cursor, gate, and the global Python, NumPy and MLX generators. A resume continues that
+    run, or refuses when the model, the optimizer or grad_accum differs. Other frozen arrays are not saved: a recipe
+    that changes one while training has to restore it itself.
     """
 
     def __init__(
@@ -306,6 +315,8 @@ class MlxEngineRunner:
             def run_eval() -> None:
                 if not eval_streams:
                     return
+                was_training = state.model.training
+                state.model.eval()
                 res: dict[str, SliceMetric] = {}
                 for s_name, s_batches in eval_streams.items():
                     res[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
@@ -315,9 +326,12 @@ class MlxEngineRunner:
                     _atomic_save_safetensors(
                         self.cfg.run_dir / "best" / "weights.safetensors", _model_arrays(state.model)
                     )
+                if was_training:
+                    state.model.train()
 
             if step == 0 and eval_streams:
                 run_eval()
+            state.model.train()
 
             target_step = (
                 min(self.cfg.total_steps, self.cfg.stop_at_step)

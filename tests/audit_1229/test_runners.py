@@ -395,3 +395,68 @@ def test_mlx_training_forward_gets_the_state_of_build_state(mx, tmp_path):
     recipe = Recipe()
     MlxEngineRunner(_mlx_cfg(tmp_path, total_steps=2, grad_accum=2)).run(recipe)
     assert recipe.seen == 4
+
+
+class _Modes(_MlxRecipe):
+    """Dropout and BatchNorm: both behave differently in training mode, and BatchNorm keeps running statistics."""
+
+    def __init__(self, built_in_eval_mode: bool = False) -> None:
+        self.built_in_eval_mode = built_in_eval_mode
+        self.scores = []
+
+    def build_state(self, cfg):
+        import mlx.nn as mnn
+
+        self.model = mnn.Sequential(mnn.Linear(4, 3), mnn.BatchNorm(3), mnn.Dropout(0.5))
+        self.model.train(not self.built_in_eval_mode)
+        return MlxTrainState(model=self.model)
+
+    def build_data(self, cfg):
+        import mlx.core as mx
+
+        x = mx.array(np.random.default_rng(0).normal(size=(8, 4)).astype(np.float32))
+        return [x, 2.0 * x + 1.0], {"val": [3.0 * x]}
+
+    def forward_and_loss(self, state, batch):
+        assert all(m.training for m in state.model.modules())
+        return (state.model(batch) - 1.0).square().mean(), {}
+
+    def evaluate_slice(self, state, name, batches):
+        assert not any(m.training for m in state.model.modules())
+        before = _arrays(state.model.parameters())
+        first, again = (np.array(state.model(batches[0])) for _ in range(2))
+        np.testing.assert_array_equal(first, again)
+        _assert_same(before, _arrays(state.model.parameters()))
+        self.scores.append(-float(np.square(first - 1.0).mean()))
+        return SliceMetric(self.scores[-1], 8)
+
+
+@pytest.mark.parametrize("built_in_eval_mode", [False, True])
+def test_mlx_evaluates_in_eval_mode_and_trains_in_training_mode(mx, tmp_path, built_in_eval_mode):
+    """R4-8: slices were scored with dropout on, and with BatchNorm the validation batch moved the statistics.
+
+    A model from mlx_lm.load arrives in eval mode: without train() its dropout would stay off in training.
+    """
+    recipe = _Modes(built_in_eval_mode)
+    MlxEngineRunner(_mlx_cfg(tmp_path, total_steps=4, eval_every=2)).run(recipe)
+    assert len(recipe.scores) == 3
+
+
+def test_mlx_resume_and_best_keep_batchnorm_statistics(mx, tmp_path):
+    """R4-8: eval mode reads the running statistics, so a resume and best/ must hold them."""
+    whole, first, second = _Modes(), _Modes(), _Modes()
+    cfg = dict(total_steps=6, eval_every=1)
+    a = MlxEngineRunner(_mlx_cfg(tmp_path / "whole", **cfg)).run(whole)
+    MlxEngineRunner(_mlx_cfg(tmp_path / "split", stop_at_step=3, **cfg)).run(first)
+    b = MlxEngineRunner(_mlx_cfg(tmp_path / "split", **cfg)).run(second)
+    assert first.scores + second.scores == whole.scores
+    assert (a.best_step, a.best_primary) == (b.best_step, b.best_primary) and a.best_step > 0
+    _assert_same(_arrays(whole.model.parameters()), _arrays(second.model.parameters()))
+    best = _best(tmp_path / "split")
+    assert {"layers.1.running_mean", "layers.1.running_var"} <= best.keys()
+    fresh = _Modes()
+    model = fresh.build_state(None).model
+    model.load_weights([(k, mx.array(v)) for k, v in best.items()], strict=False)
+    model.eval()
+    fresh_score = fresh.evaluate_slice(MlxTrainState(model=model), "val", fresh.build_data(None)[1]["val"]).score
+    assert fresh_score == b.best_primary
