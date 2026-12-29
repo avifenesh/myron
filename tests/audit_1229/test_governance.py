@@ -679,3 +679,40 @@ def test_R1_7_shards_are_held_to_the_rows_they_were_captured_from(tmp_path):
     dg.mark_asset(shards, source_dataset_path=source, **mark)
     dg.mark_asset(shards, **mark)  # the profile is now recorded with the shards
     assert dg.verify_asset(shards).errors == []
+
+
+# ---------------------------------------------------------------------------
+# R1-8: a held-out asset could carry kind 'datasets', and seal then filed it among the trainable data.
+# ---------------------------------------------------------------------------
+
+
+def test_R1_8_remarked_eval_stays_an_eval_and_is_filed_as_one(tmp_path):
+    ev, archive = tmp_path / "ev", tmp_path / "archive"
+    _jsonl(ev / "eval.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
+    dg.mark_asset(ev, asset_id="ev_1", kind="evals")
+    man = dg.mark_asset(ev, asset_id="ev_1", kind="datasets")
+    assert (man["kind"], man["held_out"], man["metadata"]["lifecycle"]) == ("evals", True, "held_out_eval")
+    dg.seal_asset(ev, remote_root=str(archive))
+    assert [p.relative_to(archive).as_posix() for p in archive.glob("*/*/*")] == ["evals/ev_1/v1"]
+
+
+def test_R1_8_new_held_out_asset_of_another_kind_is_refused(tmp_path):
+    ho = tmp_path / "ho"
+    _jsonl(ho / "rows.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
+    with pytest.raises(ValueError, match="kind 'evals'"):
+        dg.mark_asset(ho, asset_id="ho_1", kind="datasets", held_out=True)
+    assert _names(ho) == ["rows.jsonl"]
+    man = dg.mark_asset(ho, asset_id="ho_1", kind="datasets", never_train=True)
+    assert (man["kind"], man["held_out"], man["never_train"]) == ("datasets", False, True)
+
+
+def test_R1_8_seal_refuses_a_held_out_asset_recorded_under_another_kind(tmp_path):
+    ho, archive = tmp_path / "ho", tmp_path / "archive"
+    _jsonl(ho / "rows.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
+    (ho / dg.NEVER_TRAIN_MARKER).write_text("held out\n", encoding="utf-8")
+    build_sha256_manifest(ho, asset_id="ho_1", kind="datasets", held_out=True)
+    with pytest.raises(ValueError, match="kind 'evals'"):
+        dg.seal_asset(ho, remote_root=str(archive))
+    assert not archive.exists()
+    dg.mark_asset(ho, asset_id="ho_1", kind="evals")
+    assert dg.seal_asset(ho, remote_root=str(archive)).remote_uri == str(archive / "evals" / "ho_1" / "v1")

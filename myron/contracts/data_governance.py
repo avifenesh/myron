@@ -716,7 +716,14 @@ def mark_asset(
 
     c_kind = canonical_kind(kind)
     ex_held_out, ex_never_train, ex_ephem = _read_existing_protections(root)
-    held_out = bool(held_out or ex_held_out or c_kind == "evals")
+    if held_out and c_kind != "evals":
+        raise ValueError(
+            f"A held-out asset needs kind 'evals', not '{c_kind}', which would file it among other data; "
+            "never_train protects an asset of any kind"
+        )
+    if ex_held_out:
+        c_kind = "evals"  # like its other protections, a new mark cannot take this away
+    held_out = c_kind == "evals"
     never_train = bool(never_train or held_out or ex_never_train)
 
     if never_train and (ephemeral_distill or ex_ephem):
@@ -1234,6 +1241,10 @@ def seal_asset(
     doc = json.loads(man_path.read_text(encoding="utf-8"))
     entry = doc.get("registry_entry", doc)
     c_kind = canonical_kind(str(entry["kind"]))
+    if ver.held_out and c_kind != "evals":
+        raise ValueError(
+            f"Held-out asset '{root}' is recorded with kind '{c_kind}' and would be filed under {c_kind}/; mark it again with kind 'evals'"
+        )
     asset_id = str(entry["id"]).strip()
     version = str(entry.get("version") or "v1").strip()
     remote_clean = remote_root.rstrip("/")
