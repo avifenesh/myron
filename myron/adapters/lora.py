@@ -266,28 +266,51 @@ def disable_adapters(model: nn.Module) -> Iterator[None]:
             setattr(mod, "adapter_enabled", prev)
 
 
+def _check_foldable(name: str, mod: LoRALinear) -> None:
+    """Raise unless the base weight is the plain float [out_features, in_features] matrix the forward multiplies by."""
+    base, w = mod.base, mod.base.weight
+    if (
+        w.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+        or tuple(w.shape) != (mod.out_features, mod.in_features)
+        or callable(getattr(base, "dequantize_weight", None))
+        or getattr(w, "quant_state", None) is not None
+    ):
+        raise TypeError(
+            f"merged_lora cannot fold the adapter of {name!r} into its {type(base).__name__} base: the weight is stored "
+            f"as {w.dtype} {tuple(w.shape)}, not as a float [{mod.out_features}, {mod.in_features}] matrix. Run the "
+            "model with its adapters live, or load the base unquantized"
+        )
+
+
 @contextlib.contextmanager
 def merged_lora(model: nn.Module) -> Iterator[None]:
-    """Temporarily fold active LoRALinear / DoRA weights into base nn.Linear for fast KV-cached generation."""
-    saved: list[tuple[LoRALinear, Tensor, bool]] = []
-    with torch.no_grad():
-        for mod in model.modules():
-            if isinstance(mod, LoRALinear) and mod.adapter_enabled:
-                orig_w = mod.base.weight.data.detach().clone()
-                saved.append((mod, orig_w, mod.adapter_enabled))
-                w_eff = mod.base.weight.detach().float() + mod.delta_weight(dtype=torch.float32)
+    """Temporarily fold active LoRALinear / DoRA weights into base nn.Linear for fast KV-cached generation.
+
+    Raises TypeError, before any module changes, when a base is quantized or packed. The merged matrix takes the
+    place of the base parameter instead of being written into it: a weight tied to it (the input embedding) is not
+    changed, and leaving the context, or a failure while folding, puts the original parameters back.
+    """
+    active = [(n, m) for n, m in model.named_modules() if isinstance(m, LoRALinear) and m.adapter_enabled]
+    for name, mod in active:
+        _check_foldable(name, mod)
+    replaced: list[tuple[LoRALinear, nn.Parameter]] = []
+    try:
+        with torch.no_grad():
+            for _, mod in active:
+                base_w = mod.base.weight
+                w_eff = base_w.detach().float() + mod.delta_weight(dtype=torch.float32)
                 if mod.use_dora and mod.dora_m is not None:
                     norm = w_eff.norm(p=2, dim=1, keepdim=True).clamp(min=1e-8)
                     w_eff = mod.dora_m.detach().float().unsqueeze(1) * (w_eff / norm)
-                mod.base.weight.data.copy_(w_eff.to(dtype=mod.base.weight.dtype))
+                merged = nn.Parameter(w_eff.to(dtype=base_w.dtype), requires_grad=False)
+                replaced.append((mod, base_w))
+                mod.base.weight = merged
                 mod.adapter_enabled = False
-    try:
         yield
     finally:
-        with torch.no_grad():
-            for mod, orig_w, prev_en in saved:
-                mod.base.weight.data.copy_(orig_w)
-                mod.adapter_enabled = prev_en
+        for mod, base_w in replaced:
+            mod.base.weight = base_w
+            mod.adapter_enabled = True
 
 
 def extract_trainable_state_dict(model: nn.Module) -> dict[str, Tensor]:
