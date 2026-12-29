@@ -36,22 +36,40 @@ def _cmake():
 
 
 def ensure_llama_cpp(root=None):
-    """A llama.cpp checkout at the pinned commit with the tools built (CUDA when nvcc exists).
-    Returns (root, bin_dir, commit)."""
-    root = Path(root or os.environ.get("MYRON_LLAMA_CPP") or Path.home() / ".cache/myron/llama.cpp").expanduser()
+    """A llama.cpp checkout with the tools built (CUDA when nvcc exists). Returns (root, bin_dir, commit).
+
+    Myron's own checkout in ~/.cache is kept at the pinned commit, with tools built from it. A checkout named by the
+    caller or by MYRON_LLAMA_CPP is used as it is; `commit` says what that is."""
+    named = root or os.environ.get("MYRON_LLAMA_CPP")
+    root = Path(named or Path.home() / ".cache/myron/llama.cpp").expanduser()
+    git = ["git", "-C", root]
     if not (root / ".git").exists():
         root.parent.mkdir(parents=True, exist_ok=True)
         _run(["git", "clone", "--quiet", LLAMA_CPP_REPO, root])
-        _run(["git", "-C", root, "checkout", "--quiet", LLAMA_CPP_COMMIT])
-    commit = _run(["git", "-C", root, "rev-parse", "HEAD"]).strip()
+        _run([*git, "checkout", "--quiet", LLAMA_CPP_COMMIT])
+    commit = _run([*git, "rev-parse", "HEAD"]).split()[0]
+    if not named and commit != LLAMA_CPP_COMMIT:
+        _run([*git, "fetch", "--quiet", "origin", LLAMA_CPP_COMMIT])
+        _run([*git, "checkout", "--quiet", LLAMA_CPP_COMMIT])
+        shutil.rmtree(root / ".venv-convert", ignore_errors=True)  # its packages are the old commit's pins
+        commit = LLAMA_CPP_COMMIT
     bin_dir = root / "build" / "bin"
-    if not all((bin_dir / t).exists() for t in TOOLS):
+    # Written when a build is complete: tools that exist can be left from another commit or a build that broke off.
+    built_from = bin_dir / "myron-built-from"
+    ready = all((bin_dir / t).exists() for t in TOOLS)
+    if ready and named:
+        # Only the tools themselves know what they were built from: "version: 1.2.0 (build 13368, commit 7b923e60a)".
+        said = re.search(r"version:.*?\b([0-9a-f]{7,40})\)", _run([bin_dir / "llama-perplexity", "--version"]))
+        if said and not commit.startswith(said.group(1)):
+            commit = f"{said.group(1)} (tools), {commit} (checkout)"
+    elif not ready or not built_from.exists() or built_from.read_text() != commit:
         cuda = "ON" if shutil.which("nvcc") else "OFF"
         cmake = _cmake()
         _run([cmake, "-S", root, "-B", root / "build", f"-DGGML_CUDA={cuda}", "-DCMAKE_BUILD_TYPE=Release",
               "-DLLAMA_CURL=OFF"])
         _run([cmake, "--build", root / "build", "--config", "Release", "-j", str(os.cpu_count() or 4),
               "--target", *TOOLS])
+        built_from.write_text(commit)
     return root, bin_dir, commit
 
 

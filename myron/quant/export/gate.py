@@ -12,7 +12,8 @@ WORKER = Path(__file__).with_name("vllm_worker.py")
 def vllm_scores(python, model, windows, out_npz, topk=20, max_num_seqs=None):
     """Prompt log-probs from vLLM, run with `python` (a vLLM environment) in its own process.
 
-    Every call scores `model`: `out_npz` is where the worker writes, not a cache."""
+    Every call scores `model`: `out_npz` is where the worker writes, not a cache. The key `vllm` holds the version
+    that scored."""
     out_npz = Path(out_npz)
     out_npz.unlink(missing_ok=True)
     wfile = out_npz.with_suffix(".windows.json")
@@ -22,14 +23,18 @@ def vllm_scores(python, model, windows, out_npz, topk=20, max_num_seqs=None):
                           capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"vLLM scoring failed for {model}:\n{(proc.stdout + proc.stderr)[-4000:]}")
+    # The worker reports its version on a line of its own, among the lines vLLM logs.
+    reported = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith('{"vllm"')]
     with np.load(out_npz, allow_pickle=False) as scores:
-        return dict(scores)
+        return dict(scores, vllm=reported[-1]["vllm"] if reported else None)
 
 
 def compare(base, quant):
     """Perplexity, top-1 agreement, top-k overlap and the change in the actual token's log-prob."""
     if base["actual"].shape != quant["actual"].shape:
         raise ValueError("Base and quantized runs scored different positions")
+    if base.get("vllm") != quant.get("vllm"):
+        raise ValueError(f"Base and quantized runs used vLLM {base.get('vllm')} and {quant.get('vllm')}")
     k = base["top_ids"].shape[1]
     top1 = float((base["top_ids"][:, 0] == quant["top_ids"][:, 0]).mean())
     overlap = np.mean([len(set(a) & set(b) - {-1}) / k for a, b in zip(base["top_ids"], quant["top_ids"])])

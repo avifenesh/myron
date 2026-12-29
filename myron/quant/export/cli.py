@@ -222,6 +222,7 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
                 shared["bf16_scores"] = base, gate.compare(base, again)
             base, noise = shared["bf16_scores"]
             quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
+            rec["versions"]["vllm"] = quant["vllm"]
             rec["gate"] = gate.compare(base, quant)
             rec["gate"]["noise_floor"] = {k: noise[k] for k in (
                 "top1_agreement_pct", "topk_overlap_pct", "mean_abs_delta_logprob", "p999_abs_delta_logprob",
@@ -253,7 +254,8 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
         # goes there now, so that a gate that crashes leaves it beside its failure record.
         if receipt.finished(out) is None:
             made = Path(shutil.move(made, target))
-        rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
+        label = gguf.LLAMA_CPP_TAG if commit == gguf.LLAMA_CPP_COMMIT else "unpinned"
+        rec["versions"] = dict(llama_cpp=label, llama_cpp_commit=commit,
                                **receipt.versions("gguf", "transformers", "torch"))
         if not skipped:
             held_txt = work / "heldout.txt"

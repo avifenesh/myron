@@ -11,8 +11,10 @@ with the same name in one run.
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -48,6 +50,7 @@ class SamplingParams(SimpleNamespace):
 
 class LLM:
     def __init__(self, model, **kwargs):
+        print("INFO 12-29 loading", model)
         with open(Path(__file__).with_name("calls.log"), "a") as log:
             log.write(model + "\\n")
         self.norm = float(load_file(Path(model) / "model.safetensors")["model.norm.weight"].mean())
@@ -644,3 +647,80 @@ def test_calibration_sizes_apply_to_every_calibrated_format(lab, tmp_path):
 def test_an_export_without_a_gate_needs_no_heldout_windows(lab, tmp_path):
     short = lab.text("held", rows=1)
     assert lab.export(lab.model("model-A"), "gguf-q8_0", tmp_path, "--no-gate", held=short) == 0
+
+
+# --- Q10-7: the receipt names the engine that made the numbers
+
+
+def test_the_receipt_names_the_vllm_that_scored(lab, tmp_path):
+    assert lab.export(lab.model("model-A"), "fp8", tmp_path) == 0
+    assert record(tmp_path, "fp8")["versions"]["vllm"] == "0.35.0+standin"
+
+
+def test_scores_from_two_vllm_versions_are_not_compared():
+    scores = dict(actual=np.zeros(2, np.float32), top_ids=np.zeros((2, 2), np.int64),
+                  top_lp=np.zeros((2, 2), np.float32), sample=np.array(""))
+    gate.compare(dict(scores, vllm="0.35.0"), dict(scores, vllm="0.35.0"))
+    with pytest.raises(ValueError, match="0.35.0 and 0.36.0"):
+        gate.compare(dict(scores, vllm="0.35.0"), dict(scores, vllm="0.36.0"))
+
+
+@pytest.mark.parametrize("commit, built, label, stated", [
+    (gguf.LLAMA_CPP_COMMIT, None, gguf.LLAMA_CPP_TAG, gguf.LLAMA_CPP_COMMIT),
+    ("1" * 40, None, "unpinned", "1" * 40),
+    (gguf.LLAMA_CPP_COMMIT, "2" * 40, "unpinned", f"{'2' * 9} (tools), {gguf.LLAMA_CPP_COMMIT} (checkout)"),
+], ids=["at the pin", "another commit", "tools from another commit"])
+def test_the_receipt_states_what_a_named_llama_cpp_checkout_is(lab, tmp_path, commit, built, label, stated):
+    lab.llama = lab.checkout(tmp_path / "mine", commit, built)
+    assert lab.export(lab.model("model-A"), "gguf-q8_0", tmp_path) == 0
+    versions = record(tmp_path, "gguf-q8_0")["versions"]
+    assert (versions["llama_cpp"], versions["llama_cpp_commit"]) == (label, stated)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_the_own_llama_cpp_checkout_follows_the_pin(tmp_path, monkeypatch):
+    # A home and git settings of its own, and a stand-in for cmake first on the path.
+    env = dict(HOME=tmp_path / "home", PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM=1, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.com")
+    for key, value in env.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.delenv("MYRON_LLAMA_CPP", raising=False)
+    upstream, checkout = tmp_path / "upstream", tmp_path / "home/.cache/myron/llama.cpp"
+
+    def release(text):
+        (upstream / "source.txt").write_text(text)
+        for args in (("add", "."), ("commit", "--quiet", "-m", text)):
+            subprocess.run(["git", "-C", upstream, *args], check=True)
+        head = subprocess.run(["git", "-C", upstream, "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+        monkeypatch.setattr(gguf, "LLAMA_CPP_COMMIT", head.stdout.strip())
+
+    def tools():
+        return {(checkout / "build" / "bin" / name).read_text() for name in gguf.TOOLS}
+
+    # cmake --build ROOT/build ... TOOLS: every "tool" is the source it was built from. It can fail half way.
+    _executable(tmp_path / "bin" / "cmake", f'''#!/bin/sh
+[ "$1" = --build ] || exit 0
+echo build >> "{tmp_path}/builds"
+mkdir -p "$2/bin"
+for tool in {' '.join(gguf.TOOLS)}; do
+  cp "$2/../source.txt" "$2/bin/$tool"
+  [ -e "{tmp_path}/broken" ] && rm "{tmp_path}/broken" && exit 1
+done
+exit 0
+''')
+    upstream.mkdir()
+    subprocess.run(["git", "init", "--quiet", upstream], check=True)
+    monkeypatch.setattr(gguf, "LLAMA_CPP_REPO", str(upstream))
+    release("first")
+    for _ in range(2):  # the second call finds everything in place
+        assert gguf.ensure_llama_cpp() == (checkout, checkout / "build" / "bin", gguf.LLAMA_CPP_COMMIT)
+    assert tools() == {"first"} and (tmp_path / "builds").read_text().split() == ["build"]
+    (checkout / ".venv-convert").mkdir()
+
+    release("second")  # Myron moves its pin, and the first build from it breaks off
+    (tmp_path / "broken").touch()
+    with pytest.raises(RuntimeError, match="cmake failed"):
+        gguf.ensure_llama_cpp()
+    assert gguf.ensure_llama_cpp()[2] == gguf.LLAMA_CPP_COMMIT
+    assert tools() == {"second"} and not (checkout / ".venv-convert").exists()
