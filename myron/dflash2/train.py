@@ -3,8 +3,9 @@
 Each step:
   1. The FP8 target (vLLM, in process) prefills a packed batch of regenerated conversations.
      Hooks keep the five tap features (input of attention at layer tap+1) and the final hidden.
-  2. Teacher distributions come from the target head with the serving sampler applied:
-     temperature, top_k 20, top_p (thinking 1.0/0.95, non-thinking 0.7/0.8). That is the
+  2. Teacher distributions come from the target head with the serving sampler applied
+     (regen.SAMPLING): the presence penalty on tokens the response already holds (non-thinking
+     1.5), temperature, top_k 20, top_p (thinking 1.0/0.95, non-thinking 0.7/0.8). That is the
      distribution memra's rejection test verifies against, so acceptance at a slot is
      sum_c min(p_serve(c), q(c)).
   3. The drafter runs blocks [anchor, MASK x 7] at up to --anchors anchors per sequence.
@@ -33,10 +34,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .model import D2Config, DFlash2, export_state_dict, load_export, param_count
-
-THINK = (1.0, 0.95, 20)
-NOTHINK = (0.7, 0.8, 20)
-
+from .regen import SAMPLING
 
 MIN_RESPONSE_TOKENS = 16
 
@@ -181,8 +179,9 @@ class MemraTeacher:
     served round sees). Embedding and head for the drafter come from the BF16 tensors of the
     reference checkpoint (--target)."""
 
+    # k = 32 is the list memra re-ranks under a presence penalty, and the most its teacher writes.
     def __init__(self, bin_path: str, ckpt: str, d2dir: str, ref: str, workdir: str, env: dict,
-                 chunk: int = 1024, k: int = 20):
+                 chunk: int = 1024, k: int = 32):
         import subprocess
 
         from safetensors import safe_open
@@ -259,6 +258,36 @@ def serve_dist(logits: torch.Tensor, temp: float, top_p: float, top_k: int):
     return i, p / p.sum(-1, keepdim=True)
 
 
+@torch.no_grad()
+def serving_target(final, head: torch.Tensor, ids: list[int], p0: int, pos: torch.Tensor, sampling: dict):
+    """The served sampler's distribution over the token at each position pos of ids: (ids [N,k], probs [N,k]).
+
+    Row t - 1 of final predicts token t: the target's hidden rows, or its top-K (ids, logits) per row. As in vLLM and
+    memra, a presence penalty is subtracted from the logit of every token the response ids[p0:] holds before pos; the
+    prompt does not count.
+    """
+    row, penalty = pos - 1, sampling["presence_penalty"]
+    params = (sampling["temperature"], sampling["top_p"], sampling["top_k"])
+    if penalty:
+        # Where each token first appears in the response; it is penalised at every later position.
+        seen: dict[int, int] = {}
+        for t in range(p0, len(ids)):
+            seen.setdefault(ids[t], t)
+        said = torch.tensor(list(seen), device=pos.device)
+        first = torch.full((head.shape[0],), len(ids), device=pos.device)
+        first[said] = torch.tensor(list(seen.values()), device=pos.device)
+    if isinstance(final, tuple):
+        cand, logits = final[0][row], final[1][row].float()
+        if penalty:
+            logits, order = (logits - penalty * (first[cand] < pos[:, None])).sort(-1, descending=True)
+            cand = cand.gather(-1, order)
+        return serve_dist_topk(cand, logits, *params)
+    logits = (final[row] @ head.T).float()
+    if penalty:
+        logits[:, said] -= penalty * (first[said] < pos[:, None])
+    return serve_dist(logits, *params)
+
+
 def nucleus(q: torch.Tensor, top_p: float) -> torch.Tensor:
     s, idx = q.sort(-1, descending=True)
     keep = (s.cumsum(-1) - s) < top_p
@@ -315,7 +344,8 @@ def seq_loss(model, cfg, teacher, taps, final, ids, p0, thinking, anchors_n, gam
         return None
     anchors = sorted(rng.sample(cand, min(anchors_n, len(cand))))
     a = torch.tensor(anchors, device=dev)
-    temp, top_p, top_k = THINK if thinking else NOTHINK
+    sampling = SAMPLING[bool(thinking)]
+    temp = sampling["temperature"]
     ids_t = torch.tensor(ids, device=dev)
     blk = torch.full((len(anchors), b), cfg.mask_token, device=dev, dtype=torch.long)
     blk[:, 0] = ids_t[a]
@@ -331,12 +361,7 @@ def seq_loss(model, cfg, teacher, taps, final, ids, p0, thinking, anchors_n, gam
     h = out[:, 1:].reshape(-1, out.shape[-1])
     prev = ids_t[(tgt_c - 1).reshape(-1)]
     gold = ids_t[tgt_c.reshape(-1)]
-    with torch.no_grad():
-        rows = (tgt_c - 1).reshape(-1)
-        if isinstance(final, tuple):
-            t_ids, t_p = serve_dist_topk(final[0][rows], final[1][rows], temp, top_p, top_k)
-        else:
-            t_ids, t_p = serve_dist(final[rows] @ teacher.head.T, temp, top_p, top_k)
+    t_ids, t_p = serving_target(final, teacher.head, ids, p0, tgt_c.reshape(-1), sampling)
     w = torch.exp(-(slot.float() - 1) / gamma)[None, :].expand_as(tgt).reshape(-1)
     vm = valid.reshape(-1).float()
     us, ss, al = [], [], []

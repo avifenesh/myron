@@ -29,6 +29,13 @@ import random
 import re
 import time
 
+# The provider's sampling by `thinking`. The trainer builds its targets from this table, so they are the
+# distribution the rows were drawn from and memra verifies against.
+SAMPLING = {
+    True: dict(temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0),
+    False: dict(temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5),
+}
+
 
 def load_prompts(paths: list[str]) -> list[dict]:
     seen: set[str] = set()
@@ -125,15 +132,8 @@ def main() -> None:
             if len(ids) > args.max_prompt:
                 continue
             seed = int(p["sha"][:8], 16)
-            if thinking:
-                sp = SamplingParams(temperature=1.0, top_p=0.95, top_k=20, max_tokens=args.max_new, seed=seed)
-            else:
-                sp = SamplingParams(
-                    temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5,
-                    max_tokens=args.max_new, seed=seed,
-                )
             reqs.append(TokensPrompt(prompt_token_ids=ids))
-            params.append(sp)
+            params.append(SamplingParams(**SAMPLING[thinking], max_tokens=args.max_new, seed=seed))
             metas.append((p, thinking, ids))
         t0 = time.time()
         outs = llm.generate(reqs, params, use_tqdm=False)

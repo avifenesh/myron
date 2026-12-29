@@ -437,6 +437,77 @@ def test_parity_applies_the_adapter_as_trained(packed_base, tmp_path, monkeypatc
 
 
 # ---------------------------------------------------------------------------
+# DFlash2 trainer
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def d2(monkeypatch):
+    """myron.dflash2.train with "cuda" sent to the CPU."""
+    from myron.dflash2 import train
+
+    autocast, zeros = torch.autocast, torch.zeros
+    monkeypatch.setattr(torch, "autocast", lambda device, **kw: autocast("cpu", **kw))
+    monkeypatch.setattr(torch, "zeros", lambda *a, device=None, **kw: zeros(*a, **kw))
+    return train
+
+
+@pytest.mark.parametrize("thinking", [True, False], ids=["thinking", "non-thinking"])
+@pytest.mark.parametrize("teacher_rows", ["full-logits", "top-k"])
+def test_teacher_target_is_the_sampler_that_serves_the_row(d2, monkeypatch, thinking, teacher_rows):
+    """The provider's non-thinking sampler subtracts a presence penalty of 1.5 from every token the response already
+    holds, before temperature 0.7, top_k 20 and top_p 0.8 (vLLM apply_penalties, memra Q4eSampler.filtered_with)."""
+    from myron.dflash2.model import D2Config, DFlash2
+
+    vocab, hidden, p0 = 50, 64, 4
+    cfg = D2Config(hidden=hidden, layers=1, heads=4, kv_heads=2, head_dim=16, inter=96, vocab=vocab, rank=8, top_k=4,
+                   conv_group=16, window=64, mask_token=vocab - 1)
+    torch.manual_seed(0)
+    rng = random.Random(0)
+    ids = [rng.randrange(12) for _ in range(p0 + 24)]  # few distinct tokens, so the response repeats itself
+    logits = torch.randint(-8, 9, (len(ids), vocab)) * 0.25  # exact in BF16
+    teacher = SimpleNamespace(embed=torch.randn(vocab, hidden), head=torch.eye(vocab, hidden))
+    if teacher_rows == "top-k":
+        top = (logits - 1e-4 * torch.arange(vocab)).topk(32, -1)  # ties broken by id, as a sorted list
+        final = (top.indices, logits.gather(-1, top.indices))
+    else:
+        final = F.pad(logits, (0, hidden - vocab))
+
+    targets, real = [], d2.slot_terms
+
+    def spy(model, head, h, prev, t_ids, t_p, *a):
+        targets.append(torch.zeros(len(t_ids), vocab).scatter_add(1, t_ids, t_p.float()))
+        return real(model, head, h, prev, t_ids, t_p, *a)
+
+    monkeypatch.setattr(d2, "slot_terms", spy)
+    taps = torch.randn(len(ids), len(cfg.taps) * hidden)
+    d2.seq_loss(DFlash2(cfg), cfg, teacher, taps, final, ids, p0, thinking, 10**6, 7.0, rng, 1.0, 0.9, False)
+    got = torch.cat(targets).reshape(-1, cfg.block - 1, vocab)
+
+    temp, top_p, presence = (1.0, 0.95, 0.0) if thinking else (0.7, 0.8, 1.5)
+    checked = 0
+    for a, anchor in enumerate(range(p0 - 1, len(ids) - 1)):
+        for slot in range(1, cfg.block):
+            t = anchor + slot
+            if t >= len(ids):
+                continue
+            z = logits[t - 1].clone()
+            z[sorted(set(ids[p0:t]))] -= presence
+            p = (z / temp).softmax(-1)
+            # The k-th place can be tied, and then any of the tied tokens may be kept: compare the probabilities.
+            keep = p.sort(descending=True).values[:20]
+            keep = keep / keep.sum()
+            keep = keep * ((keep.cumsum(0) - keep) < top_p)
+            want = keep / keep.sum()
+            mine = got[a, slot - 1]
+            assert torch.allclose(mine.sort(descending=True).values[:20], want, atol=1e-5), (t, slot)
+            on = mine > 0
+            assert torch.allclose(mine[on] / mine.max(), p[on] / p.max(), atol=1e-4), (t, slot)
+            checked += 1
+    assert checked > 100
+
+
+# ---------------------------------------------------------------------------
 # DFlash2 data: regeneration shards and agent rows
 # ---------------------------------------------------------------------------
 
