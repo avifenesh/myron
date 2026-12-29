@@ -104,21 +104,28 @@ def render_chat_record(record: dict, qwen4_enc, exl_tok, max_len: int = 2048) ->
         score_pos = [1 if (pos + 1 < len(labels) and labels[pos + 1] != -100) else 0 for pos in range(max(0, len(ids) - 1))]
         return ids, score_pos
 
-    # Generic ChatML fallback
-    im_start = "<|im_start|>"
-    im_end = "<|im_end|>\n"
+    # Generic ChatML fallback. ExLlamaV3 writes control tokens out as plain text unless `encode_special_tokens` is set.
+    # Message text keeps that default, so a marker quoted inside a message does not open or close a turn.
+    def encode(text: str, special: bool) -> List[int]:
+        return exl_tok.encode(text, add_bos=False, encode_special_tokens=special).flatten().tolist()
+
     ids_all: List[int] = []
     is_asst_tok: List[int] = []
     for m in msgs:
         role = m.get("role", "user")
-        hdr = f"{im_start}{role}\n"
-        body = f"{m.get('content', '')}{im_end}"
-        h_ids = exl_tok.encode(hdr, add_bos=False).flatten().tolist()
-        b_ids = exl_tok.encode(body, add_bos=False).flatten().tolist()
-        ids_all.extend(h_ids)
-        is_asst_tok.extend([0] * len(h_ids))
-        ids_all.extend(b_ids)
-        is_asst_tok.extend([1 if role == "assistant" else 0] * len(b_ids))
+        content = "" if m.get("content") is None else m["content"]
+        if not isinstance(content, str) or m.get("tool_calls") or m.get("reasoning_content"):
+            raise ValueError(
+                f"Generic ChatML covers plain text turns only. This {role} turn has tool calls, reasoning or structured "
+                "content, so it needs the model's own chat encoder (encoding_qwen4.py in the tokenizer directory)"
+            )
+        end = encode("<|im_end|>\n", True)
+        if role == "assistant":  # the model writes its reply after a finished header, so the two are tokenized apart
+            prompt, reply = encode(f"<|im_start|>{role}\n", True), encode(content, False) + end
+        else:  # one piece, as in the rendered template: a leading newline in the text merges with the header's
+            prompt, reply = encode("<|im_start|>", True) + encode(f"{role}\n{content}", False) + end, []
+        ids_all += prompt + reply
+        is_asst_tok += [0] * len(prompt) + [1] * len(reply)
         if len(ids_all) >= max_len:
             break
     ids_all = ids_all[:max_len]
@@ -156,7 +163,7 @@ def build_disjoint_cal_and_chat_eval(
     elif cfg.eos_token_id is not None:
         dec_ids.add(int(cfg.eos_token_id))
     for special_str in ("<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>", "<|endoftext|>"):
-        enc = exl_tok.encode(special_str, add_bos=False)
+        enc = exl_tok.encode(special_str, add_bos=False, encode_special_tokens=True)
         if enc.numel() == 1:
             dec_ids.add(int(enc.item()))
 
