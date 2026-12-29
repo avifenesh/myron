@@ -48,12 +48,22 @@ class _RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = float(eps)
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xf = x.float()
         normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (normed * self.weight.float()).to(x.dtype)
+
+
+class _Fp32Linear(nn.Linear):
+    """Bias-free projection that trains an FP32 weight and multiplies in the input's dtype."""
+
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__(in_features, out_features, bias=False, dtype=torch.float32)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight.to(x.dtype))
 
 
 def _apply_rotary(
@@ -68,7 +78,10 @@ def _apply_rotary(
 
 
 class CausalRoutedMTPBlock(nn.Module):
-    """1-layer Causal Transformer MTP Drafter Block with K-author RoutedLoRALinear projections."""
+    """1-layer Causal Transformer MTP Drafter Block with K-author RoutedLoRALinear projections.
+
+    Every weight is FP32. The block computes in the dtype of its hidden-state input.
+    """
 
     def __init__(
         self,
@@ -101,7 +114,7 @@ class CausalRoutedMTPBlock(nn.Module):
         self.norm_e = _RMSNorm(hidden_size)
 
         # DeepSeek/Qwen MTP [norm(z); norm(e)] -> H fusion, initialized to [I | 0] so step-0 preserves trunk space
-        eh_base = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+        eh_base = _Fp32Linear(2 * hidden_size, hidden_size)
         with torch.no_grad():
             eh_base.weight.zero_()
             eh_base.weight[:, :hidden_size].copy_(torch.eye(hidden_size))
@@ -117,15 +130,15 @@ class CausalRoutedMTPBlock(nn.Module):
 
         # Horizon + Author step embedding [max_horizons, n_authors, H]
         self.horizon_author_bias = nn.Parameter(
-            torch.zeros(max_horizons, n_authors, hidden_size)
+            torch.zeros(max_horizons, n_authors, hidden_size, dtype=torch.float32)
         )
 
         # Causal self-attention with shared base + K-author routed LoRA
         self.attn_norm = _RMSNorm(hidden_size)
-        q_b = nn.Linear(hidden_size, hidden_size, bias=False)
-        k_b = nn.Linear(hidden_size, hidden_size, bias=False)
-        v_b = nn.Linear(hidden_size, hidden_size, bias=False)
-        o_b = nn.Linear(hidden_size, hidden_size, bias=False)
+        q_b = _Fp32Linear(hidden_size, hidden_size)
+        k_b = _Fp32Linear(hidden_size, hidden_size)
+        v_b = _Fp32Linear(hidden_size, hidden_size)
+        o_b = _Fp32Linear(hidden_size, hidden_size)
         nn.init.zeros_(
             o_b.weight
         )  # Zero-init residual output at step 0 for smooth warm start!
@@ -163,9 +176,9 @@ class CausalRoutedMTPBlock(nn.Module):
 
         # SwiGLU MLP with shared base + K-author routed LoRA
         self.mlp_norm = _RMSNorm(hidden_size)
-        gate_b = nn.Linear(hidden_size, inter, bias=False)
-        up_b = nn.Linear(hidden_size, inter, bias=False)
-        down_b = nn.Linear(inter, hidden_size, bias=False)
+        gate_b = _Fp32Linear(hidden_size, inter)
+        up_b = _Fp32Linear(hidden_size, inter)
+        down_b = _Fp32Linear(inter, hidden_size)
         nn.init.zeros_(down_b.weight)  # Zero-init residual output at step 0!
         for lin in (gate_b, up_b, down_b):
             for p in lin.parameters():
@@ -193,7 +206,9 @@ class CausalRoutedMTPBlock(nn.Module):
         )
 
         # Per-author output RMSNorm scale adjustment
-        self.author_out_scale = nn.Parameter(torch.ones(n_authors, hidden_size))
+        self.author_out_scale = nn.Parameter(
+            torch.ones(n_authors, hidden_size, dtype=torch.float32)
+        )
 
         inv_freq = 1.0 / (
             10000.0
@@ -316,7 +331,12 @@ class CausalRoutedMTPBlock(nn.Module):
 
 
 class RoutedAuthorMTP(nn.Module):
-    """Frozen Multi-Depth CausalLM Trunk + K-Author Sequential Multi-Token Prediction (MTP) Verifier."""
+    """Frozen Multi-Depth CausalLM Trunk + K-Author Sequential Multi-Token Prediction (MTP) Verifier.
+
+    Every trainable weight is FP32, whatever the trunk's dtype: in BF16 or FP16 a small optimizer step would
+    round away. Activations and matrix products stay in the trunk's dtype. Move the model with `.to(device)`
+    only; a dtype cast would reach the trainable weights too.
+    """
 
     def __init__(
         self,
@@ -364,20 +384,15 @@ class RoutedAuthorMTP(nn.Module):
         )
         hidden_size = int(self.embed_tokens.embedding_dim)
         self.hidden_size = hidden_size
-        block_dtype = self.embed_tokens.weight.dtype
 
         # EAGLE-3 / DFlash style 3-depth trunk fusion [norm(h_mid), norm(h_deep), h_final] -> H
         # Initialized so [0, 0, I] passes exact final trunk state h_final at step 0!
-        self.mid_norm1 = _RMSNorm(hidden_size).to(dtype=block_dtype)
-        self.mid_norm2 = _RMSNorm(hidden_size).to(dtype=block_dtype)
-        self.depth_fusion = nn.Linear(
-            3 * hidden_size, hidden_size, bias=False, dtype=block_dtype
-        )
+        self.mid_norm1 = _RMSNorm(hidden_size)
+        self.mid_norm2 = _RMSNorm(hidden_size)
+        self.depth_fusion = _Fp32Linear(3 * hidden_size, hidden_size)
         with torch.no_grad():
             self.depth_fusion.weight.zero_()
-            self.depth_fusion.weight[:, 2 * hidden_size :].copy_(
-                torch.eye(hidden_size, dtype=block_dtype)
-            )
+            self.depth_fusion.weight[:, 2 * hidden_size :].copy_(torch.eye(hidden_size))
 
         self.mtp_block = CausalRoutedMTPBlock(
             hidden_size=hidden_size,
@@ -388,19 +403,7 @@ class RoutedAuthorMTP(nn.Module):
             alpha=alpha,
             max_horizons=horizons,
             training_bf16=adapter_bf16,
-        ).to(dtype=block_dtype)
-        # Keep low-rank routed LoRA weights, author scales/biases, and RoPE frequencies in FP32
-        # to prevent bf16/fp16 subnormal underflow and LR update rounding!
-        for mod in self.mtp_block._routed_modules:
-            mod.lora_a.float()
-            mod.lora_b.data = mod.lora_b.data.float()
-        self.mtp_block.horizon_author_bias.data = (
-            self.mtp_block.horizon_author_bias.data.float()
         )
-        self.mtp_block.author_out_scale.data = (
-            self.mtp_block.author_out_scale.data.float()
-        )
-        self.mtp_block.inv_freq = self.mtp_block.inv_freq.float()
 
     @torch.no_grad()
     def encode_trunk(
@@ -793,13 +796,24 @@ class RoutedMTPRecipe:
             finite = bool(torch.isfinite(out1).all())
         if was_train:
             raw.train()
+        detail = f"finite={finite} max_mtp_lp_err={err:.2e}"
+        low = [
+            name
+            for name, p in raw.named_parameters()
+            if p.requires_grad and torch.finfo(p.dtype).bits < 32
+        ]
+        if low:
+            detail += (
+                f"; {len(low)} trainable tensors are below FP32 (first: {low[0]}), so small optimizer "
+                "steps would round away. Move RoutedAuthorMTP with .to(device), without a dtype"
+            )
         return ParityReport(
-            passed=finite and err <= 1e-5,
+            passed=finite and err <= 1e-5 and not low,
             max_state_abs_err=err,
             max_top5_logprob_err=err,
             greedy_match_rate=1.0 if err <= 1e-5 else 0.0,
             max_mismatch_tie_margin=0.0,
-            detail=f"finite={finite} max_mtp_lp_err={err:.2e}",
+            detail=detail,
         )
 
     def move_batch_to_device(

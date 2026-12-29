@@ -115,12 +115,12 @@ def test_routed_mtp_no_future_leakage_and_grad_flow(tmp_path) -> None:
     assert 0.0 <= sm.score <= 1.0
     assert "ba_speculative_tau" in sm.aux
 
-    # Mixed-precision bfloat16 trunk test: verify FP32 master LoRA weights & zero dtype mismatch
+    # Mixed-precision bfloat16 trunk test: verify FP32 master weights & zero dtype mismatch
     bf16_base = _TinyFrozenCausalLM(vocab_size=96, hidden_size=32).to(dtype=torch.bfloat16)
     bf16_mtp = RoutedAuthorMTP(bf16_base, n_authors=4, horizons=3, n_heads=4, intermediate_size=64, rank=4, alpha=8.0)
     assert bf16_mtp.mtp_block.eh_proj.lora_a.weight.dtype == torch.float32
     assert bf16_mtp.mtp_block.eh_proj.lora_b.dtype == torch.float32
-    assert bf16_mtp.mtp_block.eh_proj.base.weight.dtype == torch.bfloat16
+    assert bf16_mtp.mtp_block.eh_proj.base.weight.dtype == torch.float32
     loss_bf16, _ = bf16_recipe_loss = compute_routed_mtp_loss(
         bf16_mtp,
         RoutedMTPBatch(
