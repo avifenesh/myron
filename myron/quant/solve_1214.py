@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-"""Solve the optimal 2x-DGX-Spark 1M-context EXL3 plan for DeepSeek-V4.1-Flash-1214 from real Pass-0 & alpha_1214."""
+"""Solve the optimal 2x-DGX-Spark 1M-context EXL3 plan for DeepSeek-V4.1-Flash-1214 from real Pass-0 & alpha_1214.
+
+Always writes the report. The flagship plan and its control are written only when the flagship fits the door; otherwise
+the command prints the reasons and exits with status 1.
+"""
 
 import argparse
 import json
@@ -9,6 +13,7 @@ import sys
 from dataclasses import replace
 
 from .allocator import allocate_routed_experts_2d, export_exl3_moe_plan, load_real_pass0_stats
+from .cli import _save_plan
 from .contracts import CandidateRecipe
 from .doors import DOORS, MODELS
 from .ledger import evaluate_recipe
@@ -61,7 +66,7 @@ def main(argv=None) -> int:
     k_gu, k_d = allocate_routed_experts_2d(rec_sauce, model, stats, alpha)
     rec_sauce = replace(rec_sauce, per_layer_k=k_gu, per_layer_k_down=k_d)
     led_sauce = evaluate_recipe(rec_sauce, door, model, stats, alpha)
-    plan_sauce = export_exl3_moe_plan(rec_sauce, model, stats, alpha)
+    plan_sauce = export_exl3_moe_plan(rec_sauce, model, stats, alpha, door=door)
 
     rec_ctrl = replace(
         rec_sauce,
@@ -77,13 +82,7 @@ def main(argv=None) -> int:
     k1_gu, k1_d = allocate_routed_experts_2d(rec_ctrl, model, stats, alpha)
     rec_ctrl = replace(rec_ctrl, per_layer_k=k1_gu, per_layer_k_down=k1_d)
     led_ctrl = evaluate_recipe(rec_ctrl, door, model, stats, alpha)
-    plan_ctrl = export_exl3_moe_plan(rec_ctrl, model, stats, alpha)
-
-    os.makedirs(os.path.dirname(os.path.abspath(args.out_plan)), exist_ok=True)
-    with open(args.out_plan, "w") as f:
-        json.dump(plan_sauce, f, indent=1)
-    with open(args.out_ctrl, "w") as f:
-        json.dump(plan_ctrl, f, indent=1)
+    plan_ctrl = export_exl3_moe_plan(rec_ctrl, model, stats, alpha, door=door)
 
     report = {
         "model": model.hf_repo,
@@ -108,6 +107,7 @@ def main(argv=None) -> int:
         "flagship_2d_sauce": {
             "summary": plan_sauce["summary"],
             "feasible": led_sauce.feasible,
+            "prune_reasons": led_sauce.prune_reasons,
             "resident_gib_per_rank": round(led_sauce.total_resident_gib_per_rank, 3),
             "headroom_gib_per_rank": round(led_sauce.headroom_gib_per_rank, 3),
             "est_kl_proxy": round(led_sauce.est_kl_proxy, 6),
@@ -116,6 +116,7 @@ def main(argv=None) -> int:
         "control_1d_up28d": {
             "summary": plan_ctrl["summary"],
             "feasible": led_ctrl.feasible,
+            "prune_reasons": led_ctrl.prune_reasons,
             "resident_gib_per_rank": round(led_ctrl.total_resident_gib_per_rank, 3),
             "headroom_gib_per_rank": round(led_ctrl.headroom_gib_per_rank, 3),
             "est_kl_proxy": round(led_ctrl.est_kl_proxy, 6),
@@ -123,9 +124,16 @@ def main(argv=None) -> int:
         },
         "kl_reduction_pct_vs_up28d_ctrl": round(100.0 * (1.0 - led_sauce.est_kl_proxy / max(led_ctrl.est_kl_proxy, 1e-12)), 2),
     }
-    with open(args.out_report, "w") as f:
-        json.dump(report, f, indent=2)
+    outputs = {args.out_report: report}
+    if led_sauce.feasible:
+        outputs.update({args.out_plan: plan_sauce, args.out_ctrl: plan_ctrl})
+    for path, payload in outputs.items():
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        _save_plan(path, payload)
     print(json.dumps(report, indent=2))
+    if not led_sauce.feasible:
+        print(f"{rec_sauce.name} does not fit {door.id}: {'; '.join(led_sauce.prune_reasons)}. No plan written.", file=sys.stderr)
+        return 1
     return 0
 
 

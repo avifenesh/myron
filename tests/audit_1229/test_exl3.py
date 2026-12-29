@@ -812,3 +812,66 @@ def test_an_empty_reply_reaches_the_parser_with_one_eos(engine):
     result = engine([], first=2)
     assert result["hit_eos"] and result["decode_tok_s"] is None
     assert result["parsed_message"]["content"] == "2" and result["parse_error"] is None
+
+
+# ---------------------------------------------------------------------------
+# Q1-3: solve_1214 wrote a plan that does not fit the two-Spark door and exited 0.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def solve(tmp_path, monkeypatch):
+    """The real solve_1214 on synthetic routing statistics. Only the solver sweep, which feeds the report, is left out."""
+    from myron.quant import solve_1214
+    from myron.quant.allocator import default_v41_alpha, synthetic_calibration_stats
+    from myron.quant.doors import MODELS
+
+    model = MODELS["dsv41-flash-1214"]
+    (tmp_path / "stats").mkdir()
+    for layer, st in synthetic_calibration_stats(model, seed=1214).items():
+        (tmp_path / "stats" / f"layer_{layer:02d}.json").write_text(json.dumps({
+            "layer": layer, "tokens": st.tokens, "count": st.counts, "out_energy": st.out_energy, "tshare": st.tshare,
+            "decision_tshare": st.decision_share}))
+    (tmp_path / "alpha.json").write_text(json.dumps({"alpha": default_v41_alpha(model.num_layers)}))
+    monkeypatch.setattr(solve_1214.RecursiveQuantSolver, "solve",
+                        lambda self, max_rounds: SimpleNamespace(rounds=[], pareto_frontier=[]))
+    files = {name: tmp_path / "out" / f"{name}.json" for name in ("plan", "ctrl", "report")}
+
+    def run(*options):
+        argv = ["--stats", str(tmp_path / "stats"), "--alpha", str(tmp_path / "alpha.json"), *options]
+        for name, path in files.items():
+            argv += [f"--out-{name}", str(path)]
+        return solve_1214.main(argv), files
+    return run
+
+
+def test_a_plan_that_does_not_fit_the_door_is_not_written(solve, capsys):
+    status, files = solve("--bpw", "3.2", "--decode-bpw", "3.4")
+    assert status == 1
+    assert not files["plan"].exists() and not files["ctrl"].exists()
+    flagship = json.loads(files["report"].read_text())["flagship_2d_sauce"]
+    assert flagship["feasible"] is False and "exceeds door ceiling" in flagship["prune_reasons"][0]
+    err = capsys.readouterr().err
+    assert flagship["prune_reasons"][0] in err and "No plan written" in err
+
+
+def test_the_default_plan_fits_and_is_written(solve):
+    status, files = solve()
+    assert status == 0
+    assert json.loads(files["plan"].read_text())["summary"]["bpw"] == pytest.approx(2.79, abs=1e-3)
+    assert json.loads(files["ctrl"].read_text())["summary"]["encoder_sauce"] == "stock"
+    report = json.loads(files["report"].read_text())
+    assert report["flagship_2d_sauce"]["feasible"] and report["flagship_2d_sauce"]["prune_reasons"] == []
+
+
+def test_a_failed_write_leaves_the_previous_plan(solve, monkeypatch):
+    from myron.quant import solve_1214
+
+    _, files = solve()
+    before = files["plan"].read_bytes()
+    exported = solve_1214.export_exl3_moe_plan
+    monkeypatch.setattr(solve_1214, "export_exl3_moe_plan",
+                        lambda *args, **kwargs: {**exported(*args, **kwargs), "layers": {"0": object()}})
+    with pytest.raises(TypeError):
+        solve()
+    assert files["plan"].read_bytes() == before
