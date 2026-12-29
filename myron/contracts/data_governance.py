@@ -514,10 +514,8 @@ def verify_topk_shard_dir(
                 errors.append(
                     f"Stale distillation shards: source_dataset_sha256={recorded_src[:12]} != expected {expected_source_sha256[:12]}"
                 )
-        expected_files: set[str] = {"shard_manifest.json"}
-        for marker_name in (EPHEMERAL_DISTILL_MARKER, "MANIFEST.json", "README.md", NEVER_TRAIN_MARKER):
-            if (sdir / marker_name).is_file():
-                expected_files.add(marker_name)
+        # The stamper leaves these unlisted, so a directory it has stamped must verify with them.
+        expected_files: set[str] = set(_GOVERNANCE_ROOT_MARKERS)
 
         for idx, rec in enumerate(batches):
             for f_key, sz_key, sha_key in (

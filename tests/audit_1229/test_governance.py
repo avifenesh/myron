@@ -493,3 +493,34 @@ def test_R1_2_cov_next_clean_finishes_a_killed_purge(tmp_path):
     for root in killed:
         dg.clean_workspace_storage([root], dry_run=False)
         assert set(_names(root)) <= {dg.EPHEMERAL_DISTILL_MARKER, RECEIPT}
+
+
+# ---------------------------------------------------------------------------
+# R1-3: the verifier called the cleaner's own purge receipt an unlisted file, so refilled shards could not be trained on.
+# ---------------------------------------------------------------------------
+
+
+def test_R1_3_refilled_shards_verify_beside_the_purge_receipt(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    dg.mark_asset(shards, asset_id="gen1", kind="datasets", ephemeral_distill=True)
+    dg.mark_distill_consumed(shards, run_id="run1")
+    dg.clean_workspace_storage([tmp_path], dry_run=False)
+    _packed_shards(shards, first_token=9)
+    assert (shards / RECEIPT).is_file()
+    assert len(load_offline_topk_batches(shards)) == 1
+    dg.mark_asset(shards, asset_id="gen2", kind="datasets", ephemeral_distill=True)
+    assert dg.verify_asset(shards).errors == []
+
+
+def test_R1_3_verifier_accepts_every_file_the_stamper_leaves_unlisted(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    for name in dg._GOVERNANCE_ROOT_MARKERS - {"shard_manifest.json"}:
+        (shards / name).write_text("{}", encoding="utf-8")
+    dg.stamp_topk_shard_hashes(shards)
+    assert dg.verify_topk_shard_dir(shards) == (True, [])
+    (shards / "batch_0007.safetensors").write_bytes(b"stray")
+    assert dg.verify_topk_shard_dir(shards) == (
+        False, ["Unlisted extra file in shard directory: batch_0007.safetensors"],
+    )
