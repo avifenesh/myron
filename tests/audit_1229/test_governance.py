@@ -1,0 +1,255 @@
+"""Audit 2026-12-29, area `governance`: marking, verifying, sealing, purging and cleaning data assets.
+
+Every test runs the real functions on small files under tmp_path. Shards come from the real capture on a toy CPU
+teacher, or from a writer that knows nothing about markers, like an external packer. rclone is a stand-in that keeps
+its remotes in a directory, plus one round trip through the installed binary on a local remote.
+"""
+
+from __future__ import annotations
+
+import filecmp
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from myron.cli import main as cli_main
+from myron.cli import train_causal_lm
+from myron.contracts import data_governance as dg
+from myron.contracts.library_bridge import build_sha256_manifest, sha256_file, verify_sha256_manifest
+from myron.contracts.shard_format import pack_topk_logits, save_topk_shard
+from myron.data import capture_topk_shards, load_offline_topk_batches
+
+RECEIPT = "PURGED_EPHEMERAL_RECEIPT.json"
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def _jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def _names(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+
+def _marker(root: Path) -> dict:
+    return json.loads((root / dg.EPHEMERAL_DISTILL_MARKER).read_text(encoding="utf-8"))
+
+
+def _packed_shards(root: Path, first_token: int = 1, batches: int = 1) -> None:
+    """Shards from an external packer: no hashes in the manifest, and no marker written or refreshed."""
+    root.mkdir(parents=True, exist_ok=True)
+    records = []
+    for i in range(batches):
+        ids = np.arange(first_token + i, first_token + i + 5, dtype=np.int32)
+        shard = pack_topk_logits(
+            ids[:-1],
+            np.asarray([0, 1, 1, 1], dtype=np.uint8),
+            np.tile(np.arange(4, dtype=np.int32), (4, 1)),
+            np.full((4, 4), -1.5, dtype=np.float32),
+        )
+        save_topk_shard(shard, root / f"batch_{i:04d}.safetensors")
+        np.savez_compressed(
+            root / f"batch_{i:04d}_meta.npz", input_ids=ids[None], labels=ids[None], is_replay=np.asarray([False])
+        )
+        records.append(
+            {"file": f"batch_{i:04d}.safetensors", "meta_file": f"batch_{i:04d}_meta.npz", "batch_size": 1, "seq_len": 5}
+        )
+    doc = {"num_batches": batches, "num_examples": batches, "top_k": 4, "vocab_size": 32, "batches": records}
+    (root / "shard_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _library_export(version_dir: Path) -> None:
+    """The training library's layout: a registry entry around a manifest whose paths are relative to data/."""
+    data = version_dir / "data"
+    files = [{"path": n, "bytes": (data / n).stat().st_size, "sha256": sha256_file(data / n)} for n in _names(data)]
+    man = {"asset": "lib", "n_files": len(files), "total_bytes": sum(f["bytes"] for f in files), "files": files}
+    raw = (json.dumps(man, indent=1, ensure_ascii=False) + "\n").encode()
+    entry = {
+        "id": "lib",
+        "kind": "datasets",
+        "held_out": False,
+        "never_train": False,
+        "drive_tag": "TRAINABLE",
+        "manifest": {k: man[k] for k in ("n_files", "total_bytes")} | {"sha256": hashlib.sha256(raw).hexdigest()},
+    }
+    (version_dir / "MANIFEST.json").write_text(json.dumps({"registry_entry": entry, "manifest": man}), encoding="utf-8")
+
+
+class _Trunk(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(128, 16)
+        self.proj = nn.Linear(16, 16, bias=False)
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False):
+        h = self.embed(input_ids)
+        return SimpleNamespace(last_hidden_state=h + self.proj(h))
+
+
+class _TinyLM(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = _Trunk()
+        self.lm_head = nn.Linear(16, 128, bias=False)
+
+    def forward(self, input_ids, attention_mask=None):
+        return SimpleNamespace(logits=self.lm_head(self.model(input_ids).last_hidden_state))
+
+
+class _CharTokenizer:
+    pad_token_id = 0
+    eos_token_id = 1
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [4 + ord(c) % 120 for c in text]
+
+
+def _capture(shard_dir: Path, prompts: list[str], teacher: nn.Module | None = None, **kwargs) -> None:
+    rows = [{"id": p, "prompt": p, "response": "<think>x</think>2"} for p in prompts]
+    capture_topk_shards(
+        teacher or _TinyLM(), _CharTokenizer(), rows, shard_dir,
+        top_k=8, batch_size=1, max_length=64, dtype=torch.float32, device="cpu", **kwargs,
+    )
+
+
+def _train_kd(shard_dir: Path, out_dir: Path, **kwargs) -> Path:
+    receipt, peft_dir = train_causal_lm(
+        _TinyLM(), out_dir=out_dir, mode="topk_kd", shard_dir=shard_dir, tokenizer=_CharTokenizer(),
+        lora_r=2, total_steps=2, grad_accum=1, dtype=torch.float32, gradient_checkpointing=False, **kwargs,
+    )
+    assert receipt.completed_steps == 2 and peft_dir is not None
+    return peft_dir
+
+
+class _Rclone:
+    """rclone on remotes kept under a directory. `exits` forces the exit code of a verb, as a failing API call would."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.exits: dict[str, int] = {}
+        self.verbs: list[str] = []
+        self._run = subprocess.run
+
+    def _loc(self, spec: str) -> Path:
+        return self.root / spec.removeprefix("fake:") if spec.startswith("fake:") else Path(spec)
+
+    def __call__(self, cmd, **kwargs):
+        if cmd[0] != "rclone":
+            return self._run(cmd, **kwargs)
+        verb, args = cmd[1], [self._loc(a) for a in cmd[2:] if not a.startswith("--")]
+        self.verbs.append(verb)
+        code, out = self.exits.get(verb, 0), ""
+        if code:
+            return subprocess.CompletedProcess(cmd, code, "", f"injected {verb} failure")
+        src = args[0]
+        if verb == "lsf":
+            code = 0 if src.is_dir() else 3  # rclone: 3 is "directory not found"
+            out = "\n".join(_names(src)) if src.is_dir() else ""
+        elif verb == "copyto":
+            shutil.copy2(src, args[1])
+        elif verb in ("copy", "sync"):
+            if verb == "sync":
+                shutil.rmtree(args[1], ignore_errors=True)
+            shutil.copytree(src, args[1], dirs_exist_ok=True)
+        elif verb == "check":
+            here, there = _names(src), _names(args[1])
+            code = int(
+                any(n not in there or not filecmp.cmp(src / n, args[1] / n, shallow=False) for n in here)
+                or ("--one-way" not in cmd and here != there)
+            )
+        return subprocess.CompletedProcess(cmd, code, out, "")
+
+
+@pytest.fixture
+def rclone(tmp_path, monkeypatch):
+    fake = _Rclone(tmp_path / "remotes")
+    monkeypatch.setattr(dg.subprocess, "run", fake)
+    return fake
+
+
+# ---------------------------------------------------------------------------
+# R1-1: a finished KD run wrote an EPHEMERAL-DISTILL marker into shards that nobody had declared temporary. They
+# stopped verifying, later runs were refused and the next clean deleted them.
+# ---------------------------------------------------------------------------
+
+
+def test_R1_1_kd_runs_leave_a_permanent_shard_dataset_verified(tmp_path):
+    shards = tmp_path / "shards"
+    _capture(shards, ["add two", "add three"])
+    assert cli_main(["data", "mark", str(shards), "--id", "kept", "--kind", "datasets"]) == 0
+    before = _names(shards)
+    for seed in (0, 1):
+        _train_kd(shards, tmp_path / f"run{seed}", seed=seed)
+        assert dg.verify_asset(shards).errors == []
+    assert cli_main(["data", "clean", str(tmp_path), "--max-age-hours", "0", "--apply"]) == 0
+    assert _names(shards) == before
+
+
+@pytest.mark.parametrize("layout", ["library", "flat", "flat_over_captured_marker"])
+def test_R1_1_every_seed_can_train_on_shards_inside_an_asset(tmp_path, layout):
+    asset = tmp_path / "teacher_topk" / "v1"
+    shards = asset / "data"
+    if layout == "flat_over_captured_marker":
+        _capture(shards, ["add two"])
+        assert (shards / dg.EPHEMERAL_DISTILL_MARKER).is_file()
+    else:
+        _packed_shards(shards)
+    if layout == "library":
+        _library_export(asset)
+    else:
+        dg.mark_asset(asset, asset_id="lib", kind="datasets")
+    before = _names(asset)
+    for seed in range(2):
+        dg.assert_trainable_input(shards)
+        dg.mark_distill_consumed(shards, run_id=f"seed{seed}")
+        assert verify_sha256_manifest(asset) == (True, [])
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert receipt.cleaned == [] and _names(asset) == before
+
+
+def test_R1_1_undeclared_shards_are_not_marked_by_a_run(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    before = _names(shards)
+    assert dg.mark_distill_consumed(shards, run_id="run1") == {}
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert receipt.cleaned == [] and _names(shards) == before
+    with pytest.raises(ValueError, match="neither marked"):
+        dg.mark_distill_consumed(tmp_path, run_id="run1")
+
+
+def test_R1_1_marker_left_by_the_defect_does_not_condemn_a_permanent_dataset(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    dg.mark_asset(shards, asset_id="kept", kind="datasets")
+    stray = {"marker": "EPHEMERAL-DISTILL", "consumed_by_runs": [{"run_id": "run0"}]}
+    (shards / dg.EPHEMERAL_DISTILL_MARKER).write_text(json.dumps(stray), encoding="utf-8")
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
+    dg.mark_asset(shards, asset_id="kept", kind="datasets")
+    assert dg.verify_asset(shards).errors == []
+
+
+def test_R1_1_clean_used_shards_refuses_shards_that_are_not_ephemeral(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    before = _names(shards)
+    with pytest.raises(ValueError, match="EPHEMERAL-DISTILL"):
+        _train_kd(shards, tmp_path / "run", clean_used_shards=True)
+    assert _names(shards) == before and not (tmp_path / "run").exists()

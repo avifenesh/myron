@@ -23,6 +23,7 @@ from myron.contracts.data_governance import (
     assert_trainable_input,
     clean_workspace_storage,
     inspect_asset_content,
+    is_ephemeral_asset,
     mark_asset,
     mark_distill_consumed,
     restore_sealed_asset,
@@ -389,6 +390,11 @@ def train_causal_lm(
             assert_trainable_input(Path(shard_dir))
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
+        if clean_used_shards and not is_ephemeral_asset(shard_dir):
+            raise ValueError(
+                f"clean_used_shards purges only an EPHEMERAL-DISTILL asset of its own, and '{shard_dir}' is not one: mark "
+                "it with `myron data mark --ephemeral-distill`, or train without the option and keep the shards"
+            )
     if eval_jsonl is not None and train_jsonl is not None and isinstance(train_jsonl, (str, Path)) and isinstance(eval_jsonl, (str, Path)):
         audit = run_leak_audit(
             [train_jsonl],

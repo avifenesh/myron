@@ -1397,33 +1397,57 @@ def restore_sealed_asset(
     return verify_asset(root, check_secrets=False)
 
 
+def is_ephemeral_asset(asset_dir: str | Path) -> bool:
+    """Whether a directory is a temporary asset of its own, which a run may mark consumed and a clean may purge.
+
+    EPHEMERAL-DISTILL.txt does not decide alone. A MANIFEST.json beside it that records another lifecycle wins, and so
+    does one above it that lists these files, because that asset stops verifying as soon as they change.
+    """
+    root = Path(asset_dir).resolve()
+    marker = root / EPHEMERAL_DISTILL_MARKER
+    if marker.is_symlink() or not marker.is_file() or (root / SEALED_MARKER).exists():
+        return False
+    for holder in (root, *root.parents):
+        man_p = holder / "MANIFEST.json"
+        if not man_p.is_file():
+            continue
+        try:
+            doc = json.loads(man_p.read_text(encoding="utf-8"))
+            library = "registry_entry" in doc
+            if holder == root:
+                if library or (doc.get("metadata") or {}).get("lifecycle") not in (None, "", "ephemeral_distill"):
+                    return False
+                continue
+            base = holder / "data" if library else holder
+            if root.is_relative_to(base):
+                prefix = "" if root == base else f"{root.relative_to(base).as_posix()}/"
+                files = doc["manifest"]["files"] if library else doc["files"]
+                if any(str(rec["path"]).startswith(prefix) for rec in files):
+                    return False
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False  # an unreadable manifest may be claiming these files
+    return True
+
+
 def mark_distill_consumed(
     shard_dir: str | Path,
     *,
     run_id: str,
     metrics_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Record that an ephemeral Top-K distillation directory has been consumed by a completed training run."""
+    """Record that a completed training run consumed an ephemeral asset, which lets a clean purge it.
+
+    Returns the updated marker. Shards that are not a temporary asset of their own (see `is_ephemeral_asset`) stay
+    untouched and the result is empty: training on a permanent dataset does not make it disposable.
+    """
     root = Path(shard_dir)
     ephem_p = root / EPHEMERAL_DISTILL_MARKER
-    if ephem_p.is_file():
-        doc = json.loads(ephem_p.read_text(encoding="utf-8"))
-    elif (root / "shard_manifest.json").is_file():
-        sm = json.loads((root / "shard_manifest.json").read_text(encoding="utf-8"))
-        doc = {
-            "marker": "EPHEMERAL-DISTILL",
-            "id": root.name,
-            "kind": "datasets",
-            "version": "v1",
-            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "teacher_model": sm.get("teacher_model", ""),
-            "source_dataset_sha256": sm.get("source_dataset_sha256", ""),
-            "auto_purge_after_use": True,
-            "consumed_by_runs": [],
-        }
-    else:
+    if not ephem_p.is_file() and not (root / "shard_manifest.json").is_file():
         raise ValueError(f"'{root}' is neither marked {EPHEMERAL_DISTILL_MARKER} nor a Top-K shard directory")
+    if not is_ephemeral_asset(root):
+        return {}
 
+    doc = json.loads(ephem_p.read_text(encoding="utf-8"))
     consumed = list(doc.get("consumed_by_runs") or [])
     consumed.append(
         {
@@ -1436,21 +1460,20 @@ def mark_distill_consumed(
     ephem_p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
     man_p = root / "MANIFEST.json"
-    if man_p.is_file() and not (root / SEALED_MARKER).exists():
+    if man_p.is_file():
         man_doc = json.loads(man_p.read_text(encoding="utf-8"))
-        if "registry_entry" not in man_doc:
-            md = dict(man_doc.get("metadata") or {})
-            dist_md = dict(md.get("distillation") or {})
-            dist_md["consumed_by_runs"] = consumed
-            md["distillation"] = dist_md
-            build_sha256_manifest(
-                asset_dir=root,
-                asset_id=str(man_doc["id"]),
-                kind=str(man_doc["kind"]),
-                version=str(man_doc.get("version") or "v1"),
-                held_out=bool(man_doc.get("held_out")),
-                metadata=md,
-            )
+        md = dict(man_doc.get("metadata") or {})
+        dist_md = dict(md.get("distillation") or {})
+        dist_md["consumed_by_runs"] = consumed
+        md["distillation"] = dist_md
+        build_sha256_manifest(
+            asset_dir=root,
+            asset_id=str(man_doc["id"]),
+            kind=str(man_doc["kind"]),
+            version=str(man_doc.get("version") or "v1"),
+            held_out=bool(man_doc.get("held_out")),
+            metadata=md,
+        )
     return doc
 
 
@@ -1507,6 +1530,9 @@ def clean_workspace_storage(
             ephem_p = cur / EPHEMERAL_DISTILL_MARKER
             if ephem_p.is_file():
                 dirs[:] = []
+                if not is_ephemeral_asset(cur):
+                    protected_skipped.append(str(cur))
+                    continue
                 try:
                     ep_doc = json.loads(ephem_p.read_text(encoding="utf-8"))
                 except ValueError:
