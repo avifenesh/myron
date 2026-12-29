@@ -1222,7 +1222,11 @@ def seal_asset(
     rclone_bin: str = "rclone",
     dry_run: bool = False,
 ) -> SealReceipt:
-    """Verify SHA-256s + zero secrets, copy to `<remote_root>/<kind>/<id>/<version>/`, run one-way check, and optionally purge local bulky files into a `SEALED_ON_DRIVE.txt` stub."""
+    """Verify SHA-256s + zero secrets, copy to `<remote_root>/<kind>/<id>/<version>/`, run one-way check, and optionally purge local bulky files into a `SEALED_ON_DRIVE.txt` stub.
+
+    A published version is immutable: the seal stops when the remote holds another revision of it or cannot be listed.
+    `overwrite_remote` replaces that revision and deletes the remote files the asset no longer has.
+    """
     root = Path(asset_dir)
     if (root / SEALED_MARKER).exists():
         raise ValueError(f"Asset '{root}' is already a sealed stub")
@@ -1247,6 +1251,9 @@ def seal_asset(
         )
     asset_id = str(entry["id"]).strip()
     version = str(entry.get("version") or "v1").strip()
+    if not asset_id or not version or not {".", ".."}.isdisjoint(f"{asset_id}/{version}".split("/")):
+        # overwrite_remote empties the target, which must not be the folder of other versions or assets.
+        raise ValueError(f"'{c_kind}/{asset_id}/{version}' names no directory of its own; mark '{root}' with a plain id and version")
     remote_clean = remote_root.rstrip("/")
     remote_uri = f"{remote_clean}/{c_kind}/{asset_id}/{version}"
 
@@ -1332,9 +1339,11 @@ def seal_asset(
                         f"Immutable remote target '{remote_uri}' already holds conflicting or extra files; bump version or pass overwrite_remote=True"
                     )
 
-        cp_res = _run_remote_cmd([rclone_bin, "copy", str(root), remote_uri], low_priority=low_priority)
+        # copy never deletes, so an overwrite has to sync or it keeps the files that the new revision dropped.
+        verb = "sync" if overwrite_remote else "copy"
+        cp_res = _run_remote_cmd([rclone_bin, verb, str(root), remote_uri], low_priority=low_priority)
         if cp_res.returncode != 0:
-            raise RuntimeError(f"rclone copy failed (exit {cp_res.returncode}): {cp_res.stderr.strip()}")
+            raise RuntimeError(f"rclone {verb} failed (exit {cp_res.returncode}): {cp_res.stderr.strip()}")
         chk_res = _run_remote_cmd([rclone_bin, "check", "--one-way", str(root), remote_uri], low_priority=low_priority)
         if chk_res.returncode != 0:
             raise RuntimeError(

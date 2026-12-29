@@ -716,3 +716,48 @@ def test_R1_8_seal_refuses_a_held_out_asset_recorded_under_another_kind(tmp_path
     assert not archive.exists()
     dg.mark_asset(ho, asset_id="ho_1", kind="evals")
     assert dg.seal_asset(ho, remote_root=str(archive)).remote_uri == str(archive / "evals" / "ho_1" / "v1")
+
+
+# ---------------------------------------------------------------------------
+# R1-9: overwrite_remote=True on an rclone remote copied over the old version and never removed what the new one had
+# dropped, so its own check failed on every attempt.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("binary", ["stand_in", "real"])
+def test_R1_9_overwrite_leaves_the_remote_equal_to_the_local_asset(tmp_path, monkeypatch, request, binary):
+    if binary == "real":
+        if shutil.which("rclone") is None:
+            pytest.skip("rclone is not installed")
+        (tmp_path / "rclone.conf").touch()
+        monkeypatch.setenv("RCLONE_CONFIG", str(tmp_path / "rclone.conf"))
+        remote_root, lib = f":local:{tmp_path}/lib", tmp_path / "lib"
+    else:
+        request.getfixturevalue("rclone")
+        remote_root, lib = "fake:lib", tmp_path / "remotes" / "lib"
+    ds, remote = tmp_path / "ds", lib / "datasets" / "ow" / "v1"
+    for name in ("a", "old/b"):
+        _jsonl(ds / f"{name}.jsonl", [{"id": name, "prompt": "q", "response": "a"}])
+    dg.mark_asset(ds, asset_id="ow", kind="datasets")
+    dg.seal_asset(ds, remote_root=remote_root)
+    shutil.rmtree(ds / "old")
+    dg.mark_asset(ds, asset_id="ow", kind="datasets")
+    with pytest.raises(ValueError, match="Immutable remote target"):
+        dg.seal_asset(ds, remote_root=remote_root)
+    assert dg.seal_asset(ds, remote_root=remote_root, overwrite_remote=True).verified_remote
+    assert _names(remote) == _names(ds) and dg.verify_asset(remote).errors == []
+
+
+@pytest.mark.parametrize("remote_root", ["fake:lib", "archive"])
+@pytest.mark.parametrize("field", [{"version": " "}, {"version": ".."}, {"asset_id": " "}, {"asset_id": "../ow"}])
+def test_R1_9_overwrite_cannot_reach_beyond_one_version(tmp_path, monkeypatch, rclone, remote_root, field):
+    monkeypatch.chdir(tmp_path)
+    ds = tmp_path / "ds"
+    _jsonl(ds / "a.jsonl", [{"id": "a", "prompt": "q", "response": "a"}])
+    dg.mark_asset(ds, asset_id="ow", kind="datasets")
+    dg.seal_asset(ds, remote_root=remote_root)
+    published = _names(tmp_path / "remotes") if remote_root == "fake:lib" else _names(tmp_path / "archive")
+    dg.mark_asset(ds, **{"asset_id": "ow", "kind": "datasets", **field})
+    with pytest.raises(ValueError, match="names no directory of its own"):
+        dg.seal_asset(ds, remote_root=remote_root, overwrite_remote=True)
+    assert published == (_names(tmp_path / "remotes") if remote_root == "fake:lib" else _names(tmp_path / "archive"))
