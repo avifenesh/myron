@@ -1771,7 +1771,9 @@ def clean_workspace_storage(
                 for child in sorted(cur.iterdir()):
                     if child.is_dir() and not child.is_symlink() and re.fullmatch(r"step_\d+", child.name):
                         sz = _dir_bytes(child)
-                        if sz > 0:
+                        if any(not _ASSET_MARKERS.isdisjoint((*sub, *names)) for _, sub, names in os.walk(child)):
+                            protected_skipped.append(str(child))  # a marker or a manifest: more than a checkpoint
+                        elif sz > 0:
                             candidates.append(
                                 CleanupCandidate(
                                     path=str(child),

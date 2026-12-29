@@ -368,6 +368,19 @@ def test_R1_6_files_that_no_manifest_accounts_for_are_reported_not_deleted(tmp_p
     assert (scratch / "notes.txt").is_file()
 
 
+def test_R1_6_checkpoint_pruning_leaves_a_step_directory_that_holds_an_asset(tmp_path):
+    run = tmp_path / "run"
+    for name in ("best", "step_0010", "step_0020"):
+        (run / name).mkdir(parents=True)
+        (run / name / "weights.pt").write_bytes(b"weights")
+    _jsonl(run / "step_0020" / "probe" / "eval.jsonl", [{"id": "e1", "prompt": "q", "response": "a"}])
+    dg.mark_asset(run / "step_0020" / "probe", asset_id="probe", kind="evals")
+    receipt = dg.clean_workspace_storage([tmp_path], clean_intermediate_checkpoints=True, dry_run=False)
+    assert [c.path for c in receipt.cleaned] == [str(run / "step_0010")]
+    assert str(run / "step_0020") in receipt.protected_skipped
+    assert dg.verify_asset(run / "step_0020" / "probe").errors == []
+
+
 # ---------------------------------------------------------------------------
 # R1-2: consumption was a property of the directory, so shards captured into a used one counted as used and the next
 # clean deleted them unread.
