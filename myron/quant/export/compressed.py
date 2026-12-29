@@ -14,6 +14,11 @@ def occupied(out):
     return bool(names - {receipt.NAME}) or (bool(names) and receipt.finished(out) is not None)
 
 
+def _check_free(out):
+    if occupied(out):
+        raise ValueError(f"Output directory {out} is not empty")
+
+
 def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, trust_remote_code=False):
     """Quantize the BF16 checkpoint in `source` to `fmt` and save it compressed in `out`.
 
@@ -26,8 +31,7 @@ def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, tru
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     out = Path(out)
-    if occupied(out):
-        raise ValueError(f"Output directory {out} is not empty")
+    _check_free(out)
     if fmt.calibrated and not calibration_ids:
         raise ValueError(f"{fmt.name} needs calibration text")
     start = time.perf_counter()
@@ -43,11 +47,12 @@ def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, tru
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     oneshot(model=model, recipe=recipe(fmt, ignore), **kwargs)
+    _check_free(out)  # again: the quantization can take half an hour
     try:
         model.save_pretrained(out, save_compressed=True)
         tok.save_pretrained(out)
     except BaseException:
-        # Nothing else was in `out`: what is there now is part of a checkpoint, which must not pass for a whole one.
+        # Nothing else was in `out`, so this is part of a checkpoint. It must not pass for a whole one.
         shutil.rmtree(out, ignore_errors=True)
         raise
     peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None

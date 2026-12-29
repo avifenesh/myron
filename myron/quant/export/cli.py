@@ -142,7 +142,8 @@ def run(args):
             taken.append(str(out))
     if taken:
         raise ValueError(f"{', '.join(taken)}: not empty, and not a finished export of this same request. Nothing was "
-                         "exported. Delete it to export the format again, or choose another --out")
+                         "exported. Leave the format out to keep what is there, delete it to export it again, or "
+                         "choose another --out")
     if not todo:
         return results
 
@@ -244,7 +245,7 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
             if "imatrix" not in shared:
                 cal_txt = work / "calibration.txt"
                 cal_txt.write_text("\n\n".join(cal_texts), encoding="utf-8")
-                # What is asked for; the call puts the number of chunks a shorter text gave in its place.
+                # `used` corrects the number of chunks when the text is shorter than that.
                 size = dict(ctx=args.calib_length or gguf.IMATRIX_CTX, chunks=args.calib_samples or gguf.IMATRIX_CHUNKS)
                 rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, work / "imatrix.gguf", **size, used=size)
                 shared["imatrix"] = work / "imatrix.gguf", size

@@ -484,6 +484,21 @@ def test_a_save_that_fails_leaves_no_part_of_a_checkpoint(lab, tmp_path, monkeyp
     assert lab.export(model, "fp8", out) == 0
 
 
+def test_an_export_that_appears_meanwhile_is_not_written_over(lab, tmp_path, monkeypatch):
+    other = json.dumps(dict(source="another run", verdict=dict(verdict="PASS"), files={}))
+
+    def slow_oneshot(model, recipe, **kwargs):
+        (tmp_path / "fp8").mkdir()
+        (tmp_path / "fp8" / "model.safetensors").write_text("another run")
+        (tmp_path / "fp8" / "myron-export.json").write_text(other)
+
+    monkeypatch.setattr(sys.modules["llmcompressor"], "oneshot", slow_oneshot)
+    assert lab.export(lab.model("model-A"), "fp8", tmp_path) == 1
+    left = contents(tmp_path / "fp8")
+    assert "not empty" in json.loads(left.pop("myron-export.failed.json"))["failed"]
+    assert left == {"model.safetensors": b"another run", "myron-export.json": other.encode()}
+
+
 def test_a_format_named_twice_is_exported_once(lab, tmp_path):
     assert lab.export(lab.model("model-A"), "fp8,fp8", tmp_path) == 0
     assert record(tmp_path, "fp8")["verdict"]["verdict"] == "PASS"
@@ -647,6 +662,24 @@ def test_calibration_sizes_apply_to_every_calibrated_format(lab, tmp_path):
 def test_an_export_without_a_gate_needs_no_heldout_windows(lab, tmp_path):
     short = lab.text("held", rows=1)
     assert lab.export(lab.model("model-A"), "gguf-q8_0", tmp_path, "--no-gate", held=short) == 0
+
+
+def test_a_default_gguf_export_reads_what_it_always_read(lab, tmp_path, monkeypatch):
+    limits = {}
+
+    def hub_texts(name, config, split, limit, revision=None):
+        limits[name] = limit
+        path = lab.cal if name == calib.DEFAULT_CALIBRATION[0] else lab.held
+        return calib.read_texts(path), f"revision of {name}"
+
+    monkeypatch.setattr(calib, "hub_texts", hub_texts)
+    assert cli.main([str(lab.model("model-A")), "--format", "gguf-q4_k_m", "--out", str(tmp_path), "--llama-cpp",
+                     str(lab.llama), "--gate-windows", "4", "--gate-length", "16", "--skip-disk-check"]) == 0
+    assert list(limits.values()) == [1024, 100000]
+    assert "imatrix -c 512 --chunks 128" in lab.llama_calls()
+    data = record(tmp_path, "gguf-q4_k_m")["data"]
+    assert data["calibration"] == dict(dataset="HuggingFaceH4/ultrachat_200k", split="train_sft",
+                                       revision="revision of HuggingFaceH4/ultrachat_200k")
 
 
 # --- Q10-7: the receipt names the engine that made the numbers
