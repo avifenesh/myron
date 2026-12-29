@@ -44,11 +44,26 @@ def _encode(X, W, Grid, G: tl.constexpr, BITS: tl.constexpr, ROWS: tl.constexpr,
         tl.store(W + row[:, None] * (G // 2) + tl.arange(0, G // 2)[None, :], lo | (hi << 4))
 
 
+def _check_range(x, bits, group):
+    # _encode improves on the min/max grid of each group. Without a finite one it would keep its zero defaults,
+    # or accept a refit that collapses the group. aminmax propagates NaN.
+    low, high = (t.float() for t in x.unflatten(-1, (-1, group)).aminmax(dim=-1))
+    lost = ~torch.stack((low, (high - low) / (2**bits - 1))).to(torch.float16).isfinite().all(0)
+    if lost.any():
+        raise ValueError(f"{lost.sum().item()} of {lost.numel()} weight groups hold NaN or infinity, or need a step "
+                         f"or bias beyond FP16. The first is at {lost.nonzero()[0].tolist()}")
+
+
 def encode(x, bits, group, refit=2):
+    """Pack BF16 weights as codes and one FP16 (step, bias) pair per group.
+
+    Raises ValueError when a group has no finite FP16 grid from its minimum to its maximum.
+    """
     if (x.dtype != torch.bfloat16 or not x.is_cuda or not x.is_contiguous()
             or bits not in (4, 8) or group not in (16, 32, 64, 128) or refit not in (0, 1, 2)
             or x.shape[-1] % group or x.numel() % 1024 or not 0 < x.numel() < 2**31):
         raise ValueError("Expected contiguous, aligned CUDA BF16 weights and a supported affine grid")
+    _check_range(x, bits, group)
     packed = torch.empty((*x.shape[:-1], x.shape[-1] * bits // 8), device=x.device, dtype=torch.uint8)
     grid = torch.empty((*x.shape[:-1], x.shape[-1] // group, 2), device=x.device, dtype=torch.float16)
     with torch.cuda.device(x.device):

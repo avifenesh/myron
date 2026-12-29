@@ -1,0 +1,171 @@
+"""Audit 2026-12-29, group `affine`: the group-affine encoder, its frozen modules and the pack exporter.
+
+The products in myron/quant/affine/kernels.py are Triton kernels for CUDA. The `cpu` arm imports the package
+over a small stand-in for Triton that runs the same kernel bodies with torch operations, so encode(), decode(),
+grouped(), Packed, Routed and export() are Myron's own code there. The `cuda` arm repeats the numerical checks on
+the compiled kernels and skips without CUDA and Triton.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import importlib
+import importlib.util
+import itertools
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+
+MODULES = ("kernels", "weights", "qwen", "checkpoint")
+
+
+class Pointer:
+    """A Triton pointer: a flat tensor and the element index of every lane."""
+
+    def __init__(self, tensor, index=0):
+        self.tensor, self.index = tensor, index
+
+    def __add__(self, offset):
+        return Pointer(self.tensor, self.index + offset)
+
+
+class Kernel:
+    """triton.jit on the CPU: kernel[grid](...) runs the undecorated body once per program."""
+
+    program = (0,)
+
+    def __init__(self, body):
+        self.body = body
+
+    def __call__(self, *args):
+        return self.body(*args)
+
+    def __getitem__(self, grid):
+        def launch(*args, num_stages=None):
+            args = [Pointer(a.reshape(-1)) if isinstance(a, torch.Tensor) else a for a in args]
+            for program in itertools.product(*map(range, grid)):
+                Kernel.program = program
+                self.body(*args)
+
+        return launch
+
+
+def _load(ptr, mask=None, other=None):
+    if mask is None:
+        return ptr.tensor[ptr.index]
+    return torch.where(mask, ptr.tensor[ptr.index.clamp(max=ptr.tensor.numel() - 1)], other)
+
+
+def _store(ptr, value, mask=True):
+    index, value, mask = torch.broadcast_tensors(ptr.index, value, torch.as_tensor(mask))
+    ptr.tensor[index[mask]] = value[mask].to(ptr.tensor.dtype)
+
+
+def _triton_on_cpu():
+    triton, tl = types.ModuleType("triton"), types.ModuleType("triton.language")
+    triton.language, triton.jit, triton.cdiv = tl, Kernel, lambda a, b: -(-a // b)
+    tl.constexpr = object
+    tl.float32, tl.float16, tl.bfloat16, tl.int32 = torch.float32, torch.float16, torch.bfloat16, torch.int32
+    tl.program_id = lambda axis: Kernel.program[axis]
+    tl.static_range, tl.arange, tl.where, tl.reshape = range, torch.arange, torch.where, torch.reshape
+    tl.full = lambda shape, value, dtype: torch.full(shape, value, dtype=dtype)
+    tl.load, tl.store = _load, _store
+    tl.sum = lambda x, axis: x.sum(axis)
+    # Triton lowers these to minnum and maxnum, which drop a NaN operand.
+    tl.minimum = lambda a, b: torch.fmin(a, torch.as_tensor(b, dtype=a.dtype))
+    tl.maximum = lambda a, b: torch.fmax(a, torch.as_tensor(b, dtype=a.dtype))
+    tl.min = lambda x, axis: functools.reduce(torch.fmin, x.unbind(axis))
+    tl.max = lambda x, axis: functools.reduce(torch.fmax, x.unbind(axis))
+    tl.split = lambda x: x.unbind(-1)
+    tl.trans = lambda x: x.mT
+    tl.dot = lambda a, b, acc: acc + a.float() @ b.float()
+    return {"triton": triton, "triton.language": tl}
+
+
+@functools.cache
+def _affine_on_cpu():
+    """myron/quant/affine under a private name, so myron.quant.affine and a real Triton stay as they are."""
+    import myron.quant
+
+    package = types.ModuleType("affine_on_cpu")
+    package.__path__ = [str(Path(myron.quant.__file__).with_name("affine"))]
+    sys.modules[package.__name__] = package
+    with pytest.MonkeyPatch.context() as patch:
+        for name, module in _triton_on_cpu().items():
+            patch.setitem(sys.modules, name, module)
+        return {name: importlib.import_module(f"{package.__name__}.{name}") for name in MODULES}
+
+
+class OnDevice(torch.Tensor):
+    """A CPU tensor that passes encode()'s check for CUDA weights."""
+
+    is_cuda = True
+
+
+NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("triton") is None,
+                                reason="needs CUDA and Triton")
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=NEEDS_CUDA)])
+def affine(request, monkeypatch):
+    if request.param == "cpu":
+        monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+        return types.SimpleNamespace(**_affine_on_cpu(), put=lambda x: x.as_subclass(OnDevice))
+    modules = {name: importlib.import_module(f"myron.quant.affine.{name}") for name in MODULES}
+    return types.SimpleNamespace(**modules, put=torch.Tensor.cuda)
+
+
+def _normal(*shape, scale=0.02):
+    return (torch.randn(shape, generator=torch.Generator().manual_seed(29)) * scale).bfloat16()
+
+
+# ---------------------------------------------------------------------------
+# Q9-3: _encode keeps its zero defaults for a group in which no candidate grid has a finite error, and a refit
+# can collapse such a group to its mean. encode() returned both without an error.
+# Reached by: Packed.pack on weights with a NaN or infinity, or a group outside the range of its FP16 grid.
+# ---------------------------------------------------------------------------
+
+
+# Each entry overwrites one group of 64 weights. `steps` is 2**bits - 1.
+LOST = {
+    "nan": lambda row, steps: row[5].fill_(float("nan")),
+    "inf": lambda row, steps: row[5].fill_(float("inf")),
+    "minus_inf": lambda row, steps: row[5].fill_(float("-inf")),
+    "bias_above_fp16": lambda row, steps: row.add_(70144),
+    "bias_below_fp16": lambda row, steps: row.sub_(70144),
+    "step_above_fp16": lambda row, steps: row.copy_(torch.linspace(0, 80000 * steps, 64)),
+    # A refit finds a finite grid for these two, but one that is tens of thousands away from the weights.
+    "only_minimum_below_fp16": lambda row, steps: row.copy_(torch.linspace(-66000, 60000, 64)),
+    "opposite_ends_outside_fp16": lambda row, steps: row.zero_()[:2].copy_(torch.tensor([40000.0, -40000.0]) * steps),
+}
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("damage", LOST.values(), ids=LOST)
+def test_q9_3_pack_refuses_a_group_that_its_grid_cannot_hold(affine, bits, damage):
+    w = _normal(16, 128)
+    damage(w[3, 64:], 2**bits - 1)
+    with pytest.raises(ValueError, match=r"1 of 32 weight groups .*\[3, 1\]"):
+        affine.weights.Packed.pack(affine.put(w), bits, 64)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("refit", [0, 2])
+def test_q9_3_pack_keeps_large_weights_whose_bias_and_step_fit(affine, bits, refit):
+    steps = 2**bits - 1
+    w = _normal(16, 64)
+    w[1] = 0
+    w[2] += 60000
+    w[3] = torch.linspace(-65000, 65000, 64)
+    w[4] = torch.linspace(0, 60000 * steps, 64)
+    layer = affine.weights.Packed.pack(affine.put(w), bits, 64, refit=refit)
+    w = w.float()
+    error = affine.kernels.decode(layer.codes, layer.grid, bits, 64).float().cpu() - w
+    # Every candidate the encoder accepts beats min/max, which is off by half a step plus the rounding of the
+    # FP16 grid and of the BF16 result.
+    bound = (w.amax(1) - w.amin(1)) / steps / 2 + w.abs().amax(1) * 2**-8
+    assert torch.all(error.square().mean(1).sqrt() <= bound)
