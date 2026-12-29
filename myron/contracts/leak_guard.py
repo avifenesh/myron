@@ -7,6 +7,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Hashable, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -258,7 +259,7 @@ def _strings(value: Any) -> Iterator[str]:
 def _decoded(text: str) -> Any:
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # Not JSON, an integer too long to convert, or endless brackets.
         return None
 
 
@@ -279,7 +280,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
                 found[writer].append(text)
                 if text[0] in "{[":
                     # Tool arguments and results are often JSON in a string, with every line break escaped.
-                    add(_decoded(text), "system" if writer == "system" else "other")
+                    with suppress(RecursionError):  # The string itself is already filed, however deep it nests.
+                        add(_decoded(text), "system" if writer == "system" else "other")
         elif isinstance(value, (list, tuple)):
             for item in value:
                 add(item, writer)

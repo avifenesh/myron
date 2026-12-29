@@ -132,16 +132,20 @@ def run_leak_audit(
     """Check full questions, individual user turns, task specifications and group IDs.
 
     Responses, reasoning, system prompts and tool turns can copy a held-out task. Shared short
-    answer labels alone are insufficient evidence. Response-to-response checks use complete
-    k-word spans, and so do held-out system prompts, tool turns and columns the guard does not
-    know. The same system prompt on both sides is a setting, not a leak. A row whose question sits
-    in an unknown column is unauditable and fails the audit: name the column with `audit_field`.
+    answer labels alone are insufficient evidence. Held-out answers, system prompts, tool turns and
+    columns the guard does not know are compared by complete k-word spans. The same system prompt
+    on both sides is a setting, not a leak.
+
+    A row whose question sits in an unknown column is unauditable and fails the audit. Name that
+    column with `audit_field`. When a row names its content, with `audit_field`, `spec_text`,
+    `audit_text` or `raw_hex`, partial comparisons use that content and the answers alone.
 
     A short run of words that many eval rows share is a prompt wrapper, not evidence. Rows whose
     only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer shared run is
     held-out content. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
-    Count each training row at most once per criterion. A row without a single word has nothing
-    to compare and passes. Empty or unreadable inputs raise.
+
+    Count each training row at most once per criterion. A row without a single word has nothing to
+    compare and passes. Empty or unreadable inputs raise.
     """
     if not train_paths or not eval_paths:
         raise ValueError("Provide both training and evaluation inputs")

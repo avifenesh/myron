@@ -96,6 +96,17 @@ def test_json_inside_a_string_is_decoded(tmp_path, turn):
     assert not receipt.passed and receipt.shingle_hits == 1
 
 
+@pytest.mark.parametrize(
+    "answer", ["[" * 200_000, "[" * 5_000 + "]" * 5_000, "[" + "7" * 6_000 + "]", "{a + b}^2 = [c]"],
+    ids=["open brackets", "deep nesting", "huge integer", "LaTeX"],
+)
+def test_text_that_only_looks_like_json_stays_text(tmp_path, answer):
+    row = {"id": "t1", "prompt": "Sort a list of numbers", "response": answer}
+    assert _audit(tmp_path, [row], [{"id": "e1", "prompt": TASK}]).passed
+    held = {"id": "e1", "question": "Which one?", "answer": answer + " " + TASK}
+    assert _audit(tmp_path, [{**row, "response": TASK}], [held]).shingle_hits == 1
+
+
 def test_a_turn_split_into_parts_is_one_text(tmp_path):
     lines = TASK.split("\n")
     parts = [{"type": "text", "text": "\n".join(lines[:2])}, {"type": "text", "text": "\n".join(lines[2:])}]
