@@ -39,14 +39,18 @@ class Classifier(nn.Module):
                     0 <= i <= n for i in pool_layers):
                 raise ValueError(f"Pool layers must be distinct hidden-state indices from 0 to {n}")
         self.pool_layers = pool_layers
-        if checkpoint:
-            base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
         lora = LoraConfig(
             r=rank, lora_alpha=2 * rank, lora_dropout=0., bias="none",
             target_modules=list(TARGETS), layers_to_transform=list(range(n - depth, n)),
             layers_pattern="layers",
         )
         self.backbone = get_peft_model(base, lora)
+        if checkpoint:
+            # Enabling also makes the embedding output require grad, which only reentrant checkpointing needs.
+            # Left on, it back-propagates every block below the first adapter. PEFT adds the same hook again
+            # to a model that already checkpoints, so wrap first: the one call below then removes it.
+            base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+            base.disable_input_require_grads()
         self.manifest_sha256 = getattr(base, "drinkme_manifest_sha256", None)
         # Qwen4 carries hc_count residual streams side by side and mixes them into one after the last
         # block, so each of its earlier hidden states is hc_count times wider than the final one.

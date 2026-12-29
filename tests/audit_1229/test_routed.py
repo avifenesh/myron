@@ -300,3 +300,33 @@ def test_pooled_qwen4_adapter_reloads_with_the_same_logits(affine, tmp_path) -> 
     loaded, labels = affine.adapter.load(_qwen("q4"), tmp_path / "a", name="q4", profile="a100")
     assert labels == ["x", "y", "z"]
     assert torch.equal(loaded(**inputs)["logits"], expected)
+
+
+# ---------------------------------------------------------------------------
+# RC5-4: activation checkpointing made the embedding output require grad, so `--last-layers N`
+# still recomputed and back-propagated every block.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["q38", "q4"])
+def test_last_layers_stops_backpropagation_below_the_first_adapter(name) -> None:
+    from myron.recipes.qwen_style.data import batch
+
+    inputs = batch(ROWS, device="cpu")
+    grads = {}
+    for checkpoint in (False, True):
+        model = _classifier(_qwen(name), last_layers=2, checkpoint=checkpoint)
+        with torch.no_grad():
+            for k, p in model.named_parameters():
+                if ".lora_B." in k:
+                    p.normal_(0.0, 0.1)
+        calls = [0] * 4
+        for i, layer in enumerate(model.backbone.get_base_model().layers):
+            layer.mlp.register_forward_pre_hook(lambda *_, i=i: calls.__setitem__(i, calls[i] + 1))
+        model(**inputs)["loss"].backward()
+        # Backward replays a checkpointed block, so a second call means the block was back-propagated.
+        assert calls == ([1, 1, 2, 2] if checkpoint else [1, 1, 1, 1])
+        grads[checkpoint] = {k: p.grad for k, p in model.named_parameters() if p.requires_grad}
+        assert {k.split(".layers.")[1][0] for k in grads[checkpoint] if ".lora_" in k} == {"2", "3"}
+    for k, expected in grads[False].items():
+        assert expected.any() and torch.equal(grads[True][k], expected), k
