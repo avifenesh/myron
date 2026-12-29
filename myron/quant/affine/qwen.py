@@ -63,11 +63,16 @@ def download(name):
     ))
 
 
+def tokenizer_path(name, root):
+    """The pinned file: a pack keeps it at the root, the original Qwen4 repository in tokenizer-compat."""
+    root = Path(root)
+    return root / ("tokenizer-compat/tokenizer.json" if name == "q4" and not (root / "drinkme.json").exists()
+                   else "tokenizer.json")
+
+
 def tokenizer(name, root):
     from tokenizers import Tokenizer
-    root = Path(root)
-    path = root / ("tokenizer-compat/tokenizer.json" if name == "q4" and not (root / "drinkme.json").exists()
-                   else "tokenizer.json")
+    path = tokenizer_path(name, root)
     if sha256(path) != SOURCES[name].tokenizer:
         raise ValueError("Tokenizer differs from pinned source")
     return Tokenizer.from_file(str(path))

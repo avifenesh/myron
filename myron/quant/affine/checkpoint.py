@@ -16,7 +16,7 @@ from safetensors.torch import load_file, save_file
 import torch
 
 from .qwen import (SOURCES, TABLE, HostNGrams, HostWords, Shards, install, layer_weights,
-                   matrix_layout, prepare, sha256, skeleton, tokenizer)
+                   matrix_layout, prepare, sha256, skeleton, tokenizer, tokenizer_path)
 from .weights import Packed
 
 
@@ -150,19 +150,21 @@ def _prefetch_layers(root, files, count, workers):
 def export(src, profile, out, tok_root=None):
     """Limit peak encoding memory to one layer, including a strict read-back."""
     out = Path(out)
-    out.mkdir(parents=True, exist_ok=False)
+    if out.exists():
+        raise FileExistsError(f"Choose a new output directory: {out}")
     name = src.name
     if profile not in ("a100", "l4"):
         raise ValueError("Unknown profile")
     tok_root = Path(tok_root or src.root)
     tokenizer(name, tok_root)
-    shutil.copyfile(tok_root / ("tokenizer-compat/tokenizer.json" if name == "q4" else "tokenizer.json"),
-                    out / "tokenizer.json")
-    shutil.copyfile(src.root / "config.json", out / "source_config.json")
     model = prepare(src)
     reload_model = skeleton(name, src.config)
     if name == "q4":
         reload_model.set_submodule(TABLE, model.get_submodule(TABLE))
+    # Every input is accepted. A directory left behind by a rejected one would block the corrected run.
+    out.mkdir(parents=True)
+    shutil.copyfile(tokenizer_path(name, tok_root), out / "tokenizer.json")
+    shutil.copyfile(src.root / "config.json", out / "source_config.json")
     text = {k: v.cpu() for k, v in model.state_dict().items() if k.startswith(_tail(name) + ".")}
     text["embed_tokens.weight"] = model.embed_tokens.weight
     gpu_bytes = sum(t.nbytes for k, t in text.items() if k != "embed_tokens.weight")
@@ -265,7 +267,8 @@ def main():
     p.add_argument("profile", choices=["a100", "l4"])
     p.add_argument("source", type=Path)
     p.add_argument("out", type=Path)
-    p.add_argument("--tokenizer", type=Path)
+    p.add_argument("--tokenizer", type=Path,
+                   help="Original model or pack directory that holds the pinned tokenizer (default: source)")
     args = p.parse_args()
     src = Shards(args.model, args.source)
     result = export(src, args.profile, args.out, args.tokenizer)

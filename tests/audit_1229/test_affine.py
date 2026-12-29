@@ -9,13 +9,16 @@ the compiled kernels and skips without CUDA and Triton.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import importlib.util
 import itertools
+import json
 import sys
 import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -250,3 +253,106 @@ def test_q9_2_kernels_refuse_storage_that_was_cast_in_place(affine, part, name):
     p.data = p.data.to(torch.bfloat16)
     with pytest.raises(ValueError, match="uint8 codes and an FP16 grid"):
         _run_frozen(model, part)
+
+
+# ---------------------------------------------------------------------------
+# Q9-4: export() verified the tokenizer through tokenizer(), which knows the pack layout, then copied the file of
+# the original Qwen4 layout. With --tokenizer <pack> it failed after creating the output directory, or packed a
+# file that nobody had verified. Any input rejected after that directory existed blocked the corrected run.
+# Reached by: `python -m myron.quant.affine.checkpoint q4 l4 SOURCE OUT --tokenizer PACK`.
+# ---------------------------------------------------------------------------
+
+
+class Accepted(Exception):
+    """export() has accepted its inputs and writes the first tensor file."""
+
+
+def _write_tokenizer(path, word):
+    from tokenizers import Tokenizer, models
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Tokenizer(models.WordLevel({word: 0, "[UNK]": 1}, unk_token="[UNK]")).save(str(path))
+
+
+@pytest.fixture
+def exporter(monkeypatch, tmp_path):
+    """export() up to its first tensor file, with a small pinned tokenizer and no model behind prepare()."""
+    pytest.importorskip("tokenizers")
+    modules = types.SimpleNamespace(**_affine_on_cpu())
+    original = tmp_path / "original"
+    original.mkdir()
+    (original / "config.json").write_text("{}")
+    _write_tokenizer(tmp_path / "pinned.json", "pinned")
+    pinned = modules.qwen.sha256(tmp_path / "pinned.json")
+    for name, source in modules.qwen.SOURCES.items():
+        monkeypatch.setitem(modules.qwen.SOURCES, name, dataclasses.replace(source, tokenizer=pinned))
+
+    prepare = MagicMock()
+    monkeypatch.setattr(modules.checkpoint, "prepare", prepare)
+    monkeypatch.setattr(modules.checkpoint, "skeleton", MagicMock())
+    monkeypatch.setattr(modules.checkpoint, "save_file", MagicMock(side_effect=Accepted))
+
+    def export(name, tokenizer_root, out, profile="l4"):
+        src = types.SimpleNamespace(name=name, root=original, config={})
+        with pytest.raises(Accepted):
+            modules.checkpoint.export(src, profile, out, tokenizer_root)
+
+    return types.SimpleNamespace(run=export, prepare=prepare, pinned=pinned, qwen=modules.qwen)
+
+
+def _directory(root, *files):
+    """A tokenizer source. A file whose name ends in ! holds the pinned tokenizer, any other holds a different one."""
+    for name in files:
+        path = root / name.removesuffix("!")
+        if path.name == "drinkme.json":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({}))
+        else:
+            _write_tokenizer(path, "pinned" if name.endswith("!") else "other")
+    return root
+
+
+LAYOUTS = {
+    "q4_pack": ("q4", "drinkme.json", "tokenizer.json!"),
+    "q4_pack_with_compat_folder": ("q4", "drinkme.json", "tokenizer.json!", "tokenizer-compat/tokenizer.json"),
+    "q4_original": ("q4", "tokenizer.json", "tokenizer-compat/tokenizer.json!"),
+    "q38_pack": ("q38", "drinkme.json", "tokenizer.json!"),
+    "q38_original": ("q38", "tokenizer.json!"),
+}
+
+
+@pytest.mark.parametrize("layout", LAYOUTS.values(), ids=LAYOUTS)
+def test_q9_4_export_packs_the_tokenizer_file_it_verified(exporter, tmp_path, layout):
+    name, *files = layout
+    out = tmp_path / "out"
+    exporter.run(name, _directory(tmp_path / "tokenizer", *files), out)
+    assert exporter.qwen.sha256(out / "tokenizer.json") == exporter.pinned
+    # The same check as in load(), which reads a finished pack.
+    (out / "drinkme.json").write_text(json.dumps({}))
+    exporter.qwen.tokenizer(name, out)
+
+
+REJECTED = {
+    "profile": (ValueError, "Unknown profile"),
+    "wrong_tokenizer": (ValueError, "Tokenizer differs from pinned source"),
+    "missing_tokenizer": (FileNotFoundError, "tokenizer.json"),
+    "source": (ValueError, "Text tensor census mismatch"),
+}
+
+
+@pytest.mark.parametrize("reason", REJECTED)
+def test_q9_4_a_rejected_export_can_be_run_again(exporter, tmp_path, reason):
+    out = tmp_path / "out"
+    good = _directory(tmp_path / "good", "tokenizer-compat/tokenizer.json!")
+    bad = {"wrong_tokenizer": _directory(tmp_path / "wrong", "tokenizer-compat/tokenizer.json"),
+           "missing_tokenizer": tmp_path / "original"}
+    error, message = REJECTED[reason]
+    if reason == "source":
+        exporter.prepare.side_effect = ValueError(message)
+    with pytest.raises(error, match=message):
+        exporter.run("q4", bad.get(reason, good), out, profile="w8" if reason == "profile" else "l4")
+    assert not out.exists()
+    exporter.prepare.side_effect = None
+    exporter.run("q4", good, out)
+    with pytest.raises(FileExistsError):
+        exporter.run("q4", good, out)
