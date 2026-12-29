@@ -366,3 +366,117 @@ def test_proof_script_requires_chat_calibration_and_reports_its_inputs(corpus, t
     assert inputs["calibration_shape"] == [144, 2048]
     assert inputs["cal_chat_jsonl"] == {"path": str(chat), "sha256": hashlib.sha256(chat.read_bytes()).hexdigest()}
     assert inputs["eval_jsonl"]["path"] == corpus["eval_jsonl"]
+
+
+# ---------------------------------------------------------------------------
+# Q4-6: the layer probe cut its source-ordered rows by position, so it was tested on wiki and tiny text only, and its
+# prior sample was the first row.
+# ---------------------------------------------------------------------------
+
+
+class CudaOnCpu(torch.overrides.TorchFunctionMode):
+    """Send tensors that ask for a CUDA device to the CPU, so code written for one GPU runs here."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        def cpu(a):
+            return torch.device("cpu") if isinstance(a, torch.device) and a.type == "cuda" else a
+
+        return func(*map(cpu, args), **{k: cpu(v) for k, v in (kwargs or {}).items()})
+
+
+@pytest.fixture
+def probe(exl3, tmp_path, monkeypatch):
+    """Run the real probe on one stand-in MoE layer whose input at each token is the one-hot text source of its row.
+
+    Returns the probe's result, the sources of the rows captured for the fit and for the test, and the prior samples.
+    """
+    from myron.quant import exl3_stream, sauce_encoder
+
+    captured, priors = [], []
+
+    def linear(n_in, n_out, seed):
+        weight = torch.randn(n_in, n_out, generator=torch.Generator().manual_seed(seed))
+        return SimpleNamespace(in_features=n_in, out_features=n_out,
+                               inner=SimpleNamespace(get_weight_tensor=lambda: weight))
+
+    class Block:
+        key, caps = "model.language_model.layers.12", {}
+        modules = [SimpleNamespace(
+            forward=None, router_pre_norm=None, routing_cfg=None, num_experts=1,
+            gates=[linear(6, 4, 1)], ups=[linear(6, 4, 2)], downs=[linear(4, 6, 3)],
+            routing_fn=lambda n, cfg, x, params: (torch.zeros(n, 1, dtype=torch.long), torch.ones(n, 1)),
+        )]
+
+        def load(self, device):
+            captured.append([])
+
+        def unload(self):
+            pass
+
+        def prepare_for_device(self, x, params):
+            return x
+
+        def forward(self, ids, params):
+            captured[-1].append(SOURCES[int(ids[0, 0])])
+            return self.modules[-1].forward(torch.nn.functional.one_hot(ids, 6).float(), params)
+
+    class Packed:
+        def __init__(self, cfg, n_in, n_out, suh, svh, trellis, mul1, out_dtype, key):
+            self.weight = trellis
+
+        def forward(self, x, params):
+            return x.float() @ self.weight
+
+    def encode(w1, w3, w2, x, gate, token_weights, prior, *args, k_gu, k_d, **kwargs):
+        priors.append(prior)
+        return {name: {"suh": torch.ones(1), "svh": torch.ones(1), "trellis": w.t() * (1 + 2.0 ** -k)}
+                for name, w, k in (("w1", w1, k_gu), ("w3", w3, k_gu), ("w2", w2, k_d))}
+
+    exl3.Model = SimpleNamespace(from_config=lambda cfg: SimpleNamespace(modules=[Block()],
+                                                                         prepare_inputs=lambda ids, params: None))
+    sys.modules["exllamav3.modules.quant.exl3"].LinearEXL3 = Packed
+    monkeypatch.setattr(sauce_encoder, "encode_swiglu_expert_sauce", encode)
+
+    def run(cal_ids):
+        with CudaOnCpu():
+            result = exl3_stream.probe_exl3_layer_2d_eps("bf16", cal_ids, layer_id=12, work_dir=str(tmp_path / "probe"))
+        return result, captured[0], captured[1], priors
+    return run
+
+
+def test_layer_probe_is_tested_on_the_sources_it_was_fitted_on(probe):
+    from myron.quant.exl3_stream import get_clean_exl3_text_rows
+
+    cal_ids = torch.cat(get_clean_exl3_text_rows(None, 36, columns=1024))  # as cli.cmd_probe_2d calls it
+    result, fit, held_out, priors = probe(cal_ids)
+    assert (len(fit), len(held_out)) == (24, 12)
+    for source, rows in Counter(fit + held_out).items():
+        assert source in fit and (source in held_out or rows < 3)
+
+    # The prior stands for the whole layer input, so it is drawn from every fitted row, not from the first one.
+    assert {SOURCES[i] for i in priors[0].argmax(dim=1).tolist()} == set(fit) and len(priors[0]) == 1024
+
+    rows = result["rows"]
+    assert [SOURCES[int(cal_ids[r, 0])] for r in rows["fit"]] == fit
+    assert [SOURCES[int(cal_ids[r, 0])] for r in rows["held_out"]] == held_out
+    assert result["eps_2d"]["3.0/3.0"] > result["eps_2d"]["4.0/4.0"] > result["eps_2d"]["5.0/5.0"] > 0
+
+
+@pytest.mark.parametrize("n_rows", [9, 11, 12, 13, 35, 36, 100, 144])
+def test_probe_rows_cover_every_block_of_three(n_rows):
+    from myron.quant.exl3_stream import split_probe_rows
+
+    fit, held_out = split_probe_rows(n_rows)
+    used = sorted(fit + held_out)
+    assert len(used) == len(set(used)) == min(36, n_rows)
+    assert used[0] == 0 and used[-1] >= n_rows - n_rows / len(used) - 1  # spread over the whole set
+    assert len(fit) == max(8, 2 * len(used) // 3) and held_out
+    kept = [row in fit for row in used]
+    assert all(any(kept[i:i + 2]) for i in range(len(kept) - 1))
+    if n_rows >= 12:
+        assert all(not all(kept[i:i + 3]) for i in range(len(kept) - 2))
+
+
+def test_probe_refuses_too_few_rows_before_loading_the_model(probe):
+    with pytest.raises(ValueError, match="at least 9 calibration rows, got 8"):
+        probe(torch.zeros(8, 1024, dtype=torch.long))

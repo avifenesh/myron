@@ -448,6 +448,20 @@ def quantize_linear_from_hidden_states(
     return {k: v.detach().cpu().contiguous() for k, v in out_tensors.items()}
 
 
+def split_probe_rows(n_rows: int, limit: int = 36) -> Tuple[List[int], List[int]]:
+    """Row indices `(fit, held_out)` for a layer probe: up to `limit` rows spread over the set, about every third held out.
+
+    Calibration rows come grouped by text source, so a cut by position would test the fit on sources it never saw.
+    At least 8 rows stay in the fit."""
+    n = min(limit, n_rows)
+    n_held = n - max(8, 2 * n // 3)
+    if n_held < 1:
+        raise ValueError(f"The layer probe needs at least 9 calibration rows, got {n_rows}")
+    rows = [i * n_rows // n for i in range(n)]
+    held_out = [rows[(2 * j + 1) * n // (2 * n_held)] for j in range(n_held)]
+    return [r for r in rows if r not in held_out], held_out
+
+
 def probe_exl3_layer_2d_eps(
     bf16_dir: str,
     cal_ids: "torch.Tensor",
@@ -459,7 +473,9 @@ def probe_exl3_layer_2d_eps(
     device_idx: int = 0,
     work_dir: str = "",
 ) -> dict:
-    """Measure exact held-out SwiGLU relative MSE across 2D `(K_gu, K_down)` pairs on a real model layer."""
+    """Measure exact held-out SwiGLU relative MSE across 2D `(K_gu, K_down)` pairs on a real model layer.
+
+    The result lists the rows of `cal_ids` it was fitted and tested on."""
     import tempfile
     import torch
     import torch.nn.functional as F
@@ -472,10 +488,9 @@ def probe_exl3_layer_2d_eps(
     work_dir = work_dir or os.path.join(tempfile.gettempdir(), "drinkme_probe_2d")
     os.makedirs(work_dir, exist_ok=True)
 
-    n_tot = min(36, cal_ids.size(0))
-    n_fit = max(8, (2 * n_tot) // 3)
-    fit_seqs = cal_ids[:n_fit, :1024].contiguous()
-    tst_seqs = cal_ids[n_fit:n_tot, :1024].contiguous()
+    fit_rows, held_out_rows = split_probe_rows(cal_ids.size(0))
+    fit_seqs = cal_ids[fit_rows, :1024].contiguous()
+    tst_seqs = cal_ids[held_out_rows, :1024].contiguous()
 
     cfg = Config.from_directory(bf16_dir)
     model = Model.from_config(cfg)
@@ -531,7 +546,10 @@ def probe_exl3_layer_2d_eps(
 
         mean_g2 = float(rw_f.square().mean().item())
         H_all = (X_fit.to(dev).t() @ X_fit.to(dev)) / float(X_fit.size(0))
-        xs_d = X_fit[: min(1024, X_fit.size(0))].to(dev)
+        # The prior stands for the whole layer input, so draw it from all fitted rows, as the Qwen4 build does.
+        prior_seed = 4090 + layer_id
+        gsamp = torch.Generator(device="cpu").manual_seed(prior_seed)
+        xs_d = X_fit[torch.randperm(X_fit.size(0), generator=gsamp)[:1024]].to(dev)
 
     def _recon_w(inf, outf, d_t):
         lin = LinearEXL3(
@@ -580,6 +598,8 @@ def probe_exl3_layer_2d_eps(
     return {
         "layer": layer_id,
         "top_n_experts": top_n_experts,
+        "rows": {"fit": fit_rows, "held_out": held_out_rows},
+        "prior_seed": prior_seed,
         "eps_2d": {f"{kg}/{kd}": round(raw_tbl[(kg, kd)], 7) for kg, kd in pairs},
         "normalized_eps_2d": {f"{kg}/{kd}": round(norm_tbl[(kg, kd)], 7) for kg, kd in pairs},
         "lower_convex_hull": [list(p) for p in hull],
