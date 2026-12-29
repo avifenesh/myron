@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 import numpy as np
 
@@ -163,12 +164,12 @@ def group_key(row: Mapping[str, Any]) -> str:
     return ""
 
 
-def text_fields(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    """Return deduplicated user inputs and model outputs without crossing message boundaries."""
-    inputs = [row.get(k) for k in ("prompt", "instruction", "input", "text", "question")]
-    outputs = [
-        row.get(k)
-        for k in (
+# The writer decides how a text is compared. A question or an answer can match as a whole. Anything
+# else counts by word spans alone, because a short label is no evidence.
+_COLUMNS = {
+    **dict.fromkeys(("prompt", "instruction", "input", "text", "question"), "inputs"),
+    **dict.fromkeys(
+        (
             "response",
             "answer",
             "reference",
@@ -177,20 +178,107 @@ def text_fields(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
             "completion",
             "chosen",
             "rejected",
-        )
-    ]
+            "chosen_reasoning_content",
+            "rejected_reasoning_content",
+        ),
+        "outputs",
+    ),
+    **dict.fromkeys(
+        ("system", "system_prompt", "system_message", "tools", "functions", "chat_template_kwargs"), "system"
+    ),
+}
+_WRITERS = {
+    **dict.fromkeys(("user", "human"), "inputs"),
+    **dict.fromkeys(("assistant", "gpt", "model"), "outputs"),
+    **dict.fromkeys(("system", "developer"), "system"),
+}
+
+
+@dataclass(frozen=True)
+class RowText:
+    """The text of one row by writer, without duplicates. `other` holds tool results."""
+
+    inputs: list[str]
+    outputs: list[str]
+    system: list[str]
+    other: list[str]
+
+
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        yield from _strings(list(value.values()))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def _decoded(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def read_row(row: Mapping[str, Any]) -> RowText:
+    """Sort the text of a row by writer, without crossing turns.
+
+    A chat message names its writer wherever it sits, so a `chosen` message list is read like
+    `messages`. Text inside a list or an object is read as text, never as the Python repr.
+    """
+    found: dict[str, list[str]] = {"inputs": [], "outputs": [], "system": [], "other": []}
+
+    def add(value: Any, writer: str) -> None:
+        if isinstance(value, str):
+            if text := value.strip():
+                found[writer].append(text)
+                if text[0] in "{[":
+                    # Tool arguments and results are often JSON in a string, with every line break escaped.
+                    add(_decoded(text), "other")
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add(item, writer)
+        elif isinstance(value, Mapping):
+            if "role" in value or "from" in value:
+                add_message(value)
+            elif writer == "inputs":
+                # The values are one question. Alone, an answer option would match any row that names it.
+                add("\n".join(_strings(value)), writer)
+            else:
+                add(list(value.values()), writer)
+
+    def add_message(msg: Mapping[str, Any]) -> None:
+        writer = _WRITERS.get(str(msg.get("role", msg.get("from"))).lower(), "other")
+        for key, value in msg.items():
+            if key in ("content", "value"):
+                # A turn is one text, however many parts it has. A part without text is a tool result or media.
+                said, rest = [], []
+                for part in value if isinstance(value, (list, tuple)) else [value]:
+                    if isinstance(part, Mapping) and not isinstance(part.get("text"), str):
+                        rest.append(part)
+                    elif part is not None:
+                        said.append(part["text"] if isinstance(part, Mapping) else str(part))
+                add("\n".join(said), writer)
+                add(rest, "other")
+            elif key not in ("role", "from"):
+                add(value, "other" if writer == "inputs" else writer)
+
+    for column, writer in _COLUMNS.items():
+        if column in row:
+            value = row[column]
+            add(str(value) if isinstance(value, (int, float)) else value, writer)
     for msg in row.get("messages") or []:
         if not isinstance(msg, Mapping):
             raise ValueError("Expected a JSON object for each chat message")
-        if msg.get("role") == "user":
-            inputs.append(msg.get("content"))
-        elif msg.get("role") == "assistant":
-            outputs.extend((msg.get("content"), msg.get("reasoning_content")))
+        add(msg, "other")
+    return RowText(*(list(dict.fromkeys(found[writer])) for writer in ("inputs", "outputs", "system", "other")))
 
-    def unique(values: list) -> list[str]:
-        return list(dict.fromkeys(str(x).strip() for x in values if x is not None and str(x).strip()))
 
-    return unique(inputs), unique(outputs)
+def text_fields(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Return deduplicated user inputs and model outputs without crossing message boundaries."""
+    text = read_row(row)
+    return text.inputs, text.outputs
 
 
 @dataclass(frozen=True)
@@ -305,19 +393,21 @@ class LeakageGuard:
                 if lic not in self.allowed_licenses:
                     bad_lic[lic] = bad_lic.get(lic, 0) + 1
 
-            prompts, outputs = ([], []) if grp and len(row) == 1 else text_fields(row)
-            if prompts or outputs:
-                if row.get("is_nonspeech", False):
-                    nonspeech_nonempty += 1
-                hits = [self.is_text_leaked(s) for s in prompts + outputs]
-                exact_hits += any(ex for ex, _ in hits)
-                shingle_hits += any(sh for _, sh in hits)
+            text = read_row(row)
+            spoken = text.inputs + text.outputs
+            if spoken and row.get("is_nonspeech", False):
+                nonspeech_nonempty += 1
+            hits = [self.is_text_leaked(s) for s in spoken]
+            exact_hits += any(ex for ex, _ in hits)
+            shingle_hits += any(sh for _, sh in hits) or any(
+                self.is_text_leaked(s)[1] for s in text.system + text.other
+            )
 
             audio_key = row.get("audio_id")
             if audio_key is None:
                 audio_key = row.get("audio")
             if audio_key is None and "audio_md5" not in row and "pcm_md5" not in row:
-                if not (grp or prompts or outputs or self.allowed_licenses is not None
+                if not (grp or spoken or self.allowed_licenses is not None
                         or "never_train" in row or "held_out" in row):
                     unauditable += 1
                 continue
