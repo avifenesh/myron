@@ -139,6 +139,17 @@ def test_the_same_system_prompt_on_both_sides_is_no_leak(tmp_path, rows):
     assert _audit(tmp_path, train, held).passed
 
 
+def test_a_shared_system_prompt_folded_into_the_question_is_counted_not_blocked(tmp_path):
+    agent = _filler(1, 300)
+    held = [{"id": f"e{i}", "system": agent, "prompt": _filler(100 + i, 20)} for i in range(20)]
+    folded = {"id": "t1", "prompt": f"{agent} {_filler(7, 20)}", "response": "ok"}
+    receipt = _audit(tmp_path, [folded], held)
+    assert receipt.passed and receipt.boilerplate_only_rows == 1
+    document = _filler(2, 300)
+    receipt = _audit(tmp_path, [{**folded, "prompt": document}], [*held, {"id": "e", "system": document, "prompt": "Why?"}])
+    assert not receipt.passed and receipt.shingle_hits == 1
+
+
 @pytest.mark.parametrize("stored", [lambda value: value, json.dumps], ids=["objects", "JSON strings"])
 def test_the_same_tools_on_both_sides_are_no_leak(tmp_path, stored):
     lookup = {"name": "lookup", "description": "Look a word up in the shared dictionary. " + _filler(1, 40)}
