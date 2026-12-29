@@ -15,7 +15,7 @@ Each step:
                  top-16 (predecessor = the sampled token before the slot, as in serving)
   4. Held-out metric: alpha_i = sum_c min(p_serve, q_serve) with q_serve the selector
      softmax at T and the 0.9 proposal nucleus (memra's MEMRA_Q4E_PROPOSAL_TOP_P), and the
-     expected tokens per round tau = 1 + sum_k prod_{i<=k} alpha_i.
+     expected tokens per round tau, the mean over blocks of 1 + sum_k prod_{i<=k} alpha_i.
 """
 
 from __future__ import annotations
@@ -379,19 +379,21 @@ def seq_loss(model, cfg, teacher, taps, final, ids, p0, thinking, anchors_n, gam
     return loss, alpha.detach(), valid, extra.detach(), vm.sum()
 
 
-def tau_from(alpha_sum: torch.Tensor, n: torch.Tensor) -> tuple[list[float], float]:
-    a = (alpha_sum / n.clamp(min=1)).tolist()
-    tau, run = 1.0, 1.0
-    for x in a:
-        run *= x
-        tau += run
-    return a, tau
+def tau_from(alpha_sum: torch.Tensor, reach_sum: torch.Tensor, n: torch.Tensor) -> tuple[list[float], float]:
+    """Mean acceptance per slot, and the mean number of tokens a block commits.
+
+    reach_sum adds up prod_{i<=k} alpha_i of each block, the chance that slot k is reached and accepted. The slots of
+    a block are easy or hard together, so the product of the per-slot means is lower and can rank drafters wrongly.
+    """
+    n = n.clamp(min=1)
+    return (alpha_sum / n).tolist(), 1.0 + float((reach_sum / n).sum())
 
 
 def evaluate(model, cfg, teacher, batches, args):
     model.eval()
     rng = random.Random(7)
     asum = torch.zeros(cfg.block - 1, device="cuda")
+    reach = torch.zeros(cfg.block - 1, device="cuda")
     n = torch.zeros(cfg.block - 1, device="cuda")
     lsum, lcount = 0.0, 0
     ex = torch.zeros(3, device="cuda")
@@ -410,9 +412,10 @@ def evaluate(model, cfg, teacher, batches, args):
                 lsum += float(loss)
                 lcount += 1
                 asum += alpha.sum(0)
+                reach += alpha.cumprod(-1).sum(0)  # alpha is 0 past the end of the row
                 n += valid.float().sum(0)
     model.train()
-    a, tau = tau_from(asum, n)
+    a, tau = tau_from(asum, reach, n)
     e = (ex / en.clamp(min=1)).tolist()
     print(f"[d2]   diag alpha_unary {e[0]:.4f} unary_ce {e[1]:.4f} sel_ce {e[2]:.4f}", flush=True)
     return a, tau, lsum / max(lcount, 1)

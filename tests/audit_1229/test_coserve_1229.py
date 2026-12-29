@@ -507,6 +507,33 @@ def test_teacher_target_is_the_sampler_that_serves_the_row(d2, monkeypatch, thin
     assert checked > 100
 
 
+def test_heldout_tau_is_the_mean_number_of_tokens_a_block_commits(d2, monkeypatch):
+    """Blocks are easy or hard as a whole, so a product of per-slot means understates tau and can rank drafters wrongly."""
+    slots = 7
+
+    def tau(per_row_alpha):
+        rows = iter(per_row_alpha)
+
+        def seq_loss(*a, **k):
+            alpha, valid = torch.full((64, slots), next(rows)), torch.ones(64, slots, dtype=torch.bool)
+            alpha[0, 3:], valid[0, 3:] = 0.0, False  # a block cut by the end of its row
+            return torch.zeros(()), alpha, valid, torch.zeros(3), valid.sum()
+
+        monkeypatch.setattr(d2, "seq_loss", seq_loss)
+        teacher = SimpleNamespace(run=lambda seqs: [(None, None)] * len(seqs))
+        net = SimpleNamespace(eval=lambda: None, train=lambda: None)
+        args = SimpleNamespace(anchors=64, gamma=7.0, sel_coef=1.0, q_top_p=0.9, hard=False, unary_coef=0.0, sel_loss="tv")
+        batch = [{"ids": [1], "p0": 1, "thinking": True} for _ in per_row_alpha]
+        return d2.evaluate(net, SimpleNamespace(block=slots + 1), teacher, [batch], args)[1]
+
+    def committed(*levels):
+        return sum(1 + sum(x**k for k in range(1, slots + 1)) for x in levels) / len(levels)
+
+    assert tau([0.9, 0.3]) == pytest.approx(committed(0.9, 0.3), rel=1e-4)
+    steady, spiky = tau([0.90, 0.40]), tau([0.98, 0.30])
+    assert spiky == pytest.approx(committed(0.98, 0.30), rel=1e-4) and spiky > steady
+
+
 # ---------------------------------------------------------------------------
 # DFlash2 data: regeneration shards and agent rows
 # ---------------------------------------------------------------------------
