@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from myron.backends.torch_cuda.partial_resume import PartialResume
+from myron.backends.torch_cuda.runner import cosine_lr
 from .data import read_rows
 from .model import configure_attention
 from .train import evaluate, scores_for
@@ -112,6 +113,7 @@ class UpdateAudit:
             raise ValueError("Expected only FP32 LoRA pairs and the classifier head")
         self.initial = {k: v.detach().cpu().clone() for k, v in self.params.items()}
         self.rates = (lr, head_lr)
+        self.cfg = None  # The schedule, from watch(). Without it both rates must stay constant.
         self.steps = 0
         self.gradients = None
         # Use the first example of each represented class, never the validation set.
@@ -133,16 +135,24 @@ class UpdateAudit:
                                  host_before=host_seconds, wall_before=time.perf_counter() - start)
         print(f"Frozen base recorded. Training probe CE: {self.baseline:.6f}", flush=True)
 
+    def watch(self, optimizer, cfg):
+        """Check every optimizer step of a run whose schedule in cfg scales both learning rates."""
+        self.cfg = cfg
+        optimizer.register_step_pre_hook(self.before_step)
+
     def before_step(self, optimizer, args, kwargs):
+        # The same factor the runner applies: cosine_lr takes the number of completed steps.
+        scale = 1. if self.cfg is None else cosine_lr(self.steps, self.cfg) / self.cfg.lr
         self.steps += 1
         groups = optimizer.param_groups
         for group, rate, names in zip(groups, self.rates,
                                       (self.groups["lora_A"] + self.groups["lora_B"], self.groups["head"]),
                                       strict=True):
             actual = [id(p) for p in group["params"]]
-            if (len(actual) != len(names) or set(actual) != {id(self.params[k]) for k in names}
-                    or not isclose(group["lr"], rate)):
-                raise ValueError("Wrong optimizer parameters or learning rate")
+            if len(actual) != len(names) or set(actual) != {id(self.params[k]) for k in names}:
+                raise ValueError("Wrong optimizer parameters")
+            if not isclose(group["lr"], rate * scale):
+                raise ValueError(f"Wrong learning rate at step {self.steps}: {group['lr']:g}, expected {rate * scale:g}")
         if self.steps == 2:
             # At step one B starts at zero, so the gradient for A can legitimately be zero.
             if any(p.grad is None for p in self.params.values()):

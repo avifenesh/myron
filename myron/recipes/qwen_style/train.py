@@ -63,7 +63,7 @@ class StyleRecipe:
             {"params": backbone}, {"params": self.model.head.parameters(), "lr_mult": self.head_lr / cfg.lr},
         ], lr=cfg.lr, fused=next(self.model.parameters()).is_cuda)
         if self.audit is not None:
-            optimizer.register_step_pre_hook(self.audit.before_step)
+            self.audit.watch(optimizer, cfg)
         return TorchTrainState(model=self.model, optimizer=optimizer)
 
     def build_data(self, cfg):
@@ -213,6 +213,7 @@ def run(args):
         from myron.quant.affine.qwen import sha256
         history["verification"] = audit.finish(model, receipt.completed_steps)
         history["verification"].update(micro=args.micro, accumulate=args.accumulate, epochs=args.epochs,
+                                       warmup=args.warmup, min_lr_ratio=args.min_lr_ratio,
                                        seed=args.seed, train_sha256=sha256(args.train),
                                        validation_sha256=sha256(args.validation), label_names=labels)
     (args.out / "history.json").write_text(json.dumps(history, indent=2, allow_nan=False) + "\n")

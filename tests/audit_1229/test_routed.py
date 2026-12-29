@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import importlib.util
 import json
@@ -244,7 +245,7 @@ def affine():
     names = (
         "myron.quant.affine.checkpoint", "myron.quant.affine.qwen", "myron.recipes.qwen_style.adapter",
     )
-    if importlib.util.find_spec("triton") is not None:
+    if "triton" in sys.modules or importlib.util.find_spec("triton") is not None:
         yield SimpleNamespace(**{n.rsplit(".", 1)[1]: importlib.import_module(n) for n in names})
         return
     before = set(sys.modules)
@@ -330,3 +331,97 @@ def test_last_layers_stops_backpropagation_below_the_first_adapter(name) -> None
         assert {k.split(".layers.")[1][0] for k in grads[checkpoint] if ".lora_" in k} == {"2", "3"}
     for k, expected in grads[False].items():
         assert expected.any() and torch.equal(grads[True][k], expected), k
+
+
+# ---------------------------------------------------------------------------
+# RC5-3: --verify-updates compared the scheduled learning rate with the peak rate, so it stopped
+# every run that also used --warmup or --min-lr-ratio.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def train_style(affine, monkeypatch, tmp_path):
+    """`myron train-style` itself, on CPU: only the CUDA check, the tokenizer and the pack are stand-ins."""
+    from myron.recipes.qwen_style import train
+
+    class TorchWithCuda:
+        cuda = SimpleNamespace(
+            is_available=lambda: True, get_device_capability=lambda: (9, 0), get_device_name=lambda: "test"
+        )
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    def load(root, name, profile):
+        base = _qwen(name)
+        base.embed_tokens = affine.qwen.HostWords(base.embed_tokens.weight.detach())
+        base.drinkme_manifest_sha256 = "a" * 64
+        return base
+
+    def encode(text, add_special_tokens):
+        return SimpleNamespace(ids=[ord(c) % 64 for c in text])
+
+    monkeypatch.setattr(train, "torch", TorchWithCuda())
+    monkeypatch.setattr(train, "configure_attention", lambda name: None)
+    monkeypatch.setattr(affine.checkpoint, "load", load)
+    monkeypatch.setattr(affine.qwen, "tokenizer", lambda name, root: SimpleNamespace(encode=encode))
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "drinkme.json").write_text("{}")
+    train_rows = ["amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "haven"]
+    for split, texts in (("train", train_rows), ("valid", ["ivory", "jetty", "knoll"])):
+        lines = [json.dumps({"text": text, "label": i % 3}) for i, text in enumerate(texts)]
+        (tmp_path / f"{split}.jsonl").write_text("\n".join(lines) + "\n")
+    (tmp_path / "labels.json").write_text(json.dumps(["x", "y", "z"]))
+
+    def run(model, *flags):
+        args = train.add_arguments(argparse.ArgumentParser()).parse_args([
+            "--model", model, "--profile", "a100", "--source", str(pack), "--train", str(tmp_path / "train.jsonl"),
+            "--validation", str(tmp_path / "valid.jsonl"), "--labels", str(tmp_path / "labels.json"),
+            "--out", str(tmp_path / "run"), "--length", "8", "--accumulate", "2", "--rank", "2", *flags,
+        ])
+        assert train.run(args) == 0
+        return json.loads((tmp_path / "run" / "history.json").read_text())
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "schedule", [("--warmup", "3"), ("--min-lr-ratio", "0.1"), ("--warmup", "3", "--min-lr-ratio", "0.1")]
+)
+def test_verify_updates_accepts_the_learning_rate_schedule(train_style, schedule) -> None:
+    history = train_style("q38", "--epochs", "2", "--verify-updates", *schedule)
+    checks = history["verification"]
+    assert history["completed_steps"] == checks["steps"] == 8 and checks["frozen_unchanged"]
+    given = dict(zip(schedule[::2], map(float, schedule[1::2])))
+    assert checks["warmup"] == given.get("--warmup", 0)
+    assert checks["min_lr_ratio"] == given.get("--min-lr-ratio", 1.0)
+
+
+def test_update_audit_reports_a_rate_that_leaves_the_schedule(affine, tmp_path) -> None:
+    from myron.recipes.qwen_style.train import StyleRecipe
+    from myron.recipes.qwen_style.verify import UpdateAudit
+
+    class Drift(StyleRecipe):
+        def forward_and_loss(self, state, samples):
+            if self.audit.steps == 2:
+                state.optimizer.param_groups[1]["lr"] *= 1.01
+            return super().forward_and_loss(state, samples)
+
+    model = _classifier(_qwen("q38"))
+    cfg = RunConfig(
+        run_dir=tmp_path, total_steps=4, lr=1e-3, warmup_steps=2, min_lr_ratio=0.1, eval_every=0, ckpt_every=0
+    )
+    audit = UpdateAudit(model, ROWS, 1e-3, 5e-3)
+    recipe = Drift(model, ROWS, [], micro=1, accumulate=2, epochs=2, head_lr=5e-3, audit=audit)
+    with pytest.raises(ValueError, match="learning rate at step 3"):
+        CudaEngineRunner(cfg).run(recipe)
+
+
+def test_readme_command_for_qwen4_trains_and_verifies(train_style) -> None:
+    history = train_style(
+        "q4", "--epochs", "4", "--warmup", "2", "--min-lr-ratio", "0.1", "--pool-layers", "1,2,3,4",
+        "--last-layers", "2", "--verify-updates",
+    )
+    assert history["completed_steps"] == 16 and history["pool_layers"] == [1, 2, 3, 4]
+    assert history["verification"]["frozen_unchanged"]
