@@ -1,28 +1,37 @@
 from __future__ import annotations
 
+from math import isfinite
 from typing import Sequence
 
 from .contracts import KillTestVerdict
 
 
+def _require_finite(**measurements: float) -> None:
+    """A gate must not turn a missing measurement into a verdict."""
+    for name, value in measurements.items():
+        if not isfinite(value):
+            raise ValueError(f"{name} must be finite, got {value}")
+
+
 def kendall_tau(xs: Sequence[float], ys: Sequence[float]) -> float:
-    """Pure-Python Kendall rank correlation tau-a for Kill Test 2 proxy verification."""
+    """Pure-Python Kendall rank correlation tau-a for Kill Test 2 proxy verification.
+
+    Tau-a divides by all n * (n - 1) / 2 pairs. A pair tied in either sequence counts in the
+    denominator only, so a proxy that cannot separate the candidates scores near 0.
+    """
     n = len(xs)
     if n != len(ys) or n < 2:
         raise ValueError("Need matched sequences of length >= 2")
-    concordant = 0
-    discordant = 0
+    xs, ys = [float(x) for x in xs], [float(y) for y in ys]
+    if not all(map(isfinite, xs + ys)):
+        raise ValueError("Kendall tau needs a finite score for every candidate")
+    score = 0
     for i in range(n):
         for j in range(i + 1, n):
-            dx = xs[i] - xs[j]
-            dy = ys[i] - ys[j]
-            prod = dx * dy
-            if prod > 0:
-                concordant += 1
-            elif prod < 0:
-                discordant += 1
-    denom = concordant + discordant
-    return (concordant - discordant) / float(denom) if denom > 0 else 0.0
+            dx = (xs[i] > xs[j]) - (xs[i] < xs[j])
+            dy = (ys[i] > ys[j]) - (ys[i] < ys[j])
+            score += dx * dy
+    return score / (n * (n - 1) / 2)
 
 
 def eval_headroom_killtest(
@@ -31,14 +40,22 @@ def eval_headroom_killtest(
     min_goodput_pct: float = 8.0,
     min_kl_red_pct: float = 12.0,
 ) -> KillTestVerdict:
-    passed = (best_goodput_gain_pct >= min_goodput_pct) or (best_kl_reduction_pct >= min_kl_red_pct)
+    """Pass if either gain reaches its own threshold. The record names the one with the larger margin."""
+    _require_finite(best_goodput_gain_pct=best_goodput_gain_pct, best_kl_reduction_pct=best_kl_reduction_pct,
+                    min_goodput_pct=min_goodput_pct, min_kl_red_pct=min_kl_red_pct)
+    metric, measured, threshold = max(
+        ("goodput_gain_%", best_goodput_gain_pct, min_goodput_pct),
+        ("kl_reduction_%", best_kl_reduction_pct, min_kl_red_pct),
+        key=lambda gate: gate[1] - gate[2],
+    )
+    passed = measured >= threshold
     return KillTestVerdict(
         test_id="KT1",
         name="Headroom Existence over Static Baseline",
         passed=passed,
-        metric_name="max(goodput_gain_%, kl_reduction_%)",
-        measured_value=max(best_goodput_gain_pct, best_kl_reduction_pct),
-        threshold=min(min_goodput_pct, min_kl_red_pct),
+        metric_name=metric,
+        measured_value=measured,
+        threshold=threshold,
         action_on_result=(
             "KEEP recursive stratum + per-expert allocation"
             if passed
@@ -74,6 +91,7 @@ def eval_fusion_tax_killtest(
     sub_fusion_step_ms: float,
     stratum_aligned_step_ms: float,
 ) -> KillTestVerdict:
+    _require_finite(sub_fusion_step_ms=sub_fusion_step_ms, stratum_aligned_step_ms=stratum_aligned_step_ms)
     speedup_pct = ((stratum_aligned_step_ms - sub_fusion_step_ms) / max(1e-9, stratum_aligned_step_ms)) * 100.0
     passed = speedup_pct >= 2.0
     return KillTestVerdict(

@@ -4,11 +4,13 @@ The tests call the real code on CPU with small synthetic inputs. Every finding h
 fails on the code before its fix. References written out here:
 - Unit conversion (Q1-1): one factor default / measured at one shared rate pair.
 - Tile layout (Q2-1): numpy's row-major index of a tile in the tensor that wavefront() builds.
+- Kendall tau-a (Q3-5): (concordant - discordant) / (n * (n - 1) / 2), Kendall 1938.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import subprocess
 import sys
@@ -21,6 +23,7 @@ import pytest
 import torch
 
 from myron.quant import allocator as alloc
+from myron.quant import killtests
 from myron.quant.cli import main as quant_cli
 from myron.quant.doors import DOORS, MODELS
 from myron.quant.solver import RecursiveQuantSolver
@@ -233,3 +236,64 @@ def test_q2_1_last_projection_of_a_large_batch_matches_a_single_run(tmp_path):
     script.write_text(_LARGE_BATCH.format(repo=repo, batch=104, k=4608, n=128, device="cuda"))
     proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, (proc.stdout + proc.stderr)[-800:]
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-5: Kill Test 2 left tied and NaN pairs out of the denominator of tau-a
+# ------------------------------------------------------------------------------------------------
+
+
+def _tau_a(xs, ys):
+    pairs = list(itertools.combinations(range(len(xs)), 2))
+    return sum(np.sign(xs[i] - xs[j]) * np.sign(ys[i] - ys[j]) for i, j in pairs) / len(pairs)
+
+
+def test_q3_5_tied_pairs_count_against_the_proxy():
+    # The proxy separates one candidate and ties the other four: 4 concordant pairs of 10.
+    verdict = killtests.eval_proxy_rank_killtest([0, 0, 0, 0, 1], [5, 3, 4, 1, 9])
+    assert verdict.measured_value == pytest.approx(0.4)
+    assert not verdict.passed and verdict.action_on_result.startswith("KILL")
+
+
+def test_q3_5_kendall_tau_is_tau_a_with_and_without_ties():
+    rng = np.random.default_rng(5)
+    for levels in (2, 3, 5, 1000):
+        for n in (2, 3, 8, 15):
+            xs, ys = rng.integers(levels, size=(2, n)) / 7
+            assert killtests.kendall_tau(xs, ys) == pytest.approx(_tau_a(xs, ys))
+    assert killtests.kendall_tau([1, 1, 1], [1, 2, 3]) == 0
+    # Differences whose product underflows to zero are still ordered pairs.
+    assert killtests.kendall_tau([0, 1e-200], [0, 1e-200]) == 1
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_q3_5_a_missing_score_is_an_error_not_a_skipped_pair(bad):
+    for proxy, truth in (([bad] * 5 + [1, 2, 3], [9, 1, 5, 3, 7, 1, 2, 3]), ([1, 2, 3], [1, 2, bad])):
+        with pytest.raises(ValueError, match="finite"):
+            killtests.eval_proxy_rank_killtest(proxy, truth)
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-7: the Kill Test 1 record paired the larger metric with the smaller threshold
+# ------------------------------------------------------------------------------------------------
+
+
+def test_q3_7_headroom_record_carries_its_decision():
+    values = (-4.0, 0.0, 3.0, 4.0, 7.9, 8.0, 8.5, 11.0, 11.5, 12.0, 13.0)
+    verdicts = {p: killtests.eval_headroom_killtest(*p) for p in itertools.product(values, repeat=2)}
+    for (goodput, kl), v in verdicts.items():
+        assert v.passed == (goodput >= 8.0 or kl >= 12.0)
+        assert v.passed == (v.measured_value >= v.threshold), (goodput, kl)
+    for (goodput, kl), v in verdicts.items():
+        assert (v.metric_name, v.measured_value, v.threshold) in (
+            ("goodput_gain_%", goodput, 8.0), ("kl_reduction_%", kl, 12.0))
+    near_miss = verdicts[3.0, 11.0]
+    assert (near_miss.metric_name, near_miss.measured_value, near_miss.threshold) == ("kl_reduction_%", 11.0, 12.0)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_q3_7_gates_refuse_a_missing_measurement(bad):
+    for gate, args in ((killtests.eval_headroom_killtest, (bad, 13.0)), (killtests.eval_headroom_killtest, (9.0, bad)),
+                       (killtests.eval_fusion_tax_killtest, (bad, 30.8)), (killtests.eval_fusion_tax_killtest, (31.2, bad))):
+        with pytest.raises(ValueError, match="finite"):
+            gate(*args)
