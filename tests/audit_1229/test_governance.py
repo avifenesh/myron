@@ -524,3 +524,86 @@ def test_R1_3_verifier_accepts_every_file_the_stamper_leaves_unlisted(tmp_path):
     assert dg.verify_topk_shard_dir(shards) == (
         False, ["Unlisted extra file in shard directory: batch_0007.safetensors"],
     )
+
+
+# ---------------------------------------------------------------------------
+# R1-4: seal --purge-local recorded where the payload had gone only after deleting it. A purge that stopped half way
+# left a directory that could not be verified, trained on, restored or sealed again.
+# ---------------------------------------------------------------------------
+
+
+def _three_part_dataset(root: Path) -> dict[str, str]:
+    for i in range(3):
+        _jsonl(root / "data" / f"part{i}.jsonl", [{"id": str(i), "prompt": "q", "response": "a"}])
+    dg.mark_asset(root, asset_id="ds", kind="datasets")
+    return {n: sha256_file(root / n) for n in _names(root)}
+
+
+def _assert_whole_or_restorable(root: Path, before: dict[str, str]) -> str:
+    report = dg.verify_asset(root)
+    if report.status == "verified":
+        dg.assert_trainable_input(root)
+    else:
+        assert dg.restore_sealed_asset(root).errors == []
+    assert {n: sha256_file(root / n) for n in _names(root)} == before
+    return report.status
+
+
+@pytest.mark.parametrize("deleted", [0, 1, 2])
+@pytest.mark.parametrize("stop", [PermissionError("read-only"), KeyboardInterrupt()], ids=["error", "ctrl_c"])
+def test_R1_4_stopped_purge_leaves_a_whole_asset_or_a_restorable_stub(tmp_path, monkeypatch, stop, deleted):
+    ds = tmp_path / "ds"
+    before = _three_part_dataset(ds)
+    real, budget = Path.unlink, [deleted]
+
+    def unlink(self, missing_ok=False):
+        if self.suffix == ".jsonl":
+            if not budget[0]:
+                raise stop
+            budget[0] -= 1
+        real(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "unlink", unlink)
+        with pytest.raises(type(stop)):
+            dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    assert _assert_whole_or_restorable(ds, before) == ("sealed_stub" if deleted else "verified")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["archive", "ds"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_R1_4_read_only_payload_stays_whole_and_can_be_sealed_once_writable(tmp_path):
+    ds = tmp_path / "ds"
+    _jsonl(ds / "extra" / "part3.jsonl", [{"id": "3", "prompt": "q", "response": "a"}])
+    before = _three_part_dataset(ds)
+    (ds / "data").chmod(0o555)
+    try:
+        with pytest.raises(PermissionError):
+            dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+        assert _assert_whole_or_restorable(ds, before) == "verified"
+    finally:
+        (ds / "data").chmod(0o755)
+    receipt = dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    stub = json.loads((ds / dg.SEALED_MARKER).read_text(encoding="utf-8"))
+    assert receipt.purged_files == stub["purged_files"] == 4
+    assert receipt.reclaimed_bytes == stub["reclaimed_bytes"] > 0
+    assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
+
+
+def test_R1_4_payload_with_the_name_of_the_stub_archive_is_not_overwritten(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYRON_SCRUMP_BIN", "off")
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    (ds / dg.METADATA_STUB_ZST).write_bytes(b"part of the dataset")
+    before = _three_part_dataset(ds)
+    receipt = dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    assert receipt.metadata_archive == dg.METADATA_STUB_GZ and receipt.purged_files == 4
+    assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
+
+
+def test_R1_4_kill_before_any_step_leaves_a_whole_asset_or_a_restorable_stub(tmp_path):
+    before = _three_part_dataset(tmp_path / "ds")
+    killed = _kill_at_every_step(tmp_path, "seal")
+    assert len(killed) > 5  # three payload files, the archive and the marker change the asset
+    seen = [_assert_whole_or_restorable(root, before) for root in killed]
+    assert seen[0] == "verified" and seen[-1] == "sealed_stub"

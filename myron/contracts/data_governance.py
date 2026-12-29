@@ -1084,7 +1084,8 @@ def _resolve_local_archive_path(remote_uri: str) -> Path:
     return Path(remote_uri).expanduser().resolve()
 
 
-def _write_compressed_metadata_stub(asset_dir: Path, keep_files: Sequence[str]) -> str:
+def _write_compressed_metadata_stub(asset_dir: Path, keep_files: Sequence[str], out_dir: Path) -> str:
+    """Archive `keep_files` into `out_dir` under a name that no file of the asset has."""
     raw_tar = io.BytesIO()
     with tarfile.open(fileobj=raw_tar, mode="w") as tf:
         for rel in keep_files:
@@ -1094,8 +1095,8 @@ def _write_compressed_metadata_stub(asset_dir: Path, keep_files: Sequence[str]) 
     tar_bytes = raw_tar.getvalue()
 
     zstd_bin = shutil.which("zstd")
-    if zstd_bin is not None:
-        zst_p = asset_dir / METADATA_STUB_ZST
+    if zstd_bin is not None and not (asset_dir / METADATA_STUB_ZST).exists():
+        zst_p = out_dir / METADATA_STUB_ZST
         proc = subprocess.run(
             [zstd_bin, "-q", "-f", "-19", "-o", str(zst_p)],
             input=tar_bytes,
@@ -1105,13 +1106,67 @@ def _write_compressed_metadata_stub(asset_dir: Path, keep_files: Sequence[str]) 
         if proc.returncode == 0 and zst_p.is_file():
             return METADATA_STUB_ZST
 
-    gz_p = asset_dir / METADATA_STUB_GZ
+    if (asset_dir / METADATA_STUB_GZ).exists():
+        raise ValueError(f"The payload of '{asset_dir}' has a file named {METADATA_STUB_GZ}, which the sealed stub needs")
+    gz_p = out_dir / METADATA_STUB_GZ
     with tarfile.open(gz_p, mode="w:gz") as tf_gz:
         for rel in keep_files:
             fp = asset_dir / rel
             if fp.is_file():
                 tf_gz.add(fp, arcname=rel)
     return METADATA_STUB_GZ
+
+
+def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Swap the payload of a sealed asset for a stub, and return what SEALED_ON_DRIVE.txt says in the end.
+
+    Only that marker records where the payload is, so it goes in before the first file goes out, with its totals still
+    open. New files are written beside the asset and renamed into it. Whatever stops the purge, the directory is then
+    either the whole asset or a stub that `restore_sealed_asset` accepts.
+    """
+    root = root.resolve()
+    keep = [n for n in ("MANIFEST.json", "README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER) if (root / n).is_file()]
+    payload = [
+        fp
+        for base, _, names in os.walk(root)
+        for name in names
+        if (fp := Path(base) / name).relative_to(root).as_posix() not in keep
+    ]
+    for folder in {fp.parent for fp in payload}:
+        if not os.access(folder, os.W_OK | os.X_OK):
+            raise PermissionError(f"Cannot purge '{root}': no permission to delete files in '{folder}'")
+    stage = Path(tempfile.mkdtemp(prefix=f".{root.name}.seal-", dir=str(root.parent)))
+
+    def publish(doc: dict[str, Any]) -> dict[str, Any]:
+        with (stage / SEALED_MARKER).open("w", encoding="utf-8") as stream:
+            stream.write(json.dumps(doc, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stage / SEALED_MARKER, root / SEALED_MARKER)
+        return doc
+
+    try:
+        archive = _write_compressed_metadata_stub(root, keep, stage)
+        doc = {**seal_doc, "purged_files": None, "reclaimed_bytes": None, "metadata_archive": archive}
+        reclaimed = 0
+        try:
+            publish(doc)
+            os.replace(stage / archive, root / archive)
+            for fp in payload:
+                size = fp.stat().st_size
+                fp.unlink()
+                reclaimed += size
+        except BaseException:
+            if all(fp.is_file() for fp in payload):  # nothing is gone, so the asset goes back to what it was
+                (root / archive).unlink(missing_ok=True)
+                (root / SEALED_MARKER).unlink(missing_ok=True)
+            raise
+        for base, _, _ in os.walk(root, topdown=False):
+            if Path(base) != root and not any(Path(base).iterdir()):
+                Path(base).rmdir()
+        return publish({**doc, "purged_files": len(payload), "reclaimed_bytes": reclaimed})
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def _run_remote_cmd(cmd: list[str], *, low_priority: bool) -> subprocess.CompletedProcess[str]:
@@ -1259,43 +1314,21 @@ def seal_asset(
                 f"Bidirectional rclone check detected extra or mismatched remote files at '{remote_uri}' (exit {bi_res.returncode}); aborting local purge: {bi_res.stderr.strip()}"
             )
 
-    reclaimed = 0
-    purged_count = 0
-    archive_name: str | None = None
+    stub: dict[str, Any] = {}
     if purge_local_payload:
-        keep_names = ["MANIFEST.json"]
-        for opt_keep in ("README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER):
-            if (root / opt_keep).is_file():
-                keep_names.append(opt_keep)
-        archive_name = _write_compressed_metadata_stub(root, keep_names)
-        protected_rel = set(keep_names) | {archive_name, SEALED_MARKER}
-
-        for base, _, names in os.walk(root, topdown=False):
-            for name in names:
-                fp = Path(base) / name
-                rel = fp.relative_to(root).as_posix()
-                if rel not in protected_rel:
-                    reclaimed += fp.stat().st_size
-                    fp.unlink()
-                    purged_count += 1
-            b_path = Path(base)
-            if b_path != root and not any(b_path.iterdir()):
-                b_path.rmdir()
-
-        seal_doc = {
-            "status": "SEALED_ON_DRIVE",
-            "id": asset_id,
-            "kind": c_kind,
-            "version": version,
-            "remote_uri": remote_uri,
-            "manifest_sha256": man_sha,
-            "verified_one_way": True,
-            "sealed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "purged_files": purged_count,
-            "reclaimed_bytes": reclaimed,
-            "metadata_archive": archive_name,
-        }
-        (root / SEALED_MARKER).write_text(json.dumps(seal_doc, indent=2) + "\n", encoding="utf-8")
+        stub = _purge_to_stub(
+            root,
+            {
+                "status": "SEALED_ON_DRIVE",
+                "id": asset_id,
+                "kind": c_kind,
+                "version": version,
+                "remote_uri": remote_uri,
+                "manifest_sha256": man_sha,
+                "verified_one_way": True,
+                "sealed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+        )
 
     return SealReceipt(
         asset_dir=str(root),
@@ -1303,9 +1336,9 @@ def seal_asset(
         manifest_sha256=man_sha,
         verified_remote=True,
         purged_local_payload=purge_local_payload,
-        reclaimed_bytes=reclaimed,
-        purged_files=purged_count,
-        metadata_archive=archive_name,
+        reclaimed_bytes=stub.get("reclaimed_bytes", 0),
+        purged_files=stub.get("purged_files", 0),
+        metadata_archive=stub.get("metadata_archive"),
         dry_run=False,
     )
 
