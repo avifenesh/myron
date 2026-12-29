@@ -1,0 +1,376 @@
+"""Audit 2026-12-29, group "runners": MLX and CUDA runners, WiSE-FT.
+
+The MLX tests drive the real MlxEngineRunner on the MLX CPU device. They need no torch and skip where mlx is missing.
+The torch tests run on CPU.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import multiprocessing
+import os
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from myron.backends.mlx_metal.runner import MlxEngineRunner, MlxTrainState
+from myron.contracts.val_delta import ValDeltaGate
+from myron.protocol import ParityReport, RunConfig, SliceMetric, SliceScores
+
+
+class _RecordingGate(ValDeltaGate):
+    def __init__(self) -> None:
+        super().__init__()
+        self.decisions = []
+
+    def evaluate(self, current):
+        self.decisions.append(super().evaluate(current))
+        return self.decisions[-1]
+
+
+# ---------------------------------------------------------------------------------------------
+# MLX runner
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mx():
+    """mlx.core on its CPU device: a test must not use a GPU that other work shares."""
+    core = pytest.importorskip("mlx.core")
+    device = core.default_device()
+    core.set_default_device(core.cpu)
+    yield core
+    core.set_default_device(device)
+
+
+def _mlx_cfg(run_dir: Path, **kw) -> RunConfig:
+    base = dict(
+        total_steps=9, lr=0.05, warmup_steps=0, min_lr_ratio=1.0, weight_decay=0.0, max_grad_norm=0.0,
+        eval_every=0, ckpt_every=3,
+    )
+    return RunConfig(run_dir=run_dir, **{**base, **kw})
+
+
+def _arrays(tree) -> dict[str, np.ndarray]:
+    from mlx.utils import tree_flatten
+
+    return {k: np.array(v) for k, v in tree_flatten(tree)}
+
+
+def _best(run_dir: Path) -> dict[str, np.ndarray]:
+    import mlx.core as mx
+
+    return {k: np.array(v) for k, v in mx.load(str(run_dir / "best" / "weights.safetensors")).items()}
+
+
+def _assert_same(a: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> None:
+    assert a.keys() == b.keys()
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+
+
+class _MlxRecipe:
+    def parity_gate(self, state):
+        return ParityReport(True, 0.0, 0.0, 1.0, 0.0)
+
+
+# Scores of slices a and b by optimizer step: step 1 is the best, steps 2 and 3 regress b against step 0.
+_SCORES = {0: (0.60, 0.60), 1: (0.70, 0.62), 2: (0.66, 0.50), 3: (0.65, 0.49)}
+
+
+class _StepCounter(_MlxRecipe):
+    """One weight that counts optimizer steps (gradient -1, AdamW, lr 1), so scores can be scripted by step."""
+
+    def __init__(self, evals: bool = True) -> None:
+        self.evals = evals
+
+    def build_state(self, cfg):
+        import mlx.core as mx
+        import mlx.nn as mnn
+
+        self.model = mnn.Linear(1, 1, bias=False)
+        self.model.weight = mx.zeros((1, 1))
+        return MlxTrainState(model=self.model)
+
+    def build_data(self, cfg):
+        import mlx.core as mx
+
+        one = mx.ones((1, 1))
+        return [one], ({"a": [one], "b": [one]} if self.evals else {})
+
+    def forward_and_loss(self, state, batch):
+        return -state.model(batch).sum(), {}
+
+    def evaluate_slice(self, state, name, batches):
+        a, b = _SCORES[round(state.model.weight.item())]
+        return SliceMetric(a if name == "a" else b, 200, {"aux": a - b})
+
+
+def _counter_cfg(run_dir: Path, **kw) -> RunConfig:
+    return _mlx_cfg(run_dir, **{**dict(total_steps=3, lr=1.0, eval_every=1, ckpt_every=1), **kw})
+
+
+def test_mlx_resume_keeps_the_gate_and_the_best_checkpoint(mx, tmp_path):
+    """R4-2, R2-8, L5-6: the first eval after a resume became "step 0" and overwrote best/."""
+    whole, first, second = _RecordingGate(), _RecordingGate(), _RecordingGate()
+    a = MlxEngineRunner(_counter_cfg(tmp_path / "whole"), gate=whole).run(_StepCounter())
+    MlxEngineRunner(_counter_cfg(tmp_path / "split", stop_at_step=1), gate=first).run(_StepCounter())
+    b = MlxEngineRunner(_counter_cfg(tmp_path / "split"), gate=second).run(_StepCounter())
+
+    assert a.best_step == b.best_step == 1
+    assert a.best_primary == b.best_primary == pytest.approx(0.66)
+    assert a.best_raw_primary == b.best_raw_primary
+    assert second.step0 == whole.step0 and second.step0.step == 0
+    assert first.decisions + second.decisions == whole.decisions
+    held = second.decisions[0]
+    assert held.step == 2 and not held.promote_best and [name for name, _, _ in held.breaches] == ["b"]
+    assert _best(tmp_path / "split")["weight"].item() == pytest.approx(1.0)
+    _assert_same(_best(tmp_path / "split"), _best(tmp_path / "whole"))
+
+
+def test_mlx_gate_state_survives_the_checkpoint_json():
+    """R4-2, without MLX: the gate comes back from the JSON in the checkpoint with every decision field intact."""
+    from myron.backends.mlx_metal.runner import _gate_state, _restore_gate
+
+    gate = ValDeltaGate()
+    for step, primary in ((None, None), (0, 0.1 + 0.2), (1, float("-inf")), (2, 0.7)):
+        if step is not None:
+            gate.evaluate(SliceScores(step, primary, {"a": SliceMetric(primary, 80, {"hits": 3.0})}))
+        restored = ValDeltaGate()
+        _restore_gate(restored, json.loads(json.dumps(_gate_state(gate))))
+        assert vars(restored) == vars(gate)
+
+
+class _Noisy(_MlxRecipe):
+    """The stream and the loss draw from one global generator; the MLX source is Dropout."""
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+
+    def draw(self) -> float:
+        if self.source == "python":
+            return random.random()
+        if self.source == "numpy":
+            return float(np.random.random())
+        import mlx.core as mx
+
+        return mx.random.uniform().item()
+
+    def build_state(self, cfg):
+        import mlx.core as mx
+        import mlx.nn as mnn
+
+        self.model = mnn.Sequential(mnn.Linear(4, 3), mnn.Dropout(0.5 if self.source == "mlx" else 0.0))
+        self.model.layers[0].weight = mx.array(np.arange(12, dtype=np.float32).reshape(3, 4) / 10.0)
+        return MlxTrainState(model=self.model)
+
+    def build_data(self, cfg):
+        import mlx.core as mx
+
+        recipe = self
+
+        class Stream:
+            def __iter__(self):
+                for _ in range(2):
+                    yield mx.full((2, 4), 1.0 + recipe.draw())
+
+        return Stream(), {}
+
+    def forward_and_loss(self, state, batch):
+        return (state.model(batch) - self.draw()).square().mean(), {}
+
+
+@pytest.mark.parametrize("source", ["python", "numpy", "mlx"])
+def test_mlx_resume_continues_the_random_generators(mx, tmp_path, source):
+    """R4-2: a resumed run started its generators again from cfg.seed."""
+    whole, split = _Noisy(source), _Noisy(source)
+    MlxEngineRunner(_mlx_cfg(tmp_path / "whole", total_steps=7)).run(whole)
+    MlxEngineRunner(_mlx_cfg(tmp_path / "split", total_steps=7, stop_at_step=3)).run(_Noisy(source))
+    MlxEngineRunner(_mlx_cfg(tmp_path / "split", total_steps=7)).run(split)
+    _assert_same(_arrays(whole.model.parameters()), _arrays(split.model.parameters()))
+
+
+class _Drift(_MlxRecipe):
+    def build_state(self, cfg):
+        import mlx.core as mx
+        import mlx.nn as mnn
+
+        self.model = mnn.Linear(4, 3, bias=False)
+        self.model.weight = mx.array(np.arange(12, dtype=np.float32).reshape(3, 4) / 10.0)
+        return MlxTrainState(model=self.model)
+
+    def build_data(self, cfg):
+        import mlx.core as mx
+
+        return [mx.full((2, 4), 1.0 + i) for i in range(5)], {}
+
+    def forward_and_loss(self, state, batch):
+        return state.model(batch).square().mean(), {}
+
+
+def _drift_cfg(run_dir: Path) -> RunConfig:
+    return _mlx_cfg(run_dir, weight_decay=0.01, max_grad_norm=1.0, warmup_steps=2, min_lr_ratio=0.1)
+
+
+def _cut_save(mx, nth: int, how: str, die, folder: str = ""):
+    """An mx.save_safetensors whose nth call under a folder dies before, halfway through or after the write."""
+    real, seen = mx.save_safetensors, []
+
+    def save(target, arrays, *args, **kwargs):
+        name = target if isinstance(target, str) else target.name
+        if f"/{folder}" in name:
+            seen.append(name)
+            if len(seen) == nth:
+                if how == "half":
+                    whole = io.BytesIO()
+                    real(whole, arrays, *args, **kwargs)
+                    half = whole.getvalue()[: len(whole.getvalue()) // 2]
+                    if isinstance(target, str):
+                        Path(target).write_bytes(half)
+                    else:
+                        target.write(half)
+                        target.flush()
+                elif how == "after":
+                    real(target, arrays, *args, **kwargs)
+                die()
+        return real(target, arrays, *args, **kwargs)
+
+    return save
+
+
+def _killed_mlx_run(run_dir: Path, nth: int, how: str) -> None:
+    import mlx.core as mx
+
+    mx.set_default_device(mx.cpu)
+    mx.save_safetensors = _cut_save(mx, nth, how, die=lambda: os._exit(137))
+    MlxEngineRunner(_drift_cfg(run_dir)).run(_Drift())
+
+
+@pytest.mark.parametrize("how", ["before", "half", "after"])
+@pytest.mark.parametrize("nth", [1, 2, 3])
+def test_mlx_resume_after_a_kill_inside_a_checkpoint_write(mx, tmp_path, nth, how):
+    """R4-1, L5-6: weights, optimizer and state.json were three in-place writes, so a kill mixed two steps."""
+    whole, resumed = _Drift(), _Drift()
+    MlxEngineRunner(_drift_cfg(tmp_path / "whole")).run(whole)
+    child = multiprocessing.get_context("spawn").Process(target=_killed_mlx_run, args=(tmp_path / "cut", nth, how))
+    child.start()
+    child.join(120)
+    assert child.exitcode == 137
+    assert MlxEngineRunner(_drift_cfg(tmp_path / "cut")).run(resumed).completed_steps == 9
+    _assert_same(_arrays(whole.model.parameters()), _arrays(resumed.model.parameters()))
+
+
+@pytest.mark.parametrize("folder", ["ckpt", "best"])
+def test_mlx_write_error_keeps_the_previous_file(mx, tmp_path, monkeypatch, folder):
+    """R4-1: a full disk truncated the only copy of the weights, and best/ was written in place too."""
+
+    def full():
+        raise OSError(28, "No space left on device")
+
+    # best/: the step-0 weights are there, and the step-1 weights are cut. ckpt/: the same one step later.
+    MlxEngineRunner(_counter_cfg(tmp_path, stop_at_step=0 if folder == "best" else 1)).run(_StepCounter())
+    before = {p: p.read_bytes() for p in (tmp_path / folder).rglob("*.safetensors")}
+    with monkeypatch.context() as disk:
+        disk.setattr(mx, "save_safetensors", _cut_save(mx, 2 if folder == "best" else 1, "half", full, folder))
+        with pytest.raises(OSError, match="No space left"):
+            MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter())
+    assert before and {p: p.read_bytes() for p in (tmp_path / folder).rglob("*") if p.is_file()} == before
+    assert MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter()).best_step == 1
+
+
+class _Lora(_MlxRecipe):
+    def __init__(self, rank: int = 4, gate: bool = False) -> None:
+        self.rank, self.gate = rank, gate
+
+    def build_state(self, cfg):
+        import mlx.core as mx
+        import mlx.nn as mnn
+
+        rank, gate = self.rank, self.gate
+
+        class Net(mnn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.base = mnn.Linear(8, 8, bias=False)
+                self.base.freeze()
+                self.lora_a = mx.random.normal((rank, 8)) * 0.1
+                self.lora_b = mx.zeros((8, rank))
+                if gate:
+                    self.gate = mx.full((8,), 0.5)
+
+            def __call__(self, x):
+                y = self.base(x) + (x @ self.lora_a.T) @ self.lora_b.T
+                return y * self.gate if "gate" in self else y
+
+        self.model = Net()
+        return MlxTrainState(model=self.model)
+
+    def build_data(self, cfg):
+        import mlx.core as mx
+
+        return [mx.ones((2, 8))], {}
+
+    def forward_and_loss(self, state, batch):
+        return (state.model(batch) - 1.0).square().mean(), {}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "name"),
+    [
+        ({"rank": 16}, {"rank": 4}, "lora_a"),
+        ({}, {"gate": True}, "gate"),
+        ({"gate": True}, {}, "gate"),
+        ({}, {"grad_accum": 2}, "grad_accum"),
+        ({"weight_decay": 0.01}, {}, "optimizer"),
+    ],
+    ids=["shape", "missing", "extra", "grad_accum", "optimizer"],
+)
+def test_mlx_resume_refuses_another_configuration(mx, tmp_path, first, second, name):
+    """R4-5: load_weights(strict=False) took any shape, skipped unknown keys and kept missing ones at their start."""
+
+    def launch(change: dict, **kw):
+        model = {k: v for k, v in change.items() if k in ("rank", "gate")}
+        cfg = {k: v for k, v in change.items() if k not in model}
+        return MlxEngineRunner(_mlx_cfg(tmp_path, total_steps=6, **cfg, **kw)).run(_Lora(**model))
+
+    launch(first, stop_at_step=3)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match=rf"Cannot resume.*{name}"):
+        launch(second)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    assert launch(first).completed_steps == 6
+
+
+def test_mlx_checkpoint_refuses_optimizer_state_it_cannot_hold(mx, tmp_path):
+    """R4-1: state that is not an array was left out of the checkpoint without a word."""
+    import mlx.optimizers as optim
+
+    class Recipe(_Drift):
+        def build_state(self, cfg):
+            state = super().build_state(cfg)
+            state.optimizer = optim.AdamW(learning_rate=cfg.lr)
+            state.optimizer.state["calls"] = 0
+            return state
+
+    with pytest.raises(TypeError, match="optimizer state 'calls'"):
+        MlxEngineRunner(_mlx_cfg(tmp_path)).run(Recipe())
+
+
+def test_mlx_resume_refuses_the_old_checkpoint_layout(mx, tmp_path):
+    """R4-2: three files without gate or generator state cannot continue the run they came from."""
+    (tmp_path / "ckpt").mkdir()
+    mx.save_safetensors(str(tmp_path / "ckpt" / "weights.safetensors"), {"weight": mx.ones((1, 1))})
+    (tmp_path / "ckpt" / "state.json").write_text(json.dumps({"step": 1, "batches_consumed": 1}))
+    with pytest.raises(ValueError, match="Cannot resume.*run_dir"):
+        MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter())
+
+
+def test_mlx_resume_refuses_an_eval_without_step0_scores(mx, tmp_path):
+    """R4-2: with no step-0 scores in the checkpoint, the next eval would become the baseline."""
+    MlxEngineRunner(_counter_cfg(tmp_path, stop_at_step=1)).run(_StepCounter(evals=False))
+    with pytest.raises(ValueError, match="Cannot resume.*step-0"):
+        MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter())
+    assert MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter(evals=False)).completed_steps == 3
