@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +17,11 @@ from torch import nn
 
 from myron.backends.torch_cuda.runner import CudaEngineRunner, TorchTrainState
 from myron.protocol import RunConfig
+from myron.recipes.routed_likelihood import (
+    RoutedAuthorCausalLM,
+    RoutedLikelihoodBatch,
+    RoutedLikelihoodRecipe,
+)
 from myron.recipes.routed_mtp import (
     RoutedAuthorMTP,
     RoutedMTPBatch,
@@ -119,6 +126,72 @@ def test_mtp_run_stops_when_the_whole_model_was_cast_below_fp32(tmp_path) -> Non
     model = _mtp(torch.bfloat16).to(torch.bfloat16)
     with pytest.raises(RuntimeError, match="below FP32"):
         _train_mtp(model, tmp_path, steps=1)
+
+
+# ---------------------------------------------------------------------------
+# RC5-5: RoutedLikelihoodRecipe averaged the sibling pair win rate over eval batches, so the
+# same rows gave another value when the last batch was short.
+# ---------------------------------------------------------------------------
+
+
+def _likelihood_model() -> RoutedAuthorCausalLM:
+    torch.manual_seed(0)
+    model = RoutedAuthorCausalLM(_CausalLM(), n_authors=4, n_prefix_tokens=2, rank=4)
+    with torch.no_grad():
+        for layer in model.routed_layers:
+            layer.lora_b.normal_(0.0, 0.3)
+    return model.eval()
+
+
+@torch.no_grad()
+def test_sibling_pair_win_is_the_share_of_rows_for_every_batching() -> None:
+    model = _likelihood_model()
+    ids = torch.randint(1, VOCAB, (6, 8))
+    mask = torch.ones_like(ids)
+    scores = torch.stack(
+        [model.sequence_mean_logprobs(ids, mask, torch.full((6,), author))[0] for author in range(4)], dim=1
+    )
+    # Three rows whose true author scores highest, then three whose true author scores lowest.
+    wins = torch.arange(6) < 3
+    true = torch.where(wins, scores.argmax(1), scores.argmin(1))
+    sibling = torch.where(wins, scores.argmin(1), scores.argmax(1))
+    recipe = RoutedLikelihoodRecipe(lambda cfg: TorchTrainState(model=model), lambda cfg: ([], {}))
+    seen = {}
+    for sizes in ((6,), (5, 1), (4, 2), (1, 1, 4)):
+        rows = zip(*(x.split(sizes) for x in (ids, mask, true, sibling)))
+        metric = recipe.evaluate_slice(
+            TorchTrainState(model=model), "held_out", [RoutedLikelihoodBatch(*row) for row in rows]
+        )
+        assert metric.count == 6
+        seen[sizes] = metric.aux["sibling_pair_win"]
+    assert seen == dict.fromkeys(seen, 0.5)
+
+
+# ---------------------------------------------------------------------------
+# RC5-6: an eval slice without rows scored 0.0, which passed the gate and promoted best/.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("held_out", ["no batches", "a batch without rows"])
+def test_empty_likelihood_slice_breaches_the_gate(tmp_path, held_out) -> None:
+    ids = torch.randint(1, VOCAB, (4, 8), generator=torch.Generator().manual_seed(1))
+    rows = (ids, torch.ones_like(ids), torch.tensor([0, 1, 2, 3]), torch.tensor([1, 2, 3, 0]))
+    batches = [] if held_out == "no batches" else [RoutedLikelihoodBatch(*(x[:0] for x in rows))]
+    recipe = RoutedLikelihoodRecipe(
+        lambda cfg: TorchTrainState(model=_likelihood_model()),
+        lambda cfg: ([RoutedLikelihoodBatch(*rows)], {"held_out": batches}),
+    )
+    cfg = RunConfig(
+        run_dir=tmp_path, total_steps=2, warmup_steps=0, eval_every=1, ckpt_every=0, primary_metric="held_out"
+    )
+    receipt = CudaEngineRunner(cfg).run(recipe)
+    events = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
+    evals = [e for e in events if e["event"] == "eval"]
+    assert [e["step"] for e in evals] == [0, 1, 2]
+    for event in evals:
+        assert math.isnan(event["slices"]["held_out"]["score"]) and event["slices"]["held_out"]["count"] == 0
+        assert "non_regression=HOLD" in event["log"] and not event["promote_best"]
+    assert receipt.best_primary is None and not (tmp_path / "best").exists()
 
 
 # ---------------------------------------------------------------------------

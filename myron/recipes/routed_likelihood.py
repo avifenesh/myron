@@ -407,7 +407,7 @@ class RoutedLikelihoodRecipe:
 
         all_scores: list[np.ndarray] = []
         all_y: list[np.ndarray] = []
-        pair_wins: list[float] = []
+        pair_wins = 0
 
         for b in batches:
             ids = b.input_ids.to(dev, non_blocking=True)
@@ -426,23 +426,24 @@ class RoutedLikelihoodRecipe:
             all_y.append(y_np)
             pos_sc = mat[np.arange(B), y_np]
             neg_sc = mat[np.arange(B), neg_np]
-            pair_wins.append(float((pos_sc > neg_sc).mean()))
+            pair_wins += int((pos_sc > neg_sc).sum())
 
-        if not all_scores:
-            return SliceMetric(score=0.0, count=0)
+        n_rows = sum(len(y) for y in all_y)
+        if n_rows == 0:
+            # Nothing was measured. NaN breaches the validation gate, where 0.0 would pass it.
+            return SliceMetric(score=float("nan"), count=0)
 
         S = np.concatenate(all_scores, axis=0)  # [N, 18]
         Y = np.concatenate(all_y, axis=0)
         # Zero-mean each author column to remove unconditional prior verbosity bias (equal-prior Bayes!)
         S_cal = S - S.mean(axis=0, keepdims=True)
         ba_18 = macro_balanced_accuracy(Y, S_cal.argmax(axis=1), n_classes=K)
-        pw = float(np.mean(pair_wins))
         return SliceMetric(
             score=ba_18,
-            count=int(len(Y)),
+            count=n_rows,
             aux={
                 "ba_18voice_centered": round(ba_18, 5),
                 "ba_18voice_raw": round(macro_balanced_accuracy(Y, S.argmax(axis=1), n_classes=K), 5),
-                "sibling_pair_win": round(pw, 5),
+                "sibling_pair_win": round(pair_wins / n_rows, 5),
             },
         )
