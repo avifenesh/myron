@@ -12,6 +12,7 @@ import multiprocessing
 import os
 import random
 import signal
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -588,6 +589,200 @@ def test_a_killed_run_has_logged_every_committed_step(tmp_path):
 # ---------------------------------------------------------------------------------------------
 
 
+def _closest(m, rank: int):
+    """Best rank-r approximation of m by a dense SVD (Eckart-Young)."""
+    u, s, vh = torch.linalg.svd(m.double(), full_matrices=False)
+    return (u[..., :rank] * s[..., None, :rank]) @ vh[..., :rank, :]
+
+
+def _adapted(seed: int, train: float = 0.0):
+    """A LoRALinear and a LayerNorm; train moves lora_a and lora_b away from their init, as training does."""
+    from myron.adapters.lora import LoRALinear
+
+    torch.manual_seed(7)
+    model = nn.ModuleDict({"q_proj": nn.Linear(12, 10, bias=False), "norm": nn.LayerNorm(12)})
+    torch.manual_seed(seed)
+    model["q_proj"] = LoRALinear(model["q_proj"], rank=3, alpha=6.0)
+    model.register_buffer("steps", torch.tensor(int(train * 100)))
+    with torch.no_grad():
+        for name in ("lora_a", "lora_b"):
+            p = getattr(model["q_proj"], name)
+            p.add_(train * torch.randn_like(p))
+        model["norm"].weight.add_(train)
+    return model
+
+
+def _state(model) -> dict:
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+
+def _with_warnings(call):
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        result = call()
+    return result, [str(w.message) for w in seen]
+
+
+def _effective(sd):
+    """The weight the adapted layer applies: the identity pushed through the real LoRALinear."""
+    model = _adapted(seed=0)
+    model.load_state_dict(sd)
+    return model["q_proj"](torch.eye(12)).detach().t().double()
+
+
+@needs_torch
+@pytest.mark.parametrize("alpha", [0.0, 0.25, 0.5, 0.75, 1.0])
+@pytest.mark.parametrize("base_seed", [1, 2], ids=["same_init", "rebuilt_init"])
+def test_layerwise_wise_ft_interpolates_the_effective_lora_weight(alpha, base_seed):
+    """R4-4: interpolating lora_a and lora_b key by key scales the update along a curve, not by alpha."""
+    from myron.weight_ops.wise_ft import layerwise_wise_ft
+
+    base, tuned = _state(_adapted(base_seed)), _state(_adapted(1, train=0.5))
+    out = layerwise_wise_ft(base, tuned, {"g": alpha}, lambda k: "g")
+    want = (1 - alpha) * _effective(base) + alpha * _effective(tuned)
+    torch.testing.assert_close(_effective(out), want, rtol=0, atol=2e-6)
+    torch.testing.assert_close(out["norm.weight"], (1 - alpha) * base["norm.weight"] + alpha * tuned["norm.weight"])
+    assert torch.equal(out["steps"], tuned["steps"])
+    assert list(out) == list(tuned) and all(out[k].dtype == tuned[k].dtype for k in tuned)
+    bf16 = layerwise_wise_ft(base, tuned, {"g": alpha}, lambda k: "g", out_dtype=torch.bfloat16)
+    assert bf16["q_proj.lora_a"].dtype == bf16["norm.weight"].dtype == torch.bfloat16
+
+
+@needs_torch
+def test_layerwise_wise_ft_between_two_trained_adapters():
+    """R4-4: from a trained adapter the mixture is exact while lora_a is shared, else the closest one of its rank."""
+    from myron.weight_ops.wise_ft import layerwise_wise_ft
+
+    base, tuned = _state(_adapted(3, train=0.4)), _state(_adapted(4, train=0.6))
+    w0 = _effective(_state(_adapted(0)))
+    for alpha, end in ((0.0, base), (1.0, tuned)):
+        out = layerwise_wise_ft(base, tuned, {"g": alpha}, lambda k: "g")
+        assert all(torch.equal(out[k], end[k]) for k in ("q_proj.lora_a", "q_proj.lora_b"))
+    out, notes = _with_warnings(lambda: layerwise_wise_ft(base, tuned, {"g": 0.3}, lambda k: "g"))
+    update = 0.7 * (_effective(base) - w0) + 0.3 * (_effective(tuned) - w0)
+    torch.testing.assert_close(_effective(out) - w0, _closest(update, 3), rtol=0, atol=2e-6)
+    assert len(notes) == 1 and "energy" in notes[0] and "q_proj.lora_b" in notes[0]
+
+    tuned["q_proj.lora_a"] = base["q_proj.lora_a"].clone()
+    out, notes = _with_warnings(lambda: layerwise_wise_ft(base, tuned, {"g": 0.3}, lambda k: "g"))
+    torch.testing.assert_close(_effective(out), 0.7 * _effective(base) + 0.3 * _effective(tuned), rtol=0, atol=2e-6)
+    assert notes == []
+
+
+@needs_torch
+def test_uniform_swa_soup_averages_the_lora_updates():
+    """R4-4: the mean of lora_b times the mean of lora_a is not the mean of the updates."""
+    from myron.weight_ops.ema_swa import uniform_swa_soup
+
+    sds = [_state(_adapted(seed, train=0.5)) for seed in (1, 2, 3)]
+    w0 = _effective(_state(_adapted(0)))
+    mean = sum(_effective(sd) - w0 for sd in sds) / 3
+    soup, notes = _with_warnings(lambda: uniform_swa_soup(sds))
+    got = _effective(soup) - w0
+    torch.testing.assert_close(got, _closest(mean, 3), rtol=0, atol=2e-6)
+    assert len(notes) == 1 and "energy" in notes[0]
+    by_key = {**sds[0], **{k: sum(sd[k] for sd in sds) / 3 for k in ("q_proj.lora_a", "q_proj.lora_b")}}
+    assert (got - mean).norm() < (_effective(by_key) - w0 - mean).norm()
+    torch.testing.assert_close(soup["norm.weight"], sum(sd["norm.weight"] for sd in sds) / 3)
+    assert list(soup) == list(sds[0]) and all(soup[k].dtype == sds[0][k].dtype for k in soup)
+
+    # An untrained checkpoint adds nothing to the sum, whatever its lora_a.
+    exact, notes = _with_warnings(lambda: uniform_swa_soup([sds[0], _state(_adapted(9))]))
+    torch.testing.assert_close(_effective(exact) - w0, (_effective(sds[0]) - w0) / 2, rtol=0, atol=2e-6)
+    assert notes == []
+    assert all(torch.equal(v, sds[0][k]) for k, v in uniform_swa_soup(sds[:1]).items())
+
+
+@needs_torch
+def test_uniform_swa_soup_keeps_expert_banks_and_routes_apart():
+    """R4-4: MoE banks hold one pair per expert; routed adapters hold one lora_b per route against a shared lora_a."""
+    from myron.weight_ops.ema_swa import uniform_swa_soup
+
+    g = torch.Generator().manual_seed(0)
+    key_b, key_a = "experts.down_lora_b", "experts.down_lora_a"
+    banks = [
+        {key_b: torch.randn(4, 9, 2, generator=g), key_a: torch.randn(4, 2, 7, generator=g)} for _ in range(2)
+    ]
+    banks[1][key_a][0] = banks[0][key_a][0]
+    soup, notes = _with_warnings(lambda: uniform_swa_soup(banks))
+    updates = [bank[key_b].double() @ bank[key_a].double() for bank in banks]
+    got = soup[key_b].double() @ soup[key_a].double()
+    torch.testing.assert_close(got, _closest((updates[0] + updates[1]) / 2, 2), rtol=0, atol=2e-6)
+    torch.testing.assert_close(got[0], (updates[0][0] + updates[1][0]) / 2, rtol=0, atol=2e-6)
+    assert len(notes) == 1
+
+    routed = [
+        {"q.lora_b": torch.randn(5, 2, 9, generator=g), "q.lora_a.weight": torch.randn(2, 7, generator=g)}
+        for _ in range(2)
+    ]
+    soup, notes = _with_warnings(lambda: uniform_swa_soup(routed))
+    assert len(notes) == 1 and {k: v.shape for k, v in soup.items()} == {k: v.shape for k, v in routed[0].items()}
+
+    def updates_of(sd):  # one [out, in] update per route, stacked along out
+        return (sd["q.lora_b"].double().mT @ sd["q.lora_a.weight"].double()).flatten(0, 1)
+
+    want = _closest((updates_of(routed[0]) + updates_of(routed[1])) / 2, 2)
+    torch.testing.assert_close(updates_of(soup), want, rtol=0, atol=2e-6)
+
+
+@needs_torch
+@pytest.mark.filterwarnings("ignore:The merged LoRA update")
+@pytest.mark.parametrize("n_stages", [1, 2])
+def test_chainer_seals_the_alpha_it_reports(tmp_path, n_stages):
+    """R4-4: the chainer sealed weights that were not (1 - alpha) W_0 + alpha W_soup at the alpha it wrote down."""
+    from myron.backends.torch_cuda.runner import TorchTrainState
+    from myron.fleet import AutonomousStageChainer, PipelineStageSpec
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 12, generator=g)
+    targets = [torch.randn(10, 3, generator=g) @ torch.randn(3, 12, generator=g) for _ in range(2)]
+    base = _state(_adapted(1))
+    w0 = _effective(base)
+
+    class Recipe:
+        def __init__(self, prev) -> None:
+            self.prev, self.goal = prev, (w0 + targets[prev is not None]).float()
+
+        def build_state(self, cfg):
+            model = _adapted(1)
+            model["norm"].requires_grad_(False)
+            if self.prev is not None:
+                model.load_state_dict(torch.load(self.prev, weights_only=True))
+            return TorchTrainState(model)
+
+        def parity_gate(self, state):
+            return ParityReport(True, 0.0, 0.0, 1.0, 0.0)
+
+        def build_data(self, cfg):
+            return [x], {"val": [x]}
+
+        def forward_and_loss(self, state, batch):
+            return (state.model["q_proj"](batch) - batch @ self.goal.t()).square().mean(), {}
+
+        def evaluate_slice(self, state, name, batches):
+            return SliceMetric(-float(self.forward_and_loss(state, x)[0]), 64)
+
+    cfg = dict(total_steps=60, lr=0.02, warmup_steps=1, eval_every=60, ckpt_every=60)
+    dirs = [tmp_path / f"s{i}" for i in range(n_stages)]
+    stages = [PipelineStageSpec(d.name, RunConfig(run_dir=d, **cfg), Recipe) for d in dirs]
+
+    def soup():
+        updates = [_effective(torch.load(d / "best" / "weights.pt", weights_only=True)) - w0 for d in dirs]
+        assert n_stages == 1 or (updates[0] - updates[1]).norm() > 0.5 * updates[0].norm()
+        return _closest(sum(updates) / n_stages, 3)
+
+    def held_out(sd):  # its optimum lies halfway to the soup, the case WiSE-FT is for
+        score = -float((_effective(sd) - w0 - 0.5 * soup()).square().mean())
+        return SliceScores(1, score, {"val": SliceMetric(score, 64)})
+
+    receipt = AutonomousStageChainer("p", tmp_path / "out").execute(
+        stages, lambda: base, [{"g": a} for a in (0.25, 0.5, 0.75, 1.0)], lambda k: "g", held_out
+    )
+    assert receipt.wise_ft_winner_alphas == {"g": 0.5}
+    sealed = torch.load(tmp_path / "out" / "sealed_checkpoint" / "v1" / "data" / "weights.pt", weights_only=True)
+    torch.testing.assert_close(_effective(sealed), w0 + 0.5 * soup(), rtol=0, atol=1e-5)
+
+
 class _MixedAdapters(nn.Module if nn is not None else object):
     """Every lora_B naming of Myron's own adapters in one model."""
 
@@ -661,12 +856,31 @@ def test_lora_wise_ft_scales_peft_embedding_adapters():
 
 @needs_torch
 def test_wise_ft_refuses_lora_tensors_it_cannot_merge():
-    """R4-7: an unknown LoRA name passed through at full strength."""
-    from myron.weight_ops.wise_ft import lora_wise_ft
+    """R4-7, R4-4: an unknown LoRA name passed through at full strength, and DoRA was mixed key by key."""
+    from myron.weight_ops.ema_swa import uniform_swa_soup
+    from myron.weight_ops.wise_ft import layerwise_wise_ft, lora_wise_ft
 
     t = torch.ones(2, 2)
+
+    def group(key):
+        return "g"
+
     for name in ("q.foo_lora_Bx", "q.lora_up.weight", "q.lora_E.default", "loraB.weight"):
-        with pytest.raises(ValueError, match="LoRA"):
-            lora_wise_ft({name: t}, {"g": 0.5}, lambda k: "g")
+        for call in (
+            lambda sd: lora_wise_ft(sd, {"g": 0.5}, group),
+            lambda sd: layerwise_wise_ft(sd, sd, {"g": 0.5}, group),
+            lambda sd: uniform_swa_soup([sd, sd]),
+        ):
+            with pytest.raises(ValueError, match="LoRA"):
+                call({name: t})
+    dora = {"q.lora_a": t, "q.lora_b": t, "q.dora_m": torch.ones(2)}
+    with pytest.raises(ValueError, match="DoRA"):
+        layerwise_wise_ft(dora, dora, {"g": 0.5}, group)
+    with pytest.raises(ValueError, match="DoRA"):
+        uniform_swa_soup([dora, dora])
+    assert uniform_swa_soup([dora]).keys() == dora.keys()
+
     plain = {"exploration_head.weight": t, "flora.weight": t}
-    assert all(torch.equal(v, t) for v in lora_wise_ft(plain, {}, lambda k: "g").values())
+    assert all(torch.equal(v, t) for v in lora_wise_ft(plain, {}, group).values())
+    with pytest.raises(ValueError, match="shape"):
+        layerwise_wise_ft({"w": torch.ones(1, 2)}, {"w": t}, {"g": 0.5}, group)

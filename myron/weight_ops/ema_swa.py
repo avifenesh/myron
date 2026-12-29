@@ -8,6 +8,8 @@ from collections.abc import Iterator, Mapping, Sequence
 import torch
 from torch import Tensor, nn
 
+from myron.weight_ops.wise_ft import merge_lora_pairs
+
 
 class _EmaSwap:
     shadow: dict[str, Tensor]
@@ -218,7 +220,10 @@ def uniform_swa_soup(
     state_dicts: Sequence[Mapping[str, Tensor]],
     out_dtype: torch.dtype | None = None,
 ) -> dict[str, Tensor]:
-    """Average K checkpoint state_dicts in fp32 to form a uniform SWA checkpoint soup."""
+    """Average K checkpoint state_dicts in fp32 to form a uniform SWA checkpoint soup.
+
+    LoRA factors average as the updates B @ A they stand for, at the rank of the adapters (see merge_lora_pairs).
+    """
     if not state_dicts:
         raise ValueError("state_dicts must be non-empty")
     ref_keys = set(state_dicts[0].keys())
@@ -245,4 +250,7 @@ def uniform_swa_soup(
             result[k] = v.to(dtype=dt)
         else:
             result[k] = v
+    if len(state_dicts) > 1:
+        for k, factor in merge_lora_pairs(state_dicts, lambda _: [inv_k] * len(state_dicts)).items():
+            result[k] = factor.to(dtype=result[k].dtype)
     return result

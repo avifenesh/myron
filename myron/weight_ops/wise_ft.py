@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Callable, Iterable, Mapping
+import warnings
+from typing import Callable, Iterable, Mapping, Sequence
 
 import torch
 from torch import Tensor
@@ -37,6 +38,76 @@ def _lora_factor(key: str) -> str | None:
     return None
 
 
+def _lora_pairs(state_dict: Mapping[str, Tensor]) -> dict[str, str]:
+    """Map each lora_B key to its lora_A key.
+
+    A lora_B bias, and a lora_B saved without the frozen lora_A it shares, is linear on its own and has no pair.
+    """
+    pairs: dict[str, str] = {}
+    for key, value in state_dict.items():
+        if not value.is_floating_point() or _lora_factor(key) != "B" or key.endswith(".bias"):
+            continue
+        at = _LORA_KEY.search(key).start("factor")
+        key_a = key[:at] + ("a" if key[at] == "b" else "A") + key[at + 1 :]
+        for candidate in (key_a, f"{key_a}.weight"):
+            if candidate in state_dict:
+                pairs[key] = candidate
+                break
+    return pairs
+
+
+def _sum_lora(terms: Sequence[tuple[float, Tensor, Tensor]]) -> tuple[Tensor, Tensor, float]:
+    """Factors (B, A) of sum_j c_j B_j A_j at the rank of the inputs, and the share of its energy they keep.
+
+    A term with c = 0 or B = 0 adds nothing, and terms with the same A add up in B: both are exact. Any other sum can
+    have a higher rank; the result is then its closest rank-r product, as in myron.hf.merge_peft_wise_ft.
+    """
+    from myron.hf import _thin_qr_svd_project_lora  # not at the top: myron.hf is a layer above this one
+
+    used = [(c, b, a) for c, b, a in terms if c != 0.0 and bool(b.count_nonzero())]
+    if not used:
+        return torch.zeros_like(terms[0][1]), terms[0][2], 1.0
+    _, b0, a0 = used[0]
+    if all(torch.equal(a, a0) for _, _, a in used[1:]):
+        return sum(c * b.double() for c, b, _ in used).float(), a0, 1.0
+    if b0.ndim == 3 and a0.ndim == 3:  # [E, out, r] and [E, r, in]: one pair per expert
+        experts = [_sum_lora([(c, b[e], a[e]) for c, b, a in used]) for e in range(b0.shape[0])]
+        b, a, kept = zip(*experts)
+        return torch.stack(b), torch.stack(a), min(kept)
+    if b0.ndim == 3 and a0.ndim == 2:  # [C, r, out] and [r, in]: C routes share one A
+        b, a, kept = _sum_lora([(c, b.mT.flatten(0, 1), a) for c, b, a in used])
+        return b.unflatten(0, (b0.shape[0], b0.shape[2])).mT.contiguous(), a, kept
+    if b0.ndim != 2 or a0.ndim != 2:
+        raise ValueError(f"Cannot merge LoRA factors of shape {tuple(b0.shape)} and {tuple(a0.shape)}")
+    return _thin_qr_svd_project_lora(used, rank_out=b0.shape[1], out_dtype=torch.float32)
+
+
+def merge_lora_pairs(
+    state_dicts: Sequence[Mapping[str, Tensor]], coefs: Callable[[str], Sequence[float]]
+) -> dict[str, Tensor]:
+    """Both fp32 factors of every LoRA pair in sum_j c_j W_j, where W_j are the effective weights of state_dicts[j].
+
+    coefs(lora_B key) gives the c_j. The product of a mixed lora_B and a mixed lora_A is not the mix of the products.
+    Warns when the sum has a higher rank than the adapters, so that its closest factors lose part of it.
+    """
+    merged: dict[str, Tensor] = {}
+    kept, worst = 1.0, ""
+    for key_b, key_a in _lora_pairs(state_dicts[0]).items():
+        factors = [
+            tuple(sd[k].detach().to(device="cpu", dtype=torch.float32) for k in (key_b, key_a)) for sd in state_dicts
+        ]
+        merged[key_b], merged[key_a], share = _sum_lora([(c, *f) for c, f in zip(coefs(key_b), factors, strict=True)])
+        if share < kept:
+            kept, worst = share, key_b
+    if kept < 1.0 - 1e-6:  # more than 0.1% of the norm
+        warnings.warn(
+            f"The merged LoRA update has a higher rank than its adapters. The closest factors keep {kept:.3%} of its "
+            f"energy at worst ({worst}).",
+            stacklevel=4,  # past the public function and its no_grad wrapper
+        )
+    return merged
+
+
 def _group_alpha(key: str, group_alphas: Mapping[str, float], group_classifier: Callable[[str], str]) -> float:
     grp = group_classifier(key)
     if grp not in group_alphas:
@@ -52,13 +123,19 @@ def layerwise_wise_ft(
     group_classifier: Callable[[str], str],
     out_dtype: torch.dtype | None = None,
 ) -> dict[str, Tensor]:
-    """Compute theta_merged[k] = (1 - alpha_g) * theta_base[k] + alpha_g * theta_soup[k] in fp32."""
+    """Compute W_merged = (1 - alpha_g) * W_base + alpha_g * W_soup in fp32.
+
+    Full weights interpolate key by key. LoRA factors interpolate as the update B @ A they stand for, with the alpha of
+    their lora_B key: exact against a base whose lora_B is zero (see merge_lora_pairs). DoRA state dicts are refused.
+    """
     if set(base_sd.keys()) != set(soup_sd.keys()):
         raise ValueError("base_sd and soup_sd keys must match for WiSE-FT")
 
     merged: dict[str, Tensor] = {}
     for k, v_soup in soup_sd.items():
         v_base = base_sd[k]
+        if v_base.shape != v_soup.shape:
+            raise ValueError(f"base_sd and soup_sd shapes must match for WiSE-FT (key '{k}')")
         if not v_soup.is_floating_point():
             merged[k] = v_soup.detach().cpu().clone()
             continue
@@ -68,6 +145,13 @@ def layerwise_wise_ft(
         m_f = (1.0 - alpha) * b_f + alpha * s_f
         dt = out_dtype if out_dtype is not None else v_soup.dtype
         merged[k] = m_f.to(dtype=dt)
+
+    def coefs(key_b: str) -> tuple[float, float]:
+        alpha = _group_alpha(key_b, group_alphas, group_classifier)
+        return 1.0 - alpha, alpha
+
+    for k, factor in merge_lora_pairs([base_sd, soup_sd], coefs).items():
+        merged[k] = factor.to(dtype=merged[k].dtype)
     return merged
 
 
