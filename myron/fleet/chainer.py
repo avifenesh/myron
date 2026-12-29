@@ -30,11 +30,13 @@ class PipelineStageSpec:
 
 @dataclass(frozen=True)
 class ChainedPipelineReceipt:
+    """A check that did not run (no leak guard, no final_parity_fn) is None, never True."""
+
     pipeline_id: str
-    audit_passed: bool
+    audit_passed: bool | None
     stage_receipts: Mapping[str, dict[str, Any]]
     wise_ft_winner_alphas: Mapping[str, float] | None
-    final_serving_parity_passed: bool
+    final_serving_parity_passed: bool | None
     sealed_manifest_path: str
     total_elapsed_seconds: float
 
@@ -52,6 +54,8 @@ class AutonomousStageChainer:
         leak_guard: LeakageGuard | None = None,
         corpus_rows: Iterable[Mapping[str, Any]] | None = None,
     ) -> None:
+        if (leak_guard is None) != (corpus_rows is None):
+            raise ValueError("leak_guard and corpus_rows go together: with only one of them nothing would be audited")
         self.pipeline_id = pipeline_id
         self.output_root = output_root
         self.leak_guard = leak_guard
@@ -70,11 +74,12 @@ class AutonomousStageChainer:
         self.output_root.mkdir(parents=True, exist_ok=True)
 
         # 1. Pre-Flight Zero-Leakage Corpus Audit before spending 1 GPU millisecond
-        audit_rec: AuditReceipt | None = None
+        audit_passed: bool | None = None
         if self.leak_guard is not None and self.corpus_rows is not None:
-            audit_rec = self.leak_guard.audit_rows(self.corpus_rows)
+            audit_rec: AuditReceipt = self.leak_guard.audit_rows(self.corpus_rows)
             if not audit_rec.passed:
                 raise RuntimeError(f"Pre-flight LeakageGuard ABORTED pipeline: {audit_rec}")
+            audit_passed = True
 
         # 2. Sequential Stage Execution — each stage warm-starts strictly from prior stage's Pareto best/
         prev_best_weights: Path | None = None
@@ -124,12 +129,12 @@ class AutonomousStageChainer:
                 winner_alphas = w_alphas
 
         # 4. Final Serving-Engine Parity Certification
-        parity_ok = True
+        parity_passed: bool | None = None
         if final_parity_fn is not None:
             p_rep = final_parity_fn(final_sd)
-            parity_ok = p_rep.passed
-            if not parity_ok:
+            if not p_rep.passed:
                 raise RuntimeError(f"Final serving ParityGate failed before seal: {p_rep.detail}")
+            parity_passed = True
 
         # 5. Seal Final Artifact Directory in drive:ml-library Layout (README.md, MANIFEST.json, data/)
         seal_dir = self.output_root / "sealed_checkpoint" / "v1"
@@ -143,7 +148,7 @@ class AutonomousStageChainer:
             "- **Kind:** `checkpoints`",
             f"- **Stages Completed:** `{', '.join(s.name for s in stages)}`",
             f"- **WiSE-FT Alphas:** `{json.dumps(winner_alphas)}`",
-            f"- **Audit Passed:** `{True if audit_rec is None else audit_rec.passed}`",
+            f"- **Audit Passed:** `{'not run' if audit_passed is None else audit_passed}`",
             "- **Held Out / Never Train:** `false`",
         ]
         (seal_dir / "README.md").write_text("\n".join(readme_lines) + "\n", encoding="utf-8")
@@ -162,10 +167,10 @@ class AutonomousStageChainer:
 
         receipt = ChainedPipelineReceipt(
             pipeline_id=self.pipeline_id,
-            audit_passed=True if audit_rec is None else audit_rec.passed,
+            audit_passed=audit_passed,
             stage_receipts=stage_summaries,
             wise_ft_winner_alphas=winner_alphas,
-            final_serving_parity_passed=parity_ok,
+            final_serving_parity_passed=parity_passed,
             sealed_manifest_path=str(seal_dir / "MANIFEST.json"),
             total_elapsed_seconds=round(time.perf_counter() - t0, 3),
         )

@@ -794,3 +794,38 @@ def test_chain_refuses_a_stage_that_left_no_gated_weights(tmp_path):
         chain.execute([stage("s1_no_eval", {}), stage("s2", {"g": [batch]})])
     assert given == [("s1_no_eval", None)], "a later stage ran without the first one's weights"
     assert not (tmp_path / "out" / "sealed_checkpoint").exists()
+
+
+class _BestOnlyRunner:
+    def __init__(self, cfg, gate=None):
+        self.cfg = cfg
+
+    def run(self, recipe):
+        (self.cfg.run_dir / "best").mkdir(parents=True, exist_ok=True)
+        torch.save({"w": torch.ones(4)}, self.cfg.run_dir / "best" / "weights.pt")
+        return StageReceipt(1, False, 0.0, None, None, 0.0)
+
+
+def test_chain_receipt_says_when_a_check_did_not_run(tmp_path, monkeypatch):
+    import myron.fleet.chainer as ch
+
+    monkeypatch.setattr(ch, "CudaEngineRunner", _BestOnlyRunner)
+    stage = ch.PipelineStageSpec("s1", RunConfig(run_dir=tmp_path / "s1"), lambda prev: None)
+    rec = ch.AutonomousStageChainer("p", tmp_path / "out").execute([stage])
+    assert rec.audit_passed is None and rec.final_serving_parity_passed is None
+    disk = json.loads((tmp_path / "out" / "pipeline_receipt.json").read_text())
+    assert disk["audit_passed"] is None and disk["final_serving_parity_passed"] is None
+    readme = (tmp_path / "out" / "sealed_checkpoint" / "v1" / "README.md").read_text()
+    assert "- **Audit Passed:** `not run`" in readme.splitlines(), readme
+
+
+@pytest.mark.parametrize("given", ["leak_guard", "corpus_rows"])
+def test_chain_refuses_half_an_audit(tmp_path, given):
+    from myron.contracts.leak_guard import LeakageGuard
+    from myron.fleet import AutonomousStageChainer
+
+    guard = LeakageGuard(shingle_k=6)
+    guard.register_held_out_text("Solve the integral of sin(x)^3 * cos(x)^2 from 0 to pi.")
+    half = {"leak_guard": guard, "corpus_rows": [{"prompt": "Solve the integral of sin(x)^3 * cos(x)^2 from 0 to pi."}]}
+    with pytest.raises(ValueError, match="corpus_rows"):
+        AutonomousStageChainer("p", tmp_path / "out", **{given: half[given]})
