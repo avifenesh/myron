@@ -495,6 +495,37 @@ def test_R1_2_cov_next_clean_finishes_a_killed_purge(tmp_path):
         assert set(_names(root)) <= {dg.EPHEMERAL_DISTILL_MARKER, RECEIPT}
 
 
+def test_R1_2_shards_that_arrive_between_the_scan_and_the_purge_survive(tmp_path, monkeypatch):
+    dirs = [tmp_path / "a", tmp_path / "b"]
+    for shards in dirs:
+        _capture(shards, ["add two"])
+        dg.mark_distill_consumed(shards, run_id="run1")
+    real, recaptured = Path.unlink, []
+
+    def unlink(self, missing_ok=False):
+        if self.parent in dirs and not recaptured:  # both were found consumed, and the first one is being purged
+            recaptured.append(dirs[1 - dirs.index(self.parent)])
+            _capture(recaptured[0], ["add three"])
+        real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert [c.path for c in receipt.cleaned] == [str(d) for d in dirs if d not in recaptured]
+    assert receipt.protected_skipped == [str(recaptured[0])]
+    assert len(load_offline_topk_batches(recaptured[0])) == 1
+
+
+def test_R1_2_a_run_that_did_not_load_the_shards_does_not_consume_them(tmp_path):
+    shards = tmp_path / "shards"
+    _capture(shards, ["add two"])
+    train_causal_lm(
+        _TinyLM(), out_dir=tmp_path / "run", mode="sft", train_jsonl=[{"prompt": "add two", "response": "4"}],
+        shard_dir=shards, clean_used_shards=True, tokenizer=_CharTokenizer(), lora_r=2, total_steps=1, batch_size=1,
+        grad_accum=1, dtype=torch.float32, gradient_checkpointing=False,
+    )
+    assert _marker(shards)["consumed_by_runs"] == [] and len(load_offline_topk_batches(shards)) == 1
+
+
 # ---------------------------------------------------------------------------
 # R1-3: the verifier called the cleaner's own purge receipt an unlisted file, so refilled shards could not be trained on.
 # ---------------------------------------------------------------------------

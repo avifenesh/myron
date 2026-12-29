@@ -6,6 +6,7 @@ ceiling relief, and post-use cleanup of ephemeral distillation shards.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import io
 import json
@@ -84,6 +85,8 @@ _GOVERNANCE_ROOT_MARKERS: frozenset[str] = frozenset(
         METADATA_STUB_GZ,
     }
 )
+# A directory with one of these is an asset of its own, whatever directory it sits in.
+_ASSET_MARKERS = frozenset({NEVER_TRAIN_MARKER, SEALED_MARKER, EPHEMERAL_DISTILL_MARKER, "MANIFEST.json"})
 # What capture_topk_shards and the external packers call their files, for a capture that never got to list them.
 _SHARD_FILE_RE = re.compile(r"batch_\d+(?:\.safetensors|_meta\.npz)")
 
@@ -1561,7 +1564,7 @@ def mark_distill_consumed(
 ) -> dict[str, Any]:
     """Record that a completed training run consumed an ephemeral asset, which lets a clean purge it.
 
-    `payload_sha256` is what `ephemeral_payload_sha256` returned when the run read the shards, in case others have
+    `payload_sha256` is what `ephemeral_payload_sha256` returned when the run loaded the shards, in case others have
     taken their place since. Without it the run counts as having read what is in the directory now.
 
     Returns the updated marker, or {} when there is nothing to record: the shards the run read are gone, or they are not
@@ -1573,7 +1576,7 @@ def mark_distill_consumed(
     if not ephem_p.is_file() and not (root / "shard_manifest.json").is_file():
         raise ValueError(f"'{root}' is neither marked {EPHEMERAL_DISTILL_MARKER} nor a Top-K shard directory")
     payload = ephemeral_payload_sha256(root)
-    if not payload or payload != (payload_sha256 or payload):
+    if not payload or (payload_sha256 and payload_sha256 != payload):
         return {}
 
     doc = json.loads(ephem_p.read_text(encoding="utf-8"))
@@ -1632,16 +1635,37 @@ def _ephemeral_files(root: Path) -> list[Path]:
         found = [p for p in root.iterdir() if p.name in own or _SHARD_FILE_RE.fullmatch(p.name)]
     else:
         own = {str(rec["path"]) for rec in json.loads(man.read_text(encoding="utf-8"))["files"]}
-        separate = {NEVER_TRAIN_MARKER, SEALED_MARKER, EPHEMERAL_DISTILL_MARKER, "MANIFEST.json"}
         for base, dirs, names in os.walk(root):
             here = Path(base)
-            if here != root and not separate.isdisjoint((*dirs, *names)):
-                dirs[:] = []  # a directory with a marker or a manifest is an asset of its own
+            if here != root and not _ASSET_MARKERS.isdisjoint((*dirs, *names)):
+                dirs[:] = []
                 continue
             found += [here / name for name in names if (here / name).relative_to(root).as_posix() in own]
     found = [p for p in found if p.parent != root or p.name not in _GOVERNANCE_ROOT_MARKERS]
     found += [*((root / "README.md", man) if man.is_file() else ()), shard_man]
     return [p for p in found if p.is_file() and not p.is_symlink()]
+
+
+def _ephemeral_candidate(
+    root: Path, *, now_s: float, clean_consumed: bool, max_age_hours: float | None
+) -> CleanupCandidate | None:
+    """What a purge of a directory with an EPHEMERAL-DISTILL marker would free, or None while its files have to stay."""
+    try:
+        files = _ephemeral_files(root) if is_ephemeral_asset(root) else []
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None  # its manifest does not say what belongs to it
+    if not files:
+        return None
+    consumed = clean_consumed and bool(_consumed_runs(root))
+    age_h = (now_s - max(fp.stat().st_mtime for fp in (root / EPHEMERAL_DISTILL_MARKER, *files))) / 3600.0
+    if not consumed and (max_age_hours is None or age_h < max_age_hours):
+        return None
+    return CleanupCandidate(
+        path=str(root),
+        reason="consumed_ephemeral_distillation" if consumed else f"expired_ephemeral_distillation_{age_h:.1f}h",
+        reclaimable_bytes=sum(fp.stat().st_size for fp in files),
+        priority=1 if consumed else 3,
+    )
 
 
 def _purge_ephemeral(root: Path, reason: str) -> int:
@@ -1710,7 +1734,12 @@ def clean_workspace_storage(
     candidates: list[CleanupCandidate] = []
     protected_skipped: list[str] = []
     visited: set[Path] = set()
-    now_s = time.time()
+    judge = functools.partial(
+        _ephemeral_candidate,
+        now_s=time.time(),
+        clean_consumed=clean_consumed_distill,
+        max_age_hours=max_unconsumed_distill_age_hours,
+    )
 
     for r in root_paths:
         if not r.is_dir():
@@ -1729,43 +1758,12 @@ def clean_workspace_storage(
                 dirs[:] = []
                 continue
 
-            ephem_p = cur / EPHEMERAL_DISTILL_MARKER
-            if ephem_p.is_file():
+            if (cur / EPHEMERAL_DISTILL_MARKER).is_file():
                 # The walk goes on below the marker: a run or a held-out asset in there is judged on its own.
-                if not is_ephemeral_asset(cur):
-                    protected_skipped.append(str(cur))
-                    continue
-                try:
-                    files = _ephemeral_files(cur)
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    protected_skipped.append(str(cur))  # its manifest does not say what belongs to it
-                    continue
-                if not files:
-                    if not (cur / PURGE_RECEIPT).is_file():
-                        protected_skipped.append(str(cur))
-                    continue
-                consumed = bool(_consumed_runs(cur))
-                age_h = (now_s - max(fp.stat().st_mtime for fp in (ephem_p, *files))) / 3600.0
-                reclaim_b = sum(fp.stat().st_size for fp in files)
-                if clean_consumed_distill and consumed:
-                    candidates.append(
-                        CleanupCandidate(
-                            path=str(cur),
-                            reason="consumed_ephemeral_distillation",
-                            reclaimable_bytes=reclaim_b,
-                            priority=1,
-                        )
-                    )
-                elif max_unconsumed_distill_age_hours is not None and age_h >= max_unconsumed_distill_age_hours:
-                    candidates.append(
-                        CleanupCandidate(
-                            path=str(cur),
-                            reason=f"expired_ephemeral_distillation_{age_h:.1f}h",
-                            reclaimable_bytes=reclaim_b,
-                            priority=3,
-                        )
-                    )
-                else:
+                ephemeral = judge(cur)
+                if ephemeral is not None:
+                    candidates.append(ephemeral)
+                elif any(p.is_file() and p.name not in (EPHEMERAL_DISTILL_MARKER, PURGE_RECEIPT) for p in cur.iterdir()):
                     protected_skipped.append(str(cur))
                 continue
 
@@ -1794,6 +1792,9 @@ def clean_workspace_storage(
         c_path = Path(cand.path)
         if not dry_run:
             if cand.reason.startswith(("consumed_ephemeral_distillation", "expired_ephemeral_distillation")):
+                if judge(c_path) is None:  # new shards have come in since the scan
+                    protected_skipped.append(cand.path)
+                    continue
                 actual_freed = _purge_ephemeral(c_path, cand.reason)
             else:
                 actual_freed = _dir_bytes(c_path)

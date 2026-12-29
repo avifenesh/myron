@@ -24,6 +24,7 @@ from myron.contracts.data_governance import (
     clean_workspace_storage,
     ephemeral_payload_sha256,
     inspect_asset_content,
+    is_ephemeral_asset,
     mark_asset,
     mark_distill_consumed,
     restore_sealed_asset,
@@ -385,14 +386,12 @@ def train_causal_lm(
             assert_trainable_input(Path(train_jsonl))
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
-    shards_read = ""
     if shard_dir is not None:
         try:
             assert_trainable_input(Path(shard_dir))
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
-        shards_read = ephemeral_payload_sha256(shard_dir)
-        if clean_used_shards and not shards_read:
+        if clean_used_shards and not is_ephemeral_asset(shard_dir):
             raise ValueError(
                 f"clean_used_shards purges only an EPHEMERAL-DISTILL asset of its own, and '{shard_dir}' is not one: mark "
                 "it with `myron data mark --ephemeral-distill`, or train without the option and keep the shards"
@@ -467,6 +466,7 @@ def train_causal_lm(
             dropped["eval"] = _dropped_eval_rows(eval_jsonl, eval_slices, max_length)
 
         mode_norm = mode.strip().lower()
+        shards_read = ""
         if (pref_beta is not None or pref_anchor_weight is not None) and mode_norm not in ("smpo", "dpo", "pref"):
             raise ValueError(f"pref_beta / pref_anchor_weight apply to smpo/dpo only, not mode='{mode}'")
         if mode_norm == "sft":
@@ -518,6 +518,7 @@ def train_causal_lm(
             t_th = alpha_kl if target_think_alpha is None else target_think_alpha
             t_pl = alpha_kl if target_payload_alpha is None else target_payload_alpha
             r_al = alpha_kl if replay_alpha is None else replay_alpha
+            shards_read = ephemeral_payload_sha256(shard_dir)
             kd_batches = load_offline_topk_batches(
                 shard_dir,
                 tokenizer=tok,
