@@ -253,3 +253,67 @@ def test_R1_1_clean_used_shards_refuses_shards_that_are_not_ephemeral(tmp_path):
     with pytest.raises(ValueError, match="EPHEMERAL-DISTILL"):
         _train_kd(shards, tmp_path / "run", clean_used_shards=True)
     assert _names(shards) == before and not (tmp_path / "run").exists()
+
+
+# ---------------------------------------------------------------------------
+# R1-6: the ephemeral purge deleted the whole tree below the marker, held-out assets and run directories included.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("consumed", [True, False], ids=["consumed", "expired"])
+def test_R1_6_purge_leaves_a_held_out_asset_below_the_marker(tmp_path, consumed):
+    shards = tmp_path / "shards"
+    _capture(shards, ["add two"])
+    if consumed:
+        dg.mark_distill_consumed(shards, run_id="run1")
+    held = shards / "heldout_probe"
+    _jsonl(held / "eval.jsonl", [{"id": "e1", "prompt": "q", "response": "a"}])
+    dg.mark_asset(held, asset_id="probe", kind="evals")
+    age = None if consumed else 0
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=age, dry_run=False)
+    assert dg.verify_asset(held).errors == []
+    assert receipt.protected_skipped == [str(held)]
+    assert {p.name for p in shards.iterdir()} == {dg.EPHEMERAL_DISTILL_MARKER, RECEIPT, "heldout_probe"}
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["captured", "captured_and_marked"])
+def test_R1_6_clean_used_shards_keeps_a_run_inside_the_shard_directory(tmp_path, marked):
+    shards = tmp_path / "exp"
+    _capture(shards, ["add two", "add three"])
+    if marked:
+        dg.mark_asset(shards, asset_id="exp", kind="datasets", ephemeral_distill=True)
+    peft_dir = _train_kd(shards, shards / "student_run", clean_used_shards=True)
+    assert (peft_dir / "adapter_model.safetensors").is_file()
+    assert (shards / "student_run" / "stage_receipt.json").is_file()
+    assert {p.name for p in shards.iterdir()} == {dg.EPHEMERAL_DISTILL_MARKER, RECEIPT, "student_run"}
+
+
+def test_R1_6_purge_of_marked_traces_takes_only_what_was_marked(tmp_path):
+    traces = tmp_path / "traces"
+    _jsonl(traces / "data" / "part" / "train.jsonl", [{"id": "1", "prompt": "q", "response": "<think>t</think>a"}])
+    dg.mark_asset(traces, asset_id="traces", kind="datasets", ephemeral_distill=True)
+    (traces / "run").mkdir()
+    (traces / "run" / "adapter.safetensors").write_bytes(b"weights")
+    _jsonl(traces / "data" / "probe" / "eval.jsonl", [{"id": "e1"}])
+    (traces / "data" / "probe" / dg.NEVER_TRAIN_MARKER).write_text("held out\n", encoding="utf-8")
+    dg.mark_distill_consumed(traces, run_id="run1")
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert [c.reason for c in receipt.cleaned] == ["consumed_ephemeral_distillation"]
+    assert _names(traces) == sorted(
+        [
+            dg.EPHEMERAL_DISTILL_MARKER, RECEIPT, "run/adapter.safetensors",
+            "data/probe/eval.jsonl", f"data/probe/{dg.NEVER_TRAIN_MARKER}",
+        ]
+    )
+    assert not (traces / "data" / "part").exists()
+
+
+def test_R1_6_files_that_no_manifest_accounts_for_are_reported_not_deleted(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "notes.txt").write_text("not a shard\n", encoding="utf-8")
+    marker = {"marker": "EPHEMERAL-DISTILL", "consumed_by_runs": [{"run_id": "run1"}]}
+    (scratch / dg.EPHEMERAL_DISTILL_MARKER).write_text(json.dumps(marker), encoding="utf-8")
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(scratch)]
+    assert (scratch / "notes.txt").is_file()

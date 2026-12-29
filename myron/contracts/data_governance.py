@@ -31,6 +31,7 @@ from myron.contracts.library_bridge import (
 NEVER_TRAIN_MARKER = "NEVER-TRAIN.txt"
 SEALED_MARKER = "SEALED_ON_DRIVE.txt"
 EPHEMERAL_DISTILL_MARKER = "EPHEMERAL-DISTILL.txt"
+PURGE_RECEIPT = "PURGED_EPHEMERAL_RECEIPT.json"
 METADATA_STUB_ZST = "METADATA.tar.zst"
 METADATA_STUB_GZ = "METADATA.tar.gz"
 
@@ -77,11 +78,13 @@ _GOVERNANCE_ROOT_MARKERS: frozenset[str] = frozenset(
         EPHEMERAL_DISTILL_MARKER,
         NEVER_TRAIN_MARKER,
         SEALED_MARKER,
-        "PURGED_EPHEMERAL_RECEIPT.json",
+        PURGE_RECEIPT,
         METADATA_STUB_ZST,
         METADATA_STUB_GZ,
     }
 )
+# What capture_topk_shards and the external packers call their files, for a capture that never got to list them.
+_SHARD_FILE_RE = re.compile(r"batch_\d+(?:\.safetensors|_meta\.npz)")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1466,15 +1469,73 @@ def mark_distill_consumed(
         dist_md = dict(md.get("distillation") or {})
         dist_md["consumed_by_runs"] = consumed
         md["distillation"] = dist_md
-        build_sha256_manifest(
-            asset_dir=root,
-            asset_id=str(man_doc["id"]),
-            kind=str(man_doc["kind"]),
-            version=str(man_doc.get("version") or "v1"),
-            held_out=bool(man_doc.get("held_out")),
-            metadata=md,
-        )
+        if (root / "shard_manifest.json").is_file():
+            build_sha256_manifest(
+                asset_dir=root,
+                asset_id=str(man_doc["id"]),
+                kind=str(man_doc["kind"]),
+                version=str(man_doc.get("version") or "v1"),
+                held_out=bool(man_doc.get("held_out")),
+                metadata=md,
+            )
+        else:
+            # Here MANIFEST.json is the only list of what a purge may delete. A rebuild would add whatever has arrived
+            # in the directory since it was marked, so only the marker's own entry is brought up to date.
+            size = ephem_p.stat().st_size
+            for rec in man_doc["files"]:
+                if rec["path"] == EPHEMERAL_DISTILL_MARKER:
+                    man_doc["total_bytes"] += size - rec["bytes"]
+                    rec.update(bytes=size, sha256=sha256_file(ephem_p))
+            man_p.write_text(json.dumps({**man_doc, "metadata": md}, indent=2) + "\n", encoding="utf-8")
     return doc
+
+
+def _ephemeral_files(root: Path) -> list[Path]:
+    """The files that make up an ephemeral asset, manifests last so that a purge cut short can be resumed.
+
+    They are the ones its own manifest lists and, among shards, the batches of a capture that never got to write one.
+    Anything else below the marker (a run directory, a held-out asset, notes) is not part of the asset.
+    """
+    shard_man, man = root / "shard_manifest.json", root / "MANIFEST.json"
+    found: list[Path] = []
+    if shard_man.is_file() or not man.is_file():
+        doc = json.loads(shard_man.read_text(encoding="utf-8")) if shard_man.is_file() else {}
+        own = {str(rec[key]) for rec in doc.get("batches") or [] for key in ("file", "meta_file")}
+        own |= {str(rec["file"]) for rec in doc.get("sidecar_files") or []}
+        found = [p for p in root.iterdir() if p.name in own or _SHARD_FILE_RE.fullmatch(p.name)]
+    else:
+        own = {str(rec["path"]) for rec in json.loads(man.read_text(encoding="utf-8"))["files"]}
+        separate = {NEVER_TRAIN_MARKER, SEALED_MARKER, EPHEMERAL_DISTILL_MARKER, "MANIFEST.json"}
+        for base, dirs, names in os.walk(root):
+            here = Path(base)
+            if here != root and not separate.isdisjoint((*dirs, *names)):
+                dirs[:] = []  # a directory with a marker or a manifest is an asset of its own
+                continue
+            found += [here / name for name in names if (here / name).relative_to(root).as_posix() in own]
+    found = [p for p in found if p.parent != root or p.name not in _GOVERNANCE_ROOT_MARKERS]
+    found += [shard_man, *((root / "README.md", man) if man.is_file() else ())]
+    return [p for p in found if p.is_file() and not p.is_symlink()]
+
+
+def _purge_ephemeral(root: Path, reason: str) -> int:
+    """Delete the files of an ephemeral asset, leave its marker with a receipt, and return the bytes this freed."""
+    before = _dir_bytes(root)
+    deleted = 0
+    for fp in _ephemeral_files(root):
+        deleted += fp.stat().st_size
+        fp.unlink()
+        folder = fp.parent
+        while folder != root and not any(folder.iterdir()):
+            folder.rmdir()
+            folder = folder.parent
+    receipt = {
+        "status": "PURGED_EPHEMERAL_DISTILL",
+        "reason": reason,
+        "purged_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reclaimed_bytes": deleted,
+    }
+    (root / PURGE_RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return max(0, before - _dir_bytes(root))
 
 
 def _dir_bytes(path: Path) -> int:
@@ -1500,7 +1561,10 @@ def clean_workspace_storage(
     clean_intermediate_checkpoints: bool = False,
     dry_run: bool = True,
 ) -> StorageCleanupReceipt:
-    """Enforce disk ceilings and clean consumed ephemeral distillation shards while strictly defending held-out evals and unsealed datasets."""
+    """Enforce disk ceilings and clean consumed ephemeral distillation shards while strictly defending held-out evals and unsealed datasets.
+
+    A purge deletes the files the ephemeral asset's own manifests list and nothing else below its marker.
+    """
     root_paths = [Path(r).resolve() for r in roots]
     before_bytes = sum(_dir_bytes(r) for r in root_paths if r.exists())
     ceiling_bytes = int(ceiling_gib * (1024**3)) if ceiling_gib is not None else None
@@ -1529,9 +1593,18 @@ def clean_workspace_storage(
 
             ephem_p = cur / EPHEMERAL_DISTILL_MARKER
             if ephem_p.is_file():
-                dirs[:] = []
+                # The walk goes on below the marker: a run or a held-out asset in there is judged on its own.
                 if not is_ephemeral_asset(cur):
                     protected_skipped.append(str(cur))
+                    continue
+                try:
+                    files = _ephemeral_files(cur)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    protected_skipped.append(str(cur))  # its manifest does not say what belongs to it
+                    continue
+                if not files:
+                    if not (cur / PURGE_RECEIPT).is_file():
+                        protected_skipped.append(str(cur))
                     continue
                 try:
                     ep_doc = json.loads(ephem_p.read_text(encoding="utf-8"))
@@ -1539,15 +1612,7 @@ def clean_workspace_storage(
                     ep_doc = {}
                 consumed = bool(ep_doc.get("consumed_by_runs"))
                 age_h = (now_s - ephem_p.stat().st_mtime) / 3600.0
-                keep_meta = {EPHEMERAL_DISTILL_MARKER, "PURGED_EPHEMERAL_RECEIPT.json"}
-                reclaim_b = sum(
-                    fp.stat().st_size
-                    for b2, _, n2 in os.walk(cur)
-                    for nm in n2
-                    if (fp := Path(b2) / nm).is_file() and fp.name not in keep_meta
-                )
-                if reclaim_b == 0:
-                    continue
+                reclaim_b = sum(fp.stat().st_size for fp in files)
                 if clean_consumed_distill and consumed:
                     candidates.append(
                         CleanupCandidate(
@@ -1595,27 +1660,7 @@ def clean_workspace_storage(
         c_path = Path(cand.path)
         if not dry_run:
             if cand.reason.startswith(("consumed_ephemeral_distillation", "expired_ephemeral_distillation")):
-                keep_meta = {EPHEMERAL_DISTILL_MARKER, "PURGED_EPHEMERAL_RECEIPT.json"}
-                freed_here = 0
-                for b2, _, n2 in os.walk(c_path, topdown=False):
-                    for nm in n2:
-                        fp = Path(b2) / nm
-                        if fp.name not in keep_meta and fp.is_file() and not fp.is_symlink():
-                            freed_here += fp.stat().st_size
-                            fp.unlink()
-                    bp = Path(b2)
-                    if bp != c_path and not any(bp.iterdir()):
-                        bp.rmdir()
-                receipt = {
-                    "status": "PURGED_EPHEMERAL_DISTILL",
-                    "reason": cand.reason,
-                    "purged_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "reclaimed_bytes": freed_here,
-                }
-                (c_path / "PURGED_EPHEMERAL_RECEIPT.json").write_text(
-                    json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-                )
-                actual_freed = max(0, freed_here - (c_path / "PURGED_EPHEMERAL_RECEIPT.json").stat().st_size)
+                actual_freed = _purge_ephemeral(c_path, cand.reason)
             else:
                 actual_freed = _dir_bytes(c_path)
                 shutil.rmtree(c_path)
