@@ -116,23 +116,52 @@ def parse_eps(text):
     return _unique(rows())
 
 
+def _proxy_scale(
+    raw_eps_2d: Dict[Tuple[float, float], float],
+    default: Dict[Tuple[float, float], float],
+) -> Optional[float]:
+    """Factor from a measured table's unit to the KL-proxy unit of `default`, or None if it is unknown.
+
+    It is read at one rate pair that both tables hold: 4/4, else 3/3, else 2/2, else another diagonal,
+    else an asymmetric pair, nearest to 4 bpw first.
+    """
+    measured = {p: float(v) for p, v in raw_eps_2d.items() if v > 1e-12}
+    if not measured:
+        return 1.0
+
+    def order(pair):
+        return pair[0] != pair[1], pair not in ((4, 4), (3, 3), (2, 2)), abs(pair_bpw(*pair) - 4), pair
+
+    anchor = min(measured.keys() & default.keys(), key=order, default=None)
+    if anchor is None:
+        return None
+    # Only rescale if raw values are unnormalized relative MSE (differing by >2.5x from proxy scale)
+    ratio = default[anchor] / measured[anchor]
+    return ratio if ratio < 0.4 or ratio > 2.5 else 1.0
+
+
+def _require_proxy_scale(raw_eps_2d, default):
+    if _proxy_scale(raw_eps_2d, default) is None:
+        raise ValueError("no measured rate pair has a default distortion that sets the scale of the 2D table; "
+                         "measure 4/4 as well")
+
+
 def normalize_empirical_eps_2d(
     raw_eps_2d: Dict[Tuple[float, float], float],
     sauce: bool = True,
 ) -> Dict[Tuple[float, float], float]:
-    """Scale an empirical held-out relative-MSE table (from `probe-2d`) to the canonical KL-proxy scale
-    at `(4.0, 4.0)` or `(3.0, 3.0)` while preserving 100% of measured marginal slopes and convex-hull dominance."""
+    """Merge an empirical held-out relative-MSE table (from `probe-2d`) into the default table.
+
+    One factor converts every measured value to the canonical KL-proxy scale, so measured marginal slopes
+    and convex-hull dominance are preserved. If the scale is unknown, the measured values are returned
+    alone, unscaled: they cannot be compared with a default.
+    """
     base = dict(DEFAULT_2D_EPS_SAUCE if sauce else DEFAULT_2D_EPS_STOCK)
     if not raw_eps_2d:
         return base
-    scale = 1.0
-    for anchor in ((4.0, 4.0), (3.0, 3.0), (2.0, 2.0)):
-        if anchor in raw_eps_2d and raw_eps_2d[anchor] > 1e-12:
-            # Only rescale if raw values are unnormalized relative MSE (differing by >2.5x from proxy scale)
-            ratio = base[anchor] / float(raw_eps_2d[anchor])
-            if ratio < 0.4 or ratio > 2.5:
-                scale = ratio
-            break
+    scale = _proxy_scale(raw_eps_2d, base)
+    if scale is None:
+        base, scale = {}, 1.0
     for k_pair, val in raw_eps_2d.items():
         base[(float(k_pair[0]), float(k_pair[1]))] = float(val) * scale
     return base
@@ -146,7 +175,10 @@ def load_eps_2d_json(path: str) -> Dict[Tuple[float, float], float]:
             k_to_char(a)
             k_to_char(b)
             yield (a, b), _nonnegative(value)
-    return _unique(rows())
+    table = _unique(rows())
+    for default in (DEFAULT_2D_EPS_SAUCE, DEFAULT_2D_EPS_STOCK):
+        _require_proxy_scale(table, default)
+    return table
 
 
 def k_to_char(k: float) -> str:
@@ -336,9 +368,13 @@ def distortion_table(
 
     The 2D probe emits relative MSE. Explicit 1D points are already in proxy
     units and replace only their diagonal, after normalizing the 2D table.
+    Refuse a 2D table whose scale is unknown: its values would be summed and
+    ranked with proxy units here and in the ledger.
     """
     sauce = recipe.encoder_sauce != "stock"
-    tbl = normalize_empirical_eps_2d(eps_2d, sauce=sauce) if eps_2d else dict(DEFAULT_2D_EPS_SAUCE if sauce else DEFAULT_2D_EPS_STOCK)
+    if eps_2d:
+        _require_proxy_scale(eps_2d, DEFAULT_2D_EPS_SAUCE if sauce else DEFAULT_2D_EPS_STOCK)
+    tbl = normalize_empirical_eps_2d(eps_2d or {}, sauce=sauce)
     if eps_table:
         tbl.update({(k, k): v for k, v in eps_table.items()})
     for gu, kd in raw_pairs:
