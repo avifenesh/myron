@@ -10,7 +10,7 @@ import statistics as st
 
 from report_expert_shards import fingerprint, profile
 from report_k4_search import ARCHIVE, ROOT, read
-from report_trellis_k4 import ANCHOR_WHEEL, digest, require
+from report_trellis_k4 import ANCHOR_WHEEL, digest, require, source_digest
 
 
 MANIFEST = "743b0246f4676a4d3774b51d19380d617c0461ee7faa17aab26c23ddf881be5d"
@@ -93,7 +93,7 @@ def replay(folder):
     for name, h in source.items():
         if name != "quantize.py":
             sub = "tools/quant" if name.startswith(("profile_", "bench_")) else "myron/quant"
-            require(digest(ROOT / sub / name) == h, "source mismatch: " + name)
+            require(source_digest(ROOT / sub / name, h) == h, "source mismatch: " + name)
     require(cfg["source"] == source and cfg["gpu"] == program["name"] and cfg["pinned"] is True
             and all(cfg[k] == program[k] for k in ("torch", "triton", "library", "upstream"))
             and (folder / "exit.txt").read_text().strip() == "0", "program mismatch")

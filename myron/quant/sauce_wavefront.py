@@ -10,7 +10,9 @@ def _feedback(W, LK, LN, E, R, T, diag, first, K: tl.constexpr, N: tl.constexpr)
     # One program per tile. R is E @ LN, stored in transposed tile order.
     # Before encoding (a,c), R[b,c] for b>a is final. R[a,c] is missing
     # only E[a,c], since the diagonal blocks of both LDL factors are I.
-    i, batch = tl.program_id(0), tl.program_id(1)
+    # The int64 batch index makes every offset int64: LK holds 2 * experts *
+    # hidden**2 elements, past int32 from 51 experts at hidden size 4608.
+    i, batch = tl.program_id(0), tl.program_id(1).to(tl.int64)
     a = first + i
     c = diag - a
     row = tl.arange(0, 16)[:, None]
@@ -33,7 +35,7 @@ def _feedback(W, LK, LN, E, R, T, diag, first, K: tl.constexpr, N: tl.constexpr)
 
 @triton.jit(do_not_specialize=["diag", "first"])
 def _commit(W, Q, I, P, E, R, Enc, diag, first, K: tl.constexpr, N: tl.constexpr):
-    i, batch = tl.program_id(0), tl.program_id(1)
+    i, batch = tl.program_id(0), tl.program_id(1).to(tl.int64)
     a = first + i
     c = diag - a
     j = tl.arange(0, 256)

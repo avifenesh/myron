@@ -13,7 +13,7 @@ from pathlib import Path
 
 from report_trellis_k4 import (
     ANCHOR_SOURCE, ANCHOR_WHEEL, GROUPED_SOURCE, GROUPED_WHEEL, PAIRED_SOURCE, PAIRED_WHEEL,
-    TRANSPOSE_SOURCE, TRANSPOSE_WHEEL, digest, require,
+    TRANSPOSE_SOURCE, TRANSPOSE_WHEEL, digest, require, source_digest,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -282,7 +282,7 @@ def report(root, *, paired=False, transpose=False, anchor=False):
             if k not in ("quantize.py", "exl3.py"):
                 local = ROOT / ("tools/quant" if k.startswith(("profile_", "bench_", "probe_", "trace_"))
                                 else "myron/quant") / k
-                expected = digest(local)
+                expected = source_digest(local, v)
                 if historical and k == "trellis_k4.cu":
                     # This profile is for the pre-grouping search. Bind it to
                     # the original source and binary, including in the sdist.

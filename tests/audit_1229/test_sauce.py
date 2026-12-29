@@ -1,15 +1,24 @@
 """Audit 2026-12-29, group `sauce`: kill tests, sauce ablations, wavefront kernels and bit allocation.
 
-Each test calls the real code on CPU with small synthetic inputs and fails on the code before the fix.
-References written out here:
+The tests call the real code on CPU with small synthetic inputs. Every finding has at least one test that
+fails on the code before its fix. References written out here:
 - Unit conversion (Q1-1): one factor default / measured at one shared rate pair.
+- Tile layout (Q2-1): numpy's row-major index of a tile in the tensor that wavefront() builds.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import subprocess
+import sys
+import textwrap
+import types
+from pathlib import Path
 
+import numpy as np
 import pytest
+import torch
 
 from myron.quant import allocator as alloc
 from myron.quant.cli import main as quant_cli
@@ -71,3 +80,156 @@ def test_q1_1_table_without_a_shared_pair_is_refused(tmp_path, capsys):
                       "--eps2d-json", str(path), "-o", str(out)]) == 2
     assert "Cannot load calibration" in capsys.readouterr().err
     assert out.read_text() == "existing plan"
+
+
+# ------------------------------------------------------------------------------------------------
+# Q2-1: the wavefront kernels built tensor offsets in int32, which wraps past 2**31 elements
+# ------------------------------------------------------------------------------------------------
+
+
+class _Int:
+    """Triton's integer typing: int32 arithmetic wraps, int64 wins, a Python int takes the other operand's type."""
+
+    def __init__(self, value, dtype=np.int32):
+        self.v = np.asarray(value).astype(dtype)
+
+    def to(self, dtype):
+        return _Int(self.v, dtype)
+
+    def __getitem__(self, key):
+        return _Int(self.v[key], self.v.dtype)
+
+    def __index__(self):
+        return int(self.v)
+
+    def _apply(self, op, other):
+        other = other.v if isinstance(other, _Int) else np.asarray(other, dtype=self.v.dtype)
+        dtype = np.promote_types(self.v.dtype, other.dtype)
+        with np.errstate(over="ignore"):
+            return _Int(op(self.v.astype(dtype), other.astype(dtype)), dtype)
+
+    def __add__(self, other):
+        return self._apply(np.add, other)
+
+    def __sub__(self, other):
+        return self._apply(np.subtract, other)
+
+    def __mul__(self, other):
+        return self._apply(np.multiply, other)
+
+
+class _Ptr:
+    """A tensor name and a signed element offset. Loads and stores only record the offsets they touch."""
+
+    def __init__(self, name, offset=0):
+        self.name, self.offset = name, offset
+
+    def __add__(self, other):
+        return _Ptr(self.name, self.offset + other.v.astype(np.int64))
+
+
+def _run_kernel(monkeypatch, name, program, grid, args):
+    """Run the body of one program of a real wavefront kernel and return the tiles it touches per tensor."""
+    touched = {}
+
+    def access(ptr, value=None):
+        tiles, inside = np.divmod(np.asarray(ptr.offset), 256)
+        assert sorted(set(inside.ravel().tolist())) == list(range(256))
+        touched.setdefault(ptr.name, set()).update(tiles.ravel().tolist())
+        return _Int(inside) if ptr.name == "P" else np.zeros(tiles.shape, np.float32)
+
+    tl = types.ModuleType("triton.language")
+    tl.constexpr, tl.int64, tl.float32 = int, np.int64, np.float32
+    tl.program_id = lambda axis: _Int(program[axis])
+    tl.num_programs = lambda axis: _Int(grid[axis])
+    tl.arange = lambda start, end: _Int(np.arange(start, end))
+    tl.full = np.full
+    tl.dot = lambda a, b, acc, input_precision: acc + a @ b
+    tl.load = tl.store = access
+    triton = types.ModuleType("triton")
+    triton.jit, triton.language = (lambda **options: lambda fn: fn), tl
+    monkeypatch.setitem(sys.modules, "triton", triton)
+    monkeypatch.setitem(sys.modules, "triton.language", tl)
+    path = Path(alloc.__file__).with_name("sauce_wavefront.py")
+    spec = importlib.util.spec_from_file_location("wavefront_with_recorded_offsets", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    getattr(module, name)(*args)
+    return touched
+
+
+@pytest.mark.parametrize("hidden, intermediate, experts", [(4608, 2304, 64), (8192, 8192, 40)])
+def test_q2_1_kernel_offsets_stay_inside_their_tensors_in_a_large_batch(monkeypatch, hidden, intermediate, experts):
+    # Gate and up are stacked, so a batch of experts makes twice as many projections.
+    batch, K, N = 2 * experts, hidden // 16, intermediate // 16
+    assert batch * hidden**2 > 2**31
+    diag, i, last = 200, 3, batch - 1
+    first = max(0, diag + 1 - N)
+    count = min(K, diag + 1) - first
+    a, c = first + i, diag - first - i
+
+    def tiles(rows, cols, *index):
+        return {int(np.ravel_multi_index((last, *index), (batch, rows, cols)))}
+
+    def run(name, tensors):
+        args = [_Ptr(t) for t in tensors] + [_Int(diag), _Int(first), K, N]
+        return _run_kernel(monkeypatch, name, (i, last, 0), (count, batch, 1), args)
+
+    step = {last * count + i}
+    assert run("_feedback", ("W", "LK", "LN", "E", "R", "T")) == {
+        "W": tiles(K, N, a, c),
+        "LK": set().union(*(tiles(K, K, a, b) for b in range(a + 1, K))),
+        "LN": set().union(*(tiles(N, N, c, d) for d in range(c + 1, N))),
+        "E": set().union(*(tiles(K, N, a, d) for d in range(c + 1, N))),
+        "R": set().union(*(tiles(N, K, c, b) for b in range(a, K))),
+        "T": step,
+    }
+    assert run("_commit", ("W", "Q", "I", "P", "E", "R", "Enc")) == {
+        **{t: tiles(K, N, a, c) for t in ("W", "E", "Enc")},
+        "R": tiles(N, K, c, a), "Q": step, "I": step, "P": {0},
+    }
+
+
+_LARGE_BATCH = textwrap.dedent(
+    """
+    import sys, types
+    import torch
+
+    sys.path.insert(0, {repo!r})
+    batch, k, n, device = {batch}, {k}, {n}, {device!r}
+    torch.manual_seed(3)
+    order = torch.randperm(256, device=device)
+    for name in ("exllamav3", "exllamav3.modules", "exllamav3.modules.quant", "exllamav3.modules.quant.exl3_lib"):
+        sys.modules[name] = types.ModuleType(name)
+    sys.modules[name].quantize = types.SimpleNamespace(
+        tensor_core_perm=lambda device: order, tensor_core_perm_i=lambda device: order.argsort())
+    from myron.quant.sauce_wavefront import wavefront
+
+    def grid(tiles, args):
+        codes = (tiles * 8).round()
+        return codes / 8, codes.short()
+
+    w = torch.randn(k, n, device=device)
+    lk, ln = [(torch.randn(d, d, device=device) * 0.004).tril(-16) for d in (k, n)]
+    one, one_codes = wavefront(w[None], lk[None], ln[None], None, quantize_tiles=grid)
+    many, codes = wavefront(*(x.expand(batch, *x.shape) for x in (w, lk, ln)), None, quantize_tiles=grid)
+    same = torch.equal(many[-1], one[0]) and torch.equal(codes[-1], one_codes[0])
+    print("last projection equals the single run:", same)
+    sys.exit(0 if same else 3)
+    """
+)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and importlib.util.find_spec("triton")), reason="needs CUDA and Triton")
+def test_q2_1_last_projection_of_a_large_batch_matches_a_single_run(tmp_path):
+    """104 stacked projections of 4608 x 4608 factors: LK holds 2.2e9 elements, about 10 GB of GPU memory.
+
+    Runs in a subprocess, because an illegal memory access poisons the CUDA context.
+    """
+    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
+        pytest.skip("needs 12 GB of free GPU memory")
+    script = tmp_path / "large_batch.py"
+    repo = str(Path(alloc.__file__).resolve().parents[2])
+    script.write_text(_LARGE_BATCH.format(repo=repo, batch=104, k=4608, n=128, device="cuda"))
+    proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, (proc.stdout + proc.stderr)[-800:]
