@@ -434,3 +434,72 @@ def test_parity_applies_the_adapter_as_trained(packed_base, tmp_path, monkeypatc
         want = trained.model.get_submodule(name).delta_weight()
         got = seen[0].model.get_submodule(name).delta_weight()
         assert torch.allclose(got, want), f"{name}: applied {got.norm() / want.norm():.3f}x the trained delta"
+
+
+# ---------------------------------------------------------------------------
+# DFlash2 data: regeneration shards and agent rows
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def regen(monkeypatch, tmp_path):
+    """Run "dflash2 regen" on prompts named by letters, one row per shard, with stand-ins for vLLM and the tokenizer."""
+    import transformers
+
+    from myron.dflash2 import regen as mod
+
+    class LLM:
+        def __init__(self, **kw):
+            pass
+
+        def generate(self, reqs, params, use_tqdm=False):
+            run.while_generating()
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[7] * 20, finish_reason="stop")]) for _ in reqs]
+
+    vllm = types.ModuleType("vllm")
+    vllm.LLM, vllm.SamplingParams, vllm.TokensPrompt = LLM, lambda **kw: kw, lambda **kw: kw
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    tok = SimpleNamespace(apply_chat_template=lambda messages, **kw: [1, 2, 3])
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tok)
+    out = tmp_path / "regen"
+
+    def run(names):
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text("".join(json.dumps(
+            {"prompt_sha256": f"{ord(n):064x}", "messages": [{"role": "user", "content": n}]}) + "\n" for n in names))
+        monkeypatch.setattr(sys, "argv", ["regen", "--model", "m", "--prompts", str(prompts), "--out-dir", str(out),
+                                          "--shard", "1"])
+        mod.main()
+        return out
+
+    run.while_generating = lambda: None
+    return run
+
+
+def _shas(out):
+    return sorted(json.loads(line)["sha"] for f in out.glob("shard_*.jsonl") for line in f.read_text().splitlines())
+
+
+@pytest.mark.parametrize("removed", ["shard_0000.jsonl", "shard_0002.jsonl", "shard_agent.jsonl"])
+def test_regen_resume_never_replaces_a_finished_shard(regen, removed):
+    out = regen("abc")
+    # tools/dflash2/mkagentrows.py writes this one into the same directory.
+    (out / "shard_agent.jsonl").write_text(json.dumps({"sha": "agent"}) + "\n")
+    regen("abcd")
+    (out / removed).unlink()
+    kept = {f.name: f.read_bytes() for f in out.glob("shard_*.jsonl")}
+    regen("abcdefg")
+    for name, data in kept.items():
+        assert (out / name).read_bytes() == data, f"{name} was replaced"
+    want = [f"{ord(n):064x}" for n in "abcdefg"] + ["agent"] * (removed != "shard_agent.jsonl")
+    assert _shas(out) == sorted(want)
+
+
+def test_two_regen_runs_on_one_directory_keep_each_others_shards(regen, tmp_path):
+    def other_run_publishes():
+        regen.while_generating = lambda: None
+        (tmp_path / "regen" / "shard_0000.jsonl").write_text(json.dumps({"sha": "other run"}) + "\n")
+
+    regen.while_generating = other_run_publishes
+    out = regen("ab")
+    assert _shas(out) == sorted([f"{ord(n):064x}" for n in "ab"] + ["other run"])

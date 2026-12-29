@@ -13,6 +13,9 @@ Rows that stop at the cap keep finish == "length" and the trainer excludes them 
 Writes token ids (prompt rendered by the model's chat template, response as generated), so the
 trainer never re-tokenizes. One JSON object per line:
   {"sha", "domain", "thinking", "prompt_ids", "response_ids", "finish"}
+
+A run resumes by skipping the prompts whose sha is in some shard_*.jsonl of the output directory. Its own
+shards are numbered on from the highest one there, and a finished shard is never replaced.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import time
 
 
@@ -46,6 +50,20 @@ def load_prompts(paths: list[str]) -> list[dict]:
                 seen.add(sha)
                 out.append({"sha": sha, "domain": r.get("domain", "unknown"), "messages": msgs})
     return out
+
+
+def claim_shard(out_dir: str) -> str:
+    """Create the next numbered shard, empty, and return its path. Creating it takes the number: a second run on
+    the same directory gets another one."""
+    taken = [int(m[1]) for f in os.listdir(out_dir) if (m := re.fullmatch(r"shard_(\d+)\.jsonl", f))]
+    n = max(taken, default=-1) + 1
+    while True:
+        path = os.path.join(out_dir, f"shard_{n:04d}.jsonl")
+        try:
+            open(path, "x").close()
+            return path
+        except FileExistsError:
+            n += 1
 
 
 def main() -> None:
@@ -93,7 +111,6 @@ def main() -> None:
         enable_prefix_caching=True,
         max_num_seqs=args.max_seqs,
     )
-    shard_no = len(glob.glob(os.path.join(args.out_dir, "shard_*.jsonl")))
     for s0 in range(0, len(todo), args.shard):
         chunk = todo[s0 : s0 + args.shard]
         reqs, params, metas = [], [], []
@@ -122,7 +139,7 @@ def main() -> None:
         outs = llm.generate(reqs, params, use_tqdm=False)
         n_tok = 0
         n_len = 0
-        path = os.path.join(args.out_dir, f"shard_{shard_no:04d}.jsonl")
+        path = claim_shard(args.out_dir)
         with open(path + ".tmp", "w") as f:
             for (p, thinking, ids), o in zip(metas, outs):
                 c = o.outputs[0]
@@ -136,11 +153,10 @@ def main() -> None:
         os.replace(path + ".tmp", path)
         dt = time.time() - t0
         print(
-            f"shard {shard_no}: {len(outs)} rows, {n_tok} tokens, {n_tok / dt:.0f} tok/s, {dt:.0f} s, "
+            f"{os.path.basename(path)}: {len(outs)} rows, {n_tok} tokens, {n_tok / dt:.0f} tok/s, {dt:.0f} s, "
             f"{n_len} cut at max_new={args.max_new} (finish=length)",
             flush=True,
         )
-        shard_no += 1
 
 
 if __name__ == "__main__":
