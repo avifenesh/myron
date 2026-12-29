@@ -1,0 +1,354 @@
+"""Regressions for `myron quant export` from the audit of 2026-12-29.
+
+cli.main, compressed.export, the gates, the vLLM worker and the receipts are the real ones, on CPU. Stand-ins
+replace what cannot run here: llm-compressor's oneshot, the vllm package the worker imports, and llama.cpp's
+converter and binaries. Each stand-in writes output that names the inputs it was given.
+
+The file is not called test_export.py because tests/quant has one, and pytest cannot collect two test modules
+with the same name in one run.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+
+from myron.quant.export import cli, gate, gguf  # noqa: E402
+
+TAGS = ("cal", "held", "cal2x", "held2x")
+VOCAB = {"<unk>": 0, "<eos>": 1}
+for _tag in TAGS:
+    VOCAB.update({f"{_tag}{i}": len(VOCAB) + i for i in range(150)})
+
+# A checkpoint's scores follow from one of its tensors: the final norm sets the log-prob of every actual token
+# and which token ranks first.
+VLLM = '''
+from pathlib import Path
+from types import SimpleNamespace
+
+from safetensors.numpy import load_file
+
+__version__ = "0.35.0+standin"
+
+
+class SamplingParams(SimpleNamespace):
+    pass
+
+
+class LLM:
+    def __init__(self, model, **kwargs):
+        with open(Path(__file__).with_name("calls.log"), "a") as log:
+            log.write(model + "\\n")
+        self.norm = float(load_file(Path(model) / "model.safetensors")["model.norm.weight"].mean())
+
+    def generate(self, prompts, params):
+        if isinstance(prompts[0], str):
+            return [SimpleNamespace(outputs=[SimpleNamespace(text=" Paris")])]
+        rest = {2000 + j: SimpleNamespace(logprob=-20.0 - j, rank=3 + j) for j in range(params.prompt_logprobs - 2)}
+        first = {1000 + round(10 * self.norm): SimpleNamespace(logprob=-0.1, rank=1)}
+        return [SimpleNamespace(prompt_logprobs=[None] + [
+            {**first, tok: SimpleNamespace(logprob=-self.norm, rank=2), **rest} for tok in p.prompt_token_ids[1:]])
+            for p in prompts]
+'''
+
+# llama.cpp's converter ("python") and tools. Each output spells out what it was made from.
+TOOL = '''#!PYTHON -S
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+root, name, args = Path("ROOT"), os.path.basename(sys.argv[0]), sys.argv[1:]
+
+
+def value(flag):
+    return args[args.index(flag) + 1]
+
+
+def read(path):
+    return Path(path).read_text()
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:8]
+
+
+def log(line):
+    with open(root / "calls.log", "a") as f:
+        f.write(line + "\\n")
+
+
+def save(path, text):
+    trap = root / ("fail-" + name)
+    if trap.exists():  # the tool dies half way through its output, once
+        trap.unlink()
+        Path(path).write_text(text[:len(text) // 2])
+        sys.exit("disk full")
+    Path(path).write_text(text)
+
+
+if name == "python":
+    source = Path(args[1])
+    template = " with chat template" if (source / "chat_template.jinja").exists() else ""
+    log("convert")
+    save(value("--outfile"), "BF16[" + read(source / "weights.txt") + template + "]")
+elif "--version" in args:
+    sys.exit(print("version: 1.2.0 (build 13368, commit " + read(root / "built-from") + ")", file=sys.stderr))
+elif name == "llama-imatrix":
+    ctx, asked = int(value("-c")), int(value("--chunks"))
+    used = min(asked, len(read(value("-f")).split()) // ctx)
+    print(f"compute_imatrix: computing over {used} chunks, n_ctx={ctx}, batch_size=2048, n_seq=4", file=sys.stderr)
+    log(f"imatrix -c {ctx} --chunks {asked}")
+    save(value("-o"), "imatrix[" + read(value("-m")) + " on " + digest(value("-f")) + "]")
+elif name == "llama-quantize":
+    matrix = " " + read(value("--imatrix")) if "--imatrix" in args else ""
+    log("quantize")
+    save(args[-2], args[-1] + "[" + read(args[-3]) + matrix + "]")
+elif name == "llama-perplexity" and "--kl-divergence" in args:
+    log("kl " + read(value("-m")) + " against " + read(value("--kl-divergence-base")))
+    mean = read(root / "mean-kl")
+    print(f"Mean PPL(Q) : 7.0\\nMean PPL(base) : 6.9\\nMean    KLD:   {mean}\\nMaximum KLD:   0.1\\n"
+          "99.9%   KLD:   0.02\\n99.0%   KLD:   0.01\\nSame top p: 99.0")
+elif name == "llama-perplexity":
+    log("base logits")
+    save(value("--kl-divergence-base"), "logits[" + read(value("-m")) + " on " + digest(value("-f")) + "]")
+else:
+    print("Paris")
+'''
+
+
+def _executable(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def _stub(monkeypatch, name, **attrs):
+    module = types.ModuleType(name)
+    vars(module).update(attrs)
+    monkeypatch.setitem(sys.modules, name, module)
+
+
+class Lab:
+    """Everything an export needs, on CPU. `damage` scales the final norm of every compressed export."""
+
+    def __init__(self, root, monkeypatch):
+        self.root, self.damage = root, 1.0
+        self.cal, self.held, self.cal2, self.held2 = (self.text(tag) for tag in TAGS)
+        env = root / "vllm-env"
+        self.vllm_log = _executable(env / "vllm" / "__init__.py", VLLM).with_name("calls.log")
+        _executable(env / "vllm" / "inputs.py", "from types import SimpleNamespace as TokensPrompt\n")
+        self.vllm_python = _executable(env / "python",
+                                       f'#!/bin/sh\nPYTHONPATH="{env}" exec "{sys.executable}" -B "$@"\n')
+        self.llama = self.checkout(root / "llama.cpp")
+        _stub(monkeypatch, "datasets", Dataset=SimpleNamespace(from_dict=lambda rows: rows))
+        _stub(monkeypatch, "llmcompressor", oneshot=self._oneshot)
+        _stub(monkeypatch, "llmcompressor.modifiers")
+        _stub(monkeypatch, "llmcompressor.modifiers.quantization", GPTQModifier=dict, QuantizationModifier=dict)
+
+    def _oneshot(self, model, recipe, **kwargs):
+        model.model.norm.weight.data.mul_(self.damage)
+
+    def checkout(self, root, commit=gguf.LLAMA_CPP_COMMIT, built=None):
+        """A llama.cpp checkout at `commit` whose tools say they were built from `built`."""
+        for part in ("objects", "refs"):
+            (root / ".git" / part).mkdir(parents=True)
+        (root / ".git" / "HEAD").write_text(commit + "\n")
+        (root / "built-from").write_text((built or commit)[:9])
+        (root / "mean-kl").write_text("0.001")
+        tool = TOOL.replace("PYTHON", sys.executable).replace("ROOT", str(root))
+        for name in gguf.TOOLS:
+            _executable(root / "build" / "bin" / name, tool)
+        _executable(root / ".venv-convert" / "bin" / "python", tool)
+        return root
+
+    def text(self, tag, rows=20):
+        rng, path = random.Random(tag), self.root / f"{tag}.jsonl"
+        path.write_text("".join(json.dumps({"text": " ".join(f"{tag}{rng.randrange(150)}" for _ in range(40))}) + "\n"
+                                for _ in range(rows)))
+        return path
+
+    def model(self, name, norm=1.0):
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        path = self.root / name
+        config = transformers.LlamaConfig(vocab_size=len(VOCAB), hidden_size=8, intermediate_size=8,
+                                          num_hidden_layers=1, num_attention_heads=1, max_position_embeddings=64)
+        model = transformers.LlamaForCausalLM(config)
+        torch.nn.init.constant_(model.model.norm.weight, norm)
+        model.save_pretrained(path)
+        words = Tokenizer(models.WordLevel(VOCAB, unk_token="<unk>"))
+        words.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        transformers.PreTrainedTokenizerFast(
+            tokenizer_object=words, unk_token="<unk>", eos_token="<eos>").save_pretrained(path)
+        (path / "weights.txt").write_text(name)
+        return path
+
+    def export(self, model, fmts, out, *extra, cal=None, held=None, calib=("4", "16")):
+        """Exit status of the CLI, with small windows."""
+        sizes = ["--calib-samples", calib[0], "--calib-length", calib[1]] if calib else []
+        return cli.main([str(model), "--format", fmts, "--out", str(out), "--calibration", str(cal or self.cal),
+                         "--heldout", str(held or self.held), "--gate-windows", "4", "--gate-length", "16",
+                         "--vllm-python", str(self.vllm_python), "--llama-cpp", str(self.llama),
+                         "--skip-disk-check", *sizes, *extra])
+
+    @staticmethod
+    def _take(log):
+        lines = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return lines
+
+    def scored(self):
+        """Checkpoints vLLM loaded since the last call."""
+        return self._take(self.vllm_log)
+
+    def llama_calls(self):
+        return self._take(self.llama / "calls.log")
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    monkeypatch.delenv("MYRON_LLAMA_CPP", raising=False)
+    return Lab(tmp_path, monkeypatch)
+
+
+def record(out, fmt):
+    return json.loads((out / fmt / "myron-export.json").read_text())
+
+
+def leftovers(out):
+    return [p for p in (out / ".work").rglob("*") if p.is_file()] if (out / ".work").exists() else []
+
+
+# --- Q10-1, L4-1, L5-1, L6-2, L7-2: nothing an earlier run left in OUT/.work may reach a later export
+
+
+def test_a_format_exported_again_is_scored_again(lab, tmp_path):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+    assert lab.export(model, "fp8", out) == 0
+    assert record(out, "fp8")["verdict"]["verdict"] == "PASS"
+
+    shutil.rmtree(out / "fp8")
+    lab.damage = 5.0
+    lab.scored()
+    assert lab.export(model, "fp8", out, "--ignore", "re:.*mlp.*") == 0
+    assert str(out / "fp8") in lab.scored()
+    again = record(out, "fp8")
+    assert again["verdict"]["verdict"] == "FAIL" and again["gate"]["top1_agreement_pct"] == 0
+    assert again["gate"]["ppl_quant"] == pytest.approx(np.exp(5.0), rel=1e-4)
+
+
+def test_another_model_in_the_same_root_is_compared_with_its_own_bf16_scores(lab, tmp_path):
+    out, clean = tmp_path / "exports", tmp_path / "clean"
+    assert lab.export(lab.model("model-A"), "fp8", out) == 0
+    second = lab.model("model-B", norm=2.0)
+    assert lab.export(second, "nvfp4", out, held=lab.held2) == 0
+    assert lab.export(second, "nvfp4", clean, held=lab.held2) == 0
+    shared = record(out, "nvfp4")
+    assert shared["gate"]["ppl_base"] == pytest.approx(np.exp(2.0), rel=1e-4)
+    assert shared["verdict"]["verdict"] == "PASS"
+    assert shared["gate"] == record(clean, "nvfp4")["gate"]
+
+
+@pytest.mark.parametrize("extra", [(), ("--keep-work",)], ids=["default", "keep-work"])
+def test_a_second_gguf_model_uses_its_own_base_imatrix_and_texts(lab, tmp_path, extra):
+    out, clean, second = tmp_path / "exports", tmp_path / "clean", lab.model("model-B")
+    texts = dict(cal=lab.cal2, held=lab.held2)
+    assert lab.export(lab.model("model-A"), "gguf-q4_k_m", out, *extra) == 0
+    lab.llama_calls()
+    assert lab.export(second, "gguf-q4_k_m", out, *extra, **texts) == 0
+    shared = lab.llama_calls()
+    assert lab.export(second, "gguf-q4_k_m", clean, *extra, **texts) == 0
+    made, expected = ((root / "gguf-q4_k_m" / "model-B-Q4_K_M.gguf").read_text() for root in (out, clean))
+    assert made == expected and "model-A" not in made
+    # The gate lines name the quantized file, the BF16 base and a digest of the text that was scored.
+    assert [c for c in shared if c.startswith("kl")] == [c for c in lab.llama_calls() if c.startswith("kl")]
+
+
+def test_an_interrupted_run_leaves_nothing_for_the_next_one(lab, tmp_path, monkeypatch):
+    model, out = lab.model("step-1000"), tmp_path / "exports"
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gguf, "quantize", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            lab.export(model, "gguf-q8_0", out)
+    assert leftovers(out) == []
+    (model / "weights.txt").write_text("step-2000")
+    assert lab.export(model, "gguf-q8_0", out) == 0
+    assert "step-2000" in (out / "gguf-q8_0" / "step-1000-Q8_0.gguf").read_text()
+
+
+@pytest.mark.parametrize("tool", ["python", "llama-imatrix"])
+def test_half_an_output_of_a_failed_tool_is_not_used_by_the_next_format(lab, tmp_path, tool):
+    model, out, clean = lab.model("model-A"), tmp_path / "exports", tmp_path / "clean"
+    (lab.llama / f"fail-{tool}").touch()
+    assert lab.export(model, "gguf-q5_k_m,gguf-q4_k_m", out) == 1
+    assert "disk full" in record(out, "gguf-q5_k_m")["failed"]
+    assert lab.export(model, "gguf-q4_k_m", clean) == 0
+    made, expected = ((root / "gguf-q4_k_m" / "model-A-Q4_K_M.gguf").read_text() for root in (out, clean))
+    assert made == expected
+
+
+def test_vllm_scores_runs_the_worker_even_when_the_file_exists(tmp_path):
+    npz = tmp_path / "fp8-vllm.npz"
+    np.savez(npz, sample=np.array("an earlier export"))
+    with pytest.raises(FileNotFoundError):
+        gate.vllm_scores(tmp_path / "no-such-python", "new-export", [[1, 2, 3]], npz)
+    failing = _executable(tmp_path / "python", "#!/bin/sh\necho out of memory; exit 1\n")
+    with pytest.raises(RuntimeError, match="out of memory"):
+        gate.vllm_scores(failing, "new-export", [[1, 2, 3]], npz)
+    assert not npz.exists()
+
+
+def test_gguf_gate_scores_the_base_and_text_it_is_given(lab, tmp_path):
+    base, quant = tmp_path / "base.gguf", tmp_path / "quant.gguf"
+    quant.write_text("quant")
+    seen = []
+    for weights, text in (("first", lab.held), ("second", lab.held), ("second", lab.held2)):
+        base.write_text(weights)
+        gguf.gate(lab.llama / "build" / "bin", base, quant, text, tmp_path)
+        seen.append([c for c in lab.llama_calls() if c.startswith("kl")][-1])
+    assert len(set(seen)) == 3 and "logits[first" in seen[0] and "logits[second" in seen[1]
+
+
+def test_formats_of_one_run_share_the_bf16_work(lab, tmp_path):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+    assert lab.export(model, "fp8,nvfp4,gguf-q5_k_m,gguf-q4_k_m", out) == 0
+    assert lab.scored() == [str(model), str(model), str(out / "fp8"), str(out / "nvfp4")]
+    calls = [c.split()[0] for c in lab.llama_calls()]
+    assert [calls.count(c) for c in ("convert", "imatrix", "base", "quantize", "kl")] == [1, 1, 1, 2, 2]
+
+
+def test_work_files_stay_only_when_asked_for(lab, tmp_path, capsys):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+    assert lab.export(model, "fp8,gguf-q8_0", out) == 0
+    assert leftovers(out) == []
+    assert lab.export(model, "gguf-q8_0", out, "--keep-work") == 0
+    kept = {p.name: p for p in leftovers(out)}
+    assert kept["base-bf16.gguf"].read_text() == "BF16[model-A]"
+    assert str(kept["base-bf16.gguf"].parent) in capsys.readouterr().out
+
+
+def test_a_full_disk_points_to_files_of_kept_or_killed_runs(lab, tmp_path, monkeypatch, capsys):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    command = [str(model), "--format", "gguf-q8_0", "--out", str(out), "--llama-cpp", str(lab.llama)]
+    assert cli.main(command) == 2
+    assert ".work" not in capsys.readouterr().err
+    (out / ".work" / "run-killed").mkdir(parents=True)
+    assert cli.main(command) == 2
+    assert f"delete what earlier runs left in {out / '.work'}" in capsys.readouterr().err

@@ -10,17 +10,20 @@ WORKER = Path(__file__).with_name("vllm_worker.py")
 
 
 def vllm_scores(python, model, windows, out_npz, topk=20, max_num_seqs=None):
-    """Prompt log-probs from vLLM, run with `python` (a vLLM environment) in its own process."""
+    """Prompt log-probs from vLLM, run with `python` (a vLLM environment) in its own process.
+
+    Every call scores `model`: `out_npz` is where the worker writes, not a cache."""
     out_npz = Path(out_npz)
-    if not out_npz.exists():
-        wfile = out_npz.with_suffix(".windows.json")
-        wfile.write_text(json.dumps(windows))
-        extra = [str(max_num_seqs)] if max_num_seqs else []
-        proc = subprocess.run([str(python), str(WORKER), str(model), str(wfile), str(out_npz), str(topk), *extra],
-                              capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"vLLM scoring failed for {model}:\n{(proc.stdout + proc.stderr)[-4000:]}")
-    return dict(np.load(out_npz, allow_pickle=False))
+    out_npz.unlink(missing_ok=True)
+    wfile = out_npz.with_suffix(".windows.json")
+    wfile.write_text(json.dumps(windows))
+    extra = [str(max_num_seqs)] if max_num_seqs else []
+    proc = subprocess.run([str(python), str(WORKER), str(model), str(wfile), str(out_npz), str(topk), *extra],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"vLLM scoring failed for {model}:\n{(proc.stdout + proc.stderr)[-4000:]}")
+    with np.load(out_npz, allow_pickle=False) as scores:
+        return dict(scores)
 
 
 def compare(base, quant):

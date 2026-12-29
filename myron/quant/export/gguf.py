@@ -120,10 +120,13 @@ def parse_kld(text):
     return found
 
 
-def gate(bin_dir, base_gguf, quant_gguf, text_file, work, *, ctx=512, chunks=64, gpu_layers=999):
-    """KL(BF16‖quantized), top-1 agreement and perplexity on held-out text, inside llama.cpp."""
+def gate(bin_dir, base_gguf, quant_gguf, text_file, work, *, ctx=512, chunks=64, gpu_layers=999, reuse_base=False):
+    """KL(BF16‖quantized), top-1 agreement and perplexity on held-out text, inside llama.cpp.
+
+    The BF16 logits go to work/base.kld. `reuse_base` takes them from the previous call instead, which must have
+    had the same base, text, ctx and chunks."""
     base_logits = Path(work) / "base.kld"
-    if not base_logits.exists():
+    if not reuse_base:
         _run([Path(bin_dir) / "llama-perplexity", "-m", base_gguf, "-f", text_file, "-c", ctx, "--chunks", chunks,
               "-ngl", gpu_layers, "--kl-divergence-base", base_logits])
     out = _run([Path(bin_dir) / "llama-perplexity", "-m", quant_gguf, "-c", ctx, "--chunks", chunks,

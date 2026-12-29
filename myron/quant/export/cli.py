@@ -3,7 +3,9 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import time
 
 from . import calib, formats, receipt, verdict
@@ -27,7 +29,9 @@ def build_parser():
     p.add_argument("--llama-cpp", type=Path, help="llama.cpp checkout (default: build the pinned tag in ~/.cache)")
     p.add_argument("--ignore", action="append", default=[], help="Extra module patterns to leave unquantized")
     p.add_argument("--trust-remote-code", action="store_true")
-    p.add_argument("--keep-work", action="store_true", help="Keep the BF16 GGUF and gate scores in OUT/.work")
+    p.add_argument("--keep-work", action="store_true",
+                   help="Keep this run's BF16 GGUF, importance matrix and gate scores in OUT/.work (no later run "
+                        "reads them)")
     p.add_argument("--skip-disk-check", action="store_true")
     p.add_argument("--no-repair", action="store_true",
                    help="Do not retry a failing GGUF with sensitive tensors kept in BF16")
@@ -55,13 +59,14 @@ def run(args):
         raise ValueError("compressed-tensors gates need --vllm-python (a vLLM environment), or pass --no-gate")
     src, sha, name = _source(args.model, args.revision)
     if not args.skip_disk_check:
-        import shutil
         source_bytes = sum(p.stat().st_size for p in Path(src).glob("*.safetensors"))
         args.out.mkdir(parents=True, exist_ok=True)
         need, free = formats.disk_needed(fmts, source_bytes), shutil.disk_usage(args.out).free
         if need > free:
+            old = args.out / ".work"
+            clear = f"delete what earlier runs left in {old}, " if old.is_dir() and any(old.iterdir()) else ""
             raise ValueError(f"These formats need about {need / 2**30:.0f} GiB in {args.out} and "
-                             f"{free / 2**30:.0f} GiB is free; export fewer formats or pass --skip-disk-check")
+                             f"{free / 2**30:.0f} GiB is free; {clear}export fewer formats or pass --skip-disk-check")
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(src, trust_remote_code=args.trust_remote_code)
 
@@ -85,33 +90,35 @@ def run(args):
     cal_ids = calib.windows(tok, cal_texts, args.calib_length, args.calib_samples) if need_cal else None
     held_ids = calib.windows(tok, held_texts, args.gate_length, args.gate_windows)
     ignore = tuple(formats.DEFAULT_IGNORE) + tuple(args.ignore)
-    args.out.mkdir(parents=True, exist_ok=True)
-    work = args.out / ".work"
-    work.mkdir(exist_ok=True)
+    (args.out / ".work").mkdir(parents=True, exist_ok=True)
+    # Every run has its own directory: what another one left can come from another model, text or setting.
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=args.out / ".work"))
+    shared = {}  # made once for all formats of this run: the llama.cpp build, the BF16 scores and files
     results = {}
-    llama_holder = {}
     failed = []
-    for fmt in fmts:
-        try:
-            results[fmt.name] = _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
-                                     held_ids, ignore, work, llama_holder)
-        except Exception as exc:  # record the failure and go on to the next format
-            failed.append(fmt.name)
-            out = args.out / fmt.name
-            out.mkdir(parents=True, exist_ok=True)
-            receipt.write(out, dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
-                                    failed=f"{type(exc).__name__}: {exc}"[:4000]))
-            print(f"{fmt.name}: FAILED {type(exc).__name__}: {str(exc)[:300]}", flush=True)
-    if not args.keep_work:
-        for leftover in (work / "base-bf16.gguf", work / "base.kld"):
-            leftover.unlink(missing_ok=True)
+    try:
+        for fmt in fmts:
+            try:
+                results[fmt.name] = _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
+                                         held_ids, ignore, work, shared)
+            except Exception as exc:  # record the failure and go on to the next format
+                failed.append(fmt.name)
+                out = args.out / fmt.name
+                out.mkdir(parents=True, exist_ok=True)
+                receipt.write(out, dict(tool="myron quant export", source=name, source_revision=sha,
+                                        format=fmt.name, failed=f"{type(exc).__name__}: {exc}"[:4000]))
+                print(f"{fmt.name}: FAILED {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+    finally:
+        if args.keep_work:
+            print(f"Work files kept in {work}", flush=True)
+        else:
+            shutil.rmtree(work)
     if failed:
         raise RuntimeError(f"Failed formats: {', '.join(failed)}")
     return results
 
 
-def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids, held_ids, ignore, work,
-         llama_holder):
+def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids, held_ids, ignore, work, shared):
     out = args.out / fmt.name
     start = time.perf_counter()
     rec = dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
@@ -129,10 +136,12 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
             rec["gate"] = dict(skipped=blocked)
         elif not args.no_gate:
             from . import gate
-            base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
-            # Noise floor: the same BF16 model with one sequence per batch instead of many.
-            again = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm-seq1.npz", max_num_seqs=1)
-            noise = gate.compare(base, again)
+            if "bf16_scores" not in shared:
+                base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
+                # Noise floor: the same BF16 model with one sequence per batch instead of many.
+                again = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm-seq1.npz", max_num_seqs=1)
+                shared["bf16_scores"] = base, gate.compare(base, again)
+            base, noise = shared["bf16_scores"]
             quant = gate.vllm_scores(args.vllm_python, out, held_ids, work / f"{fmt.name}-vllm.npz")
             rec["gate"] = gate.compare(base, quant)
             rec["gate"]["noise_floor"] = {k: noise[k] for k in (
@@ -141,31 +150,33 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
             rec["verdict"] = verdict.judge(fmt, rec["gate"], noise)
     else:
         from . import gguf
-        if "llama" not in llama_holder:
-            llama_holder["llama"] = gguf.ensure_llama_cpp(args.llama_cpp)
-        root, bin_dir, commit = llama_holder["llama"]
-        base = work / "base-bf16.gguf"
-        if not base.exists():
-            rec["convert_seconds"] = gguf.convert(root, src, base)
+        if "llama" not in shared:
+            shared["llama"] = gguf.ensure_llama_cpp(args.llama_cpp)
+        root, bin_dir, commit = shared["llama"]
+        if "base" not in shared:
+            rec["convert_seconds"] = gguf.convert(root, src, work / "base-bf16.gguf")
+            shared["base"] = work / "base-bf16.gguf"
+        base = shared["base"]
         out.mkdir(parents=True, exist_ok=True)
         target = out / f"{Path(name).name}-{fmt.scheme}.gguf"
         imat = None
         if fmt.calibrated:
-            imat = work / "imatrix.gguf"
-            if not imat.exists():
+            if "imatrix" not in shared:
                 cal_txt = work / "calibration.txt"
                 cal_txt.write_text("\n\n".join(cal_texts), encoding="utf-8")
-                rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, imat)
+                rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, work / "imatrix.gguf")
+                shared["imatrix"] = work / "imatrix.gguf"
+            imat = shared["imatrix"]
         rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, target, fmt.scheme, imat),
                              imatrix=bool(imat))
         rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
                                **receipt.versions("gguf", "transformers", "torch"))
         if not args.no_gate:
             held_txt = work / "heldout.txt"
-            if not held_txt.exists():
-                held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
+            held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
             rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
-                                    chunks=args.gate_windows)
+                                    chunks=args.gate_windows, reuse_base="base_logits" in shared)
+            shared["base_logits"] = True
             rec["verdict"] = verdict.judge(fmt, rec["gate"])
             if rec["verdict"]["verdict"] == "FAIL" and not args.no_repair:
                 rec["repair"] = _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, rec)
@@ -183,7 +194,8 @@ def _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, r
     for step in formats.GGUF_REPAIR:
         trial = target.with_name(target.stem + ".trial.gguf")
         gguf.quantize(bin_dir, base, trial, fmt.scheme, imat, extra=step["args"])
-        result = gguf.gate(bin_dir, base, trial, held_txt, work, ctx=args.gate_length, chunks=args.gate_windows)
+        result = gguf.gate(bin_dir, base, trial, held_txt, work, ctx=args.gate_length, chunks=args.gate_windows,
+                           reuse_base=True)
         judged = verdict.judge(fmt, result)
         attempts.append(dict(step=step["name"], args=list(step["args"]), gate=result, verdict=judged))
         if judged["verdict"] != "FAIL":
