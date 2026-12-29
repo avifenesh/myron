@@ -354,3 +354,83 @@ bench.run(types.SimpleNamespace(
         proc.kill()
         with contextlib.suppress(ProcessLookupError, TypeError):
             os.kill(pid, signal.SIGKILL)
+
+
+# ---------------------------------------------------------------------------
+# Co-serve parity: the trainer side must apply the adapter exactly as it was trained.
+# ---------------------------------------------------------------------------
+
+
+def test_bench_reaches_parity_at_a_rank_other_than_the_default(rig, monkeypatch):
+    from myron.coserve import parity
+
+    seen = []
+    monkeypatch.setattr(parity, "parity", lambda model, *a, **k: seen.append(model.model.q_proj) or {"ran": True})
+    rec = rig.bench("--modes", "none", "--swap-every", "1", "--rank", "8", "--no-lora-reference")
+    assert rec["parity"] == {"ran": True}
+    assert seen[0].rank == 8 and "chat-c1/no-lora-server" in rec["phases"]
+
+
+@pytest.fixture
+def packed_base(monkeypatch):
+    """The real myron.coserve.base. Its kernels import triton, which is CUDA-only; no kernel runs here."""
+    names = ("triton", "triton.language", "myron.coserve.base", "myron.quant.affine.kernels", "myron.quant.affine.weights")
+    before = {n: sys.modules[n] for n in names if n in sys.modules}
+    if importlib.util.find_spec("triton") is None:
+        for n in names:
+            sys.modules.pop(n, None)
+        lang = types.ModuleType("triton.language")
+        lang.__getattr__ = lambda name: None
+        tri = types.ModuleType("triton")
+        tri.jit, tri.language = lambda f=None, **k: f if f is not None else (lambda g: g), lang
+        sys.modules.update({"triton": tri, "triton.language": lang})
+    import myron.coserve.base as base
+
+    for n in ("triton", "triton.language"):  # torch probes for the real package later
+        if n not in before:
+            sys.modules.pop(n, None)
+
+    class Trunk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            codes, grid = torch.zeros((16, 64), dtype=torch.uint8), torch.ones((16, 4, 2), dtype=torch.float16)
+            self.q_proj = base.PackedLinear(codes, grid, 8, 16)
+            self.o_proj = base.PackedLinear(codes.clone(), grid.clone(), 8, 16)
+
+    class LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = Trunk()
+            self.lm_head = nn.Linear(16, 32, bias=False)
+
+    monkeypatch.setattr(base, "load_base", lambda path, device="cuda": (LM(), {}))
+    yield base
+    for n in names:
+        sys.modules.pop(n, None)
+    sys.modules.update(before)
+
+
+@pytest.mark.parametrize("rank,alpha", [(16, 32.0), (32, 32.0), (16, 16.0), (1, 32.0)])
+def test_parity_applies_the_adapter_as_trained(packed_base, tmp_path, monkeypatch, rank, alpha):
+    import transformers
+
+    from myron.coserve import cli, parity
+    from myron.hf import save_peft_pretrained
+
+    trained, _ = packed_base.load_base("b")
+    packed_base.inject(trained, ["q_proj", "o_proj"], rank, alpha)
+    torch.manual_seed(0)
+    for m in trained.modules():
+        if isinstance(m, LoRALinear):
+            nn.init.normal_(m.lora_b)
+    save_peft_pretrained(trained, tmp_path / "adapter", base_model_name_or_path="base")
+    (tmp_path / "held.jsonl").write_text(json.dumps({"text": "a" * 2000}) + "\n")
+
+    seen = []
+    monkeypatch.setattr(parity, "parity", lambda model, *a, **k: seen.append(model) or {})
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
+    cli.main(["parity", "b", str(tmp_path / "adapter"), "--heldout", str(tmp_path / "held.jsonl")])
+    for name in ("q_proj", "o_proj"):
+        want = trained.model.get_submodule(name).delta_weight()
+        got = seen[0].model.get_submodule(name).delta_weight()
+        assert torch.allclose(got, want), f"{name}: applied {got.norm() / want.norm():.3f}x the trained delta"

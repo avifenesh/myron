@@ -7,26 +7,6 @@ from pathlib import Path
 DEFAULT_TARGETS = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"
 
 
-def load_adapter(model, adapter_dir):
-    """Copy a PEFT adapter written by save_peft_pretrained back into the model's LoRALinear modules."""
-    import torch
-    from safetensors.torch import load_file
-
-    from myron.adapters.lora import LoRALinear
-    tensors = load_file(str(Path(adapter_dir) / "adapter_model.safetensors"))
-    n = 0
-    for name, mod in model.named_modules():
-        if isinstance(mod, LoRALinear):
-            pre = f"base_model.model.{name}"
-            with torch.no_grad():
-                mod.lora_a.copy_(tensors[pre + ".lora_A.weight"])
-                mod.lora_b.copy_(tensors[pre + ".lora_B.weight"])
-            n += 1
-    if n == 0 or 2 * n != len(tensors):
-        raise ValueError(f"Adapter has {len(tensors)} tensors for {n} LoRA modules")
-    return n
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(prog="myron coserve", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -77,9 +57,6 @@ def main(argv=None):
     q.add_argument("--endpoint", default="http://127.0.0.1:8000")
     q.add_argument("--windows", type=int, default=8)
     q.add_argument("--seq", type=int, default=512)
-    q.add_argument("--rank", type=int, default=16)
-    q.add_argument("--alpha", type=float, default=32.0)
-    q.add_argument("--targets", default=DEFAULT_TARGETS)
 
     b = sub.add_parser("bench", help="Serving latency and training rate with the trainer off, greedy, polite, idle")
     b.add_argument("--base", required=True, help="compressed-tensors W4A16/W8A16 checkpoint directory")
@@ -115,12 +92,16 @@ def main(argv=None):
     elif args.cmd == "parity":
         from transformers import AutoTokenizer
 
+        from myron.hf import load_peft_pretrained
+
         from .base import inject, load_base
         from .parity import parity
         from .train import read_jsonl_texts, token_windows
         model, _ = load_base(args.base)
-        inject(model, args.targets.split(","), args.rank, args.alpha)
-        load_adapter(model, args.adapter)
+        # inject wraps the packed layers; the loader then checks and applies the adapter exactly as its config says.
+        cfg = json.loads((Path(args.adapter) / "adapter_config.json").read_text())
+        inject(model, cfg["target_modules"], cfg["r"], cfg["lora_alpha"])
+        load_peft_pretrained(model, args.adapter)
         model.eval()
         tok = AutoTokenizer.from_pretrained(args.base)
         windows = token_windows(tok, read_jsonl_texts(args.heldout), args.seq, limit=args.windows)
