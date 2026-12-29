@@ -9,6 +9,7 @@ from myron.cli import main, train_causal_lm
 from myron.contracts import LeakageGuard
 from myron.contracts.jsonl_audit import run_leak_audit
 from myron.data import normalize_chat_messages
+from myron.quant.export import calib
 
 # 42 words on five lines of eight or nine, so no single line holds a 12-word span.
 TASK = """Write a function that merges two sorted linked lists
@@ -300,3 +301,36 @@ def test_repeated_samples_of_a_task_are_no_wrapper(tmp_path):
     leaked = {"id": "t1", "prompt": "Solve this. " + tasks[0], "response": "ok"}
     receipt = _audit(tmp_path, [leaked], held)
     assert not receipt.passed and receipt.shingle_hits == 1
+
+
+# R2-10: rows without a single word
+
+
+CLEAN = {"prompt": "A normal prompt", "response": "ok"}
+
+
+def test_a_scene_break_does_not_stop_the_calibration_check(tmp_path):
+    book = tmp_path / "book.txt"
+    book.write_text("The first paragraph of a calibration book.\n\n* * *\n\nThe second paragraph.\n", encoding="utf-8")
+    texts = calib.read_texts(book)
+    receipt = calib.check_disjoint(texts, ["A held-out paragraph about something else.", "* * *"])
+    assert receipt.passed and receipt.total_rows == len(texts) == 3
+    with pytest.raises(ValueError, match="overlap"):
+        calib.check_disjoint([*texts, TASK], ["* * *", TASK])
+
+
+@pytest.mark.parametrize(
+    "row", [{"text": "* * *"}, {"prompt": "\U0001f600", "response": "\U0001f44d"}, {"prompt": "...", "response": "?!"}]
+)
+def test_a_wordless_row_has_nothing_to_compare(tmp_path, row):
+    held = {"prompt": "Another question"}
+    for train, evals in (([CLEAN, row], [held]), ([CLEAN], [held, row])):
+        receipt = _audit(tmp_path, train, evals)
+        assert receipt.passed and receipt.total_rows == len(train)
+
+
+@pytest.mark.parametrize("rows", [[], [{}], [{"text": " "}], [{"text": "* * *"}], [CLEAN, {}], [CLEAN, {"text": None}]])
+def test_a_file_still_needs_text_or_a_group(tmp_path, rows):
+    for train, evals in ((rows, [CLEAN]), ([CLEAN], rows)):
+        with pytest.raises(ValueError, match="audit"):
+            _audit(tmp_path, train, evals)

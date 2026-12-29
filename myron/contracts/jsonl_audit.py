@@ -63,10 +63,11 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 exact.add(normalize_text(" ".join(text.inputs)))
                 exact.discard("")
             group = group_key(row)
-            unasked = text.outputs + text.other + text.system
-            if not (exact or raw_hex or group or any(normalize_text(s) for s in unasked)):
+            said = text.inputs + text.outputs + text.other + text.system
+            if not (said or spec or raw_hex or group):
                 raise ValueError(f"No auditable text or group at line {line_no}")
-            read = True
+            # A scene break or an emoji has no word that could overlap. It cannot make a file auditable either.
+            read = read or bool(raw_hex or group or exact or any(normalize_text(s) for s in said))
             # A row that names its content stands for that content alone, not for the prompt around it.
             focused = bool(spec or raw_hex)
             yield _Item(
@@ -83,7 +84,7 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 () if focused else text.unread,
             )
     if not read:
-        raise ValueError("Empty audit input")
+        raise ValueError(f"Empty audit input: no row of {path.name} has text, hex or a group")
 
 
 class _HeldOutSpans:
@@ -139,7 +140,8 @@ def run_leak_audit(
     A short run of words that many eval rows share is a prompt wrapper, not evidence. Rows whose
     only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer shared run is
     held-out content. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
-    Count each training row at most once per criterion. Empty or unreadable inputs raise.
+    Count each training row at most once per criterion. A row without a single word has nothing
+    to compare and passes. Empty or unreadable inputs raise.
     """
     if not train_paths or not eval_paths:
         raise ValueError("Provide both training and evaluation inputs")
