@@ -12,6 +12,7 @@ LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
 LLAMA_CPP_TAG = "v1.2.0"
 LLAMA_CPP_COMMIT = "7b923e60af99239b876f33c192b736623ab573cf"
 TOOLS = ("llama-quantize", "llama-imatrix", "llama-perplexity", "llama-simple")
+IMATRIX_CTX, IMATRIX_CHUNKS = 512, 128
 
 
 def _run(argv, **kw):
@@ -79,10 +80,16 @@ def convert(root, source, out_file, python=None):
     return round(time.perf_counter() - start, 1)
 
 
-def imatrix(bin_dir, base_gguf, text_file, out_file, *, ctx=512, chunks=128, gpu_layers=999):
+def imatrix(bin_dir, base_gguf, text_file, out_file, *, ctx=IMATRIX_CTX, chunks=IMATRIX_CHUNKS, gpu_layers=999,
+            used=None):
+    """Importance matrix from the first `chunks` windows of `ctx` tokens. A shorter text gives fewer: the dict
+    `used` receives the number llama-imatrix reports."""
     start = time.perf_counter()
-    _run([Path(bin_dir) / "llama-imatrix", "-m", base_gguf, "-f", text_file, "-o", out_file,
-          "-c", ctx, "--chunks", chunks, "-ngl", gpu_layers])
+    log = _run([Path(bin_dir) / "llama-imatrix", "-m", base_gguf, "-f", text_file, "-o", out_file,
+                "-c", ctx, "--chunks", chunks, "-ngl", gpu_layers])
+    reported = re.search(r"computing over (\d+) chunks", log)
+    if used is not None and reported:
+        used["chunks"] = int(reported.group(1))
     return round(time.perf_counter() - start, 1)
 
 

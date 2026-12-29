@@ -615,3 +615,32 @@ def test_tether_training_refuses_protected_rows(protected, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["tether", "--harvest-glob", str(path.with_name("shard_*.jsonl"))])
     with pytest.raises(PermissionError, match="shard_00000"):
         train.main()
+
+
+# --- Q10-6: the calibration sizes reach the importance matrix, and are asked only of formats that use them
+
+
+def test_a_gguf_export_needs_only_the_text_its_importance_matrix_reads(lab, tmp_path):
+    # 80,000 words: the importance matrix reads 65,536 by default, the compressed formats 524,288.
+    assert lab.export(lab.model("model-A"), "gguf-q4_k_m", tmp_path, cal=lab.text("cal", rows=2000), calib=None) == 0
+    assert "imatrix -c 512 --chunks 128" in lab.llama_calls()
+    assert record(tmp_path, "gguf-q4_k_m")["export"]["imatrix"] == {"ctx": 512, "chunks": 128}
+
+
+def test_the_receipt_counts_the_chunks_a_short_text_gave(lab, tmp_path):
+    assert lab.export(lab.model("model-A"), "gguf-q4_k_m", tmp_path, calib=None) == 0  # 800 words
+    assert record(tmp_path, "gguf-q4_k_m")["export"]["imatrix"] == {"ctx": 512, "chunks": 1}
+
+
+def test_calibration_sizes_apply_to_every_calibrated_format(lab, tmp_path):
+    assert lab.export(lab.model("model-A"), "nvfp4,gguf-q4_k_m,gguf-q8_0", tmp_path, calib=("5", "32")) == 0
+    assert "imatrix -c 32 --chunks 5" in lab.llama_calls()
+    assert record(tmp_path, "gguf-q4_k_m")["export"]["imatrix"] == {"ctx": 32, "chunks": 5}
+    assert record(tmp_path, "gguf-q8_0")["export"]["imatrix"] is False
+    made = record(tmp_path, "nvfp4")["export"]
+    assert (made["calibration_windows"], made["calibration_length"]) == (5, 32)
+
+
+def test_an_export_without_a_gate_needs_no_heldout_windows(lab, tmp_path):
+    short = lab.text("held", rows=1)
+    assert lab.export(lab.model("model-A"), "gguf-q8_0", tmp_path, "--no-gate", held=short) == 0

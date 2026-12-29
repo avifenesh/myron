@@ -8,12 +8,13 @@ import sys
 import tempfile
 import time
 
-from . import calib, compressed, formats, receipt, verdict
+from . import calib, compressed, formats, gate, gguf, receipt, verdict
 
 # Weights in formats the export does not read. All other files of a repository are downloaded: a list of wanted
 # files silently loses the ones it does not know, as it lost chat_template.jinja.
 UNREAD_WEIGHTS = ["*.bin", "*.pt", "*.pth", "*.ckpt", "*.h5", "*.msgpack", "*.ot", "*.onnx", "*.onnx_data*",
                   "*.gguf", "*.tflite", "*.nemo", "*.npz", "*.mlmodel"]
+CALIB_SAMPLES, CALIB_LENGTH = 256, 2048  # for compressed-tensors; the GGUF importance matrix has its own defaults
 
 
 def build_parser():
@@ -28,8 +29,10 @@ def build_parser():
     p.add_argument("--out", type=Path, required=True, help="Output root; one subdirectory per format")
     p.add_argument("--calibration", type=Path, help="JSONL (field 'text') or text file; default: pinned UltraChat")
     p.add_argument("--heldout", type=Path, help="JSONL or text file for the gate; default: pinned WikiText-2 test")
-    p.add_argument("--calib-samples", type=int, default=256)
-    p.add_argument("--calib-length", type=int, default=2048)
+    p.add_argument("--calib-samples", type=int, help=f"Calibration windows (default: {CALIB_SAMPLES}, and "
+                                                     f"{gguf.IMATRIX_CHUNKS} for a GGUF importance matrix)")
+    p.add_argument("--calib-length", type=int, help=f"Tokens per calibration window (default: {CALIB_LENGTH}, and "
+                                                    f"{gguf.IMATRIX_CTX} for a GGUF importance matrix)")
     p.add_argument("--gate-windows", type=int, default=64)
     p.add_argument("--gate-length", type=int, default=512)
     p.add_argument("--no-gate", action="store_true", help="Skip the quality gate (not recommended)")
@@ -62,7 +65,7 @@ def _texts(args):
         cal = dict(path=str(args.calibration), sha256=receipt.sha256(args.calibration))
     else:
         n, c, s = calib.DEFAULT_CALIBRATION
-        cal_texts, cal_sha = calib.hub_texts(n, c, s, limit=args.calib_samples * 4)
+        cal_texts, cal_sha = calib.hub_texts(n, c, s, limit=(args.calib_samples or CALIB_SAMPLES) * 4)
         cal = dict(dataset=n, split=s, revision=cal_sha)
     if args.heldout:
         held_texts = calib.read_texts(args.heldout)
@@ -81,7 +84,8 @@ def _request(args, fmt, source, data, gpu):
     if fmt.kind == "compressed":
         request.update(ignore=[*formats.DEFAULT_IGNORE, *args.ignore], trust_remote_code=args.trust_remote_code)
         if fmt.calibrated:
-            request.update(calib_samples=args.calib_samples, calib_length=args.calib_length)
+            request.update(calib_samples=args.calib_samples or CALIB_SAMPLES,
+                           calib_length=args.calib_length or CALIB_LENGTH)
     skipped = "--no-gate" if args.no_gate else formats.vllm_gate_blocked(fmt, gpu.get("capability"))
     if skipped:
         request["gate"] = dict(skipped=skipped)
@@ -112,7 +116,8 @@ def run(args):
     fmts = [formats.get(name) for name in dict.fromkeys(n.strip() for n in args.format.split(",")) if name]
     if not fmts:
         raise ValueError("Choose at least one format")
-    if min(args.calib_samples, args.calib_length, args.gate_windows, args.gate_length) < 1:
+    sizes = (args.calib_samples, args.calib_length, args.gate_windows, args.gate_length)
+    if any(size is not None and size < 1 for size in sizes):
         raise ValueError("Sizes must be positive")
     if not args.no_gate and any(f.engine == "vllm" for f in fmts) and not args.vllm_python:
         raise ValueError("compressed-tensors gates need --vllm-python (a vLLM environment), or pass --no-gate")
@@ -146,9 +151,11 @@ def run(args):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(src, trust_remote_code=args.trust_remote_code)
     calib.check_disjoint(cal_texts, held_texts)
-    need_cal = any(fmt.calibrated for fmt, _ in todo)
-    cal_ids = calib.windows(tok, cal_texts, args.calib_length, args.calib_samples) if need_cal else None
-    held_ids = calib.windows(tok, held_texts, args.gate_length, args.gate_windows)
+    cal_ids = held_ids = None
+    if any(fmt.calibrated and fmt.kind == "compressed" for fmt, _ in todo):
+        cal_ids = calib.windows(tok, cal_texts, args.calib_length or CALIB_LENGTH, args.calib_samples or CALIB_SAMPLES)
+    if not args.no_gate:
+        held_ids = calib.windows(tok, held_texts, args.gate_length, args.gate_windows)
     (args.out / ".work").mkdir(parents=True, exist_ok=True)
     # Every run has its own directory: what another one left can come from another model, text or setting.
     work = Path(tempfile.mkdtemp(prefix="run-", dir=args.out / ".work"))
@@ -208,7 +215,6 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
                                           trust_remote_code=args.trust_remote_code)
         rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
         if not skipped:
-            from . import gate
             if "bf16_scores" not in shared:
                 base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
                 # Noise floor: the same BF16 model with one sequence per batch instead of many.
@@ -222,7 +228,6 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
                 "max_abs_delta_logprob", "ppl_quant")}
             rec["verdict"] = verdict.judge(fmt, rec["gate"], noise)
     else:
-        from . import gguf
         if "llama" not in shared:
             shared["llama"] = gguf.ensure_llama_cpp(args.llama_cpp)
         root, bin_dir, commit = shared["llama"]
@@ -233,16 +238,17 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
         out.mkdir(parents=True, exist_ok=True)
         target = out / _gguf_name(rec["source"], fmt)
         made = work / target.name
-        imat = None
+        imat, size = None, False
         if fmt.calibrated:
             if "imatrix" not in shared:
                 cal_txt = work / "calibration.txt"
                 cal_txt.write_text("\n\n".join(cal_texts), encoding="utf-8")
-                rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, work / "imatrix.gguf")
-                shared["imatrix"] = work / "imatrix.gguf"
-            imat = shared["imatrix"]
-        rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, made, fmt.scheme, imat),
-                             imatrix=bool(imat))
+                # What is asked for; the call puts the number of chunks a shorter text gave in its place.
+                size = dict(ctx=args.calib_length or gguf.IMATRIX_CTX, chunks=args.calib_samples or gguf.IMATRIX_CHUNKS)
+                rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, work / "imatrix.gguf", **size, used=size)
+                shared["imatrix"] = work / "imatrix.gguf", size
+            imat, size = shared["imatrix"]
+        rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, made, fmt.scheme, imat), imatrix=size)
         # A finished export stays in place until the one that replaces it is finished too. Without one, the file
         # goes there now, so that a gate that crashes leaves it beside its failure record.
         if receipt.finished(out) is None:
