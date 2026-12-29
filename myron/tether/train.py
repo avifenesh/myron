@@ -35,6 +35,8 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer
 
+from myron.contracts.leak_guard import row_is_held_out
+from myron.contracts.library_bridge import training_blocked
 from myron.tether.model import (
     Qwen4TetherConfig,
     Qwen4TetherModel,
@@ -1509,17 +1511,22 @@ def main() -> None:
     raw_rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for fp in sorted(glob.glob(args.harvest_glob)):
+        if training_blocked(Path(fp)):
+            raise PermissionError(f"Training on {fp} refused: it belongs to a NEVER-TRAIN, held-out or sealed asset")
         with open(fp, encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.strip():
                     continue
                 try:
                     r = json.loads(line)
-                    if r["id"] not in seen_ids:
-                        seen_ids.add(r["id"])
-                        raw_rows.append(r)
+                    seen = r["id"] in seen_ids
                 except Exception:
-                    pass
+                    continue
+                if row_is_held_out(r):
+                    raise PermissionError(f"Training on {fp} refused: it has a row marked as held out or never-train")
+                if not seen:
+                    seen_ids.add(r["id"])
+                    raw_rows.append(r)
 
     if is_master:
         print(f"[train] Loaded {len(raw_rows)} unique harvested conversations from {args.harvest_glob}", flush=True)

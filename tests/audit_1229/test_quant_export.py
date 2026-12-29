@@ -565,3 +565,53 @@ def test_calibration_rows_and_protected_heldout_text_are_accepted(lab, tmp_path)
     (tmp_path / "rows.jsonl").write_text(marked(lab.cal, split="calibration"))
     assert lab.export(lab.model("model-A"), "gguf-q4_k_m", tmp_path / "exports", cal=tmp_path / "rows.jsonl",
                       held=folder / "held.jsonl") == 0
+
+
+# L4-5 also covers training commands that read a path and never asked the guard.
+
+
+@pytest.fixture(params=["marked folder", "held-out row"])
+def protected(request, tmp_path):
+    """Writes one training row that the guard must refuse, because of its folder or because of a flag."""
+    def write(row):
+        folder = tmp_path / "evals" / "v1"
+        folder.mkdir(parents=True)
+        if request.param == "marked folder":
+            (folder.parent / "NEVER-TRAIN.txt").touch()
+        else:
+            row = {**row, "held_out": True}
+        path = folder / "shard_00000.jsonl"
+        path.write_text(json.dumps(row) + "\n")
+        return path
+    return write
+
+
+def test_coserve_training_refuses_protected_text(protected, tmp_path, monkeypatch):
+    from myron.coserve import train
+
+    def load_base(*args, **kwargs):
+        pytest.fail("the trainer went on to load the model")
+
+    _stub(monkeypatch, "myron.coserve.base", load_base=load_base, inject=None)
+    path = protected(dict(text="a held-out task"))
+    with pytest.raises(PermissionError, match="shard_00000"):
+        train.train(SimpleNamespace(train=str(path), heldout=str(path), out=str(tmp_path / "out"), base="base", seed=0))
+
+
+def test_dflash2_training_refuses_protected_rows(protected):
+    from myron.dflash2.train import load_rows
+    path = protected(dict(prompt_ids=[1] * 8, response_ids=[2] * 32, thinking=False, finish="stop"))
+    with pytest.raises(PermissionError, match="shard_00000"):
+        load_rows(str(path.with_name("shard_*.jsonl")), 512)
+
+
+def test_tether_training_refuses_protected_rows(protected, monkeypatch):
+    from myron.tether import train
+    _stub(monkeypatch, "vllm", LLM=None)
+    monkeypatch.setattr(train.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(train, "tok_cache_key",
+                        lambda tok, rows, length: pytest.fail(f"the trainer went on with {len(rows)} rows"))
+    path = protected(dict(id="a", domain="code"))
+    monkeypatch.setattr(sys, "argv", ["tether", "--harvest-glob", str(path.with_name("shard_*.jsonl"))])
+    with pytest.raises(PermissionError, match="shard_00000"):
+        train.main()

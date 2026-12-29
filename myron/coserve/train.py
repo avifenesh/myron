@@ -120,6 +120,9 @@ def init_adapter(base, out, targets, rank, alpha, served_name):
 
 
 def train(args):
+    from myron.contracts.data_governance import assert_trainable_input
+    assert_trainable_input(args.train)
+
     from transformers import AutoTokenizer
 
     from myron.hf import save_peft_pretrained

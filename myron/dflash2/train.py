@@ -35,6 +35,9 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from myron.contracts.leak_guard import row_is_held_out
+from myron.contracts.library_bridge import training_blocked
+
 from .model import D2Config, DFlash2, export_state_dict, load_export, param_count
 from .regen import SAMPLING
 
@@ -68,16 +71,22 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
     A row whose generation stopped at the regen cap (finish == "length") is excluded unless
     keep_length_cut, but only when that cut falls inside the kept window; a longer one is truncated
     before the cut like any other long row.
+
+    A shard below a NEVER-TRAIN marker, or a row marked as held out, raises PermissionError.
     """
     rows = []
     counts = {"read": 0, "kept": 0, "truncated": 0, "finish_length": 0, "dropped_length_cut": 0,
               "dropped_prompt_too_long": 0, "dropped_short": 0, "finish_missing": 0}
     for f in sorted(glob.glob(pattern)):
+        if training_blocked(Path(f)):
+            raise PermissionError(f"Training on {f} refused: it belongs to a NEVER-TRAIN, held-out or sealed asset")
         with open(f) as fh:
             for line in fh:
                 if not line.strip():
                     continue
                 r = json.loads(line)
+                if row_is_held_out(r):
+                    raise PermissionError(f"Training on {f} refused: it has a row marked as held out or never-train")
                 counts["read"] += 1
                 finish = r.get("finish")
                 if finish is None:
