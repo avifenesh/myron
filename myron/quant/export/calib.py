@@ -89,13 +89,18 @@ def windows(tokenizer, texts, length, count):
 
 def check_disjoint(calibration, heldout):
     """LeakageGuard over calibration and held-out text, so the gate never scores text the
-    quantizer was fitted on."""
+    quantizer was fitted on. Pieces without a word, such as a rule or a lone brace, have nothing to compare."""
     from myron.contracts.jsonl_audit import run_leak_audit
+    from myron.contracts.leak_guard import normalize_text
     with tempfile.TemporaryDirectory() as tmp:
-        a, b = Path(tmp) / "calibration.jsonl", Path(tmp) / "heldout.jsonl"
-        a.write_text("".join(json.dumps({"text": t}) + "\n" for t in calibration), encoding="utf-8")
-        b.write_text("".join(json.dumps({"text": t}) + "\n" for t in heldout), encoding="utf-8")
-        audit = run_leak_audit([a], [b], audit_field="text")
+        paths = []
+        for name, texts in (("calibration", calibration), ("held-out", heldout)):
+            rows = [json.dumps({"text": t}) + "\n" for t in texts if normalize_text(t)]
+            if not rows:
+                raise ValueError(f"The {name} text has no words")
+            paths.append(Path(tmp) / f"{name}.jsonl")
+            paths[-1].write_text("".join(rows), encoding="utf-8")
+        audit = run_leak_audit(paths[:1], paths[1:], audit_field="text")
     if not audit.passed:
         raise ValueError(f"Calibration and held-out text overlap: {audit}")
     return audit

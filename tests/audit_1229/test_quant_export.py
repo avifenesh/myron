@@ -26,7 +26,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from myron.quant.export import cli, gate, gguf, receipt  # noqa: E402
+from myron.quant.export import calib, cli, gate, gguf, receipt  # noqa: E402
 
 TAGS = ("cal", "held", "cal2x", "held2x")
 VOCAB = {"<unk>": 0, "<eos>": 1}
@@ -724,3 +724,20 @@ exit 0
         gguf.ensure_llama_cpp()
     assert gguf.ensure_llama_cpp()[2] == gguf.LLAMA_CPP_COMMIT
     assert tools() == {"second"} and not (checkout / ".venv-convert").exists()
+
+
+# --- Q10-8: a paragraph without words is no reason to refuse a file
+
+
+@pytest.mark.parametrize("separator", ["* * *", "---", "}"])
+def test_paragraphs_without_words_are_left_out_of_the_audit(tmp_path, separator):
+    held, words = tmp_path / "held.txt", " ".join(f"w{i}" for i in range(60))
+    held.write_text(f"A real paragraph of prose.\n\n{separator}\n\nAnother one.\n")
+    assert calib.check_disjoint([words, separator], calib.read_texts(held)).passed
+    with pytest.raises(ValueError, match="overlap"):
+        calib.check_disjoint([words, separator], ["prefix " + words, separator])
+
+
+def test_text_without_any_word_is_refused_by_name():
+    with pytest.raises(ValueError, match="held-out text"):
+        calib.check_disjoint(["some words"], ["---", "}"])
