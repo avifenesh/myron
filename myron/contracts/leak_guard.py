@@ -79,23 +79,25 @@ def normalize_text(text: str) -> str:
     return " ".join(_words(text))
 
 
+def word_spans(text: str, k: int = 12) -> list[bytes]:
+    """Keys of the k-word spans in reading order. A text of six to k - 1 words is one span."""
+    return _spans(_words(text), k)
+
+
 def word_shingles(text: str, k: int = 12) -> set[bytes]:
-    return _shingles(_words(text), k)
+    return set(word_spans(text, k))
 
 
-def _shingles(words: list[str], k: int) -> set[bytes]:
+def _spans(words: list[str], k: int) -> list[bytes]:
     if k < 1:
         raise ValueError("shingle size must be positive")
-    if len(words) < k:
-        if len(words) >= 6:
-            joined = " ".join(words).encode("utf-8")
-            return {hashlib.blake2b(joined, digest_size=12).digest()}
-        return set()
-    out: set[bytes] = set()
-    for i in range(len(words) - k + 1):
-        gram = " ".join(words[i : i + k]).encode("utf-8")
-        out.add(hashlib.blake2b(gram, digest_size=12).digest())
-    return out
+    if len(words) < min(k, 6):
+        return []
+    k = min(k, len(words))
+    return [
+        hashlib.blake2b(" ".join(words[i : i + k]).encode("utf-8"), digest_size=12).digest()
+        for i in range(len(words) - k + 1)
+    ]
 
 
 def _samples(samples: np.ndarray) -> np.ndarray:
@@ -266,6 +268,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     A chat message names its writer wherever it sits, so a `chosen` message list is read like
     `messages`. Text inside a list or an object is read as text, never as the Python repr.
     """
+    if row.keys() <= _LABELS:
+        return RowText([], [], [], [], ())
     found: dict[str, list[str]] = {"inputs": [], "outputs": [], "system": [], "other": []}
     speakers: set[str] = set()
 
@@ -369,6 +373,7 @@ class AuditReceipt:
     unauditable_rows: int = 0
     invalid_audio_hashes: int = 0
     unread_fields: Mapping[str, int] = field(default_factory=dict)
+    boilerplate_only_rows: int = 0
 
 
 class LeakageGuard:
@@ -394,7 +399,7 @@ class LeakageGuard:
         words = _words(text)
         if words:
             self._banned_exact.add(" ".join(words))
-            self._banned_shingles.update(_shingles(words, self.shingle_k))
+            self._banned_shingles.update(_spans(words, self.shingle_k))
         self.register_held_out_group(group_id)
 
     def register_held_out_group(self, group_id: str | int | None) -> None:
@@ -417,7 +422,7 @@ class LeakageGuard:
     def match_text(self, text: str) -> TextMatch:
         """Expose the actual matching keys so a caller can flag every affected evaluation group."""
         words = _words(text)
-        grams = _shingles(words, self.shingle_k)
+        grams = set(_spans(words, self.shingle_k))
         shared = frozenset(grams.intersection(self._banned_shingles))
         return TextMatch(
             " ".join(words) in self._banned_exact, len(shared) >= self.min_shingle_matches, shared, len(grams)

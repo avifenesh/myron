@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 
 from myron.contracts.leak_guard import (
@@ -17,8 +18,13 @@ from myron.contracts.leak_guard import (
     read_row,
     row_is_held_out,
     word_shingles,
+    word_spans,
 )
 from myron.contracts.library_bridge import training_blocked
+
+# The longest shared run still taken for a prompt wrapper. Measured wrappers have 12 to 36 words in a
+# row. A longer run that many eval rows share is held-out content, such as a passage with its questions.
+_WRAPPER_WORDS = 48
 
 
 @dataclass
@@ -85,19 +91,32 @@ class _HeldOutSpans:
 
     def __init__(self, k: int) -> None:
         self.k = k
-        self.rows = 0
+        self.rows: set[tuple[str, ...]] = set()
         self.frequency: Counter[bytes] = Counter()
 
     def add_row(self, texts: Sequence[str]) -> None:
-        if texts:
-            self.rows += 1
+        row = tuple(texts)
+        # Repeated samples of one task are one row, or the task would pass for a wrapper.
+        if row and row not in self.rows:
+            self.rows.add(row)
             # Count each span only once per eval row even when several turns repeat it.
-            self.frequency.update({gram for s in texts for gram in word_shingles(s, self.k)})
+            self.frequency.update({gram for s in row for gram in word_shingles(s, self.k)})
 
-    def banned(self, min_rows: int) -> set[bytes]:
-        """Leave out the prompt wrapper that many eval rows share."""
-        cap = max(min_rows, int(0.20 * self.rows)) if self.rows >= 8 else None
-        return {gram for gram, count in self.frequency.items() if cap is None or count < cap}
+    def split(self, min_rows: int) -> tuple[set[bytes], set[bytes]]:
+        """Return the spans that are evidence of a leak, and the prompt wrapper that many eval rows share."""
+        cap = max(min_rows, int(0.20 * len(self.rows)))
+        wrapper = {gram for gram, count in self.frequency.items() if count >= cap} if len(self.rows) >= 8 else set()
+        if not wrapper:
+            return set(self.frequency), wrapper
+        for text in {s for row in self.rows for s in row}:
+            # The spans of one block of text have the same count. The wrapper around a passage has a higher one.
+            for count, run in groupby(word_spans(text, self.k), key=self.frequency.__getitem__):
+                block = list(run)
+                if count >= cap and len(block) + self.k - 1 > _WRAPPER_WORDS:
+                    # The outer spans can be part wrapper, so only the inside of the passage is evidence.
+                    edge = min(self.k - 1, (len(block) - 1) // 2)
+                    wrapper.difference_update(block[edge : len(block) - edge])
+        return self.frequency.keys() - wrapper, wrapper
 
 
 def run_leak_audit(
@@ -116,6 +135,10 @@ def run_leak_audit(
     k-word spans, and so do held-out system prompts, tool turns and columns the guard does not
     know. The same system prompt on both sides is a setting, not a leak. A row whose question sits
     in an unknown column is unauditable and fails the audit: name the column with `audit_field`.
+
+    A short run of words that many eval rows share is a prompt wrapper, not evidence. Rows whose
+    only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer shared run is
+    held-out content. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
     Count each training row at most once per criterion. Empty or unreadable inputs raise.
     """
     if not train_paths or not eval_paths:
@@ -145,15 +168,17 @@ def run_leak_audit(
             content.add_row(([] if item.explicit else item.semantic) + long(item.outputs + item.other))
             settings.add_row(long(item.system))
 
-    banned = explicit | content.banned(boilerplate_min_eval_df)
-    banned_settings = settings.banned(boilerplate_min_eval_df)
+    tasks, task_wrapper = content.split(boilerplate_min_eval_df)
+    banned_settings, settings_wrapper = settings.split(boilerplate_min_eval_df)
+    banned = explicit | tasks
     banned_anywhere = banned | banned_settings if banned_settings else banned
+    wrapper = (task_wrapper | settings_wrapper) - banned_anywhere
 
     @lru_cache(maxsize=256)  # Training rows repeat their system prompt.
     def system_leaks(text: str) -> bool:
         return not banned.isdisjoint(word_shingles(text, shingle_k))
 
-    total = groups_hit = shingle_hits = exact_hits = nonspeech_hits = 0
+    total = groups_hit = shingle_hits = exact_hits = nonspeech_hits = boilerplate_only = 0
     blocked = False
     for tp in train_paths:
         blocked |= training_blocked(Path(tp))
@@ -167,13 +192,15 @@ def run_leak_audit(
             hex_exact, hex_sh = hex_guard.is_text_leaked(item.raw_hex)
             copied = bool(item.exact & exact) or any(normalize_text(s) in exact for s in item.outputs)
             exact_hits += copied or hex_exact
-            shingle_hits += (
+            spans = [word_shingles(s, shingle_k) for s in item.semantic + item.outputs + item.other]
+            shared = (
                 hex_sh
-                or any(
-                    not banned_anywhere.isdisjoint(word_shingles(s, shingle_k))
-                    for s in item.semantic + item.outputs + item.other
-                )
+                or any(not banned_anywhere.isdisjoint(grams) for grams in spans)
                 or any(map(system_leaks, item.system))
+            )
+            shingle_hits += shared
+            boilerplate_only += not (shared or copied or hex_exact) and any(
+                not wrapper.isdisjoint(grams) for grams in spans
             )
     return AuditReceipt(
         passed=not any((blocked, groups_hit, shingle_hits, exact_hits, nonspeech_hits, unauditable)),
@@ -186,4 +213,5 @@ def run_leak_audit(
         never_train_marker_found=blocked,
         unauditable_rows=unauditable,
         unread_fields=dict(unread),
+        boilerplate_only_rows=boilerplate_only,
     )

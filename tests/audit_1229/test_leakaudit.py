@@ -234,3 +234,69 @@ def test_the_mixed_audit_reports_unread_rows_too():
 def test_rows_without_text_stay_legal(tmp_path, row):
     assert _audit(tmp_path, [row], [{"group_id": "b"}]).passed
     assert LeakageGuard().audit_rows([row]).passed
+
+
+# R2-5: text that many eval rows share
+
+
+WRAPPER = (
+    "Synthesize raw 64-bit x86-64 Linux System V ABI machine code implementing the C signature below. Return the "
+    "result in rax, keep the callee saved registers and end with ret. Specification:"
+)
+ASK = "Read the passage below and answer the question about it in one short sentence. Passage:"
+
+
+@pytest.mark.parametrize("documents,questions,words", [(5, 20, 400), (5, 4, 60), (1, 50, 400)])
+def test_a_passage_behind_many_questions_stays_held_out(tmp_path, documents, questions, words):
+    passages = [_filler(seed, words) for seed in range(documents)]
+    held = [
+        {"id": f"d{d}q{q}", "prompt": f"{text} Question {q}?"}
+        for d, text in enumerate(passages)
+        for q in range(questions)
+    ]
+    copies = [
+        {"id": f"t{d}", "prompt": "Study this text. " + text, "response": "ok"} for d, text in enumerate(passages)
+    ]
+    receipt = _audit(tmp_path, copies, held)
+    assert not receipt.passed and receipt.shingle_hits == documents
+    excerpt = " ".join(passages[0].split()[15:45])
+    assert _audit(tmp_path, [{"id": "t1", "response": "It says " + excerpt}], held).shingle_hits == 1
+
+
+def test_a_prompt_wrapper_is_allowed_and_counted(tmp_path):
+    held = [{"id": f"e{i}", "prompt": f"{WRAPPER} {_filler(i, 15)}"} for i in range(10)]
+    train = [{"id": f"t{i}", "prompt": f"{WRAPPER} {_filler(100 + i, 15)}", "response": "ok"} for i in range(3)]
+    receipt = _audit(tmp_path, [*train, {"id": "t9", "prompt": TASK, "response": "ok"}], held)
+    assert receipt.passed and receipt.boilerplate_only_rows == 3
+    leaked = {"id": "t9", "prompt": f"{WRAPPER} {_filler(4, 15)}", "response": "ok"}
+    receipt = _audit(tmp_path, [*train, leaked], held)
+    assert receipt.shingle_hits == 1 and receipt.boilerplate_only_rows == 3
+
+
+@pytest.mark.parametrize("ask", [ASK, WRAPPER, "Read the passage below and answer the question about it. Passage:"])
+def test_a_wrapper_around_a_shared_passage_is_still_a_wrapper(tmp_path, ask):
+    """A span can hold eleven words of the wrapper and the one word that opens or closes a passage."""
+
+    def prompt(first, seed, last, question):
+        after = "Answer in the same language as the passage and keep it short. Question:"
+        return f"{ask} {first} {_filler(seed, 80)} {last}. {after} {_filler(question, 8)}"
+
+    ends = [("The", "it"), ("In", "then"), ("When", "again"), ("A", "there"), ("No", "this")]
+    held = [
+        {"id": f"d{d}q{q}", "prompt": prompt(first, d, last, 1000 + 10 * d + q)}
+        for d, (first, last) in enumerate(ends)
+        for q in range(4)
+    ]
+    train = [{"id": f"t{d}", "prompt": prompt(a, 50 + d, b, 60 + d), "response": "ok"} for d, (a, b) in enumerate(ends)]
+    own = _audit(tmp_path, train, held)
+    assert own.passed and own.boilerplate_only_rows == 5
+    copied = _audit(tmp_path, [{"id": "t1", "prompt": "Study this text. " + _filler(2, 80), "response": "ok"}], held)
+    assert not copied.passed and copied.shingle_hits == 1
+
+
+def test_repeated_samples_of_a_task_are_no_wrapper(tmp_path):
+    tasks = [_filler(seed, 25) for seed in range(4)]
+    held = [{"id": f"{t}-{sample}", "prompt": task} for t, task in enumerate(tasks) for sample in range(8)]
+    leaked = {"id": "t1", "prompt": "Solve this. " + tasks[0], "response": "ok"}
+    receipt = _audit(tmp_path, [leaked], held)
+    assert not receipt.passed and receipt.shingle_hits == 1
