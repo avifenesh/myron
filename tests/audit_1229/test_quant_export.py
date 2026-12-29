@@ -346,7 +346,8 @@ def test_work_files_stay_only_when_asked_for(lab, tmp_path, capsys):
 def test_a_full_disk_points_to_files_of_kept_or_killed_runs(lab, tmp_path, monkeypatch, capsys):
     model, out = lab.model("model-A"), tmp_path / "exports"
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
-    command = [str(model), "--format", "gguf-q8_0", "--out", str(out), "--llama-cpp", str(lab.llama)]
+    command = [str(model), "--format", "gguf-q8_0", "--out", str(out), "--calibration", str(lab.cal),
+               "--heldout", str(lab.held), "--llama-cpp", str(lab.llama)]
     assert cli.main(command) == 2
     assert ".work" not in capsys.readouterr().err
     (out / ".work" / "run-killed").mkdir(parents=True)
@@ -403,3 +404,130 @@ def test_an_export_without_a_gate_gets_the_verdict_ungated(lab, tmp_path, monkey
     assert reason in made["verdict"]["reasons"][0] and reason in made["gate"]["skipped"]
     assert lab.scored() == []
 
+
+
+# --- Q10-3, L5-1, L7-4: a finished export keeps its receipt
+
+
+def contents(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def test_the_same_command_again_makes_only_what_is_missing(lab, tmp_path, monkeypatch, capsys):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+
+    def no_cmake(root=None):
+        raise RuntimeError("Building llama.cpp needs cmake")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gguf, "ensure_llama_cpp", no_cmake)
+        assert lab.export(model, "fp8,gguf-q8_0", out) == 1
+    (out / "fp8" / "notes.txt").write_text("a file the export did not write")
+    before = contents(out / "fp8")
+    lab.scored()
+    capsys.readouterr()
+    status = lab.export(model, "fp8,gguf-q8_0", out)
+    assert contents(out / "fp8") == before
+    assert status == 0 and lab.scored() == []
+    assert "fp8: already exported, verdict PASS" in capsys.readouterr().out
+    assert record(out, "gguf-q8_0")["verdict"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("change", ["settings", "checkpoint", "held-out text", "gate", "exported file"])
+def test_a_finished_export_of_something_else_is_refused_and_left_alone(lab, tmp_path, capsys, change):
+    model, out, extra = lab.model("model-A"), tmp_path / "exports", ()
+    assert lab.export(model, "fp8", out, *(("--no-gate",) if change == "gate" else ())) == 0
+    if change == "settings":
+        extra = ("--ignore", "re:.*mlp.*")
+    elif change == "checkpoint":
+        lab.model("model-A", norm=2.0)
+    elif change == "held-out text":
+        lab.text("held", rows=21)
+    elif change == "exported file":
+        (out / "fp8" / "config.json").write_text("{}")
+    before = contents(out)
+    lab.scored()
+    status = lab.export(model, "nvfp4,fp8", out, *extra)
+    assert contents(out) == before
+    assert status == 2 and lab.scored() == []
+    assert str(out / "fp8") in capsys.readouterr().err
+
+
+def test_a_failed_format_can_be_tried_again_in_place(lab, tmp_path):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+    config = (model / "config.json").read_text()
+    (model / "config.json").unlink()
+    assert lab.export(model, "fp8", out) == 1
+    first = record(out, "fp8")["failed"]
+    assert lab.export(model, "fp8", out) == 1
+    assert record(out, "fp8")["failed"] == first and "Unrecognized model" in first
+    (model / "config.json").write_text(config)
+    (out / "fp8" / "myron-export.json").write_text('{"tool": ')  # as a full disk leaves it
+    assert lab.export(model, "fp8", out) == 0
+    assert record(out, "fp8")["verdict"]["verdict"] == "PASS"
+
+
+def test_a_save_that_fails_leaves_no_part_of_a_checkpoint(lab, tmp_path, monkeypatch):
+    model, out = lab.model("model-A"), tmp_path / "exports"
+
+    def full_disk(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transformers.PreTrainedTokenizerBase, "save_pretrained", full_disk)
+        assert lab.export(model, "fp8", out) == 1
+    assert [p.name for p in (out / "fp8").iterdir()] == ["myron-export.json"]
+    assert "No space left" in record(out, "fp8")["failed"]
+    assert lab.export(model, "fp8", out) == 0
+
+
+def test_a_format_named_twice_is_exported_once(lab, tmp_path):
+    assert lab.export(lab.model("model-A"), "fp8,fp8", tmp_path) == 0
+    assert record(tmp_path, "fp8")["verdict"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("tool", ["llama-quantize", "llama-perplexity"])
+def test_a_failed_gguf_attempt_leaves_the_finished_export_alone(lab, tmp_path, tool):
+    model, folder = lab.model("model-A"), tmp_path / "gguf-q8_0"
+    assert lab.export(model, "gguf-q8_0", tmp_path) == 0
+    before = contents(folder)
+    (model / "weights.txt").write_text("step-2000")
+    (lab.llama / f"fail-{tool}").touch()
+    assert lab.export(model, "gguf-q8_0", tmp_path) == 1
+    after = contents(folder)
+    failure = json.loads(after.pop("myron-export.failed.json", "{}"))
+    assert after == before
+    assert "disk full" in failure["failed"] and failure["files"] == {}
+    assert lab.export(model, "gguf-q8_0", tmp_path) == 0
+    assert "step-2000" in (folder / "model-A-Q8_0.gguf").read_text()
+    assert not (folder / "myron-export.failed.json").exists()
+
+
+def test_a_first_gguf_stays_beside_the_record_of_its_failed_gate(lab, tmp_path):
+    (lab.llama / "fail-llama-perplexity").touch()
+    assert lab.export(lab.model("model-A"), "gguf-q8_0", tmp_path) == 1
+    assert "disk full" in record(tmp_path, "gguf-q8_0")["failed"]
+    assert list(record(tmp_path, "gguf-q8_0")["files"]) == ["model-A-Q8_0.gguf"]
+
+
+def test_ggufs_of_two_models_in_one_folder_keep_a_receipt_each(lab, tmp_path):
+    first, second, folder = lab.model("model-A"), lab.model("model-B"), tmp_path / "gguf-q8_0"
+    for model in (first, second):
+        assert lab.export(model, "gguf-q8_0", tmp_path) == 0
+    latest, older = record(tmp_path, "gguf-q8_0"), folder / "model-A-Q8_0.gguf.myron-export.json"
+    assert latest["source"] == str(second) and list(latest["files"]) == ["model-B-Q8_0.gguf"]
+    assert json.loads(older.read_text())["source"] == str(first)
+    assert list(json.loads(older.read_text())["files"]) == ["model-A-Q8_0.gguf"]
+    # The first model again: its new receipt is the folder's latest, and the old one is gone.
+    assert lab.export(first, "gguf-q8_0", tmp_path) == 0
+    assert record(tmp_path, "gguf-q8_0")["source"] == str(first) and not older.exists()
+    assert json.loads((folder / "model-B-Q8_0.gguf.myron-export.json").read_text()) == latest
+
+
+def test_a_gguf_that_fails_its_gate_is_kept_with_its_repair_attempts(lab, tmp_path):
+    (lab.llama / "mean-kl").write_text("0.5")
+    assert lab.export(lab.model("model-A"), "gguf-q8_0", tmp_path) == 0
+    made = record(tmp_path, "gguf-q8_0")
+    assert made["verdict"]["verdict"] == "FAIL" and len(made["repair"]) == 2
+    assert sorted(contents(tmp_path / "gguf-q8_0")) == ["model-A-Q8_0.gguf", "myron-export.json"]
+    assert lab.llama_calls().count("base logits") == 1

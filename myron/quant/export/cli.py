@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from . import calib, formats, receipt, verdict
+from . import calib, compressed, formats, receipt, verdict
 
 # Weights in formats the export does not read. All other files of a repository are downloaded: a list of wanted
 # files silently loses the ones it does not know, as it lost chat_template.jinja.
@@ -55,8 +55,61 @@ def _source(model, revision):
     return Path(snapshot_download(model, revision=sha, ignore_patterns=UNREAD_WEIGHTS)), sha, model
 
 
+def _texts(args):
+    """Calibration and held-out text, and what the receipt says about where they come from."""
+    if args.calibration:
+        cal_texts = calib.read_texts(args.calibration)
+        cal = dict(path=str(args.calibration), sha256=receipt.sha256(args.calibration))
+    else:
+        n, c, s = calib.DEFAULT_CALIBRATION
+        cal_texts, cal_sha = calib.hub_texts(n, c, s, limit=args.calib_samples * 4)
+        cal = dict(dataset=n, split=s, revision=cal_sha)
+    if args.heldout:
+        held_texts = calib.read_texts(args.heldout)
+        held = dict(path=str(args.heldout), sha256=receipt.sha256(args.heldout))
+    else:
+        n, c, s = calib.DEFAULT_HELDOUT
+        held_texts, held_sha = calib.hub_texts(n, c, s, limit=100000)
+        held = dict(dataset=n, config=c, split=s, revision=held_sha)
+    return cal_texts, held_texts, dict(calibration=cal, heldout=held)
+
+
+def _request(args, fmt, source, data, gpu):
+    """The part of a receipt that is known before the export: what it is made from, and how."""
+    request = dict(receipt_version=receipt.VERSION, **source, format=fmt.name, scheme=fmt.scheme,
+                   algorithm=fmt.algorithm, data=data)
+    if fmt.kind == "compressed":
+        request.update(ignore=[*formats.DEFAULT_IGNORE, *args.ignore], trust_remote_code=args.trust_remote_code)
+        if fmt.calibrated:
+            request.update(calib_samples=args.calib_samples, calib_length=args.calib_length)
+    skipped = "--no-gate" if args.no_gate else formats.vllm_gate_blocked(fmt, gpu.get("capability"))
+    if skipped:
+        request["gate"] = dict(skipped=skipped)
+    else:
+        request.update(gate_windows=args.gate_windows, gate_length=args.gate_length)
+    return request
+
+
+def _finished(out, request):
+    """The receipt of a finished export of this same request whose files are still the ones it lists, or None."""
+    done = receipt.finished(out)
+    same = done and all(done.get(k) == v for k, v in request.items())
+    return done if same and receipt.files(out, done["files"]) == done["files"] else None
+
+
+def _check_disk(out, fmts, src):
+    source_bytes = sum(p.stat().st_size for p in Path(src).glob("*.safetensors"))
+    out.mkdir(parents=True, exist_ok=True)
+    need, free = formats.disk_needed(fmts, source_bytes), shutil.disk_usage(out).free
+    if need > free:
+        old = out / ".work"
+        clear = f"delete what earlier runs left in {old}, " if old.is_dir() and any(old.iterdir()) else ""
+        raise ValueError(f"These formats need about {need / 2**30:.0f} GiB in {out} and "
+                         f"{free / 2**30:.0f} GiB is free; {clear}export fewer formats or pass --skip-disk-check")
+
+
 def run(args):
-    fmts = [formats.get(name.strip()) for name in args.format.split(",") if name.strip()]
+    fmts = [formats.get(name) for name in dict.fromkeys(n.strip() for n in args.format.split(",")) if name]
     if not fmts:
         raise ValueError("Choose at least one format")
     if min(args.calib_samples, args.calib_length, args.gate_windows, args.gate_length) < 1:
@@ -64,55 +117,52 @@ def run(args):
     if not args.no_gate and any(f.engine == "vllm" for f in fmts) and not args.vllm_python:
         raise ValueError("compressed-tensors gates need --vllm-python (a vLLM environment), or pass --no-gate")
     src, sha, name = _source(args.model, args.revision)
+    cal_texts, held_texts, data = _texts(args)
+    source, gpu = dict(source=name, source_revision=sha), receipt.gpu()
+    if sha is None:
+        source["source_files"] = receipt.fingerprint(src, skip=[args.out / n for n in (".work", *formats.FORMATS)])
+
+    results, todo, taken = {}, [], []
+    for fmt in fmts:
+        out, request = args.out / fmt.name, _request(args, fmt, source, data, gpu)
+        if fmt.kind != "compressed" or not compressed.occupied(out):
+            todo.append((fmt, request))
+        elif done := _finished(out, request):
+            results[fmt.name] = _summary(done)
+            judged = done["verdict"]["verdict"]
+            print(f"{fmt.name}: already exported, verdict {judged} -> {out / receipt.NAME}", flush=True)
+        else:
+            taken.append(str(out))
+    if taken:
+        raise ValueError(f"{', '.join(taken)}: not empty, and not a finished export of this same request. Nothing was "
+                         "exported. Delete it to export the format again, or choose another --out")
+    if not todo:
+        return results
+
     if not args.skip_disk_check:
-        source_bytes = sum(p.stat().st_size for p in Path(src).glob("*.safetensors"))
-        args.out.mkdir(parents=True, exist_ok=True)
-        need, free = formats.disk_needed(fmts, source_bytes), shutil.disk_usage(args.out).free
-        if need > free:
-            old = args.out / ".work"
-            clear = f"delete what earlier runs left in {old}, " if old.is_dir() and any(old.iterdir()) else ""
-            raise ValueError(f"These formats need about {need / 2**30:.0f} GiB in {args.out} and "
-                             f"{free / 2**30:.0f} GiB is free; {clear}export fewer formats or pass --skip-disk-check")
+        _check_disk(args.out, [fmt for fmt, _ in todo], src)
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(src, trust_remote_code=args.trust_remote_code)
-
-    record_data = {}
-    if args.calibration:
-        cal_texts = calib.read_texts(args.calibration)
-        record_data["calibration"] = dict(path=str(args.calibration))
-    else:
-        n, c, s = calib.DEFAULT_CALIBRATION
-        cal_texts, cal_sha = calib.hub_texts(n, c, s, limit=args.calib_samples * 4)
-        record_data["calibration"] = dict(dataset=n, split=s, revision=cal_sha)
-    if args.heldout:
-        held_texts = calib.read_texts(args.heldout)
-        record_data["heldout"] = dict(path=str(args.heldout))
-    else:
-        n, c, s = calib.DEFAULT_HELDOUT
-        held_texts, held_sha = calib.hub_texts(n, c, s, limit=100000)
-        record_data["heldout"] = dict(dataset=n, config=c, split=s, revision=held_sha)
     calib.check_disjoint(cal_texts, held_texts)
-    need_cal = any(f.calibrated for f in fmts)
+    need_cal = any(fmt.calibrated for fmt, _ in todo)
     cal_ids = calib.windows(tok, cal_texts, args.calib_length, args.calib_samples) if need_cal else None
     held_ids = calib.windows(tok, held_texts, args.gate_length, args.gate_windows)
-    ignore = tuple(formats.DEFAULT_IGNORE) + tuple(args.ignore)
     (args.out / ".work").mkdir(parents=True, exist_ok=True)
     # Every run has its own directory: what another one left can come from another model, text or setting.
     work = Path(tempfile.mkdtemp(prefix="run-", dir=args.out / ".work"))
     shared = {}  # made once for all formats of this run: the llama.cpp build, the BF16 scores and files
-    results = {}
     failed = []
     try:
-        for fmt in fmts:
+        for fmt, request in todo:
+            rec = dict(tool="myron quant export", **request, engine=fmt.engine, note=fmt.note, gpu=gpu)
             try:
-                results[fmt.name] = _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
-                                         held_ids, ignore, work, shared)
+                results[fmt.name] = _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, shared)
             except Exception as exc:  # record the failure and go on to the next format
                 failed.append(fmt.name)
                 out = args.out / fmt.name
                 out.mkdir(parents=True, exist_ok=True)
-                receipt.write(out, dict(tool="myron quant export", source=name, source_revision=sha,
-                                        format=fmt.name, failed=f"{type(exc).__name__}: {exc}"[:4000]))
+                _write_receipt(out, fmt, dict(tool="myron quant export", **request,
+                                              failed=f"{type(exc).__name__}: {exc}"[:4000]))
                 print(f"{fmt.name}: FAILED {type(exc).__name__}: {str(exc)[:300]}", flush=True)
     finally:
         if args.keep_work:
@@ -124,19 +174,36 @@ def run(args):
     return results
 
 
-def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids, held_ids, ignore, work, shared):
+def _summary(rec):
+    return {k: rec.get(k) for k in ("verdict", "gate", "wall_seconds")}
+
+
+def _gguf_name(source, fmt):
+    return f"{Path(source).name}-{fmt.scheme}.gguf"
+
+
+def _write_receipt(out, fmt, rec):
+    """Write `rec` as the receipt of `out`. A GGUF folder can hold several models: myron-export.json is the last
+    one's, and the receipt it replaces moves beside the file it describes."""
+    if fmt.kind != "gguf":
+        return receipt.write(out, rec)
+    file, last = _gguf_name(rec["source"], fmt), receipt.read(out)
+    other = last and _gguf_name(last["source"], fmt)
+    if last and other != file and not ("failed" in rec and "failed" not in last):
+        (out / receipt.NAME).replace(out / f"{other}.{receipt.NAME}")
+    path = receipt.write(out, rec, names=[file])
+    if path.name == receipt.NAME:
+        (out / f"{file}.{receipt.NAME}").unlink(missing_ok=True)
+    return path
+
+
+def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, shared):
     out = args.out / fmt.name
     start = time.perf_counter()
-    rec = dict(tool="myron quant export", source=name, source_revision=sha, format=fmt.name,
-               scheme=fmt.scheme, algorithm=fmt.algorithm, engine=fmt.engine, note=fmt.note,
-               data=record_data, gate_windows=args.gate_windows, gate_length=args.gate_length,
-               gpu=receipt.gpu())
-    skipped = "--no-gate" if args.no_gate else formats.vllm_gate_blocked(fmt, rec["gpu"].get("capability"))
+    skipped = "gate" in rec
     if fmt.kind == "compressed":
-        from . import compressed
-        rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=ignore,
+        rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=rec["ignore"],
                                           trust_remote_code=args.trust_remote_code)
-        rec["ignore"] = list(ignore)
         rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
         if not skipped:
             from . import gate
@@ -162,7 +229,8 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
             shared["base"] = work / "base-bf16.gguf"
         base = shared["base"]
         out.mkdir(parents=True, exist_ok=True)
-        target = out / f"{Path(name).name}-{fmt.scheme}.gguf"
+        target = out / _gguf_name(rec["source"], fmt)
+        made = work / target.name
         imat = None
         if fmt.calibrated:
             if "imatrix" not in shared:
@@ -171,25 +239,29 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
                 rec["imatrix_seconds"] = gguf.imatrix(bin_dir, base, cal_txt, work / "imatrix.gguf")
                 shared["imatrix"] = work / "imatrix.gguf"
             imat = shared["imatrix"]
-        rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, target, fmt.scheme, imat),
+        rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, made, fmt.scheme, imat),
                              imatrix=bool(imat))
+        # A finished export stays in place until the one that replaces it is finished too. Without one, the file
+        # goes there now, so that a gate that crashes leaves it beside its failure record.
+        if receipt.finished(out) is None:
+            made = Path(shutil.move(made, target))
         rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
                                **receipt.versions("gguf", "transformers", "torch"))
         if not skipped:
             held_txt = work / "heldout.txt"
             held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
-            rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
+            rec["gate"] = gguf.gate(bin_dir, base, made, held_txt, work, ctx=args.gate_length,
                                     chunks=args.gate_windows, reuse_base="base_logits" in shared)
             shared["base_logits"] = True
             rec["verdict"] = verdict.judge(fmt, rec["gate"])
             if rec["verdict"]["verdict"] == "FAIL" and not args.no_repair:
-                rec["repair"] = _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, rec)
+                rec["repair"] = _repair_gguf(gguf, bin_dir, base, made, fmt, imat, held_txt, work, args, rec)
+        shutil.move(made, target)
     if skipped:
-        rec["gate"] = dict(skipped=skipped)
         rec["verdict"] = verdict.judge(fmt, rec["gate"])
     rec["wall_seconds"] = round(time.perf_counter() - start, 1)
-    path = receipt.write(out, rec)
-    result = {k: rec.get(k) for k in ("verdict", "gate", "wall_seconds")}
+    path = _write_receipt(out, fmt, rec)
+    result = _summary(rec)
     print(f"{fmt.name}: {json.dumps(result, default=str)[:400]} -> {path}", flush=True)
     return result
 
@@ -199,14 +271,14 @@ def _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, r
     Each attempt is recorded; the file at `target` is replaced only by a passing attempt."""
     attempts = []
     for step in formats.GGUF_REPAIR:
-        trial = target.with_name(target.stem + ".trial.gguf")
+        trial = work / f"{target.stem}.trial.gguf"
         gguf.quantize(bin_dir, base, trial, fmt.scheme, imat, extra=step["args"])
         result = gguf.gate(bin_dir, base, trial, held_txt, work, ctx=args.gate_length, chunks=args.gate_windows,
                            reuse_base=True)
         judged = verdict.judge(fmt, result)
         attempts.append(dict(step=step["name"], args=list(step["args"]), gate=result, verdict=judged))
         if judged["verdict"] != "FAIL":
-            trial.replace(target)
+            shutil.move(trial, target)
             rec["gate"], rec["verdict"] = result, judged
             rec["export"]["kept_bf16"] = step["name"]
             break

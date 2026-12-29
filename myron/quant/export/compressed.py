@@ -1,9 +1,17 @@
 """compressed-tensors export through llm-compressor's oneshot."""
 
 from pathlib import Path
+import shutil
 import time
 
+from . import receipt
 from .formats import DEFAULT_IGNORE, recipe
+
+
+def occupied(out):
+    """Whether `out` holds anything but the record of a failed attempt, which the next attempt may replace."""
+    names = {p.name for p in Path(out).iterdir()} if Path(out).exists() else set()
+    return bool(names - {receipt.NAME}) or (bool(names) and receipt.finished(out) is not None)
 
 
 def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, trust_remote_code=False):
@@ -18,7 +26,7 @@ def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, tru
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     out = Path(out)
-    if out.exists() and any(out.iterdir()):
+    if occupied(out):
         raise ValueError(f"Output directory {out} is not empty")
     if fmt.calibrated and not calibration_ids:
         raise ValueError(f"{fmt.name} needs calibration text")
@@ -35,8 +43,13 @@ def export(source, fmt, out, calibration_ids=None, *, ignore=DEFAULT_IGNORE, tru
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     oneshot(model=model, recipe=recipe(fmt, ignore), **kwargs)
-    model.save_pretrained(out, save_compressed=True)
-    tok.save_pretrained(out)
+    try:
+        model.save_pretrained(out, save_compressed=True)
+        tok.save_pretrained(out)
+    except BaseException:
+        # Nothing else was in `out`: what is there now is part of a checkpoint, which must not pass for a whole one.
+        shutil.rmtree(out, ignore_errors=True)
+        raise
     peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None
     # Free the GPU before the gate starts vLLM in another process: on a 22 GB L4 the model
     # left resident here took the memory vLLM needed for the BF16 baseline.
