@@ -163,23 +163,28 @@ def train(args):
     paused = 0.0
     t0 = time.perf_counter()
     while not stop() and (not args.max_steps or step < args.max_steps):
-        loss_sum = 0.0
+        loss_sum, micro = 0.0, []
         for _ in range(args.accum):
             paused += gov.wait(stop)
+            begun = time.perf_counter()
             idx = [order[(cursor + i) % len(order)] for i in range(args.batch)]
             cursor += args.batch
             ids = torch.tensor([train_w[i] for i in idx], device=device)
             loss = lm_loss(model, ids) / args.accum
             loss.backward()
             loss_sum += loss.item()
-            tokens += ids[:, 1:].numel()
+            n = ids[:, 1:].numel()
+            tokens += n
+            # item() waited for the GPU, so the work is done. perf_counter is system-wide: a load generator on this
+            # host stamps its requests on the same clock.
+            micro.append((round(begun, 6), round(time.perf_counter(), 6), n))
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         opt.zero_grad(set_to_none=True)
         step += 1
         now = time.perf_counter() - t0
         log.write(json.dumps(dict(t=round(now, 3), step=step, loss=round(loss_sum, 5), tokens=tokens,
-                                  paused_s=round(paused, 3))) + "\n")
+                                  paused_s=round(paused, 3), micro=micro)) + "\n")
         log.flush()
         if step == 1 and args.ready_file:
             Path(args.ready_file).write_text("ready")
@@ -203,8 +208,8 @@ def train(args):
     summary = dict(governor=args.governor, base=info, lora_modules=n_lora, rank=args.rank, seq=args.seq,
                    batch=args.batch, accum=args.accum, load_s=round(load_s, 1), elapsed_s=round(elapsed, 2),
                    steps=step, tokens=tokens, paused_s=round(paused, 2),
-                   tokens_per_s=tokens / elapsed if elapsed else 0.0,
-                   tokens_per_s_active=tokens / max(elapsed - paused, 1e-9),
+                   tokens_per_s_lifetime=tokens / elapsed if elapsed else 0.0,
+                   tokens_per_s_lifetime_unpaused=tokens / max(elapsed - paused, 1e-9),
                    peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
                    base_heldout_loss=base_loss if args.push_every else None, pushes=pushes)
     (out / "trainer.json").write_text(json.dumps(summary, indent=2))

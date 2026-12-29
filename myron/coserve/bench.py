@@ -1,7 +1,8 @@
 """One GPU, two jobs: vLLM serves the quantized base with a live LoRA while Myron trains on the same base.
 
 Every phase runs the same closed-loop load (vllm bench serve) with the trainer off, greedy, polite or idle,
-so the serving cost of training and the training rate under load come from one run on one card.
+so the serving cost of training and the training rate under load come from one run on one card. The trainer
+starts before the load and ends after it; its rate under load counts only the tokens trained while requests ran.
 """
 
 import json
@@ -31,6 +32,22 @@ def summarize_bench(raw):
     if raw.get("p95_tpot_ms"):
         out["session_tok_s_p95_slowest"] = 1000.0 / raw["p95_tpot_ms"]
     return out
+
+
+def load_window(raw):
+    """(start, end) of the request traffic in time.perf_counter() seconds, the clock of the trainer's step log."""
+    if not raw.get("start_times"):
+        raise RuntimeError("vllm bench serve saved no request start_times, so the load has no place on the trainer's "
+                           "clock; use a vLLM whose --save-detailed output has them (0.35 does)")
+    start = min(raw["start_times"])
+    return start, start + raw["duration"]
+
+
+def tokens_within(steps, window):
+    """Tokens trained inside the window. A micro-step across an edge counts by the share of its time inside."""
+    a, b = window
+    return sum(n * max(0.0, min(end, b) - max(begun, a)) / (end - begun)
+               for step in steps for begun, end, n in step["micro"])
 
 
 class Server:
@@ -74,18 +91,20 @@ class Server:
 def bench(vllm_python, url, base, model, shape, out_json, seed=0):
     s = SHAPES[shape]
     vllm = str(Path(vllm_python).parent / "vllm")
+    # --save-detailed keeps each request's start time, which places the load on the trainer's clock.
     cmd = [vllm, "bench", "serve", "--backend", "openai", "--base-url", url, "--endpoint", "/v1/completions",
            "--model", model, "--tokenizer", str(base), "--dataset-name", "random",
            "--random-input-len", str(s["input_len"]), "--random-output-len", str(s["output_len"]),
            "--num-prompts", str(s["prompts"]), "--max-concurrency", str(s["concurrency"]), "--request-rate", "inf",
            "--ignore-eos", "--percentile-metrics", "ttft,tpot,itl,e2el", "--metric-percentiles", "50,95,99",
-           "--seed", str(seed), "--save-result", "--result-dir", str(out_json.parent),
+           "--seed", str(seed), "--save-result", "--save-detailed", "--result-dir", str(out_json.parent),
            "--result-filename", out_json.name]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     out_json.with_suffix(".log").write_text(proc.stdout + proc.stderr)
     if proc.returncode != 0:
         raise RuntimeError(f"vllm bench failed:\n{(proc.stdout + proc.stderr)[-3000:]}")
-    return summarize_bench(json.loads(out_json.read_text()))
+    raw = json.loads(out_json.read_text())
+    return dict(summarize_bench(raw), load_window=load_window(raw))
 
 
 class Trainer:
@@ -127,10 +146,14 @@ class Trainer:
             raise RuntimeError(f"Trainer ended without a step; see {self.out / 'trainer.log'}")
         return rec
 
-    def finish(self, timeout=600):
+    def finish(self, window, timeout=600):
+        """Ask the trainer to stop; its record, with the rate it trained at inside the load window."""
         self.stop_file.write_text("stop")
         self.proc.wait(timeout)
-        return self.summary()
+        rec = self.summary()
+        steps = [json.loads(line) for line in (self.out / "steps.jsonl").read_text().splitlines()]
+        rec["tokens_per_s_under_load"] = tokens_within(steps, window) / (window[1] - window[0])
+        return rec
 
     def stop(self):
         """End the process if it still runs: a greedy trainer has no end of its own."""
@@ -159,6 +182,8 @@ def _unwind(signum, frame):
 
 def run(args):
     """Measure every phase. However this ends, no trainer or server is left on the GPU."""
+    if args.train_only_s <= 0:
+        raise ValueError("--train-only-s must be positive: rates under load are reported as a share of that phase")
     # Only where the default action would kill us: nohup ignores SIGHUP, and a caller may have its own handler.
     caught = [s for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) == signal.SIG_DFL]
     for s in caught:
@@ -195,7 +220,9 @@ def _run(args):
                 trainer.wait_ready()
             res = dict(serving=bench(args.vllm_python, server.url, args.base, "live", shape, out_json))
             if trainer:
-                res["training"] = trainer.finish()
+                res["training"] = training = trainer.finish(res["serving"]["load_window"])
+                alone = rec["phases"]["train-only"]["tokens_per_s_lifetime"]
+                training["share_of_train_only"] = training["tokens_per_s_under_load"] / alone
             return res
         finally:
             if trainer:

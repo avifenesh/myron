@@ -265,6 +265,25 @@ def rig(tmp_path, monkeypatch):
         proc.thread.join(10)
 
 
+def test_training_rate_under_load_counts_only_the_load_window(rig):
+    rec = rig.bench("--modes", "greedy,idle", "--swap-every", "0")
+    greedy, idle = (rec["phases"][f"chat-c1/{m}"]["training"] for m in ("greedy", "idle"))
+    alone = rec["phases"]["train-only"]
+
+    window = rig.windows[0]
+    seconds = window[1] - window[0]
+    want = rig.finished_in(window) / seconds
+    edge = 2 * 16 / seconds  # the micro-steps that straddle the window's two edges
+    assert greedy["tokens_per_s_under_load"] == pytest.approx(want, abs=edge), greedy
+    # The server was busy for the whole load, so an idle-only trainer did next to nothing in it.
+    assert idle["tokens_per_s_under_load"] <= edge, idle
+    share = greedy["tokens_per_s_under_load"] / (alone["tokens"] / alone["elapsed_s"])
+    assert greedy["share_of_train_only"] == pytest.approx(share, rel=0.02)
+    assert idle["share_of_train_only"] < 0.1
+    # The rate over the trainer's whole life is a different number and must not pass for the one under load.
+    assert "tokens_per_s" not in greedy and greedy["tokens_per_s_lifetime"] > 1.5 * want
+
+
 @pytest.mark.parametrize("stale", [("READY", "STOP"), ("READY",)], ids=["finished", "failed-before-finish"])
 def test_rerun_into_a_used_directory_trains_during_the_load(rig, stale):
     phase = rig.out / "phases" / "chat-c1" / "greedy"
