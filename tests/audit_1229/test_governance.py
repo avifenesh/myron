@@ -761,3 +761,37 @@ def test_R1_9_overwrite_cannot_reach_beyond_one_version(tmp_path, monkeypatch, r
     with pytest.raises(ValueError, match="names no directory of its own"):
         dg.seal_asset(ds, remote_root=remote_root, overwrite_remote=True)
     assert published == (_names(tmp_path / "remotes") if remote_root == "fake:lib" else _names(tmp_path / "archive"))
+
+
+# ---------------------------------------------------------------------------
+# R1-10: a relative archive root went into the stub as typed, so restore looked for it below the current directory.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("typed", ["archive", "./archive", "../work/archive", "file://archive"])
+def test_R1_10_stub_of_a_relative_archive_restores_from_any_directory(tmp_path, monkeypatch, typed):
+    work, elsewhere = tmp_path / "work", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _jsonl(work / "ds" / "train.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
+    dg.mark_asset(work / "ds", asset_id="s7", kind="datasets")
+    monkeypatch.chdir(work)
+    expected = ("file://" if typed.startswith("file://") else "") + str(work / "archive" / "datasets" / "s7" / "v1")
+    assert dg.seal_asset("ds", remote_root=typed, dry_run=True).remote_uri == expected
+    assert dg.seal_asset("ds", remote_root=typed, purge_local_payload=True).remote_uri == expected
+    stub = json.loads((work / "ds" / dg.SEALED_MARKER).read_text(encoding="utf-8"))
+    assert stub["remote_uri"] == expected
+    monkeypatch.chdir(elsewhere)
+    assert dg.restore_sealed_asset(work / "ds").passed
+    assert (work / "ds" / "train.jsonl").is_file()
+
+
+def test_R1_10_absolute_and_rclone_roots_are_stored_as_given(tmp_path, monkeypatch):
+    ds, link = tmp_path / "ds", tmp_path / "link"
+    link.symlink_to(tmp_path / "disk", target_is_directory=True)
+    _jsonl(ds / "train.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
+    dg.mark_asset(ds, asset_id="s7", kind="datasets")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for root, stored in ((f"{link}/", str(link)), ("~/lib", str(tmp_path / "home" / "lib")), ("drive:lib", "drive:lib")):
+        assert dg.seal_asset(ds, remote_root=root, dry_run=True).remote_uri == f"{stored}/datasets/s7/v1"
+    with pytest.raises(ValueError, match="remote_root is empty"):
+        dg.seal_asset(ds, remote_root=" ")

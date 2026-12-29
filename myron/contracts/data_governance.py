@@ -1101,6 +1101,13 @@ def _is_local_archive_root(remote_root: str) -> bool:
     return ":" not in s
 
 
+def _absolute_archive_root(remote_root: str) -> str:
+    """The stub outlives the working directory, so a relative local archive root is recorded as an absolute path."""
+    scheme = "file://" if remote_root.startswith("file://") else ""
+    path = Path(remote_root[len(scheme) :]).expanduser()
+    return scheme + str(path if path.is_absolute() else path.resolve())
+
+
 def _resolve_local_archive_path(remote_uri: str) -> Path:
     if remote_uri.startswith("file://"):
         return Path(remote_uri[len("file://") :]).expanduser().resolve()
@@ -1254,8 +1261,12 @@ def seal_asset(
     if not asset_id or not version or not {".", ".."}.isdisjoint(f"{asset_id}/{version}".split("/")):
         # overwrite_remote empties the target, which must not be the folder of other versions or assets.
         raise ValueError(f"'{c_kind}/{asset_id}/{version}' names no directory of its own; mark '{root}' with a plain id and version")
-    remote_clean = remote_root.rstrip("/")
-    remote_uri = f"{remote_clean}/{c_kind}/{asset_id}/{version}"
+    remote_root = remote_root.strip()
+    if not remote_root:
+        raise ValueError("remote_root is empty; name an rclone remote or a local archive directory")
+    if _is_local_archive_root(remote_root):
+        remote_root = _absolute_archive_root(remote_root)
+    remote_uri = f"{remote_root.rstrip('/')}/{c_kind}/{asset_id}/{version}"
 
     if dry_run:
         keep_set = {"MANIFEST.json", "README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER}
