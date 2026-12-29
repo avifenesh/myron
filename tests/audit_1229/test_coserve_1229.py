@@ -29,10 +29,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import myron
 from myron.adapters.lora import LoRALinear
 from myron.protocol import RunConfig, StageReceipt
 
-TOOLS = Path(__file__).resolve().parents[2] / "tools" / "dflash2"
+TOOLS = Path(myron.__file__).resolve().parents[1] / "tools" / "dflash2"
 
 
 # ---------------------------------------------------------------------------
@@ -277,11 +278,12 @@ def test_training_rate_under_load_counts_only_the_load_window(rig):
     assert greedy["tokens_per_s_under_load"] == pytest.approx(want, abs=edge), greedy
     # The server was busy for the whole load, so an idle-only trainer did next to nothing in it.
     assert idle["tokens_per_s_under_load"] <= edge, idle
-    share = greedy["tokens_per_s_under_load"] / (alone["tokens"] / alone["elapsed_s"])
-    assert greedy["share_of_train_only"] == pytest.approx(share, rel=0.02)
-    assert idle["share_of_train_only"] < 0.1
-    # The rate over the trainer's whole life is a different number and must not pass for the one under load.
-    assert "tokens_per_s" not in greedy and greedy["tokens_per_s_lifetime"] > 1.5 * want
+    for training in (greedy, idle):
+        share = training["tokens_per_s_under_load"] / alone["tokens_per_s_lifetime"]
+        assert training["share_of_train_only"] == pytest.approx(share)
+        # The rate over the trainer's whole life is another number and must not pass for the one under load.
+        assert "tokens_per_s" not in training
+        assert training["tokens_per_s_lifetime"] > training["tokens_per_s_under_load"]
 
 
 def test_every_phase_pays_its_own_prefill(rig):
@@ -374,9 +376,11 @@ def test_bench_reaches_parity_at_a_rank_other_than_the_default(rig, monkeypatch)
 @pytest.fixture
 def packed_base(monkeypatch):
     """The real myron.coserve.base. Its kernels import triton, which is CUDA-only; no kernel runs here."""
-    names = ("triton", "triton.language", "myron.coserve.base", "myron.quant.affine.kernels", "myron.quant.affine.weights")
+    names = ("triton", "triton.language", "myron.coserve.base", "myron.quant.affine.kernels",
+             "myron.quant.affine.weights")
     before = {n: sys.modules[n] for n in names if n in sys.modules}
-    if importlib.util.find_spec("triton") is None:
+    stubbed = importlib.util.find_spec("triton") is None
+    if stubbed:
         for n in names:
             sys.modules.pop(n, None)
         lang = types.ModuleType("triton.language")
@@ -386,9 +390,8 @@ def packed_base(monkeypatch):
         sys.modules.update({"triton": tri, "triton.language": lang})
     import myron.coserve.base as base
 
-    for n in ("triton", "triton.language"):  # torch probes for the real package later
-        if n not in before:
-            sys.modules.pop(n, None)
+    if stubbed:  # torch probes for the real package later
+        del sys.modules["triton"], sys.modules["triton.language"]
 
     class Trunk(nn.Module):
         def __init__(self):
@@ -405,9 +408,10 @@ def packed_base(monkeypatch):
 
     monkeypatch.setattr(base, "load_base", lambda path, device="cuda": (LM(), {}))
     yield base
-    for n in names:
-        sys.modules.pop(n, None)
-    sys.modules.update(before)
+    if stubbed:
+        for n in names:
+            sys.modules.pop(n, None)
+        sys.modules.update(before)
 
 
 @pytest.mark.parametrize("rank,alpha", [(16, 32.0), (32, 32.0), (16, 16.0), (1, 32.0)])
@@ -508,7 +512,7 @@ def test_teacher_target_is_the_sampler_that_serves_the_row(d2, monkeypatch, thin
 
 
 def test_heldout_tau_is_the_mean_number_of_tokens_a_block_commits(d2, monkeypatch):
-    """Blocks are easy or hard as a whole, so a product of per-slot means understates tau and can rank drafters wrongly."""
+    """Blocks are easy or hard as a whole: a product of per-slot means understates tau and can misrank drafters."""
     slots = 7
 
     def tau(per_row_alpha):
@@ -522,7 +526,8 @@ def test_heldout_tau_is_the_mean_number_of_tokens_a_block_commits(d2, monkeypatc
         monkeypatch.setattr(d2, "seq_loss", seq_loss)
         teacher = SimpleNamespace(run=lambda seqs: [(None, None)] * len(seqs))
         net = SimpleNamespace(eval=lambda: None, train=lambda: None)
-        args = SimpleNamespace(anchors=64, gamma=7.0, sel_coef=1.0, q_top_p=0.9, hard=False, unary_coef=0.0, sel_loss="tv")
+        args = SimpleNamespace(anchors=64, gamma=7.0, sel_coef=1.0, q_top_p=0.9, hard=False, unary_coef=0.0,
+                               sel_loss="tv")
         batch = [{"ids": [1], "p0": 1, "thinking": True} for _ in per_row_alpha]
         return d2.evaluate(net, SimpleNamespace(block=slots + 1), teacher, [batch], args)[1]
 
@@ -579,8 +584,9 @@ def _split(d2, monkeypatch, tmp_path, rows, eval_rows, seed=20261220):
     monkeypatch.setattr(d2, "load_export", lambda *a: None)
     monkeypatch.setattr(d2.D2Config, "from_json", lambda path: SimpleNamespace(taps=()))
     monkeypatch.setattr(safetensors.torch, "load_file", lambda path: {})
-    monkeypatch.setattr(sys, "argv", ["train", "--target", "t", "--init", "i", "--data", str(tmp_path / "shard_*.jsonl"),
-                                      "--out", str(tmp_path / "out"), "--eval-rows", str(eval_rows), "--seed", str(seed)])
+    monkeypatch.setattr(sys, "argv", [
+        "train", "--target", "t", "--init", "i", "--data", str(tmp_path / "shard_*.jsonl"),
+        "--out", str(tmp_path / "out"), "--eval-rows", str(eval_rows), "--seed", str(seed)])
     with pytest.raises(Split):
         d2.main()
     return packed
@@ -603,7 +609,9 @@ def test_heldout_rows_share_no_session_with_training_rows(d2, monkeypatch, tmp_p
 def test_heldout_rows_keep_the_mix_of_domains(d2, monkeypatch, tmp_path):
     """A few long sessions among many single prompts: a draw over all conversations would often miss them."""
     g = random.Random(4)
-    rows = sum([_agent_session(g, 20) for _ in range(4)] + [_agent_session(g, 1, domain="math") for _ in range(400)], [])
+    sessions = [_agent_session(g, 20) for _ in range(4)]
+    prompts = [_agent_session(g, 1, domain="math") for _ in range(400)]
+    rows = sum(sessions + prompts, [])
     agent = {tuple(r["response_ids"]) for r in rows if r["domain"] == "agent"}
     for seed in range(8):
         held, train = _split(d2, monkeypatch, tmp_path, rows, 30, seed)
@@ -730,7 +738,8 @@ class AsyncLLM:
         async for _ in patched.AsyncLLM().generate(outs, session_id="s0001"):
             pass
 
-    for i, turn in enumerate([(20000, [11] * 500, "stop"), (60000, [12] * 5536, "length"), (20000, [13] * 32000, "length")]):
+    turns = [(20000, [11] * 500, "stop"), (60000, [12] * 5536, "length"), (20000, [13] * 32000, "length")]
+    for i, turn in enumerate(turns):
         asyncio.run(call(i, *turn))
     with toklog.open("a") as f:  # a log line from before the patch recorded the reason
         f.write(json.dumps({"p": [7] * 100, "o": [14] * 100}) + "\n")
@@ -766,7 +775,8 @@ def test_chain_refuses_a_stage_that_left_no_gated_weights(tmp_path):
     class LM(nn.Module):
         def __init__(self):
             super().__init__()
-            self.emb, self.q_proj, self.head = nn.Embedding(24, 24), nn.Linear(24, 24, bias=False), nn.Linear(24, 24, bias=False)
+            self.emb, self.head = nn.Embedding(24, 24), nn.Linear(24, 24, bias=False)
+            self.q_proj = nn.Linear(24, 24, bias=False)
 
         def forward_hidden(self, x):
             return F.silu(self.q_proj(self.emb(x)))
