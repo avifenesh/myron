@@ -5,6 +5,7 @@ fails on the code before its fix. References written out here:
 - Unit conversion (Q1-1): one factor default / measured at one shared rate pair.
 - Tile layout (Q2-1): numpy's row-major index of a tile in the tensor that wavefront() builds.
 - Kendall tau-a (Q3-5): (concordant - discordant) / (n * (n - 1) / 2), Kendall 1938.
+- Data mass of an expert (Q3-6, Q2-3): fit tokens routed to it times their domain-balanced weight.
 """
 
 from __future__ import annotations
@@ -21,9 +22,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from myron.quant import allocator as alloc
-from myron.quant import killtests
+from myron.quant import killtests, multi_depth_sauce, secret_sauce
 from myron.quant.cli import main as quant_cli
 from myron.quant.doors import DOORS, MODELS
 from myron.quant.solver import RecursiveQuantSolver
@@ -297,3 +299,137 @@ def test_q3_7_gates_refuse_a_missing_measurement(bad):
                        (killtests.eval_fusion_tax_killtest, (bad, 30.8)), (killtests.eval_fusion_tax_killtest, (31.2, bad))):
         with pytest.raises(ValueError, match="finite"):
             gate(*args)
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-6 and Q2-3: the decision-token boost changed an expert's data mass against the tau prior
+# ------------------------------------------------------------------------------------------------
+
+HIDDEN, INTER, TAU = 24, 12, 512.0
+# 64 sequences of domain "big" and 16 of "small", 50 tokens each, half of each domain used for fitting.
+# A big sequence sends 30 tokens to expert 0, the decision window among them, and 20 to expert 2.
+# A small sequence sends all its tokens to expert 1, again with a decision window.
+# Domain-balanced weights with mean 1 are 2000 / (2 * 1600) and 2000 / (2 * 400) per fit token.
+DATA_MASS = {0: 32 * 30 * 0.625, 1: 8 * 50 * 2.5, 2: 32 * 20 * 0.625}
+
+
+class _CudaOnCpu(torch.overrides.TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is torch.Tensor.cuda:
+            return args[0]
+        kwargs = dict(kwargs or {})
+        if "cuda" in str(kwargs.get("device", "")):
+            kwargs["device"] = "cpu"
+        return func(*("cpu" if isinstance(a, torch.device) else a for a in args), **kwargs)
+
+
+@pytest.fixture
+def ablation(monkeypatch, tmp_path):
+    """Calibration files and stand-ins for ExLlamaV3 and the external DeepSeek scripts.
+
+    Every input row has unit norm and every router weight is 1, so the trace of a gate/up Hessian is the
+    expert's data mass plus tau. The quantizer records that trace and returns the weight unchanged.
+    """
+    domains = ["small" if i % 5 == 4 else "big" for i in range(80)]
+    tokens = [1 if pos == 10 else 5 for _ in domains for pos in range(50)]
+    save_file({"tokens": torch.tensor(tokens), "offsets": torch.arange(0, 4001, 50)}, tmp_path / "cal.safetensors")
+    (tmp_path / "index.json").write_text(json.dumps([{"domain": d, "length": 50} for d in domains]))
+    route = [1 if d == "small" else 0 if pos < 30 else 2 for d in domains for pos in range(50)]
+
+    rng = torch.Generator().manual_seed(7)
+    rows = torch.nn.functional.normalize(torch.randn(4000, HIDDEN, generator=rng, dtype=torch.float32), dim=1)
+
+    def linear(out, inp):
+        return types.SimpleNamespace(weight=torch.randn(out, inp, generator=rng, dtype=torch.float32) * 0.3, scale=None)
+
+    ffn = types.SimpleNamespace(
+        n_routed_experts=3, gate=lambda x, _: (torch.ones(4000, 1), torch.tensor(route)[:, None]),
+        experts=[types.SimpleNamespace(w1=linear(INTER, HIDDEN), w3=linear(INTER, HIDDEN), w2=linear(HIDDEN, INTER))
+                 for _ in range(3)])
+
+    class Ffn(types.SimpleNamespace):
+        def __call__(self, x):
+            return x
+
+        shared_experts = __call__
+
+    class Streamer:
+        def __init__(self, ckpt_dir, seqs):
+            assert len(seqs) == 80
+            self.args = types.SimpleNamespace(swiglu_limit=10.0)
+
+        def load(self, layer):
+            return types.SimpleNamespace(ffn=Ffn(**vars(ffn)))
+
+        def run_layer(self, blk, moe=None):
+            moe(rows.half(), blk)
+
+    def forward(x, g, w1, w3, w2, limit):
+        gate = torch.nn.functional.silu((x.float() @ w1.float().T).clamp(max=limit))
+        return (gate * (x.float() @ w3.float().T).clamp(-limit, limit) * g.float()[:, None]) @ w2.float().T
+
+    seen = []
+
+    def quantize_exl3(w, h, args, return_weight_q=False):
+        if len(h["H"]) == HIDDEN and h["H"].count_nonzero() > HIDDEN:  # gate/up, not the identity control
+            seen.append((int(h["first_key"].split(".")[1][1:]), float(h["H"].trace()), h["count"]))
+        scales = dict(suh=torch.ones(w.shape[0]), svh=torch.ones(w.shape[1]))
+        return w.float().clone(), None, dict(trellis=w.float().clone(), **scales)
+
+    class LinearEXL3:
+        def __init__(self, config, inp, out, trellis, **scales):
+            self.weight = trellis.half()
+
+        def get_weight_tensor(self):
+            return self.weight
+
+    for name, attrs in {
+        "exllamav3": {}, "exllamav3.modules": {}, "exllamav3.modules.quant": {}, "dsv41q": {},
+        "exllamav3.modules.quant.exl3_lib": {}, "exllamav3.modules.quant.exl3": dict(LinearEXL3=LinearEXL3),
+        "exllamav3.modules.quant.exl3_lib.quantize": dict(
+            quantize_exl3=quantize_exl3,
+            quantize_exl3_batch=lambda ws, hs, args: [quantize_exl3(*x)[1:] for x in zip(ws, hs, args, strict=True)]),
+        "dsv41q.exl3": dict(expert_forward_dense=forward, mxfp4_dequant=lambda w, scale: w.float()),
+        "dsv41q.stream": dict(Streamer=Streamer), "p4_pass0": dict(coarse=lambda domain: domain),
+    }.items():
+        module = types.ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    dtype = torch.get_default_dtype()
+
+    def run(function, **kwargs):
+        with _CudaOnCpu():
+            function("ckpt", str(tmp_path / "cal.safetensors"), str(tmp_path / "index.json"), str(tmp_path), "",
+                     frac_seqs=1.0, tau=TAU, **kwargs)
+        return seen
+
+    yield run
+    torch.set_default_dtype(dtype)
+
+
+def test_q3_6_every_multi_depth_arm_weighs_the_data_alike_against_the_prior(ablation):
+    seen = ablation(multi_depth_sauce.run_multi_depth, layers=[0])
+    assert {expert for expert, _, _ in seen} == set(DATA_MASS)
+    for expert, trace, _ in seen:
+        assert trace == pytest.approx(DATA_MASS[expert] + TAU, rel=2e-3)
+    assert all(count == DATA_MASS[expert] + TAU for expert, _, count in seen)
+
+
+def test_q2_3_every_ablation_arm_weighs_the_data_alike_against_the_prior(ablation):
+    seen = ablation(secret_sauce.run_ablation, target_layer=0)
+    assert {expert for expert, _, _ in seen} == set(DATA_MASS)
+    for expert, trace, _ in seen:
+        assert trace == pytest.approx(DATA_MASS[expert] + TAU, rel=2e-3)
+
+
+def test_q2_3_decision_boost_only_moves_weight_between_tokens():
+    weights = torch.tensor([0.625, 0.625, 2.5, 2.5, 0.625])
+    decision = torch.tensor([True, False, True, False, False])
+    boosted = secret_sauce.boost_decision_tokens(weights, decision, 2.0)
+    assert float(boosted.sum()) == pytest.approx(float(weights.sum()))
+    relative = boosted / weights
+    torch.testing.assert_close(relative, relative[1] * torch.tensor([2.0, 1.0, 2.0, 1.0, 1.0]))
+    assert torch.equal(secret_sauce.boost_decision_tokens(weights, torch.zeros(5, dtype=torch.bool), 2.0), weights)

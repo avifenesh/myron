@@ -13,6 +13,8 @@ import sys
 import time
 from typing import Dict, List, Tuple
 
+from .secret_sauce import boost_decision_tokens
+
 
 def paired_bootstrap_ratio_ci(
     nums_a: List[float], nums_b: List[float], dens: List[float], n_boot: int = 4000, seed: int = 42
@@ -326,6 +328,7 @@ def run_multi_depth(
             xf_e, gf_e, wf_e, df_e = X_all[fp], W_rout[fp, fs], fit_w[fp], dec_tok[fp]
             xt_e, gt_e, dt_e = X_all[tp], W_rout[tp, ts], dec_tok[tp]
             nf = int(fp.numel())
+            total_mass = float(wf_e.sum().item()) + tau  # weighted fit tokens + prior, the same in every arm
             mg2 = float(gf_e.square().mean().item())
 
             with torch.no_grad():
@@ -368,10 +371,7 @@ def run_multi_depth(
                 use_cross = mode in ("E2_cross_refit", "E3_yaqa_2hess", "E4_prior_gptaq", "E5_mxfp4_sig012")
                 use_gptaq = (mode == "E4_prior_gptaq")
 
-                tm = wf_e.clone()
-                if not is_stock and bool(df_e.any()):
-                    tm = torch.where(df_e, tm * 2.0, tm)
-                    tm *= float(nf) / tm.sum().clamp_min(1e-12)
+                tm = wf_e if is_stock else boost_decision_tokens(wf_e, df_e, 2.0)
                 sqrt_tm = tm.sqrt().unsqueeze(-1)
 
                 w13_key = (gu, is_stock, sig_reg, use_2hess)
@@ -387,7 +387,7 @@ def run_multi_depth(
                         qa1 = {"K": int(gu), "seed": 1000 * l + e * 17 + 1, "devices": devices, "device_ratios": None,
                                "apply_out_scales": None, "debug_dir": work_dbg, "mul1": True}
                         qa3 = dict(qa1, seed=1000 * l + e * 17 + 2)
-                        hs = mk_h(H_gu, nf + tau, f"L{l}.e{e}.w13")
+                        hs = mk_h(H_gu, total_mass, f"L{l}.e{e}.w13")
                         (_, t1), (_, t3) = quantize_exl3_batch([w1.t().contiguous(), w3.t().contiguous()], [hs, hs], [qa1, qa3])
                     else:
                         with torch.no_grad():
@@ -397,8 +397,8 @@ def run_multi_depth(
                             d3_f = sqrt_tm * gf_e.unsqueeze(-1) * F.silu(gfc) * umask_f
                             d3_p = pr_scale * (mg2 ** 0.5) * F.silu(gpc) * umask_p
                             d3_all = torch.cat([d3_f, d3_p], dim=0)
-                            s_gate = (d1_all.square().sum(0) / float(nf + tau)) * w2_csq
-                            s_up = (d3_all.square().sum(0) / float(nf + tau)) * w2_csq
+                            s_gate = (d1_all.square().sum(0) / total_mass) * w2_csq
+                            s_up = (d3_all.square().sum(0) / total_mass) * w2_csq
 
                         qa1 = {"K": int(gu), "seed": 1000 * l + e * 17 + 1, "devices": devices, "device_ratios": None,
                                "apply_out_scales": None, "debug_dir": work_dbg, "mul1": True,
@@ -411,15 +411,15 @@ def run_multi_depth(
 
                         if use_2hess:
                             with torch.no_grad():
-                                H_out_1 = G_w2 * ((d1_all.t() @ d1_all) / float(nf + tau))
-                                H_out_3 = G_w2 * ((d3_all.t() @ d3_all) / float(nf + tau))
+                                H_out_1 = G_w2 * ((d1_all.t() @ d1_all) / total_mass)
+                                H_out_3 = G_w2 * ((d3_all.t() @ d3_all) / total_mass)
                             qa1["H_out"] = H_out_1
                             qa1["no_refit"] = True
                             qa3["H_out"] = H_out_3
                             qa3["no_refit"] = True
-                            wq1, _, t1 = quantize_exl3(w1.t().contiguous(), mk_h(H_gu, nf + tau, f"L{l}.e{e}.w1"), qa1, return_weight_q=True)
-                            wq3, _, t3 = quantize_exl3(w3.t().contiguous(), mk_h(H_gu, nf + tau, f"L{l}.e{e}.w3"), qa3, return_weight_q=True)
-                            Hin_damped = H_gu / float(nf + tau)
+                            wq1, _, t1 = quantize_exl3(w1.t().contiguous(), mk_h(H_gu, total_mass, f"L{l}.e{e}.w1"), qa1, return_weight_q=True)
+                            wq3, _, t3 = quantize_exl3(w3.t().contiguous(), mk_h(H_gu, total_mass, f"L{l}.e{e}.w3"), qa3, return_weight_q=True)
+                            Hin_damped = H_gu / total_mass
                             Hin_damped.diagonal().add_(sig_reg * Hin_damped.diagonal().mean())
                             Hout1_d = H_out_1 / H_out_1.diagonal().mean().clamp_min(1e-30)
                             Hout1_d.diagonal().add_(sig_reg)
@@ -428,8 +428,8 @@ def run_multi_depth(
                             refit_two_sided(w1.t(), wq1, Hin_damped, Hout1_d, t1)
                             refit_two_sided(w3.t(), wq3, Hin_damped, Hout3_d, t3)
                         else:
-                            _, _, t1 = quantize_exl3(w1.t().contiguous(), mk_h(H_gu, nf + tau, f"L{l}.e{e}.w1"), qa1, return_weight_q=False)
-                            _, _, t3 = quantize_exl3(w3.t().contiguous(), mk_h(H_gu, nf + tau, f"L{l}.e{e}.w3"), qa3, return_weight_q=False)
+                            _, _, t1 = quantize_exl3(w1.t().contiguous(), mk_h(H_gu, total_mass, f"L{l}.e{e}.w1"), qa1, return_weight_q=False)
+                            _, _, t3 = quantize_exl3(w3.t().contiguous(), mk_h(H_gu, total_mass, f"L{l}.e{e}.w3"), qa3, return_weight_q=False)
 
                     rw1 = recon(t1, 5120, 2304)
                     rw3 = recon(t3, 5120, 2304)
@@ -446,7 +446,7 @@ def run_multi_depth(
                     Hd = an_all.t() @ an_all
                     qa2 = {"K": int(kd), "seed": 1000 * l + e * 17 + 3, "devices": devices, "device_ratios": None,
                            "apply_out_scales": None, "debug_dir": work_dbg, "mul1": True}
-                    _, _, t2 = quantize_exl3(w2.t().contiguous(), mk_h(Hd, nf + tau, f"L{l}.e{e}.w2"), qa2, return_weight_q=False)
+                    _, _, t2 = quantize_exl3(w2.t().contiguous(), mk_h(Hd, total_mass, f"L{l}.e{e}.w2"), qa2, return_weight_q=False)
                 else:
                     with torch.no_grad():
                         gqf = F.linear(xf_e.half(), rw1).float().clamp(max=limit)
@@ -474,18 +474,17 @@ def run_multi_depth(
                            "scaled_hessian": True, "sigma_reg": sig_reg}
                     if use_cross:
                         qa2["no_refit"] = True
-                        wq2, _, t2 = quantize_exl3(w2_in.t().contiguous(), mk_h(H_qq, nf + tau, f"L{l}.e{e}.w2"), qa2, return_weight_q=True)
+                        wq2, _, t2 = quantize_exl3(w2_in.t().contiguous(), mk_h(H_qq, total_mass, f"L{l}.e{e}.w2"), qa2, return_weight_q=True)
                         with torch.no_grad():
-                            denom_cnt = float(nf + tau)
-                            H_qq_m = H_qq / denom_cnt
+                            H_qq_m = H_qq / total_mass
                             d_add = sig_reg * float(H_qq_m.diagonal().mean().item())
                             H_qq_damped = H_qq_m.clone()
                             H_qq_damped.diagonal().add_(d_add)
-                            H_q_nat_damped = (aq_all.t() @ an_all) / denom_cnt
+                            H_q_nat_damped = (aq_all.t() @ an_all) / total_mass
                             H_q_nat_damped.diagonal().add_(d_add)
                             refit_cross_w2(w2.t(), wq2, H_qq_damped, H_q_nat_damped, t2)
                     else:
-                        _, _, t2 = quantize_exl3(w2_in.t().contiguous(), mk_h(H_qq, nf + tau, f"L{l}.e{e}.w2"), qa2, return_weight_q=False)
+                        _, _, t2 = quantize_exl3(w2_in.t().contiguous(), mk_h(H_qq, total_mass, f"L{l}.e{e}.w2"), qa2, return_weight_q=False)
 
                 torch.cuda.synchronize()
                 dt_tot = dt_13 + (time.perf_counter() - t0_2)

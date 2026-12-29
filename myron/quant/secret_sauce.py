@@ -23,6 +23,16 @@ def _fmt_k(k_val: float):
     return int(k_val) if float(k_val).is_integer() else float(k_val)
 
 
+def boost_decision_tokens(weights, is_decision, boost: float):
+    """Weight one expert's decision tokens `boost` times its other tokens, keeping the total.
+
+    The total is the data mass that the tau prior is weighed against. It must not differ between arms,
+    or with the presence of a decision token among the expert's fit tokens.
+    """
+    boosted = (weights * boost).where(is_decision, weights)
+    return boosted * (weights.sum() / boosted.sum().clamp_min(1e-12))
+
+
 def run_ablation(
     ckpt_dir: str,
     cal_path: str,
@@ -320,10 +330,7 @@ def run_ablation(
                 H_gu_mat = torch.eye(H_dim, device="cuda", dtype=torch.float32) * float(n_fit_e)
                 H_d_base = torch.eye(w2.size(1), device="cuda", dtype=torch.float32) * float(n_fit_e)
             else:
-                tok_mult = w_dom_f.clone()
-                if cfg.get("decision_boost", 1.0) > 1.0 and bool(is_dec_f.any()):
-                    tok_mult = torch.where(is_dec_f, tok_mult * float(cfg["decision_boost"]), tok_mult)
-                    tok_mult *= float(n_fit_e) / tok_mult.sum().clamp_min(1e-12)
+                tok_mult = boost_decision_tokens(w_dom_f, is_dec_f, cfg.get("decision_boost", 1.0))
                 gx = x_f.float() * (g_f * tok_mult.sqrt()).unsqueeze(-1)
                 H_gu_mat = (gx.t() @ gx) + (tau * mean_g2) * H_all_prior
                 aw = a_f_native * tok_mult.sqrt().unsqueeze(-1)
