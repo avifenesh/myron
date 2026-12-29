@@ -534,6 +534,88 @@ def test_heldout_tau_is_the_mean_number_of_tokens_a_block_commits(d2, monkeypatc
     assert spiky == pytest.approx(committed(0.98, 0.30), rel=1e-4) and spiky > steady
 
 
+IM_START, IM_END, NL, SYSTEM, USER, ASSISTANT, THINK, NL2 = 248045, 248046, 198, 8678, 846, 74455, 248068, 271
+
+
+def _turn(role, body):
+    return [IM_START, role, NL, *body, IM_END, NL]
+
+
+def _agent_session(g, n_calls, tag=None, domain="agent"):
+    """The rows of one headless agent session in the Qwen4 template: every call re-sends the history, rendered without
+    the earlier reasoning, so a prompt is not an exact prefix of the next one."""
+    words = lambda n: [g.randrange(1000, 200000) for _ in range(n)]
+    system, history, rows = _turn(SYSTEM, [7] * 40 + words(3)), _turn(USER, words(12)), []
+    for _ in range(n_calls):
+        answer = words(20)
+        rows.append({"sha": str(g.random()), "domain": domain, "thinking": True, "finish": "stop",
+                     "prompt_ids": system + history + [IM_START, ASSISTANT, NL, THINK, NL],
+                     "response_ids": answer + [IM_END], **({"session": tag} if tag else {})})
+        history = history + _turn(ASSISTANT, [THINK, NL2, *answer[10:]]) + _turn(USER, words(15))
+    return rows
+
+
+def _split(d2, monkeypatch, tmp_path, rows, eval_rows, seed=20261220):
+    """(held, train) rows as dflash2 train's main() batches them."""
+    import safetensors.torch
+
+    (tmp_path / "shard_0000.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    packed = []
+
+    class Split(Exception):
+        pass
+
+    def pack(batch_rows, budget):
+        packed.append(batch_rows)
+        if len(packed) == 2:
+            raise Split
+        return []
+
+    net = nn.Linear(1, 1)
+    net.cuda = lambda: net
+    monkeypatch.setattr(d2, "pack", pack)
+    monkeypatch.setattr(d2, "Teacher", lambda *a: None)
+    monkeypatch.setattr(d2, "DFlash2", lambda cfg: net)
+    monkeypatch.setattr(d2, "load_export", lambda *a: None)
+    monkeypatch.setattr(d2.D2Config, "from_json", lambda path: SimpleNamespace(taps=()))
+    monkeypatch.setattr(safetensors.torch, "load_file", lambda path: {})
+    monkeypatch.setattr(sys, "argv", ["train", "--target", "t", "--init", "i", "--data", str(tmp_path / "shard_*.jsonl"),
+                                      "--out", str(tmp_path / "out"), "--eval-rows", str(eval_rows), "--seed", str(seed)])
+    with pytest.raises(Split):
+        d2.main()
+    return packed
+
+
+def test_heldout_rows_share_no_session_with_training_rows(d2, monkeypatch, tmp_path):
+    g = random.Random(1)
+    sessions = [_agent_session(g, 20) for _ in range(6)]
+    # A tagged session also makes calls that do not share its opening: a sub-agent has a conversation of its own.
+    sessions += [_agent_session(g, 10, tag=f"s{i}") + _agent_session(g, 10, tag=f"s{i}") for i in range(4)]
+    singles = [_agent_session(g, 1) for _ in range(40)]
+    owner = {tuple(r["response_ids"]): k for k, rows in enumerate(sessions + singles) for r in rows}
+    held, train = _split(d2, monkeypatch, tmp_path, sum(sessions + singles, []), 60)
+
+    where = [{owner[tuple(r["ids"][r["p0"]:])] for r in part} for part in (held, train)]
+    assert not where[0] & where[1], f"{len(where[0] & where[1])} sessions have rows on both sides"
+    assert len(held) >= 60 and len(held) + len(train) == 240 and train
+
+
+def test_heldout_rows_keep_the_mix_of_domains(d2, monkeypatch, tmp_path):
+    """A few long sessions among many single prompts: a draw over all conversations would often miss them."""
+    g = random.Random(4)
+    rows = sum([_agent_session(g, 20) for _ in range(4)] + [_agent_session(g, 1, domain="math") for _ in range(400)], [])
+    agent = {tuple(r["response_ids"]) for r in rows if r["domain"] == "agent"}
+    for seed in range(8):
+        held, train = _split(d2, monkeypatch, tmp_path, rows, 30, seed)
+        n = [sum(tuple(r["ids"][r["p0"]:]) in agent for r in part) for part in (held, train)]
+        assert n == [20, 60] and len(held) - n[0] == 25, (seed, n, len(held))  # shares of 30 rows: 5 agent, 25 math
+
+
+def test_split_keeps_a_conversation_to_train_on(d2, monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="eval-rows"):
+        _split(d2, monkeypatch, tmp_path, _agent_session(random.Random(2), 30), 5)
+
+
 # ---------------------------------------------------------------------------
 # DFlash2 data: regeneration shards and agent rows
 # ---------------------------------------------------------------------------

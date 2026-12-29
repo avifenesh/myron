@@ -16,6 +16,8 @@ Each step:
   4. Held-out metric: alpha_i = sum_c min(p_serve, q_serve) with q_serve the selector
      softmax at T and the 0.9 proposal nucleus (memra's MEMRA_Q4E_PROPOSAL_TOP_P), and the
      expected tokens per round tau, the mean over blocks of 1 + sum_k prod_{i<=k} alpha_i.
+     The held-out rows are whole conversations (agent sessions, where the shard names them), in
+     the data's proportion of domains.
 """
 
 from __future__ import annotations
@@ -39,8 +41,24 @@ from .regen import SAMPLING
 MIN_RESPONSE_TOKENS = 16
 
 
+def conversation(prompt: list[int]) -> int:
+    """Key of the conversation a prompt belongs to: its user turn before the first assistant turn.
+
+    Each further call of an agent re-sends that turn as it was. The rest of the prompt is no safe key: the system
+    prompt can carry a per-request value, and the history is rendered without its reasoning or with old tool results
+    cleared, so one call's prompt need not be a prefix of the next. In the Qwen template the prompt's first token
+    opens every turn and the prompt ends with an open assistant turn, whose first two tokens therefore mark the
+    earlier ones. A prompt without such turns is its own key.
+    """
+    turns = [i for i, t in enumerate(prompt) if t == prompt[0]]
+    header = prompt[turns[-1]:turns[-1] + 2]
+    k = next(k for k, i in enumerate(turns) if prompt[i:i + 2] == header)
+    return hash(tuple(prompt[turns[k - 1]:turns[k]] if k else prompt))
+
+
 def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tuple[list[dict], dict[str, int]]:
     """Load regen shards. Returns (rows, counts) where counts says what was cut or dropped and why.
+    A row's "group" is its agent session when the shard names one, else its conversation.
 
     Rows longer than max_len keep the whole prompt and lose the end of the response. The teacher is
     causal, so every kept position has the same features and next-token target as in the full row,
@@ -81,11 +99,41 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
                 if truncated:
                     resp = resp[: max_len - p0]
                     counts["truncated"] += 1
-                rows.append({"ids": r["prompt_ids"] + resp, "p0": p0, "thinking": bool(r["thinking"])})
+                rows.append({"ids": r["prompt_ids"] + resp, "p0": p0, "thinking": bool(r["thinking"]),
+                             "domain": r.get("domain"), "group": r.get("session") or conversation(r["prompt_ids"])})
     counts["kept"] = len(rows)
+    counts["conversations"] = len({r["group"] for r in rows})
     if counts["read"] == 0:
         raise FileNotFoundError(f"no regen rows matched --data {pattern!r}")
     return rows, counts
+
+
+def split_held(rows: list[dict], n: int, rng: random.Random) -> tuple[list[dict], list[dict]]:
+    """(held, train): each domain holds out whole groups until it has given its share of n rows.
+
+    By domain, because a draw over all groups often misses the few agent sessions among thousands of single prompts.
+    The last group of a domain always trains.
+    """
+    groups: dict = {}
+    for r in rows:
+        groups.setdefault(r["group"], []).append(r)
+    domains: dict = {}
+    for g in groups.values():
+        domains.setdefault(g[0]["domain"], []).append(g)
+    held: list[dict] = []
+    train: list[dict] = []
+    for order in domains.values():
+        rng.shuffle(order)
+        quota, taken = n * sum(map(len, order)) / len(rows), 0
+        for g in order[:-1]:
+            (held if taken < quota else train).extend(g)
+            taken += len(g)
+        train += order[-1]
+    if n and not held:
+        raise ValueError(f"--eval-rows {n}: none of the {len(rows)} rows can be held out; there are {len(groups)} "
+                         f"conversations in {len(domains)} domains, and each domain needs one to train on")
+    rng.shuffle(train)
+    return held, train
 
 
 def pack(rows: list[dict], budget: int) -> list[list[dict]]:
@@ -443,7 +491,9 @@ def main() -> None:
     ap.add_argument("--unary-coef", type=float, default=1.0,
                     help="weight of the full-vocabulary unary loss; the proposal is the selector softmax")
     ap.add_argument("--q-top-p", type=float, default=0.9)
-    ap.add_argument("--eval-rows", type=int, default=160)
+    ap.add_argument("--eval-rows", type=int, default=160,
+                    help="held-out rows for tau, from each domain in proportion; whole conversations are held out, so "
+                         "there can be up to one more session")
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--gpu-mem", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=20261220)
@@ -465,8 +515,7 @@ def main() -> None:
     print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
           flush=True)
     rng = random.Random(args.seed)
-    rng.shuffle(rows)
-    held, rows = rows[: args.eval_rows], rows[args.eval_rows:]
+    held, rows = split_held(rows, args.eval_rows, rng)
     eval_batches = pack(held, args.budget)
     if args.memra_bin:
         env = dict(kv.split("=", 1) for kv in args.memra_env.split())
