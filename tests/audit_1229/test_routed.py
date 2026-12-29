@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -115,3 +119,111 @@ def test_mtp_run_stops_when_the_whole_model_was_cast_below_fp32(tmp_path) -> Non
     model = _mtp(torch.bfloat16).to(torch.bfloat16)
     with pytest.raises(RuntimeError, match="below FP32"):
         _train_mtp(model, tmp_path, steps=1)
+
+
+# ---------------------------------------------------------------------------
+# Qwen style recipe: tiny random backbones of the two architectures it trains.
+# ---------------------------------------------------------------------------
+
+ROWS = [([5, 6, 7, 8, 9, 10], 0), ([11, 12, 13, 14, 15, 16], 1), ([17, 18, 19, 20, 21, 22], 2)]
+
+
+def _qwen(name: str, layers: int = 4) -> nn.Module:
+    """Frozen, as the pack loader returns it. Every fourth block is attention, the others gated DeltaNet."""
+    pytest.importorskip("peft")
+    common = dict(
+        vocab_size=64, hidden_size=32, num_hidden_layers=layers, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=16, linear_key_head_dim=8, linear_value_head_dim=8, linear_num_key_heads=2,
+        linear_num_value_heads=4, max_position_embeddings=64, eos_token_id=3,
+    )
+    if name == "q4":
+        qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+        build = qwen4.Qwen4MoeTextModel
+        config = qwen4.Qwen4MoeTextConfig(
+            **common, moe_intermediate_size=16, shared_expert_intermediate_size=16, num_experts=4,
+            num_experts_per_tok=2, hc_count=4, hc_lowrank=8, indexer_n_heads=2, indexer_kv_heads=1,
+            indexer_head_dim=16, indexer_budget=16, indexer_compress_ratio=4,
+        )
+    else:
+        qwen38 = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        build = qwen38.Qwen3_5TextModel
+        config = qwen38.Qwen3_5TextConfig(**common, intermediate_size=48)
+    config.use_cache = False
+    torch.manual_seed(0)
+    return build(config).requires_grad_(False)
+
+
+def _classifier(base: nn.Module, **options) -> nn.Module:
+    from myron.recipes.qwen_style.model import Classifier
+
+    torch.manual_seed(1)
+    return Classifier(base, rank=2, labels=3, **options).train()
+
+
+@pytest.fixture
+def affine():
+    """The modules behind `myron.quant.affine`, on a machine without Triton too.
+
+    They import Triton for kernels that nothing here calls, so without Triton a stand-in replaces it
+    during the import. What was imported that way is dropped again after the test.
+    """
+    pytest.importorskip("peft")
+    names = (
+        "myron.quant.affine.checkpoint", "myron.quant.affine.qwen", "myron.recipes.qwen_style.adapter",
+    )
+    if importlib.util.find_spec("triton") is not None:
+        yield SimpleNamespace(**{n.rsplit(".", 1)[1]: importlib.import_module(n) for n in names})
+        return
+    before = set(sys.modules)
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("triton", "triton.language"):
+            patch.setitem(sys.modules, name, MagicMock())
+        loaded = {n.rsplit(".", 1)[1]: importlib.import_module(n) for n in names}
+    yield SimpleNamespace(**loaded)
+    for name in set(sys.modules) - before:
+        if name.startswith(("myron.quant.affine", "myron.recipes.qwen_style.adapter")):
+            parent, child = name.rsplit(".", 1)
+            del sys.modules[name]
+            vars(sys.modules.get(parent, SimpleNamespace())).pop(child, None)
+
+
+# ---------------------------------------------------------------------------
+# RC5-2: Qwen4 carries four residual streams until its final mixer. The pooled readout sized
+# the head for one, so the first forward of `--model q4 --pool-layers 10,20,30,40` raised.
+# ---------------------------------------------------------------------------
+
+
+def test_pooled_readout_reads_every_qwen4_residual_stream() -> None:
+    from myron.recipes.qwen_style.data import batch
+    from myron.recipes.qwen_style.train import StyleRecipe
+
+    model = _classifier(_qwen("q4"), pool_layers=[0, 2, 4])
+    recipe = StyleRecipe(model, ROWS, [], micro=1, accumulate=2, epochs=1, head_lr=5e-4)
+    assert recipe.parity_gate(TorchTrainState(model)).passed  # the first forward of a run
+
+    inputs = batch(ROWS, device="cpu")
+    mask = inputs["attention_mask"].unsqueeze(-1)
+    states = model.backbone(
+        input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"], output_hidden_states=True
+    ).hidden_states
+    means = [(states[i] * mask).sum(1) / mask.sum(1) for i in (0, 2, 4)]
+    assert [m.shape[-1] for m in means] == [4 * 32, 4 * 32, 32]
+    features = torch.cat([m * torch.rsqrt(m.pow(2).mean(-1, keepdim=True) + 1e-6) for m in means], -1)
+    torch.testing.assert_close(model(**inputs)["logits"], model.head(features))
+
+
+def test_pooled_qwen4_adapter_reloads_with_the_same_logits(affine, tmp_path) -> None:
+    from myron.recipes.qwen_style.data import batch
+
+    model = _classifier(_qwen("q4"), pool_layers=[1, 2, 3, 4]).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.requires_grad:
+                p.normal_(0.0, 0.1)
+    inputs = batch(ROWS, device="cpu")
+    expected = model(**inputs)["logits"]
+    assert expected.shape == (3, 3)
+    affine.adapter.save(model, tmp_path / "a", name="q4", profile="a100", label_names=["x", "y", "z"])
+    loaded, labels = affine.adapter.load(_qwen("q4"), tmp_path / "a", name="q4", profile="a100")
+    assert labels == ["x", "y", "z"]
+    assert torch.equal(loaded(**inputs)["logits"], expected)

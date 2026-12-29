@@ -48,7 +48,11 @@ class Classifier(nn.Module):
         )
         self.backbone = get_peft_model(base, lora)
         self.manifest_sha256 = getattr(base, "drinkme_manifest_sha256", None)
-        width = base.config.hidden_size * (1 if pool_layers is None else len(pool_layers))
+        # Qwen4 carries hc_count residual streams side by side and mixes them into one after the last
+        # block, so each of its earlier hidden states is hc_count times wider than the final one.
+        streams = getattr(base.config, "hc_count", 1)
+        width = base.config.hidden_size * (
+            1 if pool_layers is None else sum(1 if i == n else streams for i in pool_layers))
         self.head = nn.Linear(width, labels, device=next(base.parameters()).device, dtype=torch.float32)
 
     def forward(self, input_ids, attention_mask, labels=None):
