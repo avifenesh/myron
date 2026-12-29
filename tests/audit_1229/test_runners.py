@@ -23,9 +23,10 @@ from myron.protocol import ParityReport, RunConfig, SliceMetric, SliceScores
 
 try:
     import torch
+    import torch.nn.functional as F
     from torch import nn
 except ImportError:  # the MLX tests run on a Mac env without torch
-    torch = nn = None
+    torch = F = nn = None
 
 needs_torch = pytest.mark.skipif(torch is None, reason="torch not installed")
 
@@ -580,3 +581,92 @@ def test_a_killed_run_has_logged_every_committed_step(tmp_path):
     _line_run(tmp_path)
     after = audit_recovery(tmp_path, committed_step=40)
     assert after.missing_steps == 0 and after.issues == ()
+
+
+# ---------------------------------------------------------------------------------------------
+# WiSE-FT and SWA soups of LoRA checkpoints
+# ---------------------------------------------------------------------------------------------
+
+
+class _MixedAdapters(nn.Module if nn is not None else object):
+    """Every lora_B naming of Myron's own adapters in one model."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from myron.adapters.lora import LoRALinear
+        from myron.adapters.moe_qlora import MoeExpertsLoRA
+        from myron.recipes.healed_drafter import Quant4BitLinear
+
+        torch.manual_seed(0)
+        self.q_proj = LoRALinear(nn.Linear(64, 64, bias=False), rank=2, alpha=4.0)
+        self.experts = MoeExpertsLoRA(2, 64, 4, F.silu, load_in_4bit=False, compute_dtype=torch.float32, rank=2)
+        self.healed = Quant4BitLinear(64, 8, lora_rank=2)
+        self.healed.pack_from_float(torch.randn(8, 64))
+        with torch.no_grad():
+            for p in (self.experts.gate_up_proj, self.experts.down_proj):
+                p.normal_(0, 0.3)
+
+    def forward(self, x):
+        rows = x.shape[0]
+        idx, w = torch.tensor([[0, 1]] * rows), torch.full((rows, 2), 0.5)
+        return self.healed(self.experts(self.q_proj(x), idx, w))
+
+
+@needs_torch
+def test_lora_wise_ft_scales_every_lora_b_of_myron():
+    """R4-7: the lora_B of MoE expert banks and of the healed drafter came back unscaled, with no error."""
+    from myron.adapters import extract_trainable_state_dict
+    from myron.weight_ops.wise_ft import lora_wise_ft
+
+    model, x = _MixedAdapters(), torch.randn(6, 64, generator=torch.Generator().manual_seed(1))
+    base_out = model(x).detach()
+    b_keys = {"q_proj.lora_b", "experts.gate_up_lora_b", "experts.down_lora_b", "healed.lora_B"}
+    with torch.no_grad():
+        for k, p in model.named_parameters():
+            if k in b_keys:
+                p.normal_(0, 0.3)
+    tuned_out, sd = model(x).detach(), extract_trainable_state_dict(model)
+    assert b_keys < sd.keys() and (tuned_out - base_out).abs().max() > 0.1
+
+    half = lora_wise_ft(sd, {"g": 0.5}, lambda k: "g")
+    for k in sd:
+        assert torch.equal(half[k], sd[k] * (0.5 if k in b_keys else 1.0)), k
+    model.load_state_dict(lora_wise_ft(sd, {"g": 0.0}, lambda k: "g"), strict=False)
+    assert torch.equal(model(x), base_out)
+    for k in b_keys:
+        with pytest.raises(KeyError, match="No WiSE-FT alpha"):
+            lora_wise_ft({k: sd[k]}, {}, lambda k: "g")
+
+
+@needs_torch
+def test_lora_wise_ft_scales_peft_embedding_adapters():
+    """R4-7: PEFT keeps the factors of an adapted embedding under lora_embedding_A and lora_embedding_B."""
+    peft = pytest.importorskip("peft")
+    from myron.weight_ops.wise_ft import lora_wise_ft
+
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Embedding(11, 6), nn.Linear(6, 5))
+    ids = torch.arange(11)
+    base_out = net(ids).detach().clone()
+    model = peft.get_peft_model(net, peft.LoraConfig(r=2, target_modules=["0", "1"], init_lora_weights=False)).eval()
+    assert not torch.allclose(model(ids), base_out, atol=1e-3)
+    in_memory = {k: v for k, v in model.state_dict().items() if "lora_" in k}
+    for sd in (in_memory, peft.get_peft_model_state_dict(model)):
+        assert sum("lora_embedding_B" in k for k in sd) == 1
+        zero = lora_wise_ft(sd, {"g": 0.0}, lambda k: "g")
+        assert all((zero[k].count_nonzero() == 0) == ("lora_B" in k or "embedding_B" in k) for k in sd)
+    model.load_state_dict(lora_wise_ft(in_memory, {"g": 0.0}, lambda k: "g"), strict=False)
+    torch.testing.assert_close(model(ids), base_out, rtol=0, atol=1e-6)
+
+
+@needs_torch
+def test_wise_ft_refuses_lora_tensors_it_cannot_merge():
+    """R4-7: an unknown LoRA name passed through at full strength."""
+    from myron.weight_ops.wise_ft import lora_wise_ft
+
+    t = torch.ones(2, 2)
+    for name in ("q.foo_lora_Bx", "q.lora_up.weight", "q.lora_E.default", "loraB.weight"):
+        with pytest.raises(ValueError, match="LoRA"):
+            lora_wise_ft({name: t}, {"g": 0.5}, lambda k: "g")
+    plain = {"exploration_head.weight": t, "flora.weight": t}
+    assert all(torch.equal(v, t) for v in lora_wise_ft(plain, {}, lambda k: "g").values())

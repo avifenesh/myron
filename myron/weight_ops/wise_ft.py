@@ -11,6 +11,38 @@ from torch import Tensor
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import GateDecision, SliceScores
 
+# The two factors of a LoRA update s * B @ A, in every naming Myron and PEFT use:
+#   lora_a, lora_b                             LoRALinear; RoutedLoRALinear has its A under lora_a.weight
+#   gate_up_lora_b, down_lora_b                MoeExpertsLoRA banks, one pair per expert
+#   lora_A, lora_B                             healed_drafter.Quant4BitLinear
+#   lora_B.weight, lora_B.<adapter>.weight     PEFT, saved and in memory, with a .bias under lora_bias
+#   lora_embedding_B, lora_embedding_B.<adapter>
+_LORA_KEY = re.compile(r"(?:^|\.)(?:\w+_)?lora_(?:embedding_)?(?P<factor>[abAB])(?:\.[^.]+)?(?:\.(?:weight|bias))?$")
+_LORA_NAME = re.compile(r"(?:^|[._])lora", re.IGNORECASE)
+_DORA_MAGNITUDE_KEY = re.compile(r"(^|\.)(dora_m|lora_magnitude_vector)(\.|$)")
+
+
+def _lora_factor(key: str) -> str | None:
+    """Return "A" or "B" for a LoRA factor and None for any other tensor. Refuse adapters with no exact merge here."""
+    if _DORA_MAGNITUDE_KEY.search(key):
+        raise ValueError(
+            f"Cannot merge DoRA adapters (magnitude key {key!r}): W_DoRA is not linear in its tensors, so no mix of "
+            "them gives (1 - alpha) W_0 + alpha W_DoRA. Use myron.hf.merge_peft_wise_ft(..., base=<base model>)."
+        )
+    match = _LORA_KEY.search(key)
+    if match is not None:
+        return match["factor"].upper()
+    if _LORA_NAME.search(key):
+        raise ValueError(f"Cannot merge {key!r}: it is named like a LoRA tensor but is no known lora_A or lora_B")
+    return None
+
+
+def _group_alpha(key: str, group_alphas: Mapping[str, float], group_classifier: Callable[[str], str]) -> float:
+    grp = group_classifier(key)
+    if grp not in group_alphas:
+        raise KeyError(f"No WiSE-FT alpha provided for parameter group '{grp}' (key '{key}')")
+    return float(group_alphas[grp])
+
 
 @torch.no_grad()
 def layerwise_wise_ft(
@@ -30,22 +62,13 @@ def layerwise_wise_ft(
         if not v_soup.is_floating_point():
             merged[k] = v_soup.detach().cpu().clone()
             continue
-        grp = group_classifier(k)
-        if grp not in group_alphas:
-            raise KeyError(f"No WiSE-FT alpha provided for parameter group '{grp}' (key '{k}')")
-        alpha = float(group_alphas[grp])
+        alpha = _group_alpha(k, group_alphas, group_classifier)
         b_f = v_base.detach().to(device="cpu", dtype=torch.float32)
         s_f = v_soup.detach().to(device="cpu", dtype=torch.float32)
         m_f = (1.0 - alpha) * b_f + alpha * s_f
         dt = out_dtype if out_dtype is not None else v_soup.dtype
         merged[k] = m_f.to(dtype=dt)
     return merged
-
-
-# lora_B in every naming Myron and PEFT use: Myron `...lora_b`, PEFT saved `...lora_B.weight` / `...lora_B.bias`
-# (lora_bias) and PEFT in-memory `...lora_B.<adapter>.weight` / `.bias`.
-_LORA_B_KEY = re.compile(r"(^|\.)(lora_b|lora_B(\.[^.]+)?\.(weight|bias))$")
-_DORA_MAGNITUDE_KEY = re.compile(r"(^|\.)(dora_m|lora_magnitude_vector)(\.|$)")
 
 
 @torch.no_grad()
@@ -58,15 +81,10 @@ def lora_wise_ft(
     """Exact linear WiSE-FT in effective weight space `(1 - alpha) W_0 + alpha (W_0 + s B A) = W_0 + s (alpha B) A`.
 
     Scales only `lora_B` (and its `lora_bias`), keeping `lora_A` unscaled, to avoid the quadratic `alpha^2`
-    attenuation of interpolating both factors toward zero. DoRA state dicts are refused: their interpolation is
-    not linear in `B` and needs the base weights (`myron.hf.merge_peft_wise_ft(..., base=...)`).
+    attenuation of interpolating both factors toward zero. Full tensors pass through: they need the base to interpolate
+    with (`layerwise_wise_ft`). LoRA tensors of an unknown name are refused, and so are DoRA state dicts: their
+    interpolation is not linear in `B` and needs the base weights (`myron.hf.merge_peft_wise_ft(..., base=...)`).
     """
-    dora_keys = [k for k in lora_sd if _DORA_MAGNITUDE_KEY.search(k)]
-    if dora_keys:
-        raise ValueError(
-            f"lora_wise_ft cannot interpolate DoRA adapters (magnitude key {dora_keys[0]!r}): scaling lora_B does "
-            "not give (1 - alpha) W_0 + alpha W_DoRA. Use myron.hf.merge_peft_wise_ft(..., base=<base model>)."
-        )
     merged: dict[str, Tensor] = {}
     for k, v in lora_sd.items():
         if not v.is_floating_point():
@@ -74,12 +92,8 @@ def lora_wise_ft(
             continue
         dt = out_dtype if out_dtype is not None else v.dtype
         v_f = v.detach().to(device="cpu", dtype=torch.float32)
-        if _LORA_B_KEY.search(k):
-            grp = group_classifier(k)
-            if grp not in group_alphas:
-                raise KeyError(f"No WiSE-FT alpha provided for parameter group '{grp}' (key '{k}')")
-            alpha = float(group_alphas[grp])
-            merged[k] = (alpha * v_f).to(dtype=dt)
+        if _lora_factor(k) == "B":
+            merged[k] = (_group_alpha(k, group_alphas, group_classifier) * v_f).to(dtype=dt)
         else:
             merged[k] = v_f.to(dtype=dt)
     return merged
