@@ -368,6 +368,24 @@ def test_R1_6_files_that_no_manifest_accounts_for_are_reported_not_deleted(tmp_p
     assert (scratch / "notes.txt").is_file()
 
 
+@pytest.mark.parametrize("damage", ["unreadable", "malformed"])
+def test_R1_6_shards_with_a_manifest_that_cannot_be_read_are_left_and_reported(tmp_path, damage):
+    if damage == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    for name in ("damaged", "intact"):
+        _capture(tmp_path / name, ["add two"])
+        dg.mark_distill_consumed(tmp_path / name, run_id="run1")
+    manifest = tmp_path / "damaged" / "shard_manifest.json"
+    before = _names(manifest.parent)
+    if damage == "unreadable":
+        manifest.chmod(0)
+    else:
+        manifest.write_text("{", encoding="utf-8")
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert [c.path for c in receipt.cleaned] == [str(tmp_path / "intact")]
+    assert receipt.protected_skipped == [str(manifest.parent)] and _names(manifest.parent) == before
+
+
 def test_R1_6_checkpoint_pruning_leaves_a_step_directory_that_holds_an_asset(tmp_path):
     run = tmp_path / "run"
     for name in ("best", "step_0010", "step_0020"):
@@ -539,6 +557,18 @@ def test_R1_2_a_run_that_did_not_load_the_shards_does_not_consume_them(tmp_path)
     assert _marker(shards)["consumed_by_runs"] == [] and len(load_offline_topk_batches(shards)) == 1
 
 
+def test_R1_2_cov_documented_flow_still_purges_used_shards(tmp_path):
+    shards = tmp_path / "topk"
+    _capture(shards, ["add two", "add three"])
+    mark = ["data", "mark", str(shards), "--id", "topk", "--kind", "datasets", "--ephemeral-distill"]
+    assert cli_main(mark) == 0
+    _train_kd(shards, tmp_path / "student")
+    assert dg.verify_asset(shards).errors == []
+    assert cli_main(["data", "clean", str(tmp_path), "--apply"]) == 0
+    assert _names(shards) == sorted([dg.EPHEMERAL_DISTILL_MARKER, RECEIPT])
+    assert (tmp_path / "student" / "stage_receipt.json").is_file()
+
+
 # ---------------------------------------------------------------------------
 # R1-3: the verifier called the cleaner's own purge receipt an unlisted file, so refilled shards could not be trained on.
 # ---------------------------------------------------------------------------
@@ -627,7 +657,8 @@ def test_R1_4_read_only_payload_stays_whole_and_can_be_sealed_once_writable(tmp_
             dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
         assert _assert_whole_or_restorable(ds, before) == "verified"
     finally:
-        (ds / "data").chmod(0o755)
+        for folder in list(tmp_path.rglob("data")):  # the archive took over the mode
+            folder.chmod(0o755)
     receipt = dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
     stub = json.loads((ds / dg.SEALED_MARKER).read_text(encoding="utf-8"))
     assert receipt.purged_files == stub["purged_files"] == 4
@@ -805,11 +836,12 @@ def test_R1_9_overwrite_cannot_reach_beyond_one_version(tmp_path, monkeypatch, r
     _jsonl(ds / "a.jsonl", [{"id": "a", "prompt": "q", "response": "a"}])
     dg.mark_asset(ds, asset_id="ow", kind="datasets")
     dg.seal_asset(ds, remote_root=remote_root)
-    published = _names(tmp_path / "remotes") if remote_root == "fake:lib" else _names(tmp_path / "archive")
+    lib = tmp_path / ("remotes" if remote_root == "fake:lib" else "archive")
+    published = _names(lib)
     dg.mark_asset(ds, **{"asset_id": "ow", "kind": "datasets", **field})
     with pytest.raises(ValueError, match="names no directory of its own"):
         dg.seal_asset(ds, remote_root=remote_root, overwrite_remote=True)
-    assert published == (_names(tmp_path / "remotes") if remote_root == "fake:lib" else _names(tmp_path / "archive"))
+    assert _names(lib) == published
 
 
 # ---------------------------------------------------------------------------

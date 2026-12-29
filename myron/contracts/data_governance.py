@@ -1721,7 +1721,8 @@ def clean_workspace_storage(
 ) -> StorageCleanupReceipt:
     """Enforce disk ceilings and clean consumed ephemeral distillation shards while strictly defending held-out evals and unsealed datasets.
 
-    A purge deletes the files the ephemeral asset's own manifests list and nothing else below its marker.
+    A purge deletes the files the ephemeral asset's own manifests list and nothing else below its marker. Shards count as
+    consumed when a run recorded the digest of what is there now, so older records without one do not make them a candidate.
     """
     root_paths = [Path(r).resolve() for r in roots]
     before_bytes = sum(_dir_bytes(r) for r in root_paths if r.exists())
