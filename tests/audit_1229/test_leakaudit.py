@@ -3,6 +3,7 @@
 import json
 import random
 
+import numpy as np
 import pytest
 
 from myron.cli import main, train_causal_lm
@@ -334,3 +335,49 @@ def test_a_file_still_needs_text_or_a_group(tmp_path, rows):
     for train, evals in ((rows, [CLEAN]), ([CLEAN], rows)):
         with pytest.raises(ValueError, match="audit"):
             _audit(tmp_path, train, evals)
+
+
+# R2-9: train and eval rows audited together
+
+
+PCM = np.array([13, -2400, 38, 400], dtype=np.int16)
+CLIP = {"group_id": "spk1", "pcm_md5": "1" * 32}
+
+
+def test_the_same_clip_on_both_sides_without_a_digest_is_not_certified():
+    receipt = LeakageGuard().audit_rows([{"split": "fit", "audio_id": "utt1"}, {"split": "dev", "audio_id": "utt1"}])
+    assert not receipt.passed and receipt.invalid_audio_hashes == 2
+
+
+@pytest.mark.parametrize("hashed", ["fit", "dev"])
+def test_a_lookup_must_cover_both_sides(hashed):
+    rows = [{"split": side, "group_id": side, "audio_id": side, "text": f"{side} words"} for side in ("fit", "dev")]
+    receipt = LeakageGuard().audit_rows(rows, audio_lookup={hashed: PCM})
+    assert not receipt.passed and receipt.invalid_audio_hashes == 1
+    receipt = LeakageGuard().audit_rows(rows, audio_lookup={"fit": PCM, "dev": PCM})
+    assert receipt.pcm_md5_hits == 1 and receipt.invalid_audio_hashes == 0
+    assert LeakageGuard().audit_rows(rows, audio_lookup={"fit": PCM, "dev": PCM[::-1]}).passed
+
+
+@pytest.mark.parametrize(
+    "label", [{}, {"role": "assistant"}, {"split": "train-clean-100"}, {"split": "other"}, {"role": "user", "split": ""}]
+)
+def test_every_row_that_is_not_held_out_counts_as_training(label):
+    for rows in ([{**label, **CLIP}, {"split": "dev", **CLIP}], [{"split": "dev", **CLIP}, {**label, **CLIP}]):
+        receipt = LeakageGuard().audit_rows(rows)
+        assert not receipt.passed
+        assert receipt.train_val_group_overlap == receipt.pcm_md5_hits == 1
+
+
+def test_an_audio_object_is_no_lookup_key():
+    row = {"split": "fit", "audio": {"path": "a.flac"}, "text": "hello there"}
+    receipt = LeakageGuard().audit_rows([row], audio_lookup={"a.flac": PCM})
+    assert not receipt.passed and receipt.invalid_audio_hashes == 1
+
+
+def test_audio_without_a_digest_is_fine_when_no_audio_is_held_out():
+    clip = {"split": "fit", "audio_id": "utt1", "text": "hello there"}
+    for other in ({"split": "fit", "audio_id": "utt2", "pcm_md5": "2" * 32}, {"split": "dev", "text": "another text"}):
+        assert LeakageGuard().audit_rows([clip, other]).passed
+    bare = LeakageGuard().audit_rows([{"split": "fit", "audio_id": "utt1"}])
+    assert not bare.passed and bare.unauditable_rows == 1

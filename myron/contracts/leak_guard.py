@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -434,6 +434,12 @@ class LeakageGuard:
         dataset_dir: Path | None = None,
         audio_lookup: Mapping[str, np.ndarray] | None = None,
     ) -> AuditReceipt:
+        """Check rows against the registered held-out data, and training rows against the eval rows among them.
+
+        A row trains unless its split or role is a held-out label. Groups and PCM digests are compared
+        across the two sides. Text is compared with registered text only. A clip without a digest fails
+        the audit when the other side has audio, and so does a row with nothing the guard can compare.
+        """
         never_train = dataset_dir is not None and training_blocked(dataset_dir)
 
         train_groups: set[str] = set()
@@ -445,6 +451,8 @@ class LeakageGuard:
         invalid_audio = 0
         train_audio: set[str] = set()
         val_audio: set[str] = set()
+        # Clips, and clips without a digest, as [training rows, eval rows].
+        clips, undigested = [0, 0], [0, 0]
         nonspeech_nonempty = 0
         banned_group_hits = 0
         unauditable = 0
@@ -458,14 +466,9 @@ class LeakageGuard:
                 never_train = True
             # Mixed audits allow disjoint eval rows. A conflict must not count as a
             # second record overlapping itself.
-            if is_eval:
-                is_train = False
             grp = group_key(row)
             if grp:
-                if is_train:
-                    train_groups.add(grp)
-                elif is_eval:
-                    val_groups.add(grp)
+                (val_groups if is_eval else train_groups).add(grp)
                 if grp in self._banned_groups:
                     banned_group_hits += 1
 
@@ -475,27 +478,18 @@ class LeakageGuard:
                     bad_lic[lic] = bad_lic.get(lic, 0) + 1
 
             text = read_row(row)
-            unauditable += bool(text.unread)
             for column in text.unread:
                 unread[column] = unread.get(column, 0) + 1
-            spoken = text.inputs + text.outputs
+            spoken, unspoken = text.inputs + text.outputs, text.system + text.other
             if spoken and row.get("is_nonspeech", False):
                 nonspeech_nonempty += 1
             hits = [self.is_text_leaked(s) for s in spoken]
             exact_hits += any(ex for ex, _ in hits)
-            shingle_hits += any(sh for _, sh in hits) or any(
-                self.is_text_leaked(s)[1] for s in text.system + text.other
-            )
+            shingle_hits += any(sh for _, sh in hits) or any(self.is_text_leaked(s)[1] for s in unspoken)
 
             audio_key = row.get("audio_id")
             if audio_key is None:
                 audio_key = row.get("audio")
-            if audio_key is None and "audio_md5" not in row and "pcm_md5" not in row:
-                if not (grp or spoken or text.unread or self.allowed_licenses is not None
-                        or "never_train" in row or "held_out" in row):
-                    unauditable += 1
-                continue
-
             hashes: set[str] = set()
             malformed = False
             for field_name in ("audio_md5", "pcm_md5"):
@@ -504,20 +498,31 @@ class LeakageGuard:
                         hashes.add(_pcm_digest(row[field_name]))
                     except ValueError:
                         malformed = True
-            if audio_lookup is not None and audio_key is not None and audio_key in audio_lookup:
-                try:
-                    hashes.add(pcm16_md5(audio_lookup[audio_key]))
-                except (ValueError, TypeError, OverflowError):
-                    malformed = True
-            if malformed or len(hashes) > 1 or (self._banned_pcm_md5 and not hashes):
+            if audio_lookup is not None and audio_key is not None:
+                if not isinstance(audio_key, Hashable):
+                    malformed = True  # A decoded audio object is not a lookup key.
+                elif audio_key in audio_lookup:
+                    try:
+                        hashes.add(pcm16_md5(audio_lookup[audio_key]))
+                    except (ValueError, TypeError, OverflowError):
+                        malformed = True
+            if malformed or len(hashes) > 1:
                 invalid_audio += 1
+            if hashes or malformed or audio_key is not None:
+                clips[is_eval] += 1
+                undigested[is_eval] += not (hashes or malformed)
             if not hashes.isdisjoint(self._banned_pcm_md5):
                 pcm_hits += 1
-            elif is_train:
-                train_audio.update(hashes)
-            elif is_eval:
-                val_audio.update(hashes)
+            else:
+                (val_audio if is_eval else train_audio).update(hashes)
 
+            compared = grp or spoken or unspoken or hashes or self.allowed_licenses is not None
+            if text.unread or not (compared or "never_train" in row or "held_out" in row):
+                unauditable += 1
+
+        for side in (False, True):
+            if self._banned_pcm_md5 or clips[not side]:
+                invalid_audio += undigested[side]
         pcm_hits += len(train_audio & val_audio)
         group_overlap = len(train_groups & val_groups) + banned_group_hits
         passed = (
