@@ -2,41 +2,79 @@ from __future__ import annotations
 
 """Self-contained EXL3 encoder for DeepSeek-V4.1-Flash-1214's DSpark drafter (mtp.0-2).
 
-Uses captured HCAP Hessians when both rank0 & rank1 exist, or mirrors rank1 block-diagonally when only one TP rank's
-HCAP file is present (EXL3 Hadamard blocks are 128-wide, so each TP=2 rank's 1152/4096-wide slice has identical marginal
-channel statistics across symmetric head/intermediate splits), plus scaled_hessian=True on all dense & expert matrices.
+Uses captured HCAP Hessians when both rank0 & rank1 exist, or mirrors the captured rank block-diagonally when only one TP
+rank's HCAP file is present (EXL3 Hadamard blocks are 128-wide, so each TP=2 rank's 1152/4096-wide slice has identical
+marginal channel statistics across symmetric head/intermediate splits), plus scaled_hessian=True on all dense & expert
+matrices. Encoded parts are tied to the captures they came from: a rerun keeps them only while --hcap holds the same files.
 """
 
 import argparse
-import glob
+import json
 import os
+import shutil
 import sys
+from pathlib import Path
+from typing import Dict
+
+from .artifacts import sha
+
+
+def _captures(hcap_in: str) -> Dict[str, Path]:
+    files = {p.name: p for p in sorted(Path(hcap_in).glob("*.pt"))}
+    if not files:
+        raise FileNotFoundError(f"No Hessian captures (*.pt) in {hcap_in!r}")
+    return files
 
 
 def ensure_full_hcap(hcap_in: str, hcap_out: str) -> str:
+    """Rebuild `hcap_out` from the captures now in `hcap_in`, with both TP ranks present for every module.
+
+    A rank without a capture gets a copy of the other rank's Hessian. Those files are printed and listed in
+    `mirrored.json`. Nothing in `hcap_out` survives from an earlier call."""
     import torch
 
-    os.makedirs(hcap_out, exist_ok=True)
-    # Copy/link existing files and synthesize rank0 from rank1 where missing so p4_drafter.py & p4_drafter_experts.py run cleanly
-    for p in sorted(glob.glob(os.path.join(hcap_in, "*.pt"))):
-        bn = os.path.basename(p)
-        dst = os.path.join(hcap_out, bn)
-        if not os.path.exists(dst):
-            os.link(p, dst)
-        if bn.endswith(".rank1.pt"):
-            r0_bn = bn[: -len(".rank1.pt")] + ".rank0.pt"
-            r0_dst = os.path.join(hcap_out, r0_bn)
-            r0_src = os.path.join(hcap_in, r0_bn)
-            if os.path.exists(r0_src):
-                if not os.path.exists(r0_dst):
-                    os.link(r0_src, r0_dst)
-            elif not os.path.exists(r0_dst):
-                # Replicated modules (fused_wqa_wkv, wq_b, gate_up_proj, main_proj) have identical H on rank0 and rank1;
-                # row-parallel modules (wo_b, down_proj) use block-diagonal 128-block Hadamard rotation where rank1's
-                # well-conditioned empirical covariance provides a far stronger prior than uncalibrated identity.
-                d = torch.load(p, map_location="cpu")
-                torch.save({"H": d["H"].clone(), "rows": d["rows"]}, r0_dst)
+    captures = _captures(hcap_in)
+    out = Path(hcap_out)
+    out.mkdir(parents=True, exist_ok=True)
+    if out.samefile(hcap_in):
+        raise ValueError(f"Cannot rebuild the capture directory {hcap_in!r} from itself")
+    for old in out.glob("*.pt"):
+        old.unlink()
+
+    mirrored = {}
+    for name, src in captures.items():
+        try:
+            os.link(src.resolve(), out / name)
+        except OSError:  # another filesystem, or hard links are not allowed here
+            shutil.copy2(src, out / name)
+        for rank, other in ((".rank0.pt", ".rank1.pt"), (".rank1.pt", ".rank0.pt")):
+            if name.endswith(rank) and (twin := name.removesuffix(rank) + other) not in captures:
+                # Replicated modules (fused_wqa_wkv, wq_b, gate_up_proj, main_proj) have identical H on both ranks;
+                # row-parallel modules (wo_b, down_proj) use block-diagonal 128-block Hadamard rotation where the other
+                # rank's well-conditioned empirical covariance is a far stronger prior than uncalibrated identity.
+                d = torch.load(src, map_location="cpu")
+                torch.save({"H": d["H"].clone(), "rows": d["rows"]}, out / twin)
+                mirrored[twin] = name
+    (out / "mirrored.json").write_text(json.dumps(mirrored, indent=2) + "\n")
+    if mirrored:
+        print(f"[encode_drafter_1214] No capture for {', '.join(mirrored)}: using the other rank's Hessian", flush=True)
     return hcap_out
+
+
+def _bind_captures(out_dir: str, hcap_in: str) -> None:
+    """Refuse an output directory whose finished parts were not encoded from exactly the captures now in `hcap_in`."""
+    captures = {name: sha(path) for name, path in _captures(hcap_in).items()}
+    record = Path(out_dir, "hcap_sha256.json")
+    if record.exists() and json.loads(record.read_text()) == captures:
+        return
+    if finished := sorted(Path(out_dir).glob("mtp_*.safetensors")):
+        raise ValueError(
+            f"{finished[0]} was not encoded from the captures now in {hcap_in}, or has no record of them. "
+            "Choose a fresh --out-dir"
+        )
+    tmp = record.with_suffix(".tmp")
+    tmp.write_text(json.dumps(captures, indent=2) + "\n")
+    tmp.replace(record)
 
 
 def main(argv=None) -> int:
@@ -54,6 +92,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     os.makedirs(args.out_dir, exist_ok=True)
+    _bind_captures(args.out_dir, args.hcap)
     hcap_full = ensure_full_hcap(args.hcap, os.path.join(args.out_dir, "hcap_complete"))
 
     dense_out = os.path.join(args.out_dir, "mtp_dense_k5.safetensors")

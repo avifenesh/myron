@@ -480,3 +480,123 @@ def test_probe_rows_cover_every_block_of_three(n_rows):
 def test_probe_refuses_too_few_rows_before_loading_the_model(probe):
     with pytest.raises(ValueError, match="at least 9 calibration rows, got 8"):
         probe(torch.zeros(8, 1024, dtype=torch.long))
+
+
+# ---------------------------------------------------------------------------
+# Q4-3: the drafter step kept its first copy of the Hessian captures forever and accepted a missing --hcap directory.
+# ---------------------------------------------------------------------------
+
+RANK0, RANK1 = "mtp.0.ffn.down_proj.rank0.pt", "mtp.0.ffn.down_proj.rank1.pt"
+
+
+def capture(folder, name, value):
+    folder.mkdir(parents=True, exist_ok=True)
+    torch.save({"H": torch.full((2, 2), float(value)), "rows": 10}, folder / "partial")
+    os.replace(folder / "partial", folder / name)  # a new file under the same name, as an atomic writer leaves it
+
+
+def hessians(folder):
+    return {p.name: torch.load(p)["H"][0, 0].item() for p in Path(folder).glob("*.pt")}
+
+
+def test_complete_captures_follow_the_capture_directory(tmp_path):
+    from myron.quant.encode_drafter_1214 import ensure_full_hcap
+
+    src, out = tmp_path / "hcap", tmp_path / "drafter" / "hcap_complete"
+    capture(src, RANK1, 1)
+    capture(src, "old.rank1.pt", 7)
+    assert ensure_full_hcap(str(src), str(out)) == str(out)
+    assert hessians(out) == {RANK0: 1, RANK1: 1, "old.rank0.pt": 7, "old.rank1.pt": 7}
+
+    capture(src, RANK0, 5)  # the real capture arrives
+    capture(src, RANK1, 9)  # and the other one is taken again
+    for path in src.glob("old.*"):
+        path.unlink()
+    ensure_full_hcap(str(src), str(out))
+    assert hessians(out) == hessians(src) == {RANK0: 5, RANK1: 9}
+
+
+@pytest.mark.parametrize("present, missing", [(RANK1, RANK0), (RANK0, RANK1)])
+def test_a_mirrored_rank_is_reported(tmp_path, capsys, present, missing):
+    from myron.quant.encode_drafter_1214 import ensure_full_hcap
+
+    src, out = tmp_path / "hcap", tmp_path / "hcap_complete"
+    capture(src, present, 3)
+    ensure_full_hcap(str(src), str(out))
+    assert hessians(out) == {present: 3, missing: 3}
+    assert missing in capsys.readouterr().out
+    assert json.loads((out / "mirrored.json").read_text()) == {missing: present}
+
+    capture(src, missing, 4)
+    ensure_full_hcap(str(src), str(out))
+    assert json.loads((out / "mirrored.json").read_text()) == {} and capsys.readouterr().out == ""
+
+
+def test_captures_are_required(tmp_path):
+    from myron.quant.encode_drafter_1214 import ensure_full_hcap
+
+    with pytest.raises(FileNotFoundError, match="missing"):
+        ensure_full_hcap(str(tmp_path / "missing"), str(tmp_path / "out"))
+    capture(tmp_path, RANK1, 1)
+    with pytest.raises(ValueError, match="itself"):
+        ensure_full_hcap(str(tmp_path), str(tmp_path))
+    assert hessians(tmp_path) == {RANK1: 1}
+
+
+def test_captures_on_another_filesystem_are_copied(tmp_path, monkeypatch):
+    from myron.quant.encode_drafter_1214 import ensure_full_hcap
+
+    def link(src, dst, **kwargs):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", link)
+    capture(tmp_path / "hcap", RANK0, 1)
+    capture(tmp_path / "hcap", RANK1, 2)
+    ensure_full_hcap(str(tmp_path / "hcap"), str(tmp_path / "out"))
+    assert hessians(tmp_path / "out") == {RANK0: 1, RANK1: 2}
+
+
+@pytest.fixture
+def drafter(tmp_path, monkeypatch):
+    """The real drafter step around two stand-in encoder scripts that write down the rank0 Hessian they were given."""
+    from myron.quant import encode_drafter_1214, gpu_lease
+
+    (tmp_path / "scripts").mkdir()
+    for name in ("p4_drafter.py", "p4_drafter_experts.py"):
+        (tmp_path / "scripts" / name).write_text(
+            "import os, sys, torch\n"
+            "from pathlib import Path\n"
+            "if os.environ.get('FAIL_IN') == Path(__file__).name: raise RuntimeError('stopped')\n"
+            f"H = torch.load(Path(sys.argv[2], {RANK0!r}))['H']\n"
+            "Path(sys.argv[3]).write_text(str(H[0, 0].item()))\n")
+    monkeypatch.setattr(gpu_lease, "lease_gpu", lambda gpu: contextlib.nullcontext("GPU-stand-in"))
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    def run(fail_in=""):
+        monkeypatch.setenv("FAIL_IN", fail_in)
+        encode_drafter_1214.main(["--hcap", str(tmp_path / "hcap"), "--scripts", str(tmp_path / "scripts"),
+                                  "--out-dir", str(tmp_path / "out")])
+        return [(tmp_path / "out" / f"mtp_{part}.safetensors").read_text() for part in ("dense_k5", "experts_k3")]
+    return run
+
+
+def test_a_drafter_step_stopped_early_uses_the_captures_of_the_rerun(drafter, tmp_path):
+    capture(tmp_path / "hcap", RANK1, 1)
+    with pytest.raises(RuntimeError, match="stopped"):
+        drafter(fail_in="p4_drafter.py")
+    capture(tmp_path / "hcap", RANK0, 5)
+    assert drafter() == ["5.0", "5.0"]
+
+
+def test_finished_drafter_weights_are_tied_to_their_captures(drafter, tmp_path):
+    capture(tmp_path / "hcap", RANK1, 1)
+    with pytest.raises(RuntimeError, match="stopped"):
+        drafter(fail_in="p4_drafter_experts.py")
+    assert drafter() == ["1.0", "1.0"]  # same captures: the dense part is kept, the experts are encoded
+    assert drafter(fail_in="p4_drafter.py") == ["1.0", "1.0"]  # nothing left to encode
+
+    capture(tmp_path / "hcap", RANK0, 5)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="mtp_dense_k5.safetensors .* fresh --out-dir"):
+            drafter()
