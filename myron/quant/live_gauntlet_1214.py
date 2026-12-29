@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-"""Live 4-GPU Pipeline-Parallel Generation & 6-Task Verification Gauntlet for our assembled, TP=2 rank-blocked
-checkpoint a rank-blocked DeepSeek-V4.1-Flash-1214 EXL3 checkpoint.
+"""Live 4-GPU Pipeline-Parallel Generation & 7-Task Verification Gauntlet for our assembled, TP=2 rank-blocked
+DeepSeek-V4.1-Flash-1214 EXL3 checkpoint.
 
 Loads 100% of weights, EXL3 2D-Staircase routed experts (un-rankblocking [2, R, C/2, W] -> [R, C, W] on load),
 EXL3 dense linears (wq_a, wkv, wq_b K5, wo_a K6, wo_b K5, shared_experts K5), EXL3 K6 LM head, 203 GB Engram,
@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from typing import Dict, List
 
 
@@ -296,30 +297,36 @@ def build_pp4_exl3_engine(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str
             gen_ids.append(next_id)
         torch.cuda.synchronize()
         decode_s = max(1e-6, time.perf_counter() - t_d0)
-        tok_s = max(0, len(gen_ids) - 1) / decode_s if len(gen_ids) > 1 else 1.0 / prefill_s
+        decode_steps = cur_pos - len(prompt_ids)  # the step that returned EOS was timed too
 
-        raw_text = tokenizer.decode(gen_ids + [eos_id])
+        raw_text = tokenizer.decode(gen_ids if gen_ids[-1] == eos_id else gen_ids + [eos_id])
         clean_text = tokenizer.decode(gen_ids)
-        parsed = parse_message_from_completion_text(raw_text, thinking_mode=thinking_mode)
+        parse_error = None
+        try:
+            parsed = parse_message_from_completion_text(raw_text, thinking_mode=thinking_mode)
+        except (AssertionError, ValueError) as e:  # how the official parser rejects text: a wrong answer, not a crash
+            parsed, parse_error = {"role": "assistant", "content": ""}, f"{type(e).__name__}: {e}"
+            print(f"[live_1214] The official parser rejected the completion: {parse_error}", flush=True)
         return {
             "prompt_tokens": len(prompt_ids),
             "generated_tokens": len(gen_ids),
             "hit_eos": (next_id == eos_id or (len(gen_ids) == 1 and gen_ids[0] == eos_id)),
             "prefill_s": round(prefill_s, 3),
-            "decode_tok_s": round(tok_s, 2),
+            "decode_tok_s": round(decode_steps / decode_s, 2) if decode_steps else None,
             "raw_completion": clean_text,
             "parsed_message": parsed,
+            "parse_error": parse_error,
         }
 
     return generate_chat
 
 
-def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_json: str) -> Dict:
-    generate_chat = build_pp4_exl3_engine(final_ckpt, ref_ckpt, quant_scripts_dir, max_seq_len=4096)
-    results = {}
+def _tokens(r: dict) -> str:
+    rate = r["decode_tok_s"]
+    return f"{r['generated_tokens']} ({'no decode step' if rate is None else f'{rate} tok/s'})"
 
-    # ---------------- TASK 1: Competition Math in Thinking Mode (<think>...</think>) ----------------
-    print("\n================ [TASK 1/6] Competition Math (Thinking Mode + RTAQ </think>) ================", flush=True)
+
+def _task1_math_thinking(generate_chat) -> dict:
     r1 = generate_chat(
         [{"role": "user", "content": "Find the exact sum of all positive integers n <= 100 such that n^2 + 1 is divisible by 5. Show your reasoning concisely and state the final integer clearly."}],
         thinking_mode="thinking",
@@ -328,13 +335,13 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
     ans1 = r1["parsed_message"].get("content", "")
     rc1 = r1["parsed_message"].get("reasoning_content", "")
     pass1 = bool(r1["hit_eos"] and rc1 and "2000" in ans1.replace(",", ""))
-    print(f"Tokens: {r1['generated_tokens']} ({r1['decode_tok_s']} tok/s) | hit_eos={r1['hit_eos']} | PASS={pass1}")
+    print(f"Tokens: {_tokens(r1)} | hit_eos={r1['hit_eos']} | PASS={pass1}")
     print(f"[Thinking]: {rc1[:450]}..." if len(rc1) > 450 else f"[Thinking]: {rc1}")
     print(f"[Answer]:   {ans1}", flush=True)
-    results["task1_math_thinking"] = {**r1, "passed": pass1}
+    return {**r1, "passed": pass1}
 
-    # ---------------- TASK 2: Python Algorithm + Live Execution Verification ----------------
-    print("\n================ [TASK 2/6] Python Algorithm Synthesis + Live Execution ================", flush=True)
+
+def _task2_code_exec(generate_chat) -> dict:
     r2 = generate_chat(
         [{"role": "user", "content": "Write a self-contained Python function `min_meeting_rooms(intervals: list[tuple[int, int]]) -> int` that returns the minimum number of conference rooms required given half-open `[start, end)` intervals (so `(0, 10)` and `(10, 20)` can share 1 room), handling empty input and up to 100,000 intervals in O(N log N) time. Return only valid Python code inside a ```python block."}],
         thinking_mode="chat",
@@ -354,14 +361,36 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
         assert fn([(0, 30), (5, 10), (15, 20)]) == 2
         assert fn([(1, 5), (2, 6), (4, 8), (5, 9)]) == 3
         pass2 = True
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         exec_err = f"{type(e).__name__}: {e}"
-    print(f"Tokens: {r2['generated_tokens']} ({r2['decode_tok_s']} tok/s) | Live Unit Tests PASS={pass2} ({exec_err or '4/4 assertions OK'})")
+    print(f"Tokens: {_tokens(r2)} | Live Unit Tests PASS={pass2} ({exec_err or '4/4 assertions OK'})")
     print(code_src.strip(), flush=True)
-    results["task2_code_exec"] = {**r2, "passed": pass2, "exec_error": exec_err}
+    return {**r2, "passed": pass2, "exec_error": exec_err}
 
-    # ---------------- TASK 3: 1214 Parallel Tool Calling + Multi-Turn Tool Result ----------------
-    print("\n================ [TASK 3/6] 1214 Parallel Tool Calling + Multi-Turn Synthesis ================", flush=True)
+
+def _tool_reply(call: dict) -> dict:
+    """The canned tool message for one call. Raises ValueError when its arguments do not fit the tool."""
+    fn_name = call.get("function", {}).get("name", "")
+    args = call.get("function", {}).get("arguments", "{}")
+    arg_obj = json.loads(args) if isinstance(args, str) else args
+    if not isinstance(arg_obj, dict):
+        raise ValueError(f"arguments are not a JSON object: {args}")
+    if fn_name == "get_gpu_telemetry":
+        h_arg = arg_obj.get("host", "")
+        if not isinstance(h_arg, str):
+            raise ValueError(f"host is not a string: {args}")
+        payload = {"host": h_arg, "gpus": 4 if "0" in h_arg else 1, "temp_c": 30.8 if "0" in h_arg else 34.2, "status": "HEALTHY"}
+    else:
+        payload = {"ckpt_name": arg_obj.get("ckpt_name"), "bpw": 2.7944, "kld_mean": 0.01462, "top1": "96.43%", "manifest_entries": 98, "verified": True}
+    tool_msg = {"role": "tool", "content": json.dumps(payload)}
+    if "id" in call:
+        tool_msg["tool_call_id"] = call["id"]
+    if fn_name:
+        tool_msg["name"] = fn_name
+    return tool_msg
+
+
+def _task3_parallel_tools(generate_chat) -> dict:
     tools_schema = [
         {
             "type": "function",
@@ -397,35 +426,27 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
     r3_t1 = generate_chat(msgs3, tools=tools_schema, thinking_mode="thinking", max_new_tokens=420)
     pm3 = r3_t1["parsed_message"]
     tcalls = pm3.get("tool_calls") or []
-    print(f"Turn 1: {r3_t1['generated_tokens']} toks ({r3_t1['decode_tok_s']} tok/s) | tool_calls emitted = {len(tcalls)}")
+    print(f"Turn 1: {_tokens(r3_t1)} | tool_calls emitted = {len(tcalls)}")
+    msgs3.append(pm3)
+    malformed = []
     for tc in tcalls:
         print(f"  -> ToolCall: {tc}")
+        try:
+            msgs3.append(_tool_reply(tc))
+        except ValueError as e:
+            malformed.append(f"{type(e).__name__}: {e}")
+            print(f"     malformed: {malformed[-1]}")
 
-    msgs3.append(pm3)
-    for i, tc in enumerate(tcalls):
-        fn_name = tc.get("function", {}).get("name", "")
-        args_str = tc.get("function", {}).get("arguments", "{}")
-        arg_obj = json.loads(args_str) if isinstance(args_str, str) else args_str
-        if fn_name == "get_gpu_telemetry":
-            h_arg = arg_obj.get("host", "")
-            payload = {"host": h_arg, "gpus": 4 if "0" in h_arg else 1, "temp_c": 30.8 if "0" in h_arg else 34.2, "status": "HEALTHY"}
-        else:
-            payload = {"ckpt_name": arg_obj.get("ckpt_name"), "bpw": 2.7944, "kld_mean": 0.01462, "top1": "96.43%", "manifest_entries": 98, "verified": True}
-        tool_msg = {"role": "tool", "content": json.dumps(payload)}
-        if "id" in tc:
-            tool_msg["tool_call_id"] = tc["id"]
-        if fn_name:
-            tool_msg["name"] = fn_name
-        msgs3.append(tool_msg)
-
-    r3_t2 = generate_chat(msgs3, tools=tools_schema, thinking_mode="thinking", max_new_tokens=384) if len(tcalls) >= 2 else {"parsed_message": {"content": ""}, "hit_eos": False}
+    r3_t2 = {"parsed_message": {"content": ""}, "hit_eos": False}
+    if len(tcalls) >= 2 and not malformed:
+        r3_t2 = generate_chat(msgs3, tools=tools_schema, thinking_mode="thinking", max_new_tokens=384)
     ans3 = r3_t2["parsed_message"].get("content", "")
     pass3 = bool(len(tcalls) == 3 and r3_t2.get("hit_eos") and ("0.01462" in ans3 or "96.43" in ans3) and ("30.8" in ans3 or "node-0" in ans3.lower()))
     print(f"Turn 2 Synthesis (PASS={pass3}):\n{ans3}", flush=True)
-    results["task3_parallel_tools"] = {"turn1": r3_t1, "turn2": r3_t2, "num_parallel_calls": len(tcalls), "passed": pass3}
+    return {"turn1": r3_t1, "turn2": r3_t2, "num_parallel_calls": len(tcalls), "malformed_calls": malformed, "passed": pass3}
 
-    # ---------------- TASK 4: Multilingual Technical Hebrew ----------------
-    print("\n================ [TASK 4/6] Multilingual Technical Hebrew ================", flush=True)
+
+def _task4_hebrew(generate_chat) -> dict:
     r4 = generate_chat(
         [{"role": "user", "content": "הסבר בעברית ברורה ומדויקת (ב-4 נקודות קצרות) מדוע קוונטיזציה אסימטרית בשכבות SwiGLU שבה down_proj מקבל ביט אחד יותר מ-gate_proj ו-up_proj משיגה שגיאה נמוכה יותר תחת אותו תקציב זיכרון."}],
         thinking_mode="chat",
@@ -434,11 +455,11 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
     ans4 = r4["parsed_message"].get("content", r4["raw_completion"])
     heb_chars = sum(1 for ch in ans4 if "\u0590" <= ch <= "\u05FF")
     pass4 = bool(r4["hit_eos"] and heb_chars >= 150)
-    print(f"Tokens: {r4['generated_tokens']} ({r4['decode_tok_s']} tok/s) | Hebrew chars={heb_chars} | PASS={pass4}\n{ans4}", flush=True)
-    results["task4_hebrew"] = {**r4, "hebrew_chars": heb_chars, "passed": pass4}
+    print(f"Tokens: {_tokens(r4)} | Hebrew chars={heb_chars} | PASS={pass4}\n{ans4}", flush=True)
+    return {**r4, "hebrew_chars": heb_chars, "passed": pass4}
 
-    # ---------------- TASK 5: PyTorch / CUDA Performance Bug Diagnosis ----------------
-    print("\n================ [TASK 5/6] Systems / CUDA Sync-Stall Diagnosis ================", flush=True)
+
+def _task5_cuda_debug(generate_chat) -> dict:
     r5 = generate_chat(
         [{"role": "user", "content": "Spot the severe GPU performance bug in this PyTorch CUDA loop and give the exact 2-line fix:\n```python\nfor s in range(steps - 1, -1, -1):\n    a = torch.arange(max(0, s - (Tn - 1)), min(Tk - 1, s) + 1, device='cuda')\n    c = s - a\n    out = kernel(W[a, c])\n    k_hi = int(a.max().item()) * 16 + 16\n    n_hi = int(c.max().item()) * 16 + 16\n    F[:k_hi, :n_hi].addmm_(L[a, :k_hi].T, out[:, :n_hi])\n```"}],
         thinking_mode="chat",
@@ -446,11 +467,11 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
     )
     ans5 = r5["parsed_message"].get("content", r5["raw_completion"])
     pass5 = bool(r5["hit_eos"] and ("sync" in ans5.lower() or "stall" in ans5.lower() or "cpu" in ans5.lower()) and ".item()" in ans5)
-    print(f"Tokens: {r5['generated_tokens']} ({r5['decode_tok_s']} tok/s) | PASS={pass5}\n{ans5}", flush=True)
-    results["task5_cuda_debug"] = {**r5, "passed": pass5}
+    print(f"Tokens: {_tokens(r5)} | PASS={pass5}\n{ans5}", flush=True)
+    return {**r5, "passed": pass5}
 
-    # ---------------- TASK 6: Strict JSON Schema Constraint (IFEval-style) ----------------
-    print("\n================ [TASK 6/6] Strict Bare JSON Constraint ================", flush=True)
+
+def _task6_strict_json(generate_chat) -> dict:
     r6 = generate_chat(
         [{"role": "user", "content": "Return ONLY a valid JSON object (no markdown code fences, no prose before or after) with exact keys \"architecture\", \"active_experts\", \"context_limit_tokens\", and \"key_advantage\", where \"context_limit_tokens\" is the integer 1048576 and \"key_advantage\" is a single sentence of at most 18 words."}],
         thinking_mode="chat",
@@ -469,11 +490,11 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
         )
     except Exception:
         pass6 = False
-    print(f"Tokens: {r6['generated_tokens']} ({r6['decode_tok_s']} tok/s) | Strict JSON PASS={pass6}\n{ans6}", flush=True)
-    results["task6_strict_json"] = {**r6, "parsed_json": parsed_json6, "passed": pass6}
+    print(f"Tokens: {_tokens(r6)} | Strict JSON PASS={pass6}\n{ans6}", flush=True)
+    return {**r6, "parsed_json": parsed_json6, "passed": pass6}
 
-    # ---------------- TASK 7: Multi-Constraint Deductive Logic Puzzle (Thinking Mode) ----------------
-    print("\n================ [TASK 7/7] Multi-Constraint Deductive Logic (Thinking Mode) ================", flush=True)
+
+def _task7_logic_thinking(generate_chat) -> dict:
     r7 = generate_chat(
         [{"role": "user", "content": "Three boxes A, B, C hold distinct prime numbers of coins summing to 30. Box A's label says 'Box B has more than 10 coins'. Box B's label says 'Box C has an even number of coins'. Exactly ONE of the two labels is true, and A < B < C. Find the exact triple (A, B, C)."}],
         thinking_mode="thinking",
@@ -488,17 +509,45 @@ def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_jso
     # Unique answer: (2, 11, 17)!
     norm7 = re.sub(r"\s+", "", ans7)
     pass7 = bool(r7["hit_eos"] and rc7 and ("(2,11,17)" in norm7 or ("2" in ans7 and "11" in ans7 and "17" in ans7)))
-    print(f"Tokens: {r7['generated_tokens']} ({r7['decode_tok_s']} tok/s) | hit_eos={r7['hit_eos']} | PASS={pass7}")
+    print(f"Tokens: {_tokens(r7)} | hit_eos={r7['hit_eos']} | PASS={pass7}")
     print(f"[Answer]: {ans7}", flush=True)
-    results["task7_logic_thinking"] = {**r7, "passed": pass7}
+    return {**r7, "passed": pass7}
 
-    passed_all = sum(1 for v in results.values() if v["passed"])
-    print(f"\n================ LIVE GAUNTLET SUMMARY: {passed_all} / {len(results)} TASKS PASSED ================", flush=True)
-    summary = {"checkpoint": final_ckpt, "passed_count": passed_all, "total_tasks": len(results), "tasks": results}
-    if out_json:
-        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
-        with open(out_json, "w") as f:
-            json.dump(summary, f, indent=2, ensure_ascii=False)
+
+TASKS = (
+    ("task1_math_thinking", "Competition Math (Thinking Mode + RTAQ </think>)", _task1_math_thinking),
+    ("task2_code_exec", "Python Algorithm Synthesis + Live Execution", _task2_code_exec),
+    ("task3_parallel_tools", "1214 Parallel Tool Calling + Multi-Turn Synthesis", _task3_parallel_tools),
+    ("task4_hebrew", "Multilingual Technical Hebrew", _task4_hebrew),
+    ("task5_cuda_debug", "Systems / CUDA Sync-Stall Diagnosis", _task5_cuda_debug),
+    ("task6_strict_json", "Strict Bare JSON Constraint", _task6_strict_json),
+    ("task7_logic_thinking", "Multi-Constraint Deductive Logic (Thinking Mode)", _task7_logic_thinking),
+)
+
+
+def run_gauntlet(final_ckpt: str, ref_ckpt: str, quant_scripts_dir: str, out_json: str) -> Dict:
+    """Run every task on one engine and rewrite `out_json` after each of them.
+
+    Output the model got wrong only fails its task. An exception inside a task is recorded there as `error`, and the
+    remaining tasks still use the loaded engine."""
+    generate_chat = build_pp4_exl3_engine(final_ckpt, ref_ckpt, quant_scripts_dir, max_seq_len=4096)
+    results: Dict[str, dict] = {}
+    summary = {"checkpoint": final_ckpt, "passed_count": 0, "total_tasks": len(TASKS), "tasks": results}
+    for i, (name, title, task) in enumerate(TASKS, 1):
+        print(f"\n================ [TASK {i}/{len(TASKS)}] {title} ================", flush=True)
+        try:
+            results[name] = task(generate_chat)
+        except Exception as e:
+            traceback.print_exc()
+            results[name] = {"passed": False, "error": f"{type(e).__name__}: {e}"}
+        summary["passed_count"] = sum(1 for v in results.values() if v["passed"])
+        if out_json:
+            os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+            # JSON from the model can hold half of a surrogate pair, which UTF-8 cannot encode: keep it as its escape.
+            with open(out_json + ".tmp", "w", encoding="utf-8", errors="backslashreplace") as f:
+                json.dump(summary, f, indent=2, ensure_ascii=False)
+            os.replace(out_json + ".tmp", out_json)
+    print(f"\n================ LIVE GAUNTLET SUMMARY: {summary['passed_count']} / {len(TASKS)} TASKS PASSED ================", flush=True)
     return summary
 
 
@@ -515,8 +564,8 @@ def main(argv=None) -> int:
     with contextlib.ExitStack() as stack:
         uuids = [stack.enter_context(lease_gpu(g)) for g in (0, 1, 2, 3)]
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
-        run_gauntlet(args.final_ckpt, args.ref_ckpt, args.scripts, args.out)
-    return 0
+        summary = run_gauntlet(args.final_ckpt, args.ref_ckpt, args.scripts, args.out)
+    return 1 if any("error" in task for task in summary["tasks"].values()) else 0
 
 
 if __name__ == "__main__":

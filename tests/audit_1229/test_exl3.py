@@ -600,3 +600,215 @@ def test_finished_drafter_weights_are_tied_to_their_captures(drafter, tmp_path):
     for _ in range(2):
         with pytest.raises(ValueError, match="mtp_dense_k5.safetensors .* fresh --out-dir"):
             drafter()
+
+
+# ---------------------------------------------------------------------------
+# Q4-7: the live gauntlet crashed on a malformed tool call and saved its results only after the last task.
+# ---------------------------------------------------------------------------
+
+GOOD_CALLS = ('{"host": "node-0"}', '{"host": "node-1"}', '{"ckpt_name": "x"}')
+
+
+@pytest.fixture
+def gauntlet(tmp_path, monkeypatch):
+    """The real gauntlet around a scripted model. `before(n)` runs ahead of generation n, counted from 1."""
+    from myron.quant import live_gauntlet_1214
+
+    out, calls = tmp_path / "results" / "live_gauntlet_results.json", []
+
+    def install(arguments=GOOD_CALLS, text="ok", before=lambda n: None):
+        def generate_chat(messages, tools=None, thinking_mode="chat", max_new_tokens=384):
+            calls.append(messages)
+            before(len(calls))
+            message = {"role": "assistant", "content": text}
+            if tools and messages[-1]["role"] == "user":
+                names = ("get_gpu_telemetry", "get_gpu_telemetry", "query_checkpoint_manifest")
+                message = {"role": "assistant", "content": "", "tool_calls": [
+                    {"type": "function", "id": f"c{i}", "function": {"name": name, "arguments": args}}
+                    for i, (name, args) in enumerate(zip(names, arguments, strict=True))]}
+            elif tools:
+                message["content"] = "node-0 runs at 30.8 C and the checkpoint has a mean KLD of 0.01462"
+            return {"prompt_tokens": 10, "generated_tokens": 5, "hit_eos": True, "prefill_s": 0.1, "decode_tok_s": None,
+                    "raw_completion": message["content"], "parsed_message": message}
+
+        monkeypatch.setattr(live_gauntlet_1214, "build_pp4_exl3_engine", lambda *args, **kwargs: generate_chat)
+
+    def run(**script):
+        install(**script)
+        return live_gauntlet_1214.run_gauntlet("ckpt", "ref", "scripts", str(out))
+
+    return SimpleNamespace(install=install, run=run, calls=calls, out=out)
+
+
+def test_a_correct_tool_turn_still_passes(gauntlet):
+    summary = gauntlet.run()
+    task = summary["tasks"]["task3_parallel_tools"]
+    assert task["passed"] and task["num_parallel_calls"] == 3 and len(gauntlet.calls) == 8
+    answers = [m for m in gauntlet.calls[3] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in answers] == ["c0", "c1", "c2"]
+    assert json.loads(answers[0]["content"])["host"] == "node-0"
+    assert (summary["passed_count"], summary["total_tasks"]) == (1, 7)
+
+
+@pytest.mark.parametrize("arguments", ['{"host": node-0}', '{"host": "node-0"', '"node-0"', '{"host": 0}', "null"])
+def test_a_malformed_tool_call_fails_its_task_and_the_rest_run(gauntlet, arguments):
+    summary = gauntlet.run(arguments=(arguments, *GOOD_CALLS[1:]))
+    task = summary["tasks"]["task3_parallel_tools"]
+    assert task["passed"] is False and len(task["malformed_calls"]) == 1 and "error" not in task
+    assert len(summary["tasks"]) == summary["total_tasks"] == 7
+    assert len(gauntlet.calls) == 7  # the second tool turn is skipped
+    assert json.loads(gauntlet.out.read_text(encoding="utf-8")) == summary
+
+
+def test_an_exception_in_one_task_is_recorded_and_the_rest_run(gauntlet, capsys):
+    def before(n):
+        if n == 6:
+            raise RuntimeError("CUDA error")
+
+    summary = gauntlet.run(before=before)
+    assert summary["tasks"]["task5_cuda_debug"] == {"passed": False, "error": "RuntimeError: CUDA error"}
+    assert len(summary["tasks"]) == 7 and len(gauntlet.calls) == 8
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_results_are_on_disk_after_every_task(gauntlet):
+    def before(n):
+        if n == 5:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        gauntlet.run(before=before)
+    saved = json.loads(gauntlet.out.read_text(encoding="utf-8"))
+    assert list(saved["tasks"]) == ["task1_math_thinking", "task2_code_exec", "task3_parallel_tools"]
+    assert saved["total_tasks"] == 7
+
+
+@pytest.mark.parametrize("text", ["", "raise SystemExit(3)", '{"architecture": "\\ud83d"}'])
+def test_hostile_model_text_only_fails_its_tasks(gauntlet, text):
+    summary = gauntlet.run(text=text)
+    assert len(summary["tasks"]) == 7 and not any("error" in t for t in summary["tasks"].values())
+    assert summary["passed_count"] == 1  # the tool task, whose turns are scripted
+    assert json.loads(gauntlet.out.read_text(encoding="utf-8")) == summary
+
+
+@pytest.mark.parametrize("arguments, crash_at, status", [(GOOD_CALLS, None, 0), (("{", *GOOD_CALLS[1:]), None, 0),
+                                                         (GOOD_CALLS, 1, 1)])
+def test_only_a_crashed_task_changes_the_exit_status(gauntlet, monkeypatch, arguments, crash_at, status):
+    from myron.quant import gpu_lease, live_gauntlet_1214
+
+    def before(n):
+        if n == crash_at:
+            raise RuntimeError("CUDA error")
+
+    gauntlet.install(arguments=arguments, before=before)
+    monkeypatch.setattr(gpu_lease, "lease_gpu", lambda gpu: contextlib.nullcontext("GPU-stand-in"))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert live_gauntlet_1214.main(["--out", str(gauntlet.out)]) == status
+
+
+# ---------------------------------------------------------------------------
+# Q4-8: decode_tok_s left out the step that returned EOS and reported the prefill rate when nothing was decoded.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def engine(exl3, monkeypatch):
+    """The real engine over stand-ins for its packages and a model without layers. Only the model moves the clock:
+    10 s for the prompt, which yields `first`, and 0.5 s for each decode step, which yields the next id. EOS is 2."""
+    safetensors = pytest.importorskip("safetensors")
+    transformers = pytest.importorskip("transformers")
+    from myron.quant import live_gauntlet_1214
+
+    class Anything:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class Checkpoint(Anything):
+        def get(self, name, device):
+            return torch.zeros(4)
+
+    class HeadFile(contextlib.nullcontext):
+        def __init__(self, *args, **kwargs):
+            super().__init__(self)
+
+        def keys(self):
+            return ["head.trellis", "head.suh", "head.svh"]
+
+        def get_tensor(self, key):
+            return torch.zeros(2, 2, 1)
+
+    tokenizer = SimpleNamespace(eos_token_id=2, decode=lambda ids: " ".join(map(str, ids)))
+    model = SimpleNamespace(get_window_topk_idxs=None, shared_attn=SimpleNamespace())
+    engram = SimpleNamespace(EngramLayout=SimpleNamespace(from_args=lambda args: None),
+                             NgramHashState=lambda *args: SimpleNamespace(cache=torch.zeros(1)))
+    refmodel = dict.fromkeys(("DiskEngramEmbedding", "_NoTable", "_block_without_experts", "_dequant_block_fp8",
+                              "_load_state"))
+    refmodel.update(Checkpoint=Checkpoint, load_reference=lambda ref: (model, None, engram),
+                    model_args=lambda *args: SimpleNamespace(n_layers=0))
+    encoding = dict(encode_messages=lambda messages, thinking_mode: "prompt", tokenize_prompt=lambda text, tok: [5, 6, 7],
+                    parse_message_from_completion_text=lambda text, thinking_mode: {"role": "assistant", "content": text})
+    for name, attrs in (("dsv41q", {}), ("dsv41q.overlay", {"overlay_block": None}), ("dsv41q.refmodel", refmodel),
+                        ("encoding", encoding)):
+        module = types.ModuleType(name)
+        module.__path__ = []
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+    sys.modules["exllamav3.modules.quant.exl3"].LinearEXL3 = Anything
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(safetensors, "safe_open", HeadFile)
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda path: tokenizer))
+    for owner, name in ((torch, "set_default_dtype"), (torch, "set_default_device"), (torch.cuda, "set_device"),
+                        (torch.cuda, "synchronize")):
+        monkeypatch.setattr(owner, name, lambda *args: None)
+
+    clock = [0.0]
+    monkeypatch.setattr(live_gauntlet_1214, "time", SimpleNamespace(time=lambda: 0.0, perf_counter=lambda: clock[0]))
+    generate_chat = live_gauntlet_1214.build_pp4_exl3_engine("ckpt", "ref", "scripts")
+    step = generate_chat.__closure__[generate_chat.__code__.co_freevars.index("forward_step")]
+
+    def run(decoded, max_new_tokens=400, first=11):
+        ids = iter([first, *decoded])
+
+        def forward_step(input_ids, start_pos):
+            clock[0] += 10.0 if len(input_ids) > 1 else 0.5
+            return next(ids)
+
+        step.cell_contents = forward_step
+        return generate_chat([{"role": "user", "content": "hi"}], max_new_tokens=max_new_tokens)
+    return run
+
+
+@pytest.mark.parametrize("decoded, max_new_tokens, generated", [
+    (range(20, 60), 20, 20),        # stopped by the limit after 19 decode steps
+    ([20, 21, 22, 23, 2], 400, 5),  # EOS in the fifth
+    ([2], 400, 1),                  # EOS in the first
+])
+def test_decode_rate_counts_every_timed_step(engine, decoded, max_new_tokens, generated):
+    result = engine(decoded, max_new_tokens)
+    assert result["generated_tokens"] == generated and result["hit_eos"] == (max_new_tokens == 400)
+    assert result["decode_tok_s"] == 2.0
+
+
+def test_no_decode_rate_without_a_decode_step(engine):
+    result = engine([], max_new_tokens=1)
+    assert result["generated_tokens"] == 1 and result["prefill_s"] == 10.0
+    assert result["decode_tok_s"] is None
+
+
+@pytest.mark.parametrize("rejection", [AssertionError("Invalid thinking format"), ValueError("Parameter format error")])
+def test_text_the_official_parser_rejects_is_kept_as_a_wrong_answer(engine, monkeypatch, rejection):
+    """DeepSeek's encoding/encoding.py asserts the message layout and raises ValueError inside tool calls."""
+    def reject(text, thinking_mode):
+        raise rejection
+
+    monkeypatch.setattr(sys.modules["encoding"], "parse_message_from_completion_text", reject)
+    result = engine([20, 21, 2])
+    assert result["parse_error"] == f"{type(rejection).__name__}: {rejection}"
+    assert result["raw_completion"] == "11 20 21" and result["parsed_message"]["content"] == ""
+
+
+def test_an_empty_reply_reaches_the_parser_with_one_eos(engine):
+    """The parser refuses text after the first EOS, so a second one would turn an empty reply into a format error."""
+    result = engine([], first=2)
+    assert result["hit_eos"] and result["decode_tok_s"] is None
+    assert result["parsed_message"]["content"] == "2" and result["parse_error"] is None
