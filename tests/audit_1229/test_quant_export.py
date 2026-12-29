@@ -24,7 +24,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from myron.quant.export import cli, gate, gguf  # noqa: E402
+from myron.quant.export import cli, gate, gguf, receipt  # noqa: E402
 
 TAGS = ("cal", "held", "cal2x", "held2x")
 VOCAB = {"<unk>": 0, "<eos>": 1}
@@ -385,3 +385,21 @@ def test_a_hub_model_keeps_its_chat_templates(lab, tmp_path, monkeypatch):
     assert "with chat template" in (out / "gguf-q8_0" / "repo-Q8_0.gguf").read_text()
     assert (snapshot / "README.md").exists()
     assert not any((snapshot / name).exists() for name in unread)
+
+
+# --- Q10-4: an export that is not gated says so
+
+
+@pytest.mark.parametrize("fmt, extra, reason", [
+    ("fp8", ("--no-gate",), "--no-gate"),
+    ("gguf-q8_0", ("--no-gate",), "--no-gate"),
+    ("w8a8-int8", (), "SM100"),
+])
+def test_an_export_without_a_gate_gets_the_verdict_ungated(lab, tmp_path, monkeypatch, fmt, extra, reason):
+    monkeypatch.setattr(receipt, "gpu", lambda: dict(name="RTX PRO 6000 Blackwell", capability=[12, 0]))
+    assert lab.export(lab.model("model-A"), fmt, tmp_path, *extra) == 0
+    made = record(tmp_path, fmt)
+    assert made["verdict"]["verdict"] == "UNGATED"
+    assert reason in made["verdict"]["reasons"][0] and reason in made["gate"]["skipped"]
+    assert lab.scored() == []
+

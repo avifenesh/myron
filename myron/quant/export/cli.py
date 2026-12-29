@@ -15,8 +15,12 @@ from . import calib, formats, receipt, verdict
 UNREAD_WEIGHTS = ["*.bin", "*.pt", "*.pth", "*.ckpt", "*.h5", "*.msgpack", "*.ot", "*.onnx", "*.onnx_data*",
                   "*.gguf", "*.tflite", "*.nemo", "*.npz", "*.mlmodel"]
 
+
 def build_parser():
-    p = argparse.ArgumentParser(prog="myron quant export", description=__doc__.strip())
+    p = argparse.ArgumentParser(
+        prog="myron quant export", description=__doc__.strip(),
+        epilog="Exit status: 0 when every format was exported, 1 when one of them failed, 2 when the request was "
+               "refused. A FAIL verdict does not change it; the verdict is in the receipt.")
     p.add_argument("model", help="Hugging Face model id or local directory with a BF16/FP16 checkpoint")
     p.add_argument("--revision", help="Hub revision to pin (default: the current main, recorded in the receipt)")
     p.add_argument("--format", required=True,
@@ -127,16 +131,14 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
                scheme=fmt.scheme, algorithm=fmt.algorithm, engine=fmt.engine, note=fmt.note,
                data=record_data, gate_windows=args.gate_windows, gate_length=args.gate_length,
                gpu=receipt.gpu())
+    skipped = "--no-gate" if args.no_gate else formats.vllm_gate_blocked(fmt, rec["gpu"].get("capability"))
     if fmt.kind == "compressed":
         from . import compressed
         rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=ignore,
                                           trust_remote_code=args.trust_remote_code)
         rec["ignore"] = list(ignore)
         rec["versions"] = receipt.versions("llmcompressor", "compressed-tensors", "transformers", "torch")
-        blocked = formats.vllm_gate_blocked(fmt, rec["gpu"].get("capability"))
-        if blocked:
-            rec["gate"] = dict(skipped=blocked)
-        elif not args.no_gate:
+        if not skipped:
             from . import gate
             if "bf16_scores" not in shared:
                 base = gate.vllm_scores(args.vllm_python, src, held_ids, work / "base-vllm.npz")
@@ -173,7 +175,7 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
                              imatrix=bool(imat))
         rec["versions"] = dict(llama_cpp=gguf.LLAMA_CPP_TAG, llama_cpp_commit=commit,
                                **receipt.versions("gguf", "transformers", "torch"))
-        if not args.no_gate:
+        if not skipped:
             held_txt = work / "heldout.txt"
             held_txt.write_text("\n\n".join(held_texts), encoding="utf-8")
             rec["gate"] = gguf.gate(bin_dir, base, target, held_txt, work, ctx=args.gate_length,
@@ -182,6 +184,9 @@ def _one(args, fmt, src, sha, name, record_data, cal_texts, held_texts, cal_ids,
             rec["verdict"] = verdict.judge(fmt, rec["gate"])
             if rec["verdict"]["verdict"] == "FAIL" and not args.no_repair:
                 rec["repair"] = _repair_gguf(gguf, bin_dir, base, target, fmt, imat, held_txt, work, args, rec)
+    if skipped:
+        rec["gate"] = dict(skipped=skipped)
+        rec["verdict"] = verdict.judge(fmt, rec["gate"])
     rec["wall_seconds"] = round(time.perf_counter() - start, 1)
     path = receipt.write(out, rec)
     result = {k: rec.get(k) for k in ("verdict", "gate", "wall_seconds")}
