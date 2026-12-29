@@ -40,7 +40,10 @@ class ChainedPipelineReceipt:
 
 
 class AutonomousStageChainer:
-    """Runs pre-flight LeakageGuard -> sequential ValDelta-gated stages -> SWA + WiSE-FT -> SHA-256 Seal."""
+    """Runs pre-flight LeakageGuard -> sequential ValDelta-gated stages -> SWA + WiSE-FT -> SHA-256 Seal.
+
+    Every stage needs eval slices: the next stage and the sealed checkpoint take only weights that passed its gate.
+    """
 
     def __init__(
         self,
@@ -84,14 +87,13 @@ class AutonomousStageChainer:
             st_rec: StageReceipt = runner.run(recipe)
             stage_summaries[st_spec.name] = asdict(st_rec)
 
-            cand_best = st_spec.config.run_dir / "best" / "weights.pt"
-            if not cand_best.exists():
-                cand_best = st_spec.config.run_dir / "ckpt" / "latest" / "trainer_state.pt"
-                loaded = torch.load(cand_best, map_location="cpu", weights_only=False)["model"]
-            else:
-                loaded = torch.load(cand_best, map_location="cpu", weights_only=True)
-                prev_best_weights = cand_best
-            collected_best_sds.append(loaded)
+            prev_best_weights = st_spec.config.run_dir / "best" / "weights.pt"
+            if not prev_best_weights.exists():
+                raise RuntimeError(
+                    f"Stage {st_spec.name!r} left no {prev_best_weights}: no evaluation passed its validation gate "
+                    "(a recipe without eval slices never has one), so there is nothing to pass on or seal"
+                )
+            collected_best_sds.append(torch.load(prev_best_weights, map_location="cpu", weights_only=True))
 
         final_sd = collected_best_sds[-1]
         winner_alphas: Mapping[str, float] | None = None

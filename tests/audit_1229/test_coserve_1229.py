@@ -747,3 +747,50 @@ class AsyncLLM:
     assert counts["finish_missing"] == 1, "an old log does not say how a turn ended, so the row must not claim it"
     sessions = [json.loads(line)["session"] for line in shard.read_text().splitlines()]
     assert sessions == ["s0001"] * 3 + [None]
+
+
+# ---------------------------------------------------------------------------
+# Fleet chainer
+# ---------------------------------------------------------------------------
+
+
+def test_chain_refuses_a_stage_that_left_no_gated_weights(tmp_path):
+    """A recipe without eval slices never writes best/, and the next stage would silently start from the base."""
+    from myron.adapters import inject_lora
+    from myron.fleet import AutonomousStageChainer, PipelineStageSpec
+    from myron.recipes import SftBatch, SftPreferenceRecipe
+
+    ids = torch.randint(0, 24, (4, 12), generator=torch.Generator().manual_seed(3))
+    batch = SftBatch(input_ids=ids, labels=ids)
+
+    class LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb, self.q_proj, self.head = nn.Embedding(24, 24), nn.Linear(24, 24, bias=False), nn.Linear(24, 24, bias=False)
+
+        def forward_hidden(self, x):
+            return F.silu(self.q_proj(self.emb(x)))
+
+    given = []
+
+    def stage(name, slices):
+        def factory(prev):
+            given.append((name, prev))
+
+            def build():
+                m = LM()
+                inject_lora(m, target_suffixes=("q_proj",), rank=4, alpha=8.0)
+                if prev is not None:
+                    m.load_state_dict(torch.load(prev, weights_only=True))
+                return m, m.forward_hidden, m.head.weight
+
+            return SftPreferenceRecipe(model_builder=build, train_batches=[batch], eval_slices=slices, chunk_size=32)
+
+        cfg = RunConfig(run_dir=tmp_path / name, total_steps=2, eval_every=1, ckpt_every=1)
+        return PipelineStageSpec(name, cfg, factory)
+
+    chain = AutonomousStageChainer("p", tmp_path / "out")
+    with pytest.raises(RuntimeError, match="s1_no_eval"):
+        chain.execute([stage("s1_no_eval", {}), stage("s2", {"g": [batch]})])
+    assert given == [("s1_no_eval", None)], "a later stage ran without the first one's weights"
+    assert not (tmp_path / "out" / "sealed_checkpoint").exists()
