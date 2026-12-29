@@ -11,6 +11,7 @@ import json
 import multiprocessing
 import os
 import random
+import signal
 from pathlib import Path
 
 import numpy as np
@@ -532,3 +533,50 @@ def test_best_raw_holds_the_weights_that_were_scored(tmp_path, ema):
     assert torch.equal(raw, recipe.evaluated[-1])
     assert recipe.score(raw) == receipt.best_raw_primary
     assert torch.equal(raw, recipe.model.weight) == (not ema)  # training goes on from the live weights
+
+
+class _Line:
+    def __init__(self, die_at: int = 0) -> None:
+        self.die_at, self.calls = die_at, 0
+
+    def build_state(self, cfg):
+        from myron.backends.torch_cuda.runner import TorchTrainState
+
+        torch.manual_seed(1)
+        return TorchTrainState(nn.Linear(4, 1, bias=False))
+
+    def parity_gate(self, state):
+        return ParityReport(True, 0.0, 0.0, 1.0, 0.0)
+
+    def build_data(self, cfg):
+        return [torch.ones(2, 4)], {}
+
+    def forward_and_loss(self, state, batch):
+        self.calls += 1
+        if self.calls == self.die_at:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return state.model(batch).square().mean(), {}
+
+
+def _line_run(run_dir: Path, die_at: int = 0) -> None:
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+
+    cfg = RunConfig(run_dir=run_dir, total_steps=40, lr=0.01, warmup_steps=1, eval_every=0, ckpt_every=20)
+    CudaEngineRunner(cfg).run(_Line(die_at))
+
+
+@needs_torch
+def test_a_killed_run_has_logged_every_committed_step(tmp_path):
+    """R4-9: step records stayed in the write buffer when their checkpoint was published, so a kill lost them."""
+    from myron.backends.torch_cuda.recovery_audit import audit_recovery
+
+    child = multiprocessing.get_context("spawn").Process(target=_line_run, args=(tmp_path, 26))
+    child.start()
+    child.join(120)
+    assert child.exitcode == -signal.SIGKILL
+    saved = torch.load(tmp_path / "ckpt" / "latest" / "trainer_state.pt", weights_only=False)
+    assert saved["step"] == 20
+    assert audit_recovery(tmp_path, committed_step=20).missing_steps == 0
+    _line_run(tmp_path)
+    after = audit_recovery(tmp_path, committed_step=40)
+    assert after.missing_steps == 0 and after.issues == ()

@@ -741,7 +741,7 @@ class CudaEngineRunner:
                 else self.cfg.total_steps
             )
 
-            def _save_latest() -> None:
+            def _save_latest(log_handle) -> None:
                 # Check for rank-local drift before the main rank publishes a checkpoint.
                 guarded = any(x is not None for x in (self._optimizer_key, modes, rng, self._partial))
                 strict_dist = guarded and dctx.is_distributed
@@ -769,6 +769,9 @@ class CudaEngineRunner:
                 snapshot = rng.collect(step, batches_consumed) if rng is not None else None
                 if dctx.is_main:
                     try:
+                        # A resume appends from this step, so every record up to it must be on disk first.
+                        log_handle.flush()
+                        os.fsync(log_handle.fileno())
                         self._atomic_save_ckpt(
                             latest_ckpt, step, batches_consumed, state.model, optimizer, ema, snapshot
                         )
@@ -840,7 +843,7 @@ class CudaEngineRunner:
                         hit_deadline = bool(dctx.broadcast_object(hit_deadline))
                     if hit_deadline:
                         stopped_by_deadline = True
-                        _save_latest()
+                        _save_latest(log_f)
                         break
 
                     lr_now = cosine_lr(step, self.cfg)
@@ -950,7 +953,7 @@ class CudaEngineRunner:
                     if self.cfg.ckpt_every > 0 and (
                         step % self.cfg.ckpt_every == 0 or step == target_step
                     ):
-                        _save_latest()
+                        _save_latest(log_f)
 
             return StageReceipt(
                 completed_steps=step,
