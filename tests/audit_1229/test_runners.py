@@ -20,6 +20,14 @@ from myron.backends.mlx_metal.runner import MlxEngineRunner, MlxTrainState
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import ParityReport, RunConfig, SliceMetric, SliceScores
 
+try:
+    import torch
+    from torch import nn
+except ImportError:  # the MLX tests run on a Mac env without torch
+    torch = nn = None
+
+needs_torch = pytest.mark.skipif(torch is None, reason="torch not installed")
+
 
 class _RecordingGate(ValDeltaGate):
     def __init__(self) -> None:
@@ -460,3 +468,67 @@ def test_mlx_resume_and_best_keep_batchnorm_statistics(mx, tmp_path):
     model.eval()
     fresh_score = fresh.evaluate_slice(MlxTrainState(model=model), "val", fresh.build_data(None)[1]["val"]).score
     assert fresh_score == b.best_primary
+
+
+# ---------------------------------------------------------------------------------------------
+# CUDA runner (on CPU)
+# ---------------------------------------------------------------------------------------------
+
+
+class _GuardedRegression:
+    """Slice val improves with training; slice guard scores the distance from the step-0 function, so it regresses."""
+
+    def __init__(self) -> None:
+        g = torch.Generator().manual_seed(0)
+        self.x = torch.randn(16, 4, generator=g)
+        self.y = self.x @ torch.tensor([[1.0], [-2.0], [0.5], [3.0]])
+        self.evaluated = []
+
+    def build_state(self, cfg):
+        from myron.backends.torch_cuda.runner import TorchTrainState
+
+        torch.manual_seed(1)
+        self.model = nn.Linear(4, 1, bias=False)
+        self.w0 = self.model.weight.detach().clone()
+        return TorchTrainState(self.model)
+
+    def parity_gate(self, state):
+        return ParityReport(True, 0.0, 0.0, 1.0, 0.0)
+
+    def build_data(self, cfg):
+        return [self.x], {"val": [self.x], "guard": [self.x]}
+
+    def forward_and_loss(self, state, x):
+        return (state.model(x) - self.y).square().mean(), {}
+
+    def score(self, weight) -> float:
+        return -float((self.x @ weight.t() - self.y).square().mean())
+
+    def evaluate_slice(self, state, name, batches):
+        weight = state.model.weight.detach().clone()
+        if name == "val":
+            self.evaluated.append(weight)
+            return SliceMetric(self.score(weight), 100)
+        return SliceMetric(-float((self.x @ (weight - self.w0).t()).square().mean()), 100)
+
+
+@needs_torch
+@pytest.mark.parametrize(
+    "ema", [{"ema_decay": 0.9}, {"torch_device_ema_floor": 0.05}, {}], ids=["cpu_ema", "device_ema", "no_ema"]
+)
+def test_best_raw_holds_the_weights_that_were_scored(tmp_path, ema):
+    """R4-3: with EMA on, best_raw/ got the live weights while best_raw_primary was the score of the average."""
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+
+    recipe = _GuardedRegression()
+    cfg = RunConfig(
+        run_dir=tmp_path, total_steps=8, lr=0.05, warmup_steps=1, eval_every=4, ckpt_every=8, weight_decay=0.0,
+        primary_metric="val", **ema,
+    )
+    receipt = CudaEngineRunner(cfg).run(recipe)
+    best, raw = (torch.load(tmp_path / d / "weights.pt", weights_only=True)["weight"] for d in ("best", "best_raw"))
+    assert receipt.best_step == 0 and torch.equal(best, recipe.w0)  # the guard slice held every later step
+    assert receipt.best_raw_primary > receipt.best_primary
+    assert torch.equal(raw, recipe.evaluated[-1])
+    assert recipe.score(raw) == receipt.best_raw_primary
+    assert torch.equal(raw, recipe.model.weight) == (not ema)  # training goes on from the live weights
