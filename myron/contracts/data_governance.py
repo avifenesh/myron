@@ -281,6 +281,7 @@ def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> As
     """Stream JSONL files to summarize thinking format, teacher/distillation provenance, and held-out flags."""
     total_rows = 0
     replay_rows = 0
+    target_thinking_rows = 0
     synthetic_rows = 0
     blocked_rows = 0
     fmt_counts: Counter[str] = Counter()
@@ -325,6 +326,7 @@ def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> As
 
             fmt, b_toks = _classify_row_thinking(row)
             fmt_counts[fmt] += 1
+            target_thinking_rows += fmt != "none" and not row.get("is_replay")
             boundaries.update(b_toks)
 
     thinking_rows = total_rows - fmt_counts.get("none", 0)
@@ -334,6 +336,8 @@ def inspect_jsonl_thinking_and_metadata(jsonl_paths: Sequence[str | Path]) -> As
         "thinking_rows": thinking_rows,
         "non_thinking_rows": fmt_counts.get("none", 0),
         "thinking_ratio": round(thinking_rows / max(1, total_rows), 4),
+        "target_rows": target_rows,
+        "target_thinking_rows": target_thinking_rows,
         "formats": dict(sorted(fmt_counts.items())),
         "payload_boundary_tokens": sorted(boundaries),
     }
@@ -614,6 +618,25 @@ def _render_asset_readme(
     return "\n".join(lines)
 
 
+def _enforce_thinking_policy(policy: str, thinking: Mapping[str, Any]) -> None:
+    """The manifest records the policy as met, so refuse one the rows break and one that no row was inspected for."""
+    if policy == "auto":
+        return
+    if not thinking["thinking_rows"] + thinking["non_thinking_rows"] or "target_rows" not in thinking:
+        raise ValueError(
+            f"thinking_policy='{policy}' cannot be certified: no rows were inspected. Row files are "
+            f"{', '.join(sorted(_ROW_SUFFIXES))}; for Top-K shards pass source_dataset_path, the rows they come from"
+        )
+    if policy == "required" and thinking["target_thinking_rows"] < thinking["target_rows"]:
+        raise ValueError(
+            f"thinking_policy='required' violated: only {thinking['target_thinking_rows']}/{thinking['target_rows']} target rows carry thinking traces"
+        )
+    if policy == "forbidden" and thinking["thinking_rows"] > 0:
+        raise ValueError(
+            f"thinking_policy='forbidden' violated: {thinking['thinking_rows']} row(s) contain thinking traces"
+        )
+
+
 def _read_existing_protections(root: Path) -> tuple[bool, bool, bool]:
     """Read existing `held_out`, `never_train`, and `ephemeral_distill` protections before any writes."""
     nt_marker = root / NEVER_TRAIN_MARKER
@@ -720,20 +743,13 @@ def mark_asset(
             f"Found {insp.row_level_blocked_rows} row(s) with held_out/never_train flags inside trainable asset {root}"
         )
 
-    if insp.total_rows > 0 and not (root / "shard_manifest.json").is_file():
-        if thinking_policy == "required" and insp.thinking["thinking_rows"] < insp.target_rows:
-            raise ValueError(
-                f"thinking_policy='required' violated: only {insp.thinking['thinking_rows']}/{insp.target_rows} target rows carry thinking traces"
-            )
-        if thinking_policy == "forbidden" and insp.thinking["thinking_rows"] > 0:
-            raise ValueError(
-                f"thinking_policy='forbidden' violated: {insp.thinking['thinking_rows']} row(s) contain thinking traces"
-            )
+    is_shard_dir = (root / "shard_manifest.json").is_file()
+    thinking = insp.thinking
+    if is_shard_dir and src_thinking is not None and "target_rows" not in thinking:
+        thinking = src_thinking  # the shards carry no profile, or one from before target rows were counted
+    _enforce_thinking_policy(thinking_policy, thinking)
 
-    if (root / "shard_manifest.json").is_file():
-        eff_shard_thinking = src_thinking if (src_thinking is not None and not insp.thinking["formats"]) else (
-            insp.thinking if insp.thinking["formats"] else None
-        )
+    if is_shard_dir:
         stamp_topk_shard_hashes(
             root,
             teacher_model=teacher_model,
@@ -741,7 +757,7 @@ def mark_asset(
             teacher_quantization=teacher_quantization,
             logit_softcap=logit_softcap,
             source_dataset_sha256=src_sha,
-            thinking=eff_shard_thinking,
+            thinking=thinking if thinking["formats"] else None,
         )
         insp = _inspect_asset_content(root, trainable=not never_train)
 
@@ -762,7 +778,7 @@ def mark_asset(
     ephem_p = root / EPHEMERAL_DISTILL_MARKER
     existing_consumed: list[dict[str, Any]] = []
     # Shards were stamped from their files just now. An older MANIFEST.json speaks for the payload while it verifies.
-    if ephem_p.is_file() and ((root / "shard_manifest.json").is_file() or verify_sha256_manifest(root)[0]):
+    if ephem_p.is_file() and (is_shard_dir or verify_sha256_manifest(root)[0]):
         existing_consumed = _consumed_runs(root)
 
     if ephemeral_distill:

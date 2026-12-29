@@ -633,3 +633,49 @@ def test_R1_5_failed_listing_stops_before_anything_is_copied(tmp_path, rclone, c
     assert rclone.verbs == ["lsf"]
     assert {n: sha256_file(remote / n) for n in _names(remote)} == published
     assert dg.verify_asset(ds).status == "verified"
+
+
+# ---------------------------------------------------------------------------
+# R1-7: thinking_policy='required' let replay rows with reasoning stand in for target rows without it, and passed
+# unchecked when there was no row to read.
+# ---------------------------------------------------------------------------
+
+_PLAIN = {"prompt": "q", "response": "a"}
+_THINKS = {"prompt": "q", "response": "<think>x</think>a"}
+
+
+def test_R1_7_required_counts_target_rows_only(tmp_path):
+    ds = tmp_path / "ds"
+    _jsonl(ds / "train.jsonl", [_PLAIN] * 5 + [{**_THINKS, "is_replay": True}] * 5)
+    with pytest.raises(ValueError, match="only 0/5 target rows carry thinking traces"):
+        dg.mark_asset(ds, asset_id="ds", kind="datasets", thinking_policy="required")
+    assert not (ds / "MANIFEST.json").exists()
+    _jsonl(ds / "train.jsonl", [_THINKS] * 5 + [{**_PLAIN, "is_replay": True}] * 5)
+    man = dg.mark_asset(ds, asset_id="ds", kind="datasets", thinking_policy="required")
+    assert man["metadata"]["thinking"]["target_thinking_rows"] == man["metadata"]["thinking"]["target_rows"] == 5
+    assert man["metadata"]["thinking"]["thinking_rows"] == 5
+
+
+@pytest.mark.parametrize("policy", ["required", "forbidden"])
+def test_R1_7_a_policy_nothing_was_checked_against_is_refused(tmp_path, policy):
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    (ds / "train.json").write_text(json.dumps([_PLAIN]), encoding="utf-8")
+    with pytest.raises(ValueError, match=f"thinking_policy='{policy}' cannot be certified"):
+        dg.mark_asset(ds, asset_id="ds", kind="datasets", thinking_policy=policy)
+    assert dg.mark_asset(ds, asset_id="ds", kind="datasets")["metadata"]["thinking_policy"] == "auto"
+
+
+def test_R1_7_shards_are_held_to_the_rows_they_were_captured_from(tmp_path):
+    source, shards = tmp_path / "source.jsonl", tmp_path / "shards"
+    _packed_shards(shards)
+    mark = dict(asset_id="s", kind="datasets", ephemeral_distill=True, thinking_policy="required")
+    with pytest.raises(ValueError, match="cannot be certified"):
+        dg.mark_asset(shards, **mark)
+    _jsonl(source, [_PLAIN, {**_THINKS, "is_replay": True}])
+    with pytest.raises(ValueError, match="only 0/1 target rows"):
+        dg.mark_asset(shards, source_dataset_path=source, **mark)
+    _jsonl(source, [_THINKS, {**_PLAIN, "is_replay": True}])
+    dg.mark_asset(shards, source_dataset_path=source, **mark)
+    dg.mark_asset(shards, **mark)  # the profile is now recorded with the shards
+    assert dg.verify_asset(shards).errors == []
