@@ -601,3 +601,67 @@ def test_two_regen_runs_on_one_directory_keep_each_others_shards(regen, tmp_path
     regen.while_generating = other_run_publishes
     out = regen("ab")
     assert _shas(out) == sorted([f"{ord(n):064x}" for n in "ab"] + ["other run"])
+
+
+def test_agent_rows_cut_by_length_are_labelled_and_excluded(tmp_path, monkeypatch):
+    """toklog_patch.py, then mkagentrows.py, then the trainer's load_rows."""
+    import asyncio
+    import builtins
+
+    from myron.dflash2.train import load_rows
+
+    # The lines the patch anchors on, as in vLLM 0.35 async_llm.py.
+    engine = tmp_path / "site" / "vllm" / "v1" / "engine" / "async_llm.py"
+    engine.parent.mkdir(parents=True)
+    (tmp_path / "site" / "vllm" / "__init__.py").write_text("")
+    engine.write_text('''STREAM_FINISHED = object()
+
+
+class AsyncLLM:
+    async def generate(
+        self,
+        outs,
+        session_id: str | None = None,
+    ):
+        finished = False
+        if True:
+            while not finished:
+                out = outs.pop(0)
+                finished = out.finished
+                if out is not STREAM_FINISHED:
+                    yield out
+''')
+    env = {**os.environ, "PYTHONPATH": str(tmp_path / "site"), "PYTHONDONTWRITEBYTECODE": "1"}
+    patch = subprocess.run([sys.executable, str(TOOLS / "toklog_patch.py")], env=env, capture_output=True, text=True)
+    assert patch.stdout == "patched\n", patch.stdout + patch.stderr
+    spec = importlib.util.spec_from_file_location("patched_async_llm", engine)
+    patched = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(patched)
+
+    toklog, shard = tmp_path / "toklog.jsonl", tmp_path / "shard_agent.jsonl"
+    monkeypatch.setenv("VLLM_TOKLOG", str(toklog))
+
+    async def call(i, n_prompt, out_ids, reason):
+        outs = [SimpleNamespace(request_id=str(i), prompt_token_ids=[7] * n_prompt, finished=last,
+                                outputs=[SimpleNamespace(token_ids=part, finish_reason=reason if last else None)])
+                for part, last in ((out_ids[:10], False), (out_ids[10:], True))]
+        async for _ in patched.AsyncLLM().generate(outs, session_id="s0001"):
+            pass
+
+    for i, turn in enumerate([(20000, [11] * 500, "stop"), (60000, [12] * 5536, "length"), (20000, [13] * 32000, "length")]):
+        asyncio.run(call(i, *turn))
+    with toklog.open("a") as f:  # a log line from before the patch recorded the reason
+        f.write(json.dumps({"p": [7] * 100, "o": [14] * 100}) + "\n")
+
+    paths = {"/data/home/agent/out/toklog.jsonl": toklog, "/data/home/d2/regen/shard_agent.jsonl": shard}
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", lambda p, *a, **k: real_open(paths.get(str(p), p), *a, **k))
+    monkeypatch.setattr(sys, "argv", ["mkagentrows.py"])
+    runpy.run_path(str(TOOLS / "mkagentrows.py"))
+    monkeypatch.undo()
+
+    rows, counts = load_rows(str(shard), 65536)
+    assert (counts["finish_length"], counts["dropped_length_cut"], counts["kept"]) == (2, 2, 2), counts
+    assert counts["finish_missing"] == 1, "an old log does not say how a turn ended, so the row must not claim it"
+    sessions = [json.loads(line)["session"] for line in shard.read_text().splitlines()]
+    assert sessions == ["s0001"] * 3 + [None]

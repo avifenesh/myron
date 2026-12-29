@@ -38,7 +38,9 @@ def session(i, repo_name, task):
     env = {**os.environ, 'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8100', 'ANTHROPIC_AUTH_TOKEN': 'local',
            'ANTHROPIC_MODEL': 'qwen4', 'ANTHROPIC_SMALL_FAST_MODEL': 'qwen4', 'ANTHROPIC_DEFAULT_HAIKU_MODEL': 'qwen4',
            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', 'DISABLE_TELEMETRY': '1', 'DISABLE_AUTOUPDATER': '1',
-           'CLAUDE_CONFIG_DIR': str(ROOT / 'cfg' / f's{i:04d}')}
+           'CLAUDE_CONFIG_DIR': str(ROOT / 'cfg' / f's{i:04d}'),
+           # vLLM hands this header to the token log, so the trainer can hold out whole sessions.
+           'ANTHROPIC_CUSTOM_HEADERS': f'X-Session-ID: s{i:04d}'}
     t0 = time.time()
     try:
         r = subprocess.run(['claude', '-p', task, '--model', 'qwen4', '--max-turns', '40',
