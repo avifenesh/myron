@@ -295,8 +295,8 @@ class MlxEngineRunner:
                 # After the cursor seek: replaying the stream can draw from these generators.
                 _restore_rng(saved["rng"])
 
-            def loss_only(model, batch):
-                loss, _ = recipe.forward_and_loss(MlxTrainState(model=model, optimizer=opt), batch)
+            def loss_only(batch):
+                loss, _ = recipe.forward_and_loss(state, batch)
                 return loss
 
             vg_fn = nn.value_and_grad(state.model, loss_only)
@@ -340,7 +340,7 @@ class MlxEngineRunner:
                 for _ in range(self.cfg.grad_accum):
                     b = next(batch_iter)
                     batches_consumed += 1
-                    loss_val, g = vg_fn(state.model, b)
+                    loss_val, g = vg_fn(b)
                     grads = g if grads is None else tree_map(lambda x, y: x + y, grads, g)
                     mx.eval(loss_val, grads)
                     acc_loss += float(loss_val.item()) / float(self.cfg.grad_accum)

@@ -374,3 +374,24 @@ def test_mlx_resume_refuses_an_eval_without_step0_scores(mx, tmp_path):
     with pytest.raises(ValueError, match="Cannot resume.*step-0"):
         MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter())
     assert MlxEngineRunner(_counter_cfg(tmp_path)).run(_StepCounter(evals=False)).completed_steps == 3
+
+
+def test_mlx_training_forward_gets_the_state_of_build_state(mx, tmp_path):
+    """R4-6: the training forward got a rebuilt state with extra=None."""
+
+    class Recipe(_Drift):
+        seen = 0
+
+        def build_state(self, cfg):
+            self.state = super().build_state(cfg)
+            self.state.extra = {"temperature": 2.0}
+            return self.state
+
+        def forward_and_loss(self, state, batch):
+            assert state is self.state and state.optimizer is not None
+            self.seen += 1
+            return (state.model(batch) / state.extra["temperature"]).square().mean(), {}
+
+    recipe = Recipe()
+    MlxEngineRunner(_mlx_cfg(tmp_path, total_steps=2, grad_accum=2)).run(recipe)
+    assert recipe.seen == 4
