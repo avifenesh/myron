@@ -1,0 +1,330 @@
+"""Audit 2026-12-29: co-serve bench, DFlash2 regeneration and training, fleet chainer.
+
+Every test runs Myron's own code on CPU and states the correct behaviour. Only the GPU model, vLLM and the
+process boundary are replaced.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import random
+import runpy
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from myron.adapters.lora import LoRALinear
+from myron.protocol import RunConfig, StageReceipt
+
+TOOLS = Path(__file__).resolve().parents[2] / "tools" / "dflash2"
+
+
+# ---------------------------------------------------------------------------
+# Co-serve bench: the real bench.run, Trainer, CLI and training loop. The trainer runs on a thread, the model is
+# tiny, and "vllm bench serve" is a stand-in that keeps the server busy for a known time.
+# ---------------------------------------------------------------------------
+
+
+class _Tok:
+    eos_token_id = 0
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(c) % 128 for c in text]}
+
+
+class _Trunk(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.emb = nn.Embedding(128, 16)
+        self.q_proj = nn.Linear(16, 16, bias=False)
+
+    def forward(self, input_ids):
+        return SimpleNamespace(last_hidden_state=self.q_proj(self.emb(input_ids)))
+
+
+class _LM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = _Trunk()
+        self.lm_head = nn.Linear(16, 128, bias=False)
+        self.requires_grad_(False)
+
+    def gradient_checkpointing_enable(self, **kw):
+        pass
+
+
+class _CpuTorch:
+    """coserve/train.py runs on "cuda"; this sends only that to the CPU."""
+
+    cuda = SimpleNamespace(reset_peak_memory_stats=lambda: None, max_memory_allocated=lambda: 0)
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    def tensor(self, data, device=None):
+        return torch.tensor(data)
+
+
+class _TrainerProc:
+    """Popen for the trainer: the real "myron coserve train" on a thread. terminate() ends it as a signal would."""
+
+    def __init__(self, rig, cmd):
+        self.rig, self.argv, self.returncode = rig, cmd[4:], None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.terminated = False
+        self.thread.start()
+
+    def _run(self):
+        from myron.coserve import cli
+
+        time.sleep(self.rig.boot)
+        try:
+            cli.main(self.argv)
+            self.returncode = 0
+        except SystemExit:
+            self.returncode = -signal.SIGTERM
+        except Exception:
+            traceback.print_exc()
+            self.returncode = 1
+
+    def poll(self):
+        return None if self.thread.is_alive() else self.returncode
+
+    def wait(self, timeout=None):
+        self.thread.join(timeout)
+        if self.thread.is_alive():
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        return self.returncode
+
+    def terminate(self):
+        self.thread.terminated = True
+
+    kill = terminate
+
+
+def _spin(seconds):
+    """A short time.sleep can last ten times as long under nice."""
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        pass
+
+
+class _Rig:
+    """One fake GPU host. Times are in seconds; a micro-step is 16 tokens."""
+
+    fast, slow = 0.005, 0.04  # a micro-step alone, and while the server has the GPU
+    boot, startup, load, teardown = 0.0, 0.3, 0.6, 0.1
+
+    def __init__(self, tmp_path):
+        self.tmp, self.out = tmp_path, tmp_path / "out"
+        self.busy, self.load_fails = False, False
+        self.micro, self.windows, self.trainers, self.servers = [], [], [], []
+        text = "".join(json.dumps({"text": f"the quick brown fox {i} " * 8}) + "\n" for i in range(20))
+        for name in ("train.jsonl", "heldout.jsonl"):
+            (tmp_path / name).write_text(text)
+        rig = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                n = 4.0 if rig.busy else 0.0
+                self._reply(f"vllm:num_requests_running {n}\nvllm:num_requests_waiting 0.0\n".encode())
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self._reply(b"{}")
+
+            def _reply(self, body):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def popen(self, cmd, **kw):
+        if cmd[1] == "serve":
+            self.servers.append(cmd)
+            return SimpleNamespace(pid=None)
+        self.trainers.append(_TrainerProc(self, cmd))
+        return self.trainers[-1]
+
+    def run(self, cmd, **kw):
+        from myron.coserve import cli
+
+        if cmd[0] == "nvidia-smi":
+            raise OSError
+        if cmd[1:3] == ["bench", "serve"]:
+            return self._load(cmd)
+        if cmd[4] == "verify":
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"exact": True}), stderr="")
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cli.main(cmd[4:])
+        except Exception:
+            return SimpleNamespace(returncode=1, stdout=buf.getvalue(), stderr=traceback.format_exc())
+        return SimpleNamespace(returncode=0, stdout=buf.getvalue(), stderr="")
+
+    def _load(self, cmd):
+        """As vLLM 0.35's bench: imports and sampling, then the traffic, then the report."""
+        time.sleep(self.startup)
+        start = time.perf_counter()
+        self.busy = True
+        time.sleep(self.load)
+        self.busy = False
+        end = time.perf_counter()
+        time.sleep(self.teardown)
+        self.windows.append((start, end))
+        if self.load_fails:
+            return SimpleNamespace(returncode=1, stdout="", stderr="synthetic failure")
+        raw = {"completed": 2, "duration": end - start, "median_tpot_ms": 5.0}
+        if "--save-detailed" in cmd:
+            raw["start_times"] = [start + 0.001, start]
+        path = Path(cmd[cmd.index("--result-dir") + 1]) / cmd[cmd.index("--result-filename") + 1]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(raw))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def bench(self, *extra):
+        """Run "myron coserve bench" and return run.json."""
+        from myron.coserve import cli
+
+        cli.main(["bench", "--base", "base", "--vllm-python", "/nonexistent/python", "--out", str(self.out),
+                  "--train", str(self.tmp / "train.jsonl"), "--heldout", str(self.tmp / "heldout.jsonl"),
+                  "--port", str(self.http.server_address[1]), "--shapes", "chat-c1", "--swap-shape", "chat-c1",
+                  "--seq", "16", "--accum", "2", "--train-only-s", "0.3", *extra])
+        return json.loads((self.out / "run.json").read_text())
+
+    def finished_in(self, window):
+        """Tokens of the micro-steps that ended inside the window, from the model's side."""
+        return sum(n for t, n in self.micro if window[0] <= t <= window[1])
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    import transformers
+
+    from myron.coserve import bench
+    from myron.coserve import train as tr
+
+    rig = _Rig(tmp_path)
+    real_loss = tr.lm_loss
+
+    def lm_loss(model, ids, chunk=256):
+        if getattr(threading.current_thread(), "terminated", False):
+            raise SystemExit
+        loss = real_loss(model, ids, chunk)
+        if torch.is_grad_enabled():
+            _spin(rig.slow if rig.busy else rig.fast)
+            rig.micro.append((time.perf_counter(), ids[:, 1:].numel()))
+        return loss
+
+    def inject(model, targets, rank, alpha):
+        model.model.q_proj = LoRALinear(model.model.q_proj, rank=rank, alpha=alpha)
+        return 1
+
+    # The real module needs triton and CUDA kernels; the bench and the trainer take these two names from it.
+    base = types.ModuleType("myron.coserve.base")
+    base.load_base = lambda path, device="cuda": (_LM(), dict(bits=4, group=128, quantized_linears=1))
+    base.inject = inject
+    monkeypatch.setitem(sys.modules, "myron.coserve.base", base)
+    monkeypatch.setattr(tr, "torch", _CpuTorch())
+    monkeypatch.setattr(tr, "lm_loss", lm_loss)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
+    monkeypatch.setattr(bench, "subprocess", SimpleNamespace(
+        Popen=rig.popen, run=rig.run, STDOUT=subprocess.STDOUT, TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(bench, "time", SimpleNamespace(time=time.time, sleep=lambda s: time.sleep(0.01)))
+    monkeypatch.setattr(bench.Server, "wait", lambda self, timeout=0: 0.0)
+    monkeypatch.setattr(bench.Server, "stop", lambda self: None)
+    yield rig
+    for proc in rig.trainers:
+        proc.terminate()
+    rig.http.shutdown()
+    rig.http.server_close()
+    for proc in rig.trainers:
+        proc.thread.join(10)
+
+
+@pytest.mark.parametrize("stale", [("READY", "STOP"), ("READY",)], ids=["finished", "failed-before-finish"])
+def test_rerun_into_a_used_directory_trains_during_the_load(rig, stale):
+    phase = rig.out / "phases" / "chat-c1" / "greedy"
+    phase.mkdir(parents=True)
+    for name in stale:
+        (phase / name).write_text("left by an earlier run")
+    rig.boot = rig.startup + rig.load + 0.2  # the new trainer is still loading when a bench that does not wait is over
+    rec = rig.bench("--modes", "greedy", "--swap-every", "0")
+    assert rec["phases"]["chat-c1/greedy"]["training"]["steps"] > 0, rec["phases"]["chat-c1/greedy"]
+    assert rig.finished_in(rig.windows[0]) > 0, "the load ran with no trainer beside it"
+
+
+def test_rerun_at_another_rank_serves_an_adapter_of_that_rank(rig):
+    config = rig.out / "adapters" / "v0" / "adapter_config.json"
+    rig.bench("--modes", "none", "--swap-every", "0", "--rank", "4")
+    assert json.loads(config.read_text())["r"] == 4
+    rig.bench("--modes", "none", "--swap-every", "0", "--rank", "8")
+    assert json.loads(config.read_text())["r"] == 8
+
+
+def test_a_failed_load_stops_the_trainer(rig):
+    rig.load_fails = True
+    with pytest.raises(RuntimeError, match="vllm bench failed"):
+        rig.bench("--modes", "greedy", "--swap-every", "0")
+    greedy = rig.trainers[-1]
+    assert greedy.poll() is not None, "a greedy trainer has no end of its own and is still using the GPU"
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_signal_to_the_bench_stops_the_server(tmp_path, signum):
+    """The server has a session of its own, so only the bench's cleanup can end it."""
+    vllm = tmp_path / "bin" / "vllm"
+    vllm.parent.mkdir()
+    vllm.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid.tmp\nmv {tmp_path}/pid.tmp {tmp_path}/pid\nexec sleep 120\n")
+    vllm.chmod(0o755)
+    child = f"""
+import json, subprocess, types
+from myron.coserve import bench
+ok = types.SimpleNamespace(returncode=0, stdout=json.dumps(dict(exact=True)), stderr="")
+bench.subprocess = types.SimpleNamespace(**{{**vars(subprocess), "run": lambda cmd, **kw: ok}})
+bench.run(types.SimpleNamespace(
+    base="b", vllm_python={str(vllm.parent / "python")!r}, train="t", heldout="h", out={str(tmp_path / "out")!r},
+    port=1, gpu_mem=0.5, shapes="chat-c1", modes="none", train_only_s=1.0, swap_every=0, swap_shape="swap-c4",
+    no_lora_reference=False, seq=16, batch=1, accum=1, rank=4, lr=1e-4))
+"""
+    proc = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid = None
+    try:
+        deadline = time.time() + 90
+        while not (tmp_path / "pid").exists():
+            assert proc.poll() is None and time.time() < deadline, "the bench never started its server"
+            time.sleep(0.1)
+        pid = int((tmp_path / "pid").read_text())
+        time.sleep(0.5)
+        proc.send_signal(signum)
+        assert proc.wait(60) != 0
+        time.sleep(0.5)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        proc.kill()
+        with contextlib.suppress(ProcessLookupError, TypeError):
+            os.kill(pid, signal.SIGKILL)

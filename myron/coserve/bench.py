@@ -93,6 +93,10 @@ class Trainer:
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         self.stop_file, self.ready = self.out / "STOP", self.out / "READY"
+        # Left by an earlier run into this directory, STOP would end this trainer before its first step and READY
+        # would start the load before the trainer has loaded.
+        for stale in (self.stop_file, self.ready, self.out / "trainer.json", self.out / "steps.jsonl"):
+            stale.unlink(missing_ok=True)
         cmd = [sys.executable, "-m", "myron.cli", "coserve", "train", "--base", str(args.base),
                "--train", str(args.train), "--heldout", str(args.heldout), "--out", str(self.out),
                "--governor", mode, "--metrics-url", f"http://127.0.0.1:{args.port}/metrics",
@@ -114,12 +118,29 @@ class Trainer:
                 raise TimeoutError("Trainer never finished its first step")
             time.sleep(1)
 
+    def summary(self):
+        """The ended trainer's own record. One that failed or never made a step is an error."""
+        if self.proc.returncode != 0:
+            raise RuntimeError(f"Trainer exited with {self.proc.returncode}; see {self.out / 'trainer.log'}")
+        rec = json.loads((self.out / "trainer.json").read_text())
+        if not rec["steps"]:
+            raise RuntimeError(f"Trainer ended without a step; see {self.out / 'trainer.log'}")
+        return rec
+
     def finish(self, timeout=600):
         self.stop_file.write_text("stop")
         self.proc.wait(timeout)
-        if self.proc.returncode != 0:
-            raise RuntimeError(f"Trainer exited with {self.proc.returncode}; see {self.out / 'trainer.log'}")
-        return json.loads((self.out / "trainer.json").read_text())
+        return self.summary()
+
+    def stop(self):
+        """End the process if it still runs: a greedy trainer has no end of its own."""
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(60)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
 
 
 def gpu_name():
@@ -130,7 +151,26 @@ def gpu_name():
         return None
 
 
+def _unwind(signum, frame):
+    """End as an exception would, so the finally blocks that stop the trainer and the server run."""
+    signal.signal(signum, signal.SIG_IGN)  # a second one must not cut the cleanup short
+    raise SystemExit(128 + signum)
+
+
 def run(args):
+    """Measure every phase. However this ends, no trainer or server is left on the GPU."""
+    # Only where the default action would kill us: nohup ignores SIGHUP, and a caller may have its own handler.
+    caught = [s for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) == signal.SIG_DFL]
+    for s in caught:
+        signal.signal(s, _unwind)
+    try:
+        return _run(args)
+    finally:
+        for s in caught:
+            signal.signal(s, signal.SIG_DFL)
+
+
+def _run(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     shapes = args.shapes.split(",")
@@ -148,42 +188,46 @@ def run(args):
             raise RuntimeError((proc.stdout + proc.stderr)[-3000:])
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
+    def load(trainer, shape, out_json):
+        """One load run, with the trainer (None: serving alone) beside it from before the first request to the end."""
+        try:
+            if trainer:
+                trainer.wait_ready()
+            res = dict(serving=bench(args.vllm_python, server.url, args.base, "live", shape, out_json))
+            if trainer:
+                res["training"] = trainer.finish()
+            return res
+        finally:
+            if trainer:
+                trainer.stop()
+
     rec["verify"] = py("verify", str(args.base))
     save()
     if not rec["verify"]["exact"]:
         raise RuntimeError(f"The imported base does not match the checkpoint: {rec['verify']}")
+    # Written anew on every run: an earlier run into this directory may have used another base or rank.
     init = out / "adapters" / "v0"
-    if not init.exists():
-        py("init-adapter", str(args.base), str(init), "--rank", str(args.rank))
+    py("init-adapter", str(args.base), str(init), "--rank", str(args.rank))
     server = Server(args.vllm_python, args.base, args.port, out / "server-lora.log", lora=init, gpu_mem=args.gpu_mem,
                     rank=args.rank)
     try:
         rec["server_start_s"] = round(server.wait(), 1)
         save()
-        t = Trainer(args, out / "train-only", "greedy", duration=args.train_only_s)
-        if t.proc.wait() != 0:
-            raise RuntimeError(f"Train-only phase failed; see {t.out / 'trainer.log'}")
-        rec["phases"]["train-only"] = json.loads((t.out / "trainer.json").read_text())
+        trainer = Trainer(args, out / "train-only", "greedy", duration=args.train_only_s)
+        try:
+            trainer.proc.wait()
+            rec["phases"]["train-only"] = trainer.summary()
+        finally:
+            trainer.stop()
         save()
         for shape in shapes:
             for mode in modes:
-                key = f"{shape}/{mode}"
                 trainer = None if mode == "none" else Trainer(args, out / "phases" / shape / mode, mode)
-                if trainer:
-                    trainer.wait_ready()
-                res = dict(serving=bench(args.vllm_python, server.url, args.base, "live", shape,
-                                         out / "phases" / shape / f"bench-{mode}.json"))
-                if trainer:
-                    res["training"] = trainer.finish()
-                rec["phases"][key] = res
+                rec["phases"][f"{shape}/{mode}"] = load(trainer, shape, out / "phases" / shape / f"bench-{mode}.json")
                 save()
         if args.swap_every:
             trainer = Trainer(args, out / "swap", "polite", push_every=args.swap_every)
-            trainer.wait_ready()
-            res = dict(serving=bench(args.vllm_python, server.url, args.base, "live", args.swap_shape,
-                                     out / "swap" / "bench.json"))
-            res["training"] = trainer.finish()
-            rec["phases"]["swap"] = res
+            rec["phases"]["swap"] = res = load(trainer, args.swap_shape, out / "swap" / "bench.json")
             save()
             accepted = [p for p in res["training"]["pushes"] if p.get("accepted")]
             if accepted:
