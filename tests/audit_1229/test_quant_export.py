@@ -361,10 +361,29 @@ def test_a_full_disk_points_to_files_of_kept_or_killed_runs(lab, tmp_path, monke
 # --- Q10-2: a model from the Hub keeps its chat templates
 
 
-def test_a_hub_model_keeps_its_chat_templates(lab, tmp_path, monkeypatch):
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    """org/repo on the Hub, served from `hub.repo` at the revision `hub.sha` through the real file filter."""
     import huggingface_hub
     from huggingface_hub.utils import filter_repo_objects
-    repo, snapshot, out = lab.model("repo"), tmp_path / "snapshot", tmp_path / "exports"
+    served = SimpleNamespace(repo=tmp_path / "repo", sha="abc")
+
+    def download(model, *, revision, **patterns):
+        snapshot = tmp_path / "snapshots" / revision
+        files = [p.relative_to(served.repo).as_posix() for p in served.repo.rglob("*") if p.is_file()]
+        for name in filter_repo_objects(files, **patterns):
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(served.repo / name, snapshot / name)
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda: SimpleNamespace(
+        model_info=lambda *args, **kwargs: SimpleNamespace(sha=served.sha)))
+    return served
+
+
+def test_a_hub_model_keeps_its_chat_templates(lab, hub, tmp_path):
+    repo, snapshot, out = lab.model("repo"), tmp_path / "snapshots" / "abc", tmp_path / "exports"
     templates = {"default": "{% for m in messages %}<u>{{ m['content'] }}{% endfor %}", "tool_use": "{{ tools }}"}
     tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
     tokenizer.chat_template = templates
@@ -373,17 +392,6 @@ def test_a_hub_model_keeps_its_chat_templates(lab, tmp_path, monkeypatch):
     for name in ("README.md", *unread):
         (repo / name).parent.mkdir(exist_ok=True)
         (repo / name).write_text(name)
-
-    def download(model, *, revision, **patterns):
-        files = [p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()]
-        for name in filter_repo_objects(files, **patterns):
-            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(repo / name, snapshot / name)
-        return str(snapshot)
-
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
-    monkeypatch.setattr(huggingface_hub, "HfApi",
-                        lambda: SimpleNamespace(model_info=lambda *args, **kwargs: SimpleNamespace(sha="abc")))
     assert lab.export("org/repo", "fp8,gguf-q8_0", out) == 0
     assert transformers.AutoTokenizer.from_pretrained(out / "fp8").chat_template == templates
     assert "with chat template" in (out / "gguf-q8_0" / "repo-Q8_0.gguf").read_text()
@@ -406,7 +414,6 @@ def test_an_export_without_a_gate_gets_the_verdict_ungated(lab, tmp_path, monkey
     assert made["verdict"]["verdict"] == "UNGATED"
     assert reason in made["verdict"]["reasons"][0] and reason in made["gate"]["skipped"]
     assert lab.scored() == []
-
 
 
 # --- Q10-3, L5-1, L7-4: a finished export keeps its receipt
@@ -454,6 +461,16 @@ def test_a_finished_export_of_something_else_is_refused_and_left_alone(lab, tmp_
     assert contents(out) == before
     assert status == 2 and lab.scored() == []
     assert str(out / "fp8") in capsys.readouterr().err
+
+
+def test_a_finished_export_of_a_hub_model_is_known_by_its_revision(lab, hub, tmp_path):
+    lab.model("repo")
+    assert lab.export("org/repo", "fp8", tmp_path / "exports") == 0
+    lab.scored()
+    assert lab.export("org/repo", "fp8", tmp_path / "exports") == 0
+    hub.sha = "def"
+    assert lab.export("org/repo", "fp8", tmp_path / "exports") == 2
+    assert lab.scored() == [] and record(tmp_path / "exports", "fp8")["source_revision"] == "abc"
 
 
 def test_a_failed_format_can_be_tried_again_in_place(lab, tmp_path):
