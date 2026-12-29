@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from myron.backends.torch_cuda.runner import CudaEngineRunner
 from myron.cli import main as cli_main
 from myron.cli import train_causal_lm
 from myron.contracts import data_governance as dg
@@ -183,6 +184,54 @@ def rclone(tmp_path, monkeypatch):
     return fake
 
 
+# Works on a fresh copy of the asset per step and ends the process just before the asset's n-th change on disk.
+_KILL_AT_EVERY_STEP = """
+import os, shutil, sys
+from pathlib import Path
+from myron.contracts import data_governance as dg
+
+work = Path(sys.argv[1])
+for step in range(100):
+    root = work / f"killed{step}" / "ds"
+    shutil.copytree(work / "ds", root)
+    pid = os.fork()
+    if not pid:
+        left = [step]
+
+        def before_change(event, args):
+            if event == "open":
+                changes = args[1:] and (set(str(args[1])) & set("wax+") or (args[2] or 0) & (os.O_WRONLY | os.O_RDWR))
+                paths = args[:1]
+            else:
+                changes, paths = event in ("os.rename", "os.remove", "os.rmdir", "subprocess.Popen"), args[:2]
+            if changes and str(root) in str(paths):
+                if not left[0]:
+                    os._exit(9)
+                left[0] -= 1
+
+        sys.addaudithook(before_change)
+        if sys.argv[2] == "seal":
+            dg.seal_asset(root, remote_root=str(root.parent / "archive"), purge_local_payload=True)
+        else:
+            dg.clean_workspace_storage([root], dry_run=False)
+        os._exit(0)
+    if not os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]):
+        print(step)
+        break
+"""
+
+
+def _kill_at_every_step(work: Path, action: str) -> list[Path]:
+    """Run `action` on copies of work/ds, each killed one change later than the one before. The last one finishes."""
+    if not hasattr(os, "fork"):
+        pytest.skip("needs fork")
+    done = subprocess.run(
+        [sys.executable, "-c", _KILL_AT_EVERY_STEP, str(work), action],
+        env={**os.environ, "MYRON_SCRUMP_BIN": "off"}, capture_output=True, text=True, check=True,
+    )
+    return [work / f"killed{step}" / "ds" for step in range(int(done.stdout) + 1)]
+
+
 # ---------------------------------------------------------------------------
 # R1-1: a finished KD run wrote an EPHEMERAL-DISTILL marker into shards that nobody had declared temporary. They
 # stopped verifying, later runs were refused and the next clean deleted them.
@@ -317,3 +366,130 @@ def test_R1_6_files_that_no_manifest_accounts_for_are_reported_not_deleted(tmp_p
     receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
     assert receipt.cleaned == [] and receipt.protected_skipped == [str(scratch)]
     assert (scratch / "notes.txt").is_file()
+
+
+# ---------------------------------------------------------------------------
+# R1-2: consumption was a property of the directory, so shards captured into a used one counted as used and the next
+# clean deleted them unread.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("purged", [True, False], ids=["after_a_purge", "over_consumed_shards"])
+def test_R1_2_recaptured_shards_start_unused(tmp_path, purged):
+    shards = tmp_path / "shards"
+    _capture(shards, ["add two"])
+    dg.mark_distill_consumed(shards, run_id="run1")
+    if purged:
+        receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+        assert [c.reason for c in receipt.cleaned] == ["consumed_ephemeral_distillation"]
+        assert _marker(shards)["consumed_by_runs"] == []
+        purge = json.loads((shards / RECEIPT).read_text(encoding="utf-8"))
+        assert [r["run_id"] for r in purge["consumed_by_runs"]] == ["run1"]
+    _capture(shards, ["add three"])
+    assert _marker(shards)["consumed_by_runs"] == [] and not (shards / RECEIPT).exists()
+    assert len(load_offline_topk_batches(shards)) == 1
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=True)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
+
+
+def test_R1_2_clean_during_a_recapture_deletes_nothing(tmp_path):
+    shards = tmp_path / "shards"
+    prompts = ["add two", "add three", "add four"]
+    _capture(shards, prompts)
+    dg.mark_distill_consumed(shards, run_id="run1")
+    cleaned = []
+    teacher = _TinyLM()
+    teacher.model.register_forward_hook(
+        lambda *_: cleaned.extend(dg.clean_workspace_storage([tmp_path], dry_run=False).cleaned)
+    )
+    _capture(shards, prompts, teacher=teacher)
+    assert cleaned == []
+    assert len(load_offline_topk_batches(shards)) == 3
+
+
+def test_R1_2_records_follow_the_shards_through_a_remark_and_a_refill(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    dg.mark_asset(shards, asset_id="gen1", kind="datasets", ephemeral_distill=True)
+    dg.mark_distill_consumed(shards, run_id="run1")
+    dg.mark_asset(shards, asset_id="gen1", kind="datasets", ephemeral_distill=True, languages=["en"])
+    assert [r["run_id"] for r in _marker(shards)["consumed_by_runs"]] == ["run1"]
+    assert len(dg.clean_workspace_storage([tmp_path], dry_run=True).cleaned) == 1
+
+    _packed_shards(shards, first_token=9)  # an external packer refills the directory and leaves the marker alone
+    assert dg.clean_workspace_storage([tmp_path], dry_run=True).cleaned == []
+    dg.mark_asset(shards, asset_id="gen2", kind="datasets", ephemeral_distill=True, teacher_model="teacher-B")
+    assert _marker(shards)["consumed_by_runs"] == []
+    assert dg.verify_asset(shards).errors == []
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
+
+
+def test_R1_2_age_counts_from_the_newest_shard(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    dg.mark_asset(shards, asset_id="gen1", kind="datasets", ephemeral_distill=True)
+    week_ago = time.time() - 7 * 86400
+    os.utime(shards / dg.EPHEMERAL_DISTILL_MARKER, (week_ago, week_ago))
+    assert dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=24, dry_run=True).cleaned == []
+    for path in shards.iterdir():
+        os.utime(path, (week_ago, week_ago))
+    old = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=24, dry_run=True)
+    assert [c.reason for c in old.cleaned] == ["expired_ephemeral_distillation_168.0h"]
+
+
+def test_R1_2_capture_that_is_not_ephemeral_drops_an_older_marker(tmp_path):
+    shards = tmp_path / "shards"
+    _capture(shards, ["add two"])
+    dg.mark_distill_consumed(shards, run_id="run1")
+    _capture(shards, ["add three"], mark_ephemeral=False)
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert receipt.cleaned == [] and len(load_offline_topk_batches(shards)) == 1
+
+
+def test_R1_2_batches_of_an_interrupted_capture_can_expire(tmp_path):
+    shards = tmp_path / "shards"
+    teacher = _TinyLM()
+    calls = []
+
+    def stop_at_second_batch(*_):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("out of memory")
+
+    teacher.model.register_forward_hook(stop_at_second_batch)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _capture(shards, ["add two", "add three"], teacher=teacher)
+    assert (shards / "batch_0000.safetensors").is_file() and not (shards / "shard_manifest.json").exists()
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert len(receipt.cleaned) == 1
+    assert _names(shards) == sorted([dg.EPHEMERAL_DISTILL_MARKER, RECEIPT])
+
+
+def test_R1_2_a_run_consumes_the_shards_it_read_not_the_ones_it_finds_at_the_end(tmp_path, monkeypatch):
+    shards = tmp_path / "shards"
+    _capture(shards, ["add two"])
+    train = CudaEngineRunner.run
+
+    def recapture_then_train(self, recipe):
+        _capture(shards, ["add three"])  # the batches of the first capture are in memory by now
+        return train(self, recipe)
+
+    monkeypatch.setattr(CudaEngineRunner, "run", recapture_then_train)
+    _train_kd(shards, tmp_path / "run", clean_used_shards=True)
+    assert _marker(shards)["consumed_by_runs"] == [] and len(load_offline_topk_batches(shards)) == 1
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
+
+
+def test_R1_2_cov_next_clean_finishes_a_killed_purge(tmp_path):
+    shards = tmp_path / "ds"
+    _packed_shards(shards, batches=2)
+    (shards / "DONE.json").write_text("{}", encoding="utf-8")
+    dg.mark_asset(shards, asset_id="s", kind="datasets", ephemeral_distill=True)
+    dg.mark_distill_consumed(shards, run_id="run1")
+    killed = _kill_at_every_step(tmp_path, "clean")
+    assert len(killed) > 8  # four shard files, a sidecar and three manifests
+    for root in killed:
+        dg.clean_workspace_storage([root], dry_run=False)
+        assert set(_names(root)) <= {dg.EPHEMERAL_DISTILL_MARKER, RECEIPT}

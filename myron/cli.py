@@ -22,8 +22,8 @@ from myron.contracts.data_governance import (
     EPHEMERAL_DISTILL_MARKER,
     assert_trainable_input,
     clean_workspace_storage,
+    ephemeral_payload_sha256,
     inspect_asset_content,
-    is_ephemeral_asset,
     mark_asset,
     mark_distill_consumed,
     restore_sealed_asset,
@@ -385,12 +385,14 @@ def train_causal_lm(
             assert_trainable_input(Path(train_jsonl))
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
+    shards_read = ""
     if shard_dir is not None:
         try:
             assert_trainable_input(Path(shard_dir))
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
-        if clean_used_shards and not is_ephemeral_asset(shard_dir):
+        shards_read = ephemeral_payload_sha256(shard_dir)
+        if clean_used_shards and not shards_read:
             raise ValueError(
                 f"clean_used_shards purges only an EPHEMERAL-DISTILL asset of its own, and '{shard_dir}' is not one: mark "
                 "it with `myron data mark --ephemeral-distill`, or train without the option and keep the shards"
@@ -648,11 +650,12 @@ def train_causal_lm(
                     "peft_adapter_dir": str(exported_peft),
                 },
             )
-            if shard_dir is not None and (mark_shards_used or clean_used_shards):
+            if shards_read and (mark_shards_used or clean_used_shards):
                 mark_distill_consumed(
                     shard_dir,
                     run_id=run_path.name,
                     metrics_summary={"best_step": receipt.best_step, "best_primary": receipt.best_primary},
+                    payload_sha256=shards_read,
                 )
                 if clean_used_shards:
                     clean_workspace_storage([shard_dir], clean_consumed_distill=True, dry_run=False)

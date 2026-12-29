@@ -6,6 +6,7 @@ ceiling relief, and post-use cleanup of ephemeral distillation shards.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -762,13 +763,9 @@ def mark_asset(
 
     ephem_p = root / EPHEMERAL_DISTILL_MARKER
     existing_consumed: list[dict[str, Any]] = []
-    if ephem_p.is_file():
-        try:
-            old_ephem = json.loads(ephem_p.read_text(encoding="utf-8"))
-            if isinstance(old_ephem, Mapping) and isinstance(old_ephem.get("consumed_by_runs"), list):
-                existing_consumed = list(old_ephem["consumed_by_runs"])
-        except ValueError:
-            pass
+    # Shards were stamped from their files just now. An older MANIFEST.json speaks for the payload while it verifies.
+    if ephem_p.is_file() and ((root / "shard_manifest.json").is_file() or verify_sha256_manifest(root)[0]):
+        existing_consumed = _consumed_runs(root)
 
     if ephemeral_distill:
         ephem_doc = {
@@ -1432,22 +1429,68 @@ def is_ephemeral_asset(asset_dir: str | Path) -> bool:
     return True
 
 
+def ephemeral_payload_sha256(asset_dir: str | Path) -> str:
+    """Digest of the data in an ephemeral asset: file names, recorded hashes and the sizes on disk.
+
+    Consumption is recorded against it. Marking or stamping the same files again keeps it. A new manifest changes it,
+    and so does a file rewritten under the old one. Files a purge has already deleted count with their recorded size,
+    so a purge cut short can go on. Empty when the directory is no ephemeral asset or no manifest says what it holds.
+    """
+    root = Path(asset_dir)
+    shard_man, man = root / "shard_manifest.json", root / "MANIFEST.json"
+    if not is_ephemeral_asset(root) or not (shard_man.is_file() or man.is_file()):
+        return ""
+    payload = []
+    try:
+        if shard_man.is_file():
+            records = [
+                (str(rec[name]), rec.get(sha), rec.get(size))
+                for rec in json.loads(shard_man.read_text(encoding="utf-8"))["batches"]
+                for name, sha, size in (("file", "sha256", "bytes"), ("meta_file", "meta_sha256", "meta_bytes"))
+            ]
+        else:
+            files = json.loads(man.read_text(encoding="utf-8"))["files"]
+            records = [(r["path"], r["sha256"], r["bytes"]) for r in files if r["path"] not in _GOVERNANCE_ROOT_MARKERS]
+        for name, sha, size in records:
+            fp = root / name
+            payload.append((name, sha or sha256_file(fp), fp.stat().st_size if fp.is_file() else size))
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return ""
+    return hashlib.sha256(json.dumps(sorted(payload)).encode("utf-8")).hexdigest()
+
+
+def _consumed_runs(root: Path) -> list[dict[str, Any]]:
+    """The runs recorded in the marker that consumed the data now in `root`, not data that was there before it."""
+    try:
+        runs = json.loads((root / EPHEMERAL_DISTILL_MARKER).read_text(encoding="utf-8")).get("consumed_by_runs")
+        payload = ephemeral_payload_sha256(root) if runs else ""
+        return [run for run in runs if run.get("payload_sha256") == payload] if payload else []
+    except (AttributeError, TypeError, ValueError):
+        return []  # an unreadable record proves nothing
+
+
 def mark_distill_consumed(
     shard_dir: str | Path,
     *,
     run_id: str,
     metrics_summary: Mapping[str, Any] | None = None,
+    payload_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Record that a completed training run consumed an ephemeral asset, which lets a clean purge it.
 
-    Returns the updated marker. Shards that are not a temporary asset of their own (see `is_ephemeral_asset`) stay
-    untouched and the result is empty: training on a permanent dataset does not make it disposable.
+    `payload_sha256` is what `ephemeral_payload_sha256` returned when the run read the shards, in case others have
+    taken their place since. Without it the run counts as having read what is in the directory now.
+
+    Returns the updated marker, or {} when there is nothing to record: the shards the run read are gone, or they are not
+    a temporary asset of their own (see `is_ephemeral_asset`). Training on a permanent dataset does not make it
+    disposable.
     """
     root = Path(shard_dir)
     ephem_p = root / EPHEMERAL_DISTILL_MARKER
     if not ephem_p.is_file() and not (root / "shard_manifest.json").is_file():
         raise ValueError(f"'{root}' is neither marked {EPHEMERAL_DISTILL_MARKER} nor a Top-K shard directory")
-    if not is_ephemeral_asset(root):
+    payload = ephemeral_payload_sha256(root)
+    if not payload or payload != (payload_sha256 or payload):
         return {}
 
     doc = json.loads(ephem_p.read_text(encoding="utf-8"))
@@ -1457,6 +1500,7 @@ def mark_distill_consumed(
             "run_id": run_id,
             "consumed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "metrics": dict(metrics_summary or {}),
+            "payload_sha256": payload,
         }
     )
     doc["consumed_by_runs"] = consumed
@@ -1491,7 +1535,7 @@ def mark_distill_consumed(
 
 
 def _ephemeral_files(root: Path) -> list[Path]:
-    """The files that make up an ephemeral asset, manifests last so that a purge cut short can be resumed.
+    """The files that make up an ephemeral asset, the manifest that identifies them last so that a purge can be resumed.
 
     They are the ones its own manifest lists and, among shards, the batches of a capture that never got to write one.
     Anything else below the marker (a run directory, a held-out asset, notes) is not part of the asset.
@@ -1513,13 +1557,21 @@ def _ephemeral_files(root: Path) -> list[Path]:
                 continue
             found += [here / name for name in names if (here / name).relative_to(root).as_posix() in own]
     found = [p for p in found if p.parent != root or p.name not in _GOVERNANCE_ROOT_MARKERS]
-    found += [shard_man, *((root / "README.md", man) if man.is_file() else ())]
+    found += [*((root / "README.md", man) if man.is_file() else ()), shard_man]
     return [p for p in found if p.is_file() and not p.is_symlink()]
 
 
 def _purge_ephemeral(root: Path, reason: str) -> int:
-    """Delete the files of an ephemeral asset, leave its marker with a receipt, and return the bytes this freed."""
+    """Delete the files of an ephemeral asset, leave its marker with a receipt, and return the bytes this freed.
+
+    The runs that consumed the files move into the receipt: whatever comes into the directory next is unused.
+    """
     before = _dir_bytes(root)
+    marker = root / EPHEMERAL_DISTILL_MARKER
+    try:
+        doc = dict(json.loads(marker.read_text(encoding="utf-8")))
+    except (TypeError, ValueError):
+        doc = {}
     deleted = 0
     for fp in _ephemeral_files(root):
         deleted += fp.stat().st_size
@@ -1533,8 +1585,11 @@ def _purge_ephemeral(root: Path, reason: str) -> int:
         "reason": reason,
         "purged_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "reclaimed_bytes": deleted,
+        "consumed_by_runs": doc.get("consumed_by_runs") or [],
     }
     (root / PURGE_RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if doc:
+        marker.write_text(json.dumps({**doc, "consumed_by_runs": []}, indent=2) + "\n", encoding="utf-8")
     return max(0, before - _dir_bytes(root))
 
 
@@ -1606,12 +1661,8 @@ def clean_workspace_storage(
                     if not (cur / PURGE_RECEIPT).is_file():
                         protected_skipped.append(str(cur))
                     continue
-                try:
-                    ep_doc = json.loads(ephem_p.read_text(encoding="utf-8"))
-                except ValueError:
-                    ep_doc = {}
-                consumed = bool(ep_doc.get("consumed_by_runs"))
-                age_h = (now_s - ephem_p.stat().st_mtime) / 3600.0
+                consumed = bool(_consumed_runs(cur))
+                age_h = (now_s - max(fp.stat().st_mtime for fp in (ephem_p, *files))) / 3600.0
                 reclaim_b = sum(fp.stat().st_size for fp in files)
                 if clean_consumed_distill and consumed:
                     candidates.append(

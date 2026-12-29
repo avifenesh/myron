@@ -973,6 +973,7 @@ def capture_topk_shards(
         raise ValueError(f"capture_topk_shards: temperature must be > 0, got {temperature}")
     from myron.contracts.data_governance import (
         EPHEMERAL_DISTILL_MARKER,
+        PURGE_RECEIPT,
         assert_trainable_input,
         inspect_jsonl_thinking_and_metadata,
         sha256_file,
@@ -1035,6 +1036,28 @@ def capture_topk_shards(
     head_dev = t_w.device
     vocab_sz = int(t_w.shape[0])
     eff_k = min(int(top_k), vocab_sz)
+
+    teacher_label = str(teacher_or_id) if owns_teacher else str(getattr(getattr(teacher, "config", None), "_name_or_path", "") or teacher.__class__.__name__)
+    # Before the first batch: the marker of an earlier capture here names other shards and may call them consumed, and a
+    # clean in another session can come by while this one is still writing.
+    marker_p = out_dir / EPHEMERAL_DISTILL_MARKER
+    if mark_ephemeral:
+        ephem_doc = {
+            "marker": "EPHEMERAL-DISTILL",
+            "id": out_dir.name,
+            "kind": "datasets",
+            "version": "v1",
+            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "teacher_model": teacher_label,
+            "logit_softcap": eff_softcap,
+            "source_dataset_sha256": source_sha,
+            "auto_purge_after_use": True,
+            "consumed_by_runs": [],
+        }
+        marker_p.write_text(json.dumps(ephem_doc, indent=2) + "\n", encoding="utf-8")
+    else:
+        marker_p.unlink(missing_ok=True)
+    (out_dir / PURGE_RECEIPT).unlink(missing_ok=True)
 
     total_shard_bytes = 0
     total_dense_fp16_bytes = 0
@@ -1111,7 +1134,6 @@ def capture_topk_shards(
             }
         )
 
-    teacher_label = str(teacher_or_id) if owns_teacher else str(getattr(getattr(teacher, "config", None), "_name_or_path", "") or teacher.__class__.__name__)
     if owns_teacher:
         del teacher, trunk, head_lin
         gc.collect()
@@ -1138,20 +1160,6 @@ def capture_topk_shards(
         "batches": batch_records,
     }
     (out_dir / "shard_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    if mark_ephemeral and not (out_dir / EPHEMERAL_DISTILL_MARKER).exists():
-        ephem_doc = {
-            "marker": "EPHEMERAL-DISTILL",
-            "id": out_dir.name,
-            "kind": "datasets",
-            "version": "v1",
-            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "teacher_model": teacher_label,
-            "logit_softcap": eff_softcap,
-            "source_dataset_sha256": source_sha,
-            "auto_purge_after_use": True,
-            "consumed_by_runs": [],
-        }
-        (out_dir / EPHEMERAL_DISTILL_MARKER).write_text(json.dumps(ephem_doc, indent=2) + "\n", encoding="utf-8")
     return TopKCaptureReceipt(
         shard_dir=out_dir,
         num_batches=len(batch_records),
