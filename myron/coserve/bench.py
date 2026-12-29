@@ -1,7 +1,8 @@
 """One GPU, two jobs: vLLM serves the quantized base with a live LoRA while Myron trains on the same base.
 
 Every phase runs the same closed-loop load (vllm bench serve) with the trainer off, greedy, polite or idle,
-so the serving cost of training and the training rate under load come from one run on one card. The trainer
+so the serving cost of training and the training rate under load come from one run on one card. The phases send
+the same prompts, so the server runs without a prefix cache and each phase pays its own prefill. The trainer
 starts before the load and ends after it; its rate under load counts only the tokens trained while requests ran.
 """
 
@@ -55,7 +56,8 @@ class Server:
         self.url = f"http://127.0.0.1:{port}"
         vllm = str(Path(vllm_python).parent / "vllm")
         cmd = [vllm, "serve", str(base), "--served-model-name", "base", "--port", str(port),
-               "--gpu-memory-utilization", str(gpu_mem), "--max-model-len", str(max_model_len), "--max-num-seqs", "16"]
+               "--gpu-memory-utilization", str(gpu_mem), "--max-model-len", str(max_model_len), "--max-num-seqs", "16",
+               "--no-enable-prefix-caching"]
         env = dict(os.environ)
         if lora:
             cmd += ["--enable-lora", "--max-lora-rank", str(rank), "--max-loras", "1", "--lora-modules", f"live={lora}"]

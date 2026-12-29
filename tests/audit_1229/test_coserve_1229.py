@@ -284,6 +284,13 @@ def test_training_rate_under_load_counts_only_the_load_window(rig):
     assert "tokens_per_s" not in greedy and greedy["tokens_per_s_lifetime"] > 1.5 * want
 
 
+def test_every_phase_pays_its_own_prefill(rig):
+    """The phases send the same prompts (one seed), so a prefix cache would serve all but the first from memory."""
+    rig.bench("--modes", "none", "--swap-every", "0", "--no-lora-reference")
+    assert len(rig.servers) == 2
+    assert all("--no-enable-prefix-caching" in cmd for cmd in rig.servers), rig.servers
+
+
 @pytest.mark.parametrize("stale", [("READY", "STOP"), ("READY",)], ids=["finished", "failed-before-finish"])
 def test_rerun_into_a_used_directory_trains_during_the_load(rig, stale):
     phase = rig.out / "phases" / "chat-c1" / "greedy"
