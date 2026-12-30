@@ -11,6 +11,7 @@ import json
 import re
 import shlex
 import shutil
+import threading
 import time
 from collections import OrderedDict
 from datetime import timedelta
@@ -1092,6 +1093,36 @@ def test_r10_2_a_rejection_does_not_outlive_its_settings(harvest, change):
     assert harvest.run("--boxed-exact", *change).written == {"t0": r"\boxed{391}"}
     # Back under the first settings the verified trace still stands.
     assert harvest.run("--boxed-exact").asked == []
+
+
+def test_a_rejection_from_before_the_settings_were_stored_is_kept(harvest, tmp_path):
+    """Review of 30 December: the first harvest on an older cache paid for every rejection in it again."""
+    harvest.state.reply = lambda model, messages, cap: (r"\boxed{5}", "")
+    assert harvest.run("--boxed-exact", answers=("391", "7")).receipt["rejected_unsolved"] == 2
+    cache = tmp_path / "out.cache.jsonl"
+    rows = [json.loads(line) for line in cache.read_text().splitlines()]
+    _jsonl(cache, [{k: v for k, v in row.items() if k not in ("solve_settings", "thinking_budgets")} for row in rows])
+    again = harvest.run("--boxed-exact", answers=("391", "7"))
+    assert again.asked == [] and again.receipt["rejected_unsolved"] == 2
+    # An attempt that the corrected answer key accepts is worth asking for again.
+    assert set(harvest.run("--boxed-exact", answers=("391", "5")).asked) == {"question 1?"}
+
+
+def test_cached_answers_are_checked_at_the_harvest_concurrency(tmp_path):
+    """Review of 30 December: a rerun ran the verifier on one cached answer after the other."""
+    import myron.harvester as hv
+
+    teacher = SimpleNamespace(complete=lambda messages, **_: hv.ChatCompletionResult(content="391", model_used="teacher"))
+    items = [hv.HarvestItemSpec(f"t{i}", "general", "sys", f"question {i}?") for i in range(8)]
+
+    def admitted(verifier):
+        policy = hv.HarvestPolicyConfig(max_concurrency=4, temperature_ladder=(0.0,))
+        run = hv.VerifiedDistillHarvester(teacher, verifier, lambda *a: "retry", policy=policy)
+        return run.harvest(items, cache_jsonl=tmp_path / "cache.jsonl")[1].verified_admitted
+
+    assert admitted(lambda item, reply: (True, {})) == 8
+    together = threading.Barrier(4)
+    assert admitted(lambda item, reply: (together.wait(timeout=5) >= 0, {})) == 8
 
 
 def test_l7_8_failed_calls_are_retried_and_wrong_answers_are_not(harvest):

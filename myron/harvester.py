@@ -1772,13 +1772,12 @@ class VerifiedDistillHarvester:
             return False
         if tr.verified:
             return bool(self.verifier_fn(item, tr.response)[0])
-        turns = [self._turn_settings(i) for i, _ in enumerate(self.policy.temperature_ladder, start=1)]
-        if self.policy.retry_unsolved_cache or tr.solve_settings != self._solve_settings(
-            item, turns, self._guided_request(item)
-        ):
+        if self.policy.retry_unsolved_cache or any(map(_CALL_ERROR_RE.match, tr.failed_attempts)):
             return False
-        if any(map(_CALL_ERROR_RE.match, tr.failed_attempts)):
-            return False
+        if tr.solve_settings:  # a rejection from before they were stored does not say, and stands
+            turns = [self._turn_settings(i) for i, _ in enumerate(self.policy.temperature_ladder, start=1)]
+            if tr.solve_settings != self._solve_settings(item, turns, self._guided_request(item)):
+                return False
         return all(_INADMISSIBLE_RE.match(a) or self._still_rejects(item, a) for a in tr.failed_attempts)
 
     def _recompact_cached_managed(
@@ -1958,26 +1957,31 @@ class VerifiedDistillHarvester:
         cached_by_id: dict[str, HarvestedTrace] = {}
         overbudget_to_recompact: list[HarvestItemSpec] = []
         if cache_jsonl is not None and cache_jsonl.exists():
+            traces: list[HarvestedTrace] = []
             for line in cache_jsonl.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 d = json.loads(line)
                 for name in ("failed_attempts", "thinking_budgets"):
                     d[name] = tuple(d.get(name, ()))
-                tr_c = HarvestedTrace(**d)
-                item = spec_by_id.get(tr_c.task_id)
-                if item is not None:
-                    try:
-                        holds = self._cached_verdict_holds(item, tr_c)
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"The verifier or the hint function raised on the cached trace of item {tr_c.task_id!r} in {cache_jsonl}: "
-                            f"{type(exc).__name__}: {exc}"
-                        ) from exc
-                    if not holds:
-                        continue
+                traces.append(HarvestedTrace(**d))
+
+            def _holds(tr: HarvestedTrace) -> bool:
+                item = spec_by_id.get(tr.task_id)
+                try:
+                    return item is None or self._cached_verdict_holds(item, tr)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"The verifier or the hint function raised on the cached trace of item {tr.task_id!r} in {cache_jsonl}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+
+            # A verifier may compile and run code, so it checks as many cached answers at a time as new ones.
+            with concurrent.futures.ThreadPoolExecutor(max(1, self.policy.max_concurrency)) as pool:
+                verdicts = list(pool.map(_holds, traces))
+            for tr_c, holds in zip(traces, verdicts, strict=True):
                 known = cached_by_id.get(tr_c.task_id)
-                if tr_c.verified or known is None or not known.verified:
+                if holds and (tr_c.verified or known is None or not known.verified):
                     cached_by_id[tr_c.task_id] = tr_c
 
         if self.policy.recompact_overbudget_cache and self.policy.cot_max_words > 0:
