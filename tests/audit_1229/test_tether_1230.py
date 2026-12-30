@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from myron.recipes.healed_drafter import pack_int4_group64, pack_int8_per_row, unpack_int4_group64
+
 
 # ---------------------------------------------------------------------------
 # T3-2: flash_distill and an --out directory that is already there
@@ -289,3 +291,64 @@ def test_patch_vllm_leaves_other_links_to_the_installed_files_alone(vllm_tree, t
     assert tree.read() == _vllm_files("patched")
     assert [(cache / str(i)).read_text() for i in range(len(files))] == list(files.values())
     assert {(tree.root / rel).stat().st_mode & 0o777 for rel in files} == {0o640}
+
+
+# ---------------------------------------------------------------------------
+# L2-3: codes of the healed-drafter packers belong to the FP16 scale that is stored
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("std", [0.2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7])
+@pytest.mark.parametrize("bits", [8, 4])
+def test_every_weight_gets_the_nearest_code_of_the_stored_scale(bits, std):
+    w = torch.randn(256, 64, generator=torch.Generator().manual_seed(0)) * std
+    if bits == 8:
+        codes, scales = pack_int8_per_row(w)
+        decoded, step = codes.float() * scales.float()[:, None], scales.float()[:, None]
+    else:
+        codes, scales = pack_int4_group64(w)
+        decoded, step = unpack_int4_group64(codes, scales, torch.float32), scales.float()
+    assert scales.dtype == torch.float16
+    # Half a step is the most that rounding to the nearest code can cost.
+    assert ((decoded - w).abs() / step).max() <= 0.5 + 1e-3
+
+
+def test_small_rows_keep_the_precision_of_ordinary_rows():
+    w = torch.randn(512, 32, generator=torch.Generator().manual_seed(0)) * 1e-5
+    codes, scales = pack_int8_per_row(w)
+    assert (codes.float() * scales.float()[:, None] - w).norm() / w.norm() < 0.02  # 0.095 with codes of the FP32 scale
+
+
+@pytest.mark.parametrize("weight", [1e7, float("inf"), float("nan")])
+@pytest.mark.parametrize("pack", [pack_int8_per_row, pack_int4_group64])
+def test_a_weight_whose_scale_does_not_fit_fp16_is_refused(pack, weight):
+    w = torch.zeros(3, 64)
+    w[1, 5] = weight
+    with pytest.raises(ValueError, match="FP16"):
+        pack(w)
+
+
+def test_the_largest_scale_fp16_can_store_is_still_packed():
+    for pack, levels in ((pack_int8_per_row, 127), (pack_int4_group64, 7)):
+        codes, scales = pack(torch.full((1, 64), 65504.0 * levels))
+        assert scales.item() == 65504
+        decoded = codes.float() * 65504 if levels == 127 else unpack_int4_group64(codes, scales, torch.float32)
+        assert torch.equal(decoded, torch.full((1, 64), 65504.0 * levels))
+
+
+def test_bases_packed_before_the_change_decode_as_before(tmp_path):
+    """A quantized base on disk holds codes of the FP32 scale. Loading and decoding it must not change."""
+    from safetensors.torch import load_file, save_file
+
+    from myron.recipes.healed_drafter import Quant4BitLinear, Quant8BitTable
+
+    q4 = torch.tensor([[0xF1, 0x08] * 16], dtype=torch.uint8)  # codes -7, 7, 0, -8
+    q8 = torch.tensor([[-127, 5, 0, 127]], dtype=torch.int8)
+    scale = torch.tensor([1.2e-7], dtype=torch.float16)
+    save_file({"linear.qweight": q4, "linear.scales": scale[None].clone(), "table.qweight": q8, "table.scales": scale},
+              tmp_path / "base.safetensors")
+    net = torch.nn.ModuleDict({"linear": Quant4BitLinear(64, 1), "table": Quant8BitTable(1, 4)})
+    net.load_state_dict(load_file(tmp_path / "base.safetensors"))
+    step = scale.float().item()
+    assert torch.equal(net["linear"](torch.eye(64))[:4, 0], torch.tensor([-7.0, 7.0, 0.0, -8.0]) * step)
+    assert torch.equal(net["table"].dequant_all(torch.float32), q8.float() * step)

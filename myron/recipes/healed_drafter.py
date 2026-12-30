@@ -27,21 +27,38 @@ from myron.protocol import ParityReport, RunConfig, SliceMetric
 GROUP_SIZE = 64
 
 
+def _stored_scales(amax: Tensor, levels: int) -> Tensor:
+    """FP16 scale of each group for codes in [-levels, levels]. The codes have to be chosen for this rounded value."""
+    scales = (amax / levels).clamp_min(1e-7).to(torch.float16)
+    # FP16 is coarse below 6e-5. Where rounding down puts the largest weight past the last code, take the next value up.
+    over = torch.round(amax / scales.float()) > levels
+    scales = (scales.view(torch.int16) + over).view(torch.float16)
+    bad = ~torch.isfinite(scales)
+    if bad.any():
+        raise ValueError(
+            f"{int(bad.sum())} of {bad.numel()} scales do not fit FP16: the largest weight of a group is "
+            f"{float(amax[bad][0]):g}, and it has to be a number up to {65504 * levels:g}"
+        )
+    return scales
+
+
 def pack_int4_group64(weight: Tensor) -> tuple[Tensor, Tensor]:
-    """Symmetric group-64 4-bit quantization packed 2 nibbles per uint8 + fp16 scale."""
+    """Symmetric group-64 4-bit quantization packed 2 nibbles per uint8 + fp16 scale.
+
+    Raises ValueError when a scale does not fit FP16.
+    """
     w = weight.detach().float()
     out_f, in_f = w.shape
     if in_f % GROUP_SIZE != 0:
         raise ValueError(f"in_features ({in_f}) must be divisible by {GROUP_SIZE}")
     wg = w.view(out_f, in_f // GROUP_SIZE, GROUP_SIZE)
-    amax = wg.abs().amax(dim=-1)
-    scales = (amax / 7.0).clamp_min(1e-7)
-    q = torch.round(wg / scales.unsqueeze(-1)).clamp(-8, 7).to(torch.int8)
+    scales = _stored_scales(wg.abs().amax(dim=-1), 7)
+    q = torch.round(wg / scales.float().unsqueeze(-1)).clamp(-8, 7).to(torch.int8)
     qu = (q + 8).to(torch.uint8).view(out_f, in_f)
     lo = qu[:, 0::2]
     hi = qu[:, 1::2]
     packed = (lo | (hi << 4)).contiguous()
-    return packed, scales.to(torch.float16).contiguous()
+    return packed, scales.contiguous()
 
 
 def unpack_int4_group64(packed: Tensor, scales: Tensor, dtype: torch.dtype) -> Tensor:
@@ -54,12 +71,14 @@ def unpack_int4_group64(packed: Tensor, scales: Tensor, dtype: torch.dtype) -> T
 
 
 def pack_int8_per_row(weight: Tensor) -> tuple[Tensor, Tensor]:
-    """Symmetric per-row int8 quantization for [V, R] Markov / Codebook tables."""
+    """Symmetric per-row int8 quantization for [V, R] Markov / Codebook tables.
+
+    Raises ValueError when a scale does not fit FP16.
+    """
     w = weight.detach().float()
-    amax = w.abs().amax(dim=-1)
-    scales = (amax / 127.0).clamp_min(1e-7)
-    q = torch.round(w / scales.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).contiguous()
-    return q, scales.to(torch.float16).contiguous()
+    scales = _stored_scales(w.abs().amax(dim=-1), 127)
+    q = torch.round(w / scales.float().unsqueeze(-1)).clamp(-127, 127).to(torch.int8).contiguous()
+    return q, scales.contiguous()
 
 
 class Quant4BitLinear(nn.Module):
