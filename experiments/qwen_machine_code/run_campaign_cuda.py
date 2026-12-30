@@ -718,7 +718,7 @@ def build_on_policy_student_replay_rows(
             out_rows.append(teacher_rp[tid])
 
     cache_p.parent.mkdir(parents=True, exist_ok=True)
-    with cache_p.open("w", encoding="utf-8") as f:
+    with cache_p.open("w", encoding="utf-8", errors="backslashreplace") as f:  # half an emoji has only a JSON escape
         for row in out_rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return out_rows

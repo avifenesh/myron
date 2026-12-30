@@ -668,6 +668,23 @@ def test_l5_7_the_command_writes_a_reply_with_a_cut_emoji(tmp_path, monkeypatch,
     assert server.solved == ["question 0?"] and (tmp_path / "out.receipt.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("prompt", "answer"), [("17*23?\u2028Box it.", "\\boxed{391}"), ("17*23?", "\ud83d \\boxed{391}")], ids=["U+2028", "half a pair"]
+)
+def test_l5_7_the_machine_code_experiment_keeps_such_a_row(tmp_path, monkeypatch, prompt, answer):
+    experiment = pytest.importorskip("experiments.qwen_machine_code.harvest_qwen_sub")
+    teacher = Teacher(lambda *a: answer), ("teacher",), ("teacher",), "test"
+    monkeypatch.setattr(experiment, "build_qwen_sub_or_dashscope_client", lambda: teacher)
+    train = tmp_path / "datasets" / "train_pool"
+    train.mkdir(parents=True)
+    _jsonl(train / "train_mc_tasks.jsonl", [])
+    task = {"task_id": "r0", "slice": "math", "prompt": prompt, "verifier_type": "boxed_exact", "answer": "391"}
+    _jsonl(train / "train_replay_tasks.jsonl", [task])
+    assert experiment.harvest_all_qwen_sub_traces(tmp_path)["replay_telemetry"]["verified_admitted"] == 1
+    row, = load_jsonl_rows(tmp_path / "datasets" / "qwen4_max_distill_v2" / "replay_only_verified.jsonl")
+    assert row["prompt"] == prompt and ("\ud83d" in row["response"]) == ("\ud83d" in answer)
+
+
 def test_l5_7_ordinary_files_load_as_before(tmp_path):
     path = tmp_path / "rows.jsonl"
     path.write_bytes(b'{"a": 1}\r\n\n  \n{"a": "\\u2028"}\n{"a": 3}')

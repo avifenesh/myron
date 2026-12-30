@@ -113,7 +113,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
+    with path.open("w", encoding="utf-8", errors="backslashreplace") as f:  # half an emoji has only a JSON escape
         for r in rows:
             f.write(json.dumps(dict(r), ensure_ascii=False) + "\n")
 

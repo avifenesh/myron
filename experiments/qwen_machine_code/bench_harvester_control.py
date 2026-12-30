@@ -21,6 +21,7 @@ from myron.harvester import (
 
 from experiments.qwen_machine_code.harvest_qwen_sub import (
     TEACHER_SYSTEM_MC,
+    _read_jsonl,
     build_qwen_sub_or_dashscope_client,
 )
 from experiments.qwen_machine_code.x86_verifier import (
@@ -36,11 +37,7 @@ def run_uncached_control_benchmark(data_root: Path, n_items: int = 24) -> dict[s
     client, fast_tier, comp_tier, auth_source = build_qwen_sub_or_dashscope_client()
     heavy_tier = fast_tier
 
-    train_mc = [
-        json.loads(ln)
-        for ln in (data_root / "datasets" / "train_pool" / "train_mc_tasks.jsonl").read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    train_mc = _read_jsonl(data_root / "datasets" / "train_pool" / "train_mc_tasks.jsonl")
     syn_slice = [t for t in train_mc if t["task_type"] == "mc_synthesis"][: n_items // 2]
     tr_slice = [t for t in train_mc if t["task_type"] == "mc_translation"][: n_items - len(syn_slice)]
     sample_tasks = syn_slice + tr_slice

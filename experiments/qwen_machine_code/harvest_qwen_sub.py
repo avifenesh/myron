@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from myron.harvester import (
     HarvestItemSpec,
@@ -39,6 +39,17 @@ TEACHER_SYSTEM_KNOW = (
     "If the prompt asks for ONLY raw JSON, after closing </think> output ONLY the raw JSON object with no fences or prose; "
     "otherwise put the exact final value inside \\boxed{...}."
 )
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    with path.open(encoding="utf-8") as rows:  # splitlines() would also cut a row at a U+2028 inside a string
+        return [json.loads(line) for line in rows if line.strip()]
+
+
+def _write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8", errors="backslashreplace") as f:  # half an emoji has only a JSON escape
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def build_qwen_sub_or_dashscope_client() -> tuple[OpenAICompatibleHarvestClient, tuple[str, ...], tuple[str, ...], str]:
@@ -93,16 +104,8 @@ def harvest_all_qwen_sub_traces(
     teacher_models = client.model_cascade
 
     train_dir = data_root / "datasets" / "train_pool"
-    mc_tasks = [
-        json.loads(line)
-        for line in (train_dir / "train_mc_tasks.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    replay_tasks = [
-        json.loads(line)
-        for line in (train_dir / "train_replay_tasks.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    mc_tasks = _read_jsonl(train_dir / "train_mc_tasks.jsonl")
+    replay_tasks = _read_jsonl(train_dir / "train_replay_tasks.jsonl")
     mc_by_id = {t["task_id"]: t for t in mc_tasks}
     rp_by_id = {r["task_id"]: r for r in replay_tasks}
 
@@ -150,11 +153,8 @@ def harvest_all_qwen_sub_traces(
     if not cache_mc_p.exists() and (v1_dir / "mc_only_verified.jsonl").exists():
         from myron.harvester import HarvestedTrace, _cot_word_count
 
-        with cache_mc_p.open("w", encoding="utf-8") as cf:
-            for line in (v1_dir / "mc_only_verified.jsonl").read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                r = json.loads(line)
+        with cache_mc_p.open("w", encoding="utf-8", errors="backslashreplace") as cf:
+            for r in _read_jsonl(v1_dir / "mc_only_verified.jsonl"):
                 tid = r["task_id"]
                 src = str(r.get("source", ""))
                 if tid in mc_by_id and src in ("qwen4-max_pass1", "qwen4-max_pass2_silicon_repaired"):
@@ -182,11 +182,8 @@ def harvest_all_qwen_sub_traces(
     if not cache_rp_p.exists() and (v1_dir / "replay_only_verified.jsonl").exists():
         from myron.harvester import HarvestedTrace, _cot_word_count
 
-        with cache_rp_p.open("w", encoding="utf-8") as cf:
-            for line in (v1_dir / "replay_only_verified.jsonl").read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                r = json.loads(line)
+        with cache_rp_p.open("w", encoding="utf-8", errors="backslashreplace") as cf:
+            for r in _read_jsonl(v1_dir / "replay_only_verified.jsonl"):
                 tid = r["task_id"]
                 src = str(r.get("source", ""))
                 if tid in rp_by_id and src == "qwen4-max_pass1":
@@ -323,13 +320,8 @@ def harvest_all_qwen_sub_traces(
         if t.verified
     ]
 
-    with (distill_dir / "mc_only_verified.jsonl").open("w", encoding="utf-8") as f:
-        for row in mc_admitted:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    with (distill_dir / "replay_only_verified.jsonl").open("w", encoding="utf-8") as f:
-        for row in rp_admitted:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    _write_jsonl(distill_dir / "mc_only_verified.jsonl", mc_admitted)
+    _write_jsonl(distill_dir / "replay_only_verified.jsonl", rp_admitted)
 
     # Interleave ~25% general replay across admitted machine-code rows (cycling deterministically when MC > 3 * replay)
     combined: list[dict[str, Any]] = []
@@ -340,9 +332,7 @@ def harvest_all_qwen_sub_traces(
             combined.append(rp_admitted[rp_idx % len(rp_admitted)])
             rp_idx += 1
 
-    with (distill_dir / "mc_plus_replay_verified.jsonl").open("w", encoding="utf-8") as f:
-        for row in combined:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    _write_jsonl(distill_dir / "mc_plus_replay_verified.jsonl", combined)
 
     receipt = {
         "auth_source": auth_source,
