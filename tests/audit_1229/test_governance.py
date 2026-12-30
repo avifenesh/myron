@@ -760,6 +760,36 @@ def test_R1_7_a_policy_nothing_was_checked_against_is_refused(tmp_path, policy):
     assert dg.mark_asset(ds, asset_id="ds", kind="datasets")["metadata"]["thinking_policy"] == "auto"
 
 
+@pytest.mark.parametrize("name", ["more.parquet", "list.json", "lines.json", "more.csv", "part/more.jsonl.gz"])
+def test_R1_7_rows_in_a_file_that_was_not_read_are_not_certified(tmp_path, name):
+    ds, shards = tmp_path / "ds", tmp_path / "shards"
+    _jsonl(ds / "train.jsonl", [_THINKS])
+    for metadata, indent in (("stats.json", None), ("config.json", 2)):  # no rows in here
+        (ds / metadata).write_text(json.dumps({"rows": 1, "slices": [{"n": 1}]}, indent=indent), encoding="utf-8")
+    dg.mark_asset(ds, asset_id="ds", kind="datasets", thinking_policy="required")
+    if name == "lines.json":
+        _jsonl(ds / name, [_PLAIN] * 100)
+    else:
+        (ds / name).parent.mkdir(exist_ok=True)
+        (ds / name).write_text(json.dumps([_PLAIN] * 100), encoding="utf-8")
+    with pytest.raises(ValueError, match=f"'required' cannot be certified.*{name}"):
+        dg.mark_asset(ds, asset_id="ds", kind="datasets", thinking_policy="required")
+    dg.mark_asset(ds, asset_id="ds", kind="datasets")
+    _packed_shards(shards)
+    with pytest.raises(ValueError, match=f"'required' cannot be certified.*{name}"):
+        dg.mark_asset(shards, asset_id="s", kind="datasets", thinking_policy="required", source_dataset_path=ds)
+
+
+def test_R1_7_profile_from_before_target_rows_were_counted_says_what_is_missing(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    manifest = json.loads((shards / "shard_manifest.json").read_text(encoding="utf-8"))
+    manifest["thinking"] = {"has_thinking": True, "thinking_rows": 1, "non_thinking_rows": 0, "formats": {"x": 1}}
+    (shards / "shard_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="profile .* does not count target rows.*--source-dataset"):
+        dg.mark_asset(shards, asset_id="s", kind="datasets", thinking_policy="required")
+
+
 def test_R1_7_shards_are_held_to_the_rows_they_were_captured_from(tmp_path):
     source, shards = tmp_path / "source.jsonl", tmp_path / "shards"
     _packed_shards(shards)

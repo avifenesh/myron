@@ -65,6 +65,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _ROW_SUFFIXES = frozenset({".jsonl", ".rows", ".ndjson"})
+# Formats that hold rows as well, which the row inspection does not read.
+_UNREAD_ROW_SUFFIXES = frozenset({".parquet", ".arrow", ".feather", ".csv", ".tsv"})
+_COMPRESSED_SUFFIXES = frozenset({".gz", ".zst", ".xz", ".bz2"})
 _TEXT_SCAN_SUFFIXES: frozenset[str] = _ROW_SUFFIXES | frozenset(
     {".json", ".md", ".txt", ".yaml", ".yml", ".toml", ".env", ".csv"}
 )
@@ -254,6 +257,27 @@ def _row_files(root: Path, *, trainable: bool = False) -> Iterator[Path]:
                 if path.is_symlink() or not path.is_file():
                     raise ValueError(f"Expected a regular row file: {path}")
                 yield path
+
+
+def _holds_unread_rows(path: Path) -> bool:
+    """Whether a file holds rows in a format that `_row_files` does not look for."""
+    suffix = path.suffix.lower()
+    if suffix in _COMPRESSED_SUFFIXES:
+        return Path(path.stem).suffix.lower() in _UNREAD_ROW_SUFFIXES | _ROW_SUFFIXES | {".json"}
+    if suffix != ".json":
+        return suffix in _UNREAD_ROW_SUFFIXES
+    # A list of objects or one object per line. A single object is metadata.
+    with path.open("rb") as stream:
+        if re.match(rb"\s*\[\s*\{", stream.read(4096)):
+            return True
+        stream.seek(0)
+        first, second = stream.readline().strip(), stream.readline().strip()
+        return first.startswith(b"{") and first.endswith(b"}") and second.startswith(b"{")
+
+
+def _unread_row_files(root: Path) -> list[str]:
+    files = (Path(base) / name for base, _, names in os.walk(root) for name in names)
+    return sorted(fp.relative_to(root).as_posix() for fp in files if _holds_unread_rows(fp))
 
 
 def _json_rows(path: Path) -> Iterator[tuple[int, Mapping[str, Any]]]:
@@ -621,14 +645,19 @@ def _render_asset_readme(
     return "\n".join(lines)
 
 
-def _enforce_thinking_policy(policy: str, thinking: Mapping[str, Any]) -> None:
-    """The manifest records the policy as met, so refuse one the rows break and one that no row was inspected for."""
-    if policy == "auto":
-        return
-    if not thinking["thinking_rows"] + thinking["non_thinking_rows"] or "target_rows" not in thinking:
+def _enforce_thinking_policy(policy: str, thinking: Mapping[str, Any], unread: Sequence[str]) -> None:
+    """The manifest records the policy as met, so refuse one the rows break and one that not every row was inspected for."""
+    missing = ""
+    if unread:
+        missing = f"the rows in {', '.join(unread[:5])} were not inspected"
+    elif not thinking["thinking_rows"] + thinking["non_thinking_rows"]:
+        missing = "no rows were inspected"
+    elif "target_rows" not in thinking:
+        missing = "the profile recorded with the shards does not count target rows"
+    if missing:
         raise ValueError(
-            f"thinking_policy='{policy}' cannot be certified: no rows were inspected. Row files are "
-            f"{', '.join(sorted(_ROW_SUFFIXES))}; for Top-K shards pass source_dataset_path, the rows they come from"
+            f"thinking_policy='{policy}' cannot be certified: {missing}. Row files are {', '.join(sorted(_ROW_SUFFIXES))}; "
+            "for Top-K shards name the rows they come from with source_dataset_path (--source-dataset)"
         )
     if policy == "required" and thinking["target_thinking_rows"] < thinking["target_rows"]:
         raise ValueError(
@@ -757,7 +786,10 @@ def mark_asset(
     thinking = insp.thinking
     if is_shard_dir and src_thinking is not None and "target_rows" not in thinking:
         thinking = src_thinking  # the shards carry no profile, or one from before target rows were counted
-    _enforce_thinking_policy(thinking_policy, thinking)
+    if thinking_policy != "auto":
+        rows_in = Path(source_dataset_path) if source_dataset_path and thinking is src_thinking else root
+        unread = [] if is_shard_dir and rows_in == root else _unread_row_files(rows_in)
+        _enforce_thinking_policy(thinking_policy, thinking, unread)
 
     if is_shard_dir:
         stamp_topk_shard_hashes(
