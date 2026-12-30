@@ -50,6 +50,16 @@ class EncodedChatDataset(list):
         self.skipped_rows = []
 
 
+class EvalSlices(dict):
+    """Slice name -> list of SftBatch; `skipped_rows` holds (row_id, reason) for the rows left out of every slice."""
+
+    skipped_rows: list[tuple[str, str]]
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.skipped_rows = []
+
+
 @dataclass(frozen=True)
 class TopKCaptureReceipt:
     shard_dir: Path
@@ -688,9 +698,15 @@ def tokenize_chat_dataset(
         encoded_out.append(ex)
     encoded_out.skipped_rows = skipped
     if skipped:
+        by_reason: dict[str, list[str]] = {}
+        for rid, why in skipped:
+            by_reason.setdefault(why, []).append(rid)
+        reasons = sorted(by_reason.items(), key=lambda kv: -len(kv[1]))
+        listed = "; ".join(f"{len(ids)} row(s), first: {ids[0]}: {why[:200]}" for why, ids in reasons[:3])
+        more = f"; and {len(reasons) - 3} other reason(s)" if len(reasons) > 3 else ""
         warnings.warn(
             f"tokenize_chat_dataset: skipped {len(skipped)}/{len(raw_rows)} rows that have no supervised token or could "
-            f"not be tokenized exactly; first: {skipped[0][0]}: {skipped[0][1][:200]}",
+            f"not be tokenized exactly: {listed}{more}",
             stacklevel=2,
         )
     return encoded_out
@@ -850,8 +866,11 @@ def build_eval_slices(
     default_system: str = "",
     eval_cot_stub: bool = False,
     chat_template_kwargs: Mapping[str, Any] | None = None,
-) -> dict[str, list[SftBatch]]:
-    """Group validation JSONL rows by `row['slice']` (defaulting to `'val'`) into per-slice `SftBatch` streams for `ValDeltaGate`."""
+) -> EvalSlices:
+    """Group validation JSONL rows by `row['slice']` (defaulting to `'val'`) into per-slice `SftBatch` streams for `ValDeltaGate`.
+
+    The result's `skipped_rows` names the rows that `tokenize_chat_dataset` left out. A slice that lost every row is absent.
+    """
     encoded = tokenize_chat_dataset(
         tokenizer,
         eval_rows_or_path,
@@ -865,10 +884,14 @@ def build_eval_slices(
         s_key = ex.slice_name if ex.slice_name != "default" else "val"
         by_slice.setdefault(s_key, []).append(ex)
 
-    return {
-        s_key: build_sft_batches(tokenizer, exs, batch_size=batch_size, payload_weight=1.0, seed=7)
-        for s_key, exs in sorted(by_slice.items())
-    }
+    slices = EvalSlices(
+        {
+            s_key: build_sft_batches(tokenizer, exs, batch_size=batch_size, payload_weight=1.0, seed=7)
+            for s_key, exs in sorted(by_slice.items())
+        }
+    )
+    slices.skipped_rows = encoded.skipped_rows
+    return slices
 
 
 def build_preference_batches(
