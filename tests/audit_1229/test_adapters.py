@@ -313,3 +313,244 @@ def test_packed_kernel_refuses_inputs_it_would_ignore(monkeypatch, extra: str) -
         sv._attention(module, q, q, q, **{**kw, extra: torch.zeros(1, 1, 5, 5)})
 
 
+# =====================================================================================
+# R7-4 and R7-5: saving and reloading a trained signature classifier
+# =====================================================================================
+
+
+@pytest.fixture(scope="module")
+def olmoe_dir(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("olmoe")
+    _model("olmoe", seed=8, **DECODER, **MOE).save_pretrained(out)
+    return out
+
+
+def _trained(source: Path, seed: int, **kw) -> nn.Module:
+    clf = _classifier(source, **{"lora_r": 4, "lora_alpha": 8.0, **kw})
+    _randomize_lora(clf.backbone, seed)
+    gen = torch.Generator().manual_seed(seed + 100)
+    with torch.no_grad():
+        for p in (*clf.readout.parameters(), *clf.head.parameters()):
+            p.add_(torch.randn(p.shape, generator=gen) * 0.1)
+        for m in clf.backbone.modules():
+            if isinstance(m, MoeExpertsLoRA) and m.rank > 0:
+                m.gate_up_lora_b.copy_(torch.randn(m.gate_up_lora_b.shape, generator=gen) * 0.2)
+                m.down_lora_b.copy_(torch.randn(m.down_lora_b.shape, generator=gen) * 0.2)
+    return clf
+
+
+@torch.no_grad()
+def _outputs(clf: nn.Module) -> tuple[torch.Tensor, ...]:
+    ids = _ids(3, 10)
+    return (_hidden(clf.backbone, ids), *clf(ids, torch.ones_like(ids)))
+
+
+def _same(a: tuple[torch.Tensor, ...], b: tuple[torch.Tensor, ...]) -> bool:
+    return all(torch.equal(x, y) for x, y in zip(a, b, strict=True))
+
+
+def _experts_of(clf: nn.Module) -> list[MoeExpertsLoRA]:
+    return [m for m in clf.backbone.modules() if isinstance(m, MoeExpertsLoRA)]
+
+
+@pytest.mark.parametrize(
+    "trained", [{}, {"use_rslora": True}, {"lora_r": 1}, {"lora_alpha": 3.0, "lora_dropout": 0.25}], ids=str
+)
+@pytest.mark.parametrize(
+    "rebuilt", [{}, {"lora_alpha": 32.0}, {"use_rslora": True}, {"lora_r": 2}, {"lora_r": 0}], ids=str
+)
+def test_reload_restores_the_exported_expert_adapter(tmp_path: Path, olmoe_dir: Path, trained, rebuilt) -> None:
+    clf = _trained(olmoe_dir, 3, **trained)
+    fresh = _classifier(olmoe_dir, **{"lora_r": 4, "lora_alpha": 8.0, **rebuilt})
+    n = load_signature_pretrained(fresh, save_signature_pretrained(clf, tmp_path / "out"))
+
+    assert n == sum(p.requires_grad for p in clf.parameters())
+    for got, want in zip(_experts_of(fresh), _experts_of(clf), strict=True):
+        for setting in ("rank", "alpha", "use_rslora", "scaling"):
+            assert getattr(got, setting) == getattr(want, setting), setting
+        assert getattr(got.drop, "p", 0.0) == getattr(want.drop, "p", 0.0)
+        assert all(p.requires_grad for name, p in got.named_parameters() if "lora" in name)
+    assert _same(_outputs(fresh), _outputs(clf))
+
+
+def test_reload_keeps_parameter_objects_of_an_equal_rank(tmp_path: Path, olmoe_dir: Path) -> None:
+    out = save_signature_pretrained(_trained(olmoe_dir, 3), tmp_path / "out")
+    fresh = _classifier(olmoe_dir, lora_r=4, lora_alpha=32.0)
+    before = {n: p for n, p in fresh.named_parameters() if p.requires_grad}
+    load_signature_pretrained(fresh, out)
+    assert all(p is before[n] for n, p in fresh.named_parameters() if p.requires_grad)
+
+
+def _drop_expert_settings(out: Path) -> None:
+    """What exports looked like before the expert settings were stored with the tensors."""
+    path = out / "moe_experts_lora.safetensors"
+    save_file(load_file(path), path)
+
+
+def test_export_without_expert_settings_takes_them_from_the_peft_config(tmp_path: Path, olmoe_dir: Path) -> None:
+    clf = _trained(olmoe_dir, 3, use_rslora=True)
+    out = save_signature_pretrained(clf, tmp_path / "out")
+    _drop_expert_settings(out)
+    fresh = _classifier(olmoe_dir, lora_r=4, lora_alpha=32.0)
+    load_signature_pretrained(fresh, out)
+    assert _same(_outputs(fresh), _outputs(clf))
+
+
+@pytest.mark.parametrize("case", ["no_2d_adapter", "alpha_differs_per_module"])
+def test_export_without_expert_settings_is_refused_when_they_are_unknown(
+    tmp_path: Path, olmoe_dir: Path, case: str
+) -> None:
+    clf = _trained(olmoe_dir, 3, **({"lora_targets": ("no_such_layer",)} if case == "no_2d_adapter" else {}))
+    if case == "alpha_differs_per_module":
+        first = next(m for m in clf.backbone.modules() if isinstance(m, LoRALinear))
+        first.reset_adapter(alpha=2.0, dropout=0.0, use_rslora=False, use_dora=False)
+    out = save_signature_pretrained(clf, tmp_path / "out")
+    load_signature_pretrained(_classifier(olmoe_dir, lora_r=4), out)
+    _drop_expert_settings(out)
+    with pytest.raises(ValueError, match="alpha"):
+        load_signature_pretrained(_classifier(olmoe_dir, lora_r=4), out)
+
+
+def _edit_expert_file(out: Path, rename=lambda k: k, change=lambda k, v: v) -> None:
+    path = out / "moe_experts_lora.safetensors"
+    with safe_open(path, framework="pt") as f:
+        meta = {k: rename(v) for k, v in (f.metadata() or {}).items()}
+    edited = {rename(k): change(k, v) for k, v in load_file(path).items()}
+    save_file({k: v for k, v in edited.items() if v is not None}, path, metadata=meta)
+
+
+@pytest.mark.parametrize(
+    ("edit", "error"),
+    [
+        ({"rename": lambda k: k.replace("layers.1.", "layers.7.")}, KeyError),
+        ({"change": lambda k, v: None if k == "layers.1.mlp.experts.down_lora_b" else v}, KeyError),
+        ({"change": lambda k, v: v[:1].clone() if k == "layers.1.mlp.experts.down_lora_b" else v}, ValueError),
+    ],
+    ids=["unknown_module", "missing_tensor", "wrong_shape"],
+)
+def test_reload_refuses_an_expert_adapter_that_does_not_fit(tmp_path: Path, olmoe_dir: Path, edit, error) -> None:
+    out = save_signature_pretrained(_trained(olmoe_dir, 3), tmp_path / "out")
+    _edit_expert_file(out, **edit)
+    fresh = _classifier(olmoe_dir, lora_r=4)
+    before = _outputs(fresh)
+    with pytest.raises(error, match=r"layers\.[17]\.mlp\.experts"):
+        load_signature_pretrained(fresh, out)
+    assert _same(_outputs(fresh), before)
+
+
+@pytest.mark.parametrize("older", [{}, {"lora_moe_experts": False}], ids=["2d_and_experts", "2d_only"])
+def test_export_without_lora_replaces_an_older_lora_export(tmp_path: Path, olmoe_dir: Path, older) -> None:
+    out = save_signature_pretrained(_trained(olmoe_dir, 3, **older), tmp_path / "out")
+    plain = _trained(olmoe_dir, 4, lora_r=0)
+    save_signature_pretrained(plain, out)
+    fresh = _classifier(olmoe_dir)
+    load_signature_pretrained(fresh, out)
+    assert not any(isinstance(m, LoRALinear) for m in fresh.backbone.modules())
+    assert _same(_outputs(fresh), _outputs(plain))
+
+
+def test_reload_never_mixes_an_export_with_other_trained_lora(tmp_path: Path, olmoe_dir: Path) -> None:
+    head_only = save_signature_pretrained(_trained(olmoe_dir, 4, lora_r=0), tmp_path / "head_only")
+    no_experts = _trained(olmoe_dir, 4, lora_moe_experts=False)
+    no_experts_dir = save_signature_pretrained(no_experts, tmp_path / "no_experts")
+    for out in (head_only, no_experts_dir):
+        with pytest.raises(ValueError, match="LoRA"):
+            load_signature_pretrained(_trained(olmoe_dir, 3), out)
+    # Untrained adapters change nothing, so a classifier built with them still loads the export exactly.
+    fresh = _classifier(olmoe_dir, lora_r=4)
+    load_signature_pretrained(fresh, no_experts_dir)
+    assert _same(_outputs(fresh), _outputs(no_experts))
+
+
+def test_export_keeps_unrelated_files(tmp_path: Path, olmoe_dir: Path) -> None:
+    out = tmp_path / "run"
+    (out / "ckpt").mkdir(parents=True)
+    (out / "labels.json").write_text("{}")
+    (out / "ckpt" / "trainer_state.pt").write_text("state")
+    for seed in (3, 4):
+        clf = _trained(olmoe_dir, seed)
+        save_signature_pretrained(clf, out)
+        assert (out / "labels.json").read_text() == "{}"
+        assert (out / "ckpt" / "trainer_state.pt").read_text() == "state"
+        assert {p.name for p in out.iterdir()} == {
+            "ckpt", "labels.json", "adapter_config.json", "adapter_model.safetensors",
+            "moe_experts_lora.safetensors", "signature_head.safetensors",
+        }  # fmt: skip
+        fresh = _classifier(olmoe_dir, lora_r=4)
+        load_signature_pretrained(fresh, out)
+        assert _same(_outputs(fresh), _outputs(clf))
+
+
+class _Killed(BaseException):
+    pass
+
+
+def _kill_after(monkeypatch, steps: float) -> list[str]:
+    """Let `steps` filesystem changes through, then stop every later one: a killed process cleans nothing up."""
+    done: list[str] = []
+
+    def guard(name, fn, partial=None):
+        def call(*args, **kw):
+            if len(done) >= steps:
+                if partial is not None:
+                    partial(*args)
+                raise _Killed(name)
+            done.append(name)
+            return fn(*args, **kw)
+
+        return call
+
+    for name in ("mkdir", "rename", "replace", "link", "unlink", "remove", "rmdir"):
+        monkeypatch.setattr(os, name, guard(name, getattr(os, name)))
+    cut = guard("copyfile", shutil.copyfile, partial=lambda _source, path: Path(path).write_bytes(b"cut short"))
+    monkeypatch.setattr(shutil, "copyfile", cut)
+    for module in (mq, myron_hf):
+        cut = guard("save_file", save_file, partial=lambda _tensors, path, *_: Path(path).write_bytes(b"cut short"))
+        monkeypatch.setattr(module, "save_file", cut)
+    return done
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_killed_export_leaves_the_old_or_the_new_one_complete(
+    tmp_path: Path, monkeypatch, olmoe_dir: Path, hard_links: bool
+) -> None:
+    def no_links(*_args, **_kw):
+        raise OSError(errno.ENOTSUP, "no hard links on this filesystem")
+
+    if not hard_links:
+        monkeypatch.setattr(os, "link", no_links)
+    old, new = _trained(olmoe_dir, 3), _trained(olmoe_dir, 4, lora_moe_experts=False)
+    start = tmp_path / "start"
+    save_signature_pretrained(old, start)
+    (start / "labels.json").write_text("{}")
+    want = {"old": _outputs(old), "new": _outputs(new)}
+
+    def outcome(out: Path) -> str:
+        fresh = _classifier(olmoe_dir, lora_r=4)
+        load_signature_pretrained(fresh, out)
+        got = _outputs(fresh)
+        return next(name for name, ref in want.items() if _same(got, ref))
+
+    whole = shutil.copytree(start, tmp_path / "whole")
+    with monkeypatch.context() as m:
+        steps = _kill_after(m, float("inf"))
+        save_signature_pretrained(new, whole)
+    assert outcome(whole) == "new"
+
+    outcomes = []
+    for k in range(len(steps)):
+        out = shutil.copytree(start, tmp_path / f"kill_{k}")
+        with monkeypatch.context() as m:
+            _kill_after(m, k)
+            with pytest.raises(_Killed):
+                save_signature_pretrained(new, out)
+        outcomes.append(outcome(out))
+        assert (out / "labels.json").read_text() == "{}"
+        # The next export into the same directory succeeds and leaves nothing of the interrupted one behind.
+        save_signature_pretrained(new, out)
+        assert outcome(out) == "new"
+        assert {p.name for p in out.iterdir()} == {
+            "labels.json", "adapter_config.json", "adapter_model.safetensors", "signature_head.safetensors",
+        }  # fmt: skip
+    # One rename switches from the old export to the new one.
+    assert outcomes == sorted(outcomes, reverse=True) and set(outcomes) == {"old", "new"}

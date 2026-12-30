@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -63,6 +65,7 @@ NF4_CODEBOOK_VALUES: tuple[float, ...] = (
 )
 
 _ROUTER_NAMES: frozenset[str] = frozenset({"gate", "router"})
+_EXPERT_LORA: tuple[str, ...] = ("gate_up_lora_a", "gate_up_lora_b", "down_lora_a", "down_lora_b")
 
 
 def _has_bnb_cuda(device: torch.device) -> bool:
@@ -423,14 +426,6 @@ class MoeExpertsLoRA(nn.Module):
         self.act_fn = act_fn
         self.load_in_4bit = bool(load_in_4bit)
         self.compute_dtype = compute_dtype
-        self.rank = int(rank)
-        self.alpha = float(alpha)
-        self.use_rslora = bool(use_rslora)
-        self.scaling = (
-            self.alpha / (math.sqrt(self.rank) if self.use_rslora else float(self.rank))
-            if self.rank > 0
-            else 0.0
-        )
         self.adapter_enabled = True
         dev = torch.device(device) if device is not None else torch.device("cpu")
 
@@ -473,33 +468,44 @@ class MoeExpertsLoRA(nn.Module):
                 requires_grad=False,
             )
 
-        if self.rank > 0:
-            self.gate_up_lora_a = nn.Parameter(
-                torch.empty((self.num_experts, self.rank, self.hidden_dim), device=dev, dtype=torch.float32)
-            )
-            self.gate_up_lora_b = nn.Parameter(
-                torch.zeros(
-                    (self.num_experts, 2 * self.intermediate_dim, self.rank), device=dev, dtype=torch.float32
-                )
-            )
-            self.down_lora_a = nn.Parameter(
-                torch.empty(
-                    (self.num_experts, self.rank, self.intermediate_dim), device=dev, dtype=torch.float32
-                )
-            )
-            self.down_lora_b = nn.Parameter(
-                torch.zeros((self.num_experts, self.hidden_dim, self.rank), device=dev, dtype=torch.float32)
-            )
-            for e in range(self.num_experts):
+        self.rank = -1
+        self.reset_adapter(rank=rank, alpha=alpha, dropout=dropout, use_rslora=use_rslora, device=dev)
+
+    def lora_shapes(self, rank: int) -> dict[str, tuple[int, int, int]]:
+        """Shapes of the per-expert LoRA tensors at `rank`."""
+        e, h, i = self.num_experts, self.hidden_dim, self.intermediate_dim
+        return dict(zip(_EXPERT_LORA, ((e, rank, h), (e, 2 * i, rank), (e, rank, i), (e, h, rank)), strict=True))
+
+    def reset_adapter(
+        self,
+        *,
+        rank: int,
+        alpha: float,
+        dropout: float,
+        use_rslora: bool,
+        device: torch.device | None = None,
+    ) -> None:
+        """Set the adapter's rank, scaling and dropout; rank 0 means no expert LoRA.
+
+        At an unchanged rank the parameter objects are kept, as `LoRALinear.reset_adapter` keeps them, so an
+        optimizer holding them stays valid. Another rank gets new FP32 parameters (A random, B zero).
+        """
+        if rank < 0:
+            raise ValueError("Expert LoRA rank must be >= 0")
+        if rank != self.rank:
+            dev = device if device is not None else next(self.parameters()).device
+            for name, shape in self.lora_shapes(rank).items():
+                value = torch.zeros(shape, device=dev, dtype=torch.float32)
+                self.register_parameter(name, nn.Parameter(value) if rank > 0 else None)
+            for e in range(self.num_experts if rank > 0 else 0):
                 nn.init.kaiming_uniform_(self.gate_up_lora_a.data[e], a=math.sqrt(5))
                 nn.init.kaiming_uniform_(self.down_lora_a.data[e], a=math.sqrt(5))
-            self.drop: nn.Module = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
-        else:
-            self.register_parameter("gate_up_lora_a", None)
-            self.register_parameter("gate_up_lora_b", None)
-            self.register_parameter("down_lora_a", None)
-            self.register_parameter("down_lora_b", None)
-            self.drop = nn.Identity()
+        self.rank = int(rank)
+        self.alpha = float(alpha)
+        self.use_rslora = bool(use_rslora)
+        self.scaling = self.alpha / (math.sqrt(rank) if use_rslora else float(rank)) if rank > 0 else 0.0
+        self.drop: nn.Module = nn.Dropout(dropout) if rank > 0 and dropout > 0.0 else nn.Identity()
+        self.drop.train(self.training)
 
     @classmethod
     def from_hf_experts(
@@ -1212,70 +1218,223 @@ def load_hf_signature_classifier(
     return clf
 
 
+_HEAD_FILE = "signature_head.safetensors"
+_EXPERT_LORA_FILE = "moe_experts_lora.safetensors"
+# File names an export can use. A new export removes the ones it does not write, so none is left from an older one.
+_EXPORT_FILES = (
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "myron_sidecars.safetensors",
+    "myron_meta.json",
+    _EXPERT_LORA_FILE,
+    _HEAD_FILE,
+)
+# A complete export that still has to be moved into place. While it exists, it is the current one.
+_COMMITTED = ".signature_export"
+# safetensors metadata key: the settings of every expert bank's LoRA, as JSON by module name.
+_EXPERT_LORA_SETTINGS = "myron_moe_lora"
+
+
 def save_signature_pretrained(
     classifier: OrthogonalSignatureClassifier,
     out_dir: str | Path,
     *,
     base_model_name_or_path: str = "",
 ) -> Path:
-    """Atomically save 2D PEFT LoRA, 3D MoE expert LoRA, and FP32 readout/orthogonal head weights."""
-    from myron.hf import save_peft_pretrained
+    """Atomically save 2D PEFT LoRA, 3D MoE expert LoRA, and FP32 readout/orthogonal head weights.
 
+    The export is written beside the files of an earlier one and takes their place with a single rename, so a save
+    stopped at any point leaves the earlier or the new export complete for `load_signature_pretrained`. Files in
+    `out_dir` that do not belong to an export are left alone.
+    """
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    has_2d_lora = any(isinstance(m, LoRALinear) for m in classifier.backbone.modules())
-    if has_2d_lora:
-        save_peft_pretrained(
-            classifier.backbone,
-            dest,
-            base_model_name_or_path=base_model_name_or_path,
-            save_dtype=torch.float32,
-        )
+    _move_committed_export(dest)
+    staging = dest / f"{_COMMITTED}.tmp"
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        staging.mkdir()
+        _write_signature_export(classifier, staging, base_model_name_or_path)
+        for file in staging.iterdir():
+            _fsync(file)
+        staging.rename(dest / _COMMITTED)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    _move_committed_export(dest)
+    return dest
 
-    moe_tensors: dict[str, Tensor] = {}
-    for mod_name, mod in classifier.backbone.named_modules():
+
+def _fsync(path: Path) -> None:
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
+def _write_signature_export(
+    classifier: OrthogonalSignatureClassifier, out: Path, base_model_name_or_path: str
+) -> None:
+    from myron.hf import save_peft_pretrained
+
+    backbone = classifier.backbone
+    if any(isinstance(m, LoRALinear) for m in backbone.modules()):
+        peft_dir = save_peft_pretrained(
+            backbone, out / "peft", base_model_name_or_path=base_model_name_or_path, save_dtype=torch.float32
+        )
+        for file in list(peft_dir.iterdir()):
+            file.rename(out / file.name)
+        peft_dir.rmdir()
+
+    expert_tensors: dict[str, Tensor] = {}
+    settings: dict[str, dict[str, Any]] = {}
+    for name, mod in backbone.named_modules():
         if isinstance(mod, MoeExpertsLoRA) and mod.rank > 0:
-            for attr in ("gate_up_lora_a", "gate_up_lora_b", "down_lora_a", "down_lora_b"):
-                p = getattr(mod, attr)
-                if isinstance(p, Tensor):
-                    moe_tensors[f"{mod_name}.{attr}"] = p.detach().cpu().float().contiguous()
-    if moe_tensors:
-        save_file(moe_tensors, str(dest / "moe_experts_lora.safetensors"))
+            settings[name] = {
+                "rank": mod.rank,
+                "alpha": mod.alpha,
+                "use_rslora": mod.use_rslora,
+                "dropout": float(getattr(mod.drop, "p", 0.0)),
+            }
+            for attr in _EXPERT_LORA:
+                expert_tensors[f"{name}.{attr}"] = getattr(mod, attr).detach().cpu().float().contiguous()
+    if expert_tensors:
+        metadata = {"format": "pt", _EXPERT_LORA_SETTINGS: json.dumps(settings)}
+        save_file(expert_tensors, str(out / _EXPERT_LORA_FILE), metadata=metadata)
 
     head_tensors: dict[str, Tensor] = {}
     for prefix, sub in (("readout", classifier.readout), ("head", classifier.head)):
         for k, v in sub.state_dict().items():
             head_tensors[f"{prefix}.{k}"] = v.detach().cpu().float().contiguous()
-    save_file(head_tensors, str(dest / "signature_head.safetensors"))
-    return dest
+    save_file(head_tensors, str(out / _HEAD_FILE))
+
+
+def _move_committed_export(dest: Path) -> None:
+    """Put a committed export's files in place of the previous ones.
+
+    The committed copy stays complete, and is what a reader gets, until the rename at the end. A run that was
+    stopped anywhere before it can therefore simply be repeated.
+    """
+    committed, done = dest / _COMMITTED, dest / f"{_COMMITTED}.done"
+    shutil.rmtree(done, ignore_errors=True)
+    if not committed.is_dir():
+        return
+    written = [file.name for file in committed.iterdir()]
+    for name in written:
+        link = dest / f"{_COMMITTED}.{name}"
+        link.unlink(missing_ok=True)
+        try:
+            os.link(committed / name, link)
+        except OSError:  # a filesystem without hard links
+            shutil.copyfile(committed / name, link)
+            _fsync(link)
+        os.replace(link, dest / name)
+    for name in _EXPORT_FILES:
+        if name not in written:
+            (dest / name).unlink(missing_ok=True)
+    committed.rename(done)
+    shutil.rmtree(done, ignore_errors=True)
+
+
+def _read_expert_adapters(adir: Path) -> dict[str, tuple[dict[str, Any], dict[str, Tensor]]]:
+    """(settings, tensors) of every expert bank's LoRA in an export, by module name."""
+    path = adir / _EXPERT_LORA_FILE
+    if not path.is_file():
+        return {}
+    tensors: dict[str, dict[str, Tensor]] = {}
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        stored = (f.metadata() or {}).get(_EXPERT_LORA_SETTINGS)
+        for key in f.keys():  # noqa: SIM118
+            name, _, attr = key.rpartition(".")
+            tensors.setdefault(name, {})[attr] = f.get_tensor(key)
+    for name, group in tensors.items():
+        if group.keys() != set(_EXPERT_LORA):
+            raise KeyError(f"{path} has {sorted(group)} for {name}, expected {sorted(_EXPERT_LORA)}")
+    if stored is None:
+        settings = _expert_settings_from_peft_config(adir, tensors)
+    else:
+        settings = json.loads(stored)
+        if settings.keys() != tensors.keys():
+            raise KeyError(f"{path} has settings for {sorted(settings)} but tensors for {sorted(tensors)}")
+    return {name: (settings[name], group) for name, group in tensors.items()}
+
+
+def _expert_settings_from_peft_config(
+    adir: Path, tensors: Mapping[str, Mapping[str, Tensor]]
+) -> dict[str, dict[str, Any]]:
+    """Expert LoRA settings of an export written before they were stored with the tensors.
+
+    `load_hf_signature_classifier` gives the experts the settings of the 2D LoRA, which `adapter_config.json` holds.
+    """
+    ranks = {name: int(group["gate_up_lora_a"].shape[1]) for name, group in tensors.items()}
+    cfg_path = adir / "adapter_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    if set(ranks.values()) != {cfg.get("r")} or cfg.get("rank_pattern") or cfg.get("alpha_pattern"):
+        raise ValueError(
+            f"{adir / _EXPERT_LORA_FILE} does not record the alpha and rsLoRA setting of its expert LoRA, and "
+            "adapter_config.json beside it does not settle them. Save the export again from the trained classifier"
+        )
+    return {
+        name: {
+            "rank": rank,
+            "alpha": float(cfg["lora_alpha"]),
+            "use_rslora": bool(cfg.get("use_rslora", False)),
+            "dropout": float(cfg.get("lora_dropout", 0.0)),
+        }
+        for name, rank in ranks.items()
+    }
 
 
 def load_signature_pretrained(
     classifier: OrthogonalSignatureClassifier,
     adapter_dir: str | Path,
 ) -> int:
-    """Restore 2D PEFT LoRA, 3D MoE expert LoRA, and FP32 readout/orthogonal head weights."""
+    """Restore 2D PEFT LoRA, 3D MoE expert LoRA, and FP32 readout/orthogonal head weights.
+
+    The adapters come back as they were exported: rank, alpha, rsLoRA setting and dropout are the export's, whatever
+    the classifier was built with. LoRA that the export does not cover may stay only while it is untrained.
+    """
     from myron.hf import load_peft_pretrained
 
     adir = Path(adapter_dir)
-    loaded = 0
-    if (adir / "adapter_model.safetensors").is_file():
-        loaded += load_peft_pretrained(classifier.backbone, adir, trunk=classifier.backbone)
+    if (adir / _COMMITTED).is_dir():
+        adir = adir / _COMMITTED
+    head_path = adir / _HEAD_FILE
+    if not head_path.is_file():
+        raise FileNotFoundError(f"Expected {_HEAD_FILE} in {adir}")
 
-    moe_path = adir / "moe_experts_lora.safetensors"
-    if moe_path.is_file():
-        moe_sd = load_file(str(moe_path), device="cpu")
-        params = dict(classifier.backbone.named_parameters())
+    backbone = classifier.backbone
+    has_2d_lora = (adir / "adapter_model.safetensors").is_file()
+    adapters = _read_expert_adapters(adir)
+    experts = {name: m for name, m in backbone.named_modules() if isinstance(m, MoeExpertsLoRA)}
+    if unknown := sorted(adapters.keys() - experts.keys()):
+        raise KeyError(f"The classifier has no MoE experts at {unknown}, for which {adir} has LoRA weights")
+    for name, (settings, tensors) in adapters.items():
+        for attr, shape in experts[name].lora_shapes(settings["rank"]).items():
+            if tuple(tensors[attr].shape) != shape:
+                raise ValueError(f"{name}.{attr} in {adir} has shape {tuple(tensors[attr].shape)}, expected {shape}")
+    uncovered: list[str] = []
+    if not has_2d_lora:
+        uncovered += [n for n, m in backbone.named_modules() if isinstance(m, LoRALinear) and m.lora_b.any()]
+    for name, m in experts.items():
+        if name not in adapters and m.rank > 0 and (m.gate_up_lora_b.any() or m.down_lora_b.any()):
+            uncovered.append(name)
+    if uncovered:
+        raise ValueError(
+            f"{adir} has no LoRA for {uncovered[:4]}, where the classifier carries trained LoRA. Load the export into "
+            "a newly built classifier"
+        )
+
+    loaded = 0
+    if has_2d_lora:
+        trainable = [p for m in experts.values() for p in m.parameters() if p.requires_grad]
+        loaded += load_peft_pretrained(backbone, adir, trunk=backbone)
+        for p in trainable:  # a first 2D adapter freezes the whole trunk, expert LoRA included
+            p.requires_grad_(True)
+    for name, (settings, tensors) in adapters.items():
+        experts[name].reset_adapter(**settings)
         with torch.no_grad():
-            for k, v in moe_sd.items():
-                if k not in params:
-                    raise KeyError(f"Unexpected MoE expert LoRA key {k} in {moe_path}")
-                params[k].copy_(v.to(device=params[k].device, dtype=params[k].dtype))
+            for attr, value in tensors.items():
+                getattr(experts[name], attr).copy_(value)
                 loaded += 1
 
-    head_path = adir / "signature_head.safetensors"
-    if not head_path.is_file():
-        raise FileNotFoundError(f"Expected signature_head.safetensors in {adir}")
     head_sd = load_file(str(head_path), device="cpu")
     readout_sd = {k.removeprefix("readout."): v for k, v in head_sd.items() if k.startswith("readout.")}
     ortho_sd = {k.removeprefix("head."): v for k, v in head_sd.items() if k.startswith("head.")}
