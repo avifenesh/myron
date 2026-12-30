@@ -712,6 +712,11 @@ def _reinit_meta_buffer_submodules(root: nn.Module, cfg: Any, device: torch.devi
 
 
 def _supports_packed_varlen(trunk: nn.Module) -> bool:
+    """Whether packed variable-length attention computes what this trunk computes on padded rows."""
+    from myron.recipes.signature_varlen import is_packed_varlen_trunk
+
+    if not is_packed_varlen_trunk(trunk):
+        return False
     cfg = getattr(trunk, "config", None)
     layers = getattr(trunk, "layers", None)
     if (
@@ -1078,7 +1083,11 @@ def load_hf_signature_classifier(
     revision: str | None = None,
     local_files_only: bool = False,
 ) -> OrthogonalSignatureClassifier:
-    """Turnkey Dense & Sparse-MoE QLoRA / BF16-LoRA `OrthogonalSignatureClassifier` builder."""
+    """Turnkey Dense & Sparse-MoE QLoRA / BF16-LoRA `OrthogonalSignatureClassifier` builder.
+
+    `packed_varlen=None` packs training batches only on the trunks in `signature_varlen.PACKED_VARLEN_TRUNKS`, where
+    the packed and the padded forward were checked to agree; `True` on any other trunk is an error.
+    """
     from myron.recipes.orthogonal_signature import OrthogonalSignatureClassifier
     from myron.recipes.signature_batching import SignatureBatching
 
@@ -1162,7 +1171,12 @@ def load_hf_signature_classifier(
     else:
         resolved_depths = tuple(int(d) for d in depths)
 
-    use_varlen = _supports_packed_varlen(trunk) if packed_varlen is None else bool(packed_varlen)
+    use_varlen = packed_varlen is not False and _supports_packed_varlen(trunk)
+    if packed_varlen and not use_varlen:
+        raise ValueError(
+            f"packed_varlen=True is not supported on this {type(trunk).__name__}: packed attention is plain causal "
+            "attention without dropout or a sliding window, on the trunks in signature_varlen.PACKED_VARLEN_TRUNKS"
+        )
     use_bf16_amp = eff_dtype == torch.bfloat16
     if use_varlen:
         batch_policy = SignatureBatching(

@@ -7,12 +7,14 @@ PEFT, where a loaded adapter brings its own rank, alpha and rsLoRA flag.
 from __future__ import annotations
 
 import copy
+import errno
 import gc
 import importlib
 import itertools
 import json
 import os
 import shutil
+import sys
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,7 +124,7 @@ def _randomize_lora(module: nn.Module, seed: int) -> None:
 
 
 class _PackedW8(nn.Module):
-    """The surface of coserve's PackedLinear at 8 bits: `.weight` is the uint8 code matrix, [out, in] like a float one."""
+    """The surface of coserve's PackedLinear at 8 bits: `.weight` is the uint8 code matrix, [out, in] like a float."""
 
     def __init__(self, codes: torch.Tensor, scale: float) -> None:
         super().__init__()
@@ -236,4 +238,78 @@ def test_merged_lora_on_a_tied_head_leaves_the_embedding_alone() -> None:
     with merged_lora(net), torch.no_grad():
         torch.testing.assert_close(net(ids), out, atol=1e-6, rtol=1e-5)
     assert net[1].base.weight is embed.weight
+
+
+# =====================================================================================
+# R7-3: which trunks may train through the packed variable-length attention
+# =====================================================================================
+
+PACKED_TRUNKS = [
+    "apertus", "arcee", "bitnet", "cohere", "ernie4_5", "ernie4_5_moe", "flex_olmo", "gemma", "glm", "glm4",
+    "glm4_moe", "granite", "granitemoe", "granitemoeshared", "helium", "hunyuan_v1_dense", "hunyuan_v1_moe",
+    "hy_v3", "hyperclovax", "jais2", "llama", "minicpm5_moe", "minimax_m2", "ministral3", "mistral", "mixtral",
+    "nanochat", "olmo", "olmo2", "olmoe", "persimmon", "phi", "phi3", "phimoe", "qwen2", "qwen3", "qwen3_moe",
+    "seed_oss", "smollm3", "solar_open", "starcoder2",
+]  # fmt: skip
+# Attention sinks and top-k indices, top-k indices alone, a state-space mixer, a convolution before attention.
+UNPACKED_TRUNKS = {"hy_v4": {}, "glm_moe_dsa": {"index_topk": 4}, "falcon_h1": {}, "zaya": {"num_experts_per_tok": 1}}
+LENGTHS = [5, 2, 11, 3]
+
+
+def _varlen_reference(q, k, v, offsets, maximum, scale):
+    """CPU stand-in for the CUDA-only varlen_attn."""
+    out, repeats = [], q.shape[1] // k.shape[1]
+    for a, b in itertools.pairwise(offsets.tolist()):
+        qs, ks, vs = (t[a:b].transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+        ks, vs = ks.repeat_interleave(repeats, 1), vs.repeat_interleave(repeats, 1)
+        row = F.scaled_dot_product_attention(qs, ks, vs, is_causal=True, scale=scale)
+        out.append(row.squeeze(0).transpose(0, 1))
+    return torch.cat(out)
+
+
+def _padded_batch() -> tuple[torch.Tensor, torch.Tensor]:
+    return _ids(4, 11), (torch.arange(11)[None] < torch.tensor(LENGTHS)[:, None]).long()
+
+
+@pytest.mark.parametrize("model_type", PACKED_TRUNKS)
+def test_auto_packed_trunk_matches_unpadded_rows(monkeypatch, model_type: str) -> None:
+    monkeypatch.setattr(sv, "_kernel", _varlen_reference)
+    trunk = _model(model_type, **DECODER, **MOE, sliding_window=None)
+    assert mq._supports_packed_varlen(trunk)
+    ids, mask = _padded_batch()
+    with torch.no_grad():
+        packed = sv.packed_varlen_states(trunk, ids, mask, (2,), 0.0)[-1]
+        for i, n in enumerate(LENGTHS):
+            row = trunk(input_ids=ids[i : i + 1, :n]).last_hidden_state[0]
+            torch.testing.assert_close(packed[i, :n], row, atol=5e-6, rtol=1e-5)
+
+
+def test_every_auto_packed_trunk_is_covered_above() -> None:
+    names = {type(_model(t, **DECODER, **MOE)).__name__ for t in PACKED_TRUNKS}
+    assert names == sv.PACKED_VARLEN_TRUNKS
+
+
+@pytest.mark.parametrize("model_type", UNPACKED_TRUNKS)
+def test_trunk_that_mixes_tokens_another_way_is_not_packed(monkeypatch, model_type: str) -> None:
+    monkeypatch.setattr(sv, "_kernel", _varlen_reference)
+    trunk = _model(model_type, **{**DECODER, **MOE, **UNPACKED_TRUNKS[model_type]})
+    assert not mq._supports_packed_varlen(trunk)
+    assert _classifier(copy.deepcopy(trunk)).training_batching.packed_varlen is False
+    with pytest.raises(ValueError, match=type(trunk).__name__):
+        _classifier(copy.deepcopy(trunk), packed_varlen=True)
+    with pytest.raises(ValueError, match=type(trunk).__name__):
+        sv.packed_varlen_states(trunk, *_padded_batch(), (2,), 0.0)
+
+
+@pytest.mark.parametrize("extra", ["s_aux", "indices", "attention_mask"])
+def test_packed_kernel_refuses_inputs_it_would_ignore(monkeypatch, extra: str) -> None:
+    monkeypatch.setattr(sv, "_kernel", _varlen_reference)
+    rows = sv._Rows(torch.tensor([0, 3, 5]), 3)
+    q = torch.randn(1, 4, 5, 8)
+    module = SimpleNamespace(is_causal=True)
+    kw = {"attention_mask": None, "position_ids": torch.arange(5)[None], "use_cache": False, "myron_varlen_rows": rows}
+    assert sv._attention(module, q, q, q, **kw)[0].shape == (1, 5, 4, 8)
+    with pytest.raises(ValueError, match=extra):
+        sv._attention(module, q, q, q, **{**kw, extra: torch.zeros(1, 1, 5, 5)})
+
 

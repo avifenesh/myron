@@ -6,9 +6,9 @@ attention implementation and token layout change during a packed call.
 
 `packed_qwen3_states` preserves the strict legacy Qwen3Model contract (without
 activation checkpointing). `packed_varlen_states` extends zero-pad causal
-variable-length attention across dense and sparse-MoE HF trunks (`Qwen3Model`,
-`Qwen3MoeModel`, `OlmoeModel`, `LlamaModel`, `MistralModel`, `MixtralModel`),
-combining selective forward-hook depth capture with activation checkpointing.
+variable-length attention across the dense and sparse-MoE HF trunks in
+`PACKED_VARLEN_TRUNKS`, combining selective forward-hook depth capture with
+activation checkpointing.
 """
 
 from __future__ import annotations
@@ -20,6 +20,63 @@ from typing import Any
 
 import torch
 from torch import Tensor, nn
+
+# Decoder trunks in which tokens meet only through plain causal attention on (q, k, v), so that packing rows into one
+# sequence changes nothing. tests/audit_1229/test_adapters.py checks every entry against unpadded rows.
+PACKED_VARLEN_TRUNKS = frozenset(
+    {
+        "ApertusModel",
+        "ArceeModel",
+        "BitNetModel",
+        "CohereModel",
+        "Ernie4_5Model",
+        "Ernie4_5_MoeModel",
+        "FlexOlmoModel",
+        "GemmaModel",
+        "Glm4Model",
+        "Glm4MoeModel",
+        "GlmModel",
+        "GraniteModel",
+        "GraniteMoeModel",
+        "GraniteMoeSharedModel",
+        "HYV3Model",
+        "HeliumModel",
+        "HunYuanDenseV1Model",
+        "HunYuanMoEV1Model",
+        "HyperCLOVAXModel",
+        "Jais2Model",
+        "LlamaModel",
+        "MiniCPM5MoeModel",
+        "MiniMaxM2Model",
+        "Ministral3Model",
+        "MistralModel",
+        "MixtralModel",
+        "NanoChatModel",
+        "Olmo2Model",
+        "OlmoModel",
+        "OlmoeModel",
+        "PersimmonModel",
+        "Phi3Model",
+        "PhiModel",
+        "PhimoeModel",
+        "Qwen2Model",
+        "Qwen3Model",
+        "Qwen3MoeModel",
+        "SeedOssModel",
+        "SmolLM3Model",
+        "SolarOpenModel",
+        "Starcoder2Model",
+    }
+)
+# Keyword arguments that reach every attention function and do not change its result.
+_INERT_KWARGS = frozenset(
+    {"cache_position", "output_attentions", "output_hidden_states", "position_ids", "return_dict", "use_cache"}
+)
+
+
+def is_packed_varlen_trunk(trunk: nn.Module) -> bool:
+    cls = type(trunk)
+    return cls.__module__.startswith("transformers.models.") and cls.__name__ in PACKED_VARLEN_TRUNKS
 
 
 @dataclass
@@ -50,7 +107,13 @@ def _attention(
     module, query, key, value, attention_mask, *, scaling=None, dropout=0.0, sliding_window=None, **kwargs
 ):
     """Consume [1, heads, tokens, dim] and return [1, tokens, heads, dim]."""
-    rows = kwargs.get("myron_varlen_rows", attention_mask)
+    rows = kwargs.pop("myron_varlen_rows", attention_mask)
+    # Attention sinks (s_aux), sparse indices or a module's own mask change the result: refuse them, never drop them.
+    ignored = sorted(k for k, v in kwargs.items() if v is not None and k not in _INERT_KWARGS)
+    if attention_mask is not None and attention_mask is not rows:
+        ignored.append("attention_mask")
+    if ignored:
+        raise ValueError(f"{type(module).__name__} passes {ignored}, which packed varlen attention does not implement")
     if (
         not isinstance(rows, _Rows)
         or not getattr(module, "is_causal", False)
@@ -366,6 +429,10 @@ def packed_varlen_states(
         stale()
 
     trunk = _unwrap_hf_trunk(backbone)
+    if not is_packed_varlen_trunk(trunk):
+        raise ValueError(
+            f"Packed varlen is not supported on {type(trunk).__name__}, only on {sorted(PACKED_VARLEN_TRUNKS)}"
+        )
     stale_t = getattr(trunk, "_myron_varlen_cleanup", None)
     if callable(stale_t):
         stale_t()
