@@ -17,6 +17,7 @@ Encapsulates architecture-safe invariants learned across DeepSeek-V4.1 and Qwen4
 import hashlib
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
@@ -155,9 +156,13 @@ def tensors_sha256(tensors: Sequence["torch.Tensor"]) -> str:
 
 
 def require_same_inputs(path: str, recorded: Optional[dict], inputs: dict) -> None:
-    """Refuse a cached file that was built from anything but `inputs`, so one work directory never mixes two runs."""
+    """Refuse a cached file that was built from anything but `inputs`, so one work directory never mixes two runs.
+
+    A file that an older version wrote has no record (`recorded` is None). It is used with a warning."""
     if recorded is None:
-        raise ValueError(f"Cannot verify the inputs of {path}; choose a fresh work directory")
+        warnings.warn(f"{path} has no record of its inputs and is used unchecked; choose a fresh work directory if a model, "
+                      "a file or a setting has changed since it was written", stacklevel=3)
+        return
     changed = sorted(k for k in {*recorded, *inputs} if recorded.get(k) != inputs.get(k))
     if changed:
         raise ValueError(f"Cache inputs changed ({', '.join(changed)}) since {path} was written; choose a fresh work directory")
@@ -193,7 +198,8 @@ def build_disjoint_cal_and_chat_eval(
 
     `N_cal` is `cal_text_rows + cal_chat_rows`, or `cal_text_rows` alone when `cal_chat_jsonl` is None. A chat file that
     does not exist or cannot fill its rows is an error. The result is cached in `out_cache_pt` with a record of its
-    inputs (`payload["inputs"]`), and a later call with other inputs raises instead of returning it."""
+    inputs (`payload["inputs"]`), and a later call with other inputs raises instead of returning it. A cache from before
+    the record is used with a warning, unless it shows that it is not what this call would build."""
     import torch
     from exllamav3 import Config, Tokenizer
 
@@ -206,6 +212,14 @@ def build_disjoint_cal_and_chat_eval(
     )
     if os.path.exists(out_cache_pt):
         payload = torch.load(out_cache_pt, map_location="cpu")
+        if payload.get("inputs") is None:
+            # Older versions kept no record, passed over a missing or short chat file and wrote the control tokens of
+            # generic ChatML as plain text.
+            shape = [cal_text_rows + (0 if cal_chat_jsonl is None else cal_chat_rows), cal_cols]
+            require_same_inputs(out_cache_pt, {"calibration_shape": list(payload["cal_ids"].shape)}, {"calibration_shape": shape})
+            if "encoding_qwen4.py" not in inputs["tokenizer"]:
+                raise ValueError(f"Cannot verify {out_cache_pt}: it may hold ChatML markers as plain text; "
+                                 "choose a fresh work directory")
         require_same_inputs(out_cache_pt, payload.get("inputs"), inputs)
         return payload
 

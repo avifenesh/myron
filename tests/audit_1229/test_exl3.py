@@ -239,7 +239,7 @@ def test_cached_rows_are_refused_when_an_input_changed(corpus, tmp_path, changed
     assert (changed if changed != "no chat file" else "cal_chat_jsonl") in str(refused.value)
 
 
-def test_a_cache_without_an_input_record_is_refused(corpus):
+def test_a_generic_chatml_cache_without_an_input_record_is_refused(corpus):
     from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
 
     os.makedirs(os.path.dirname(corpus["out_cache_pt"]))
@@ -339,10 +339,11 @@ def test_bf16_reference_and_sensitivity_are_refused_for_other_inputs(exl3, tmp_p
     with pytest.raises(ValueError, match="inputs changed"):
         run()
 
-    Path(alpha).write_text(json.dumps({"alpha": {"0": 0.123}}))  # written before inputs were recorded
+    # Written before inputs were recorded.
+    Path(alpha).write_text(json.dumps({"sigma": 0.1, "tokens": 192, "alpha": {"0": 0.123}}))
     (tmp_path / "bf16" / "config.json").write_text("{}")
-    with pytest.raises(ValueError, match="Cannot verify .*alpha.json"):
-        run()
+    with pytest.warns(UserWarning, match="alpha.json has no record"):
+        assert run() == {0: 0.123}
 
 
 def test_proof_script_requires_chat_calibration_and_reports_its_inputs(corpus, tmp_path, monkeypatch):

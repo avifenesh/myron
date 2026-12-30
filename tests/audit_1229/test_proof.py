@@ -279,3 +279,90 @@ def test_caches_that_an_older_version_left_cut_short_are_measured_again(referenc
         alpha.write_text("")
         assert measure(reference) == expected
         assert alpha.read_text() == whole and all(map(torch.equal, torch.load(ref)["top_lps"], exact))
+
+
+# ---------------------------------------------------------------------------
+# Q7-1: caches keep a record of their inputs since aee5e5d. Those from before it have none.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def old_panel(exl3, tmp_path):
+    """Arguments for the calibration rows and the panel, with a cache as it was written before inputs were recorded."""
+    tok = tmp_path / "comp" / "turboderp_4.17bpw"
+    tok.mkdir(parents=True)
+    (tok / "config.json").write_text("{}")
+    (tok / "encoding_qwen4.py").write_text("")
+    for name in ("eval.jsonl", "chat.jsonl"):
+        (tmp_path / name).write_text("{}\n")
+    (tmp_path / "work").mkdir()
+    args = dict(tok_dir=str(tok), eval_jsonl=str(tmp_path / "eval.jsonl"), cal_chat_jsonl=str(tmp_path / "chat.jsonl"),
+                out_cache_pt=str(tmp_path / "work" / "clean_cal144_and_chat_eval_qwen4.pt"),
+                cal_text_rows=72, cal_chat_rows=72, cal_cols=2048)
+    seqs = [torch.arange(40), torch.arange(100, 150)]
+    payload = {"cal_ids": torch.arange(144 * 2048).reshape(144, 2048) % 256, "eval_seqs": seqs,
+               "eval_masks": [torch.ones(len(s) - 1, dtype=torch.uint8) for s in seqs], "eval_domains": ["prose", "code"],
+               "decision_token_ids": [2], "eval_domain_counts": {"prose": 1, "code": 1}}
+    torch.save(payload, args["out_cache_pt"])
+    return SimpleNamespace(args=args, payload=payload)
+
+
+def test_a_panel_without_an_input_record_is_used_with_a_warning(old_panel):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    with pytest.warns(UserWarning, match="clean_cal144_and_chat_eval_qwen4.pt.*inputs"):
+        panel = build_disjoint_cal_and_chat_eval(**old_panel.args)
+    assert torch.equal(panel["cal_ids"], old_panel.payload["cal_ids"]) and panel["decision_token_ids"] == [2]
+
+
+def test_a_panel_without_an_input_record_is_refused_when_it_shows_other_inputs(old_panel):
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    # The chat file was missing or short, which older versions passed over.
+    torch.save({**old_panel.payload, "cal_ids": old_panel.payload["cal_ids"][:72]}, old_panel.args["out_cache_pt"])
+    with pytest.raises(ValueError, match=r"inputs changed \(calibration_shape\).*qwen4\.pt"):
+        build_disjoint_cal_and_chat_eval(**old_panel.args)
+    # Without the model's own encoder, older versions wrote the control tokens of the chats as plain text.
+    torch.save(old_panel.payload, old_panel.args["out_cache_pt"])
+    os.unlink(os.path.join(old_panel.args["tok_dir"], "encoding_qwen4.py"))
+    with pytest.raises(ValueError, match=r"qwen4\.pt.*ChatML"):
+        build_disjoint_cal_and_chat_eval(**old_panel.args)
+
+
+def test_sensitivities_without_an_input_record_are_used_with_a_warning(reference, language_model):
+    measure(reference)
+    # What the version before the record wrote.
+    Path(reference.alpha).write_text(json.dumps({"sigma": 0.1, "tokens": 128, "alpha": {"0": 0.123}}, indent=2))
+    with pytest.warns(UserWarning, match="alpha.json.*inputs"):
+        assert measure(reference) == {0: 0.123}
+    with pytest.raises(ValueError, match=r"inputs changed \(sigma\).*alpha\.json"):  # it names its noise level
+        measure(reference, sigma=0.2)
+    assert language_model.loads == 1
+
+
+def test_a_work_directory_from_before_the_input_record_runs_to_its_report(old_panel, reference, monkeypatch, tmp_path):
+    from myron.quant import gpu_lease, qwen4_4090_proof
+
+    work = Path(old_panel.args["out_cache_pt"]).parent
+    (work / "alpha_sensitivity_qwen4.json").write_text(json.dumps({"sigma": 0.1, "tokens": 6144, "alpha": {"0": 0.5}}))
+    torch.save({"top_ids": [], "top_lps": [torch.zeros(1, 128, dtype=torch.float16)], "nll": [], "mean_nll": 1.0,
+                "scored_positions": 1}, work / "bf16_zero_leak_eval_ref_qwen4.pt")
+    built = {}
+    monkeypatch.setattr(gpu_lease, "lease_gpu", lambda gpu: contextlib.nullcontext("GPU-stand-in"))
+    monkeypatch.setattr(qwen4_4090_proof, "build_drinkme_qwen4_4090", lambda **kwargs: built.update(kwargs) or {})
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    argv = ["--bf16", reference.bf16, "--comp-dir", str(tmp_path / "comp"), "--work-dir", str(work), "--gpus", "0",
+            "--eval-jsonl", old_panel.args["eval_jsonl"], "--cal-chat-jsonl", old_panel.args["cal_chat_jsonl"],
+            "--out-ckpt", str(tmp_path / "none"), "--competitor-specs", "none"]
+    with pytest.warns(UserWarning) as warned:
+        assert qwen4_4090_proof.main(argv) == 0
+    assert [name for name in ("clean_cal144", "alpha_sensitivity") if any(name in str(w.message) for w in warned)] \
+        == ["clean_cal144", "alpha_sensitivity"]
+    assert built["alpha"] == {0: 0.5} and torch.equal(built["cal_ids"], old_panel.payload["cal_ids"])
+    assert torch.load(work / "bf16_zero_leak_eval_ref_qwen4.pt")["top_lps"][0].dtype == torch.float32
+    report = json.loads((work / "qwen4_fidelity.json").read_text())
+    # The report must not vouch for files that the panel may not come from.
+    assert report["inputs"]["eval_jsonl"] == {"path": old_panel.args["eval_jsonl"], "sha256": None}
+    assert report["inputs"]["cal_chat_jsonl"]["sha256"] is None
+    assert report["eval_panel"]["conversations"] == 2
+    assert report["eval_panel"]["sha256"] == torch.load(work / "bf16_zero_leak_eval_ref_qwen4.pt")["inputs"]["panel"]

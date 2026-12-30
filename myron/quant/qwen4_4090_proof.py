@@ -75,7 +75,9 @@ def compute_bf16_chat_eval_ref_and_alpha(
         if need_ref:
             print(f"[qwen4_4090] {ref_out_pt} holds float16 log-probabilities, so the reference is measured again", flush=True)
     if not need_alpha:
-        require_same_inputs(alpha_out_json, json.load(open(alpha_out_json)).get("inputs"), alpha_inputs)
+        saved = json.load(open(alpha_out_json))
+        require_same_inputs(alpha_out_json, {"sigma": saved["sigma"]}, {"sigma": sigma})  # files without a record have it too
+        require_same_inputs(alpha_out_json, saved.get("inputs"), alpha_inputs)
     if not need_ref and not need_alpha:
         raw = json.load(open(alpha_out_json))["alpha"]
         return {int(k): float(v) for k, v in raw.items()}
@@ -867,7 +869,7 @@ def main(argv=None) -> int:
     ap.add_argument("--v2-ablation-ckpt", default=os.environ.get("DRINKME_QWEN4_V2_CKPT", ""))
     args = ap.parse_args(argv)
 
-    from .exl3_stream import build_disjoint_cal_and_chat_eval
+    from .exl3_stream import build_disjoint_cal_and_chat_eval, tensors_sha256
     from .gpu_lease import lease_gpu
 
     gpu_ids = sorted({int(x) for x in args.gpus.split(",") if x.strip()})
@@ -948,15 +950,17 @@ def main(argv=None) -> int:
                     )
                 )
 
+        recorded = cache_data.get("inputs") or {}  # a panel that an older version cached does not say what it was built from
         report = {
             "model": "Qwen/Qwen4-35B-A3B",
             "hardware_target": args.door_label,
             "inputs": {
                 "calibration_shape": list(cal_ids.shape),
-                "cal_chat_jsonl": {"path": args.cal_chat_jsonl, "sha256": cache_data["inputs"]["cal_chat_jsonl"]},
-                "eval_jsonl": {"path": args.eval_jsonl, "sha256": cache_data["inputs"]["eval_jsonl"]},
+                "cal_chat_jsonl": {"path": args.cal_chat_jsonl, "sha256": recorded.get("cal_chat_jsonl")},
+                "eval_jsonl": {"path": args.eval_jsonl, "sha256": recorded.get("eval_jsonl")},
             },
             "eval_panel": {
+                "sha256": tensors_sha256([*eval_seqs, *eval_masks]),
                 "conversations": len(eval_seqs),
                 "scored_assistant_positions": sum(int(m.sum().item()) for m in eval_masks),
                 "domain_counts": cache_data["eval_domain_counts"],
