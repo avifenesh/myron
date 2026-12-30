@@ -148,22 +148,30 @@ def _prefetch_layers(root, files, count, workers):
 
 
 def export(src, profile, out, tok_root=None):
-    """Limit peak encoding memory to one layer, including a strict read-back."""
+    """Write a pack to a new directory. A failed export removes it, so that a corrected run can use the same path."""
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"Choose a new output directory: {out}")
-    name = src.name
     if profile not in ("a100", "l4"):
         raise ValueError("Unknown profile")
     tok_root = Path(tok_root or src.root)
-    tokenizer(name, tok_root)
+    tokenizer(src.name, tok_root)
+    out.mkdir(parents=True)
+    try:
+        shutil.copyfile(tokenizer_path(src.name, tok_root), out / "tokenizer.json")
+        return _write_pack(src, profile, out)
+    except BaseException:
+        shutil.rmtree(out)
+        raise
+
+
+def _write_pack(src, profile, out):
+    """Limit peak encoding memory to one layer, including a strict read-back."""
+    name = src.name
     model = prepare(src)
     reload_model = skeleton(name, src.config)
     if name == "q4":
         reload_model.set_submodule(TABLE, model.get_submodule(TABLE))
-    # Every input is accepted. A directory left behind by a rejected one would block the corrected run.
-    out.mkdir(parents=True)
-    shutil.copyfile(tokenizer_path(name, tok_root), out / "tokenizer.json")
     shutil.copyfile(src.root / "config.json", out / "source_config.json")
     text = {k: v.cpu() for k, v in model.state_dict().items() if k.startswith(_tail(name) + ".")}
     text["embed_tokens.weight"] = model.embed_tokens.weight

@@ -211,7 +211,10 @@ def layer_weights(src, layer, i, profile, device="cuda", *, refit=2):
             raise ValueError(f"Unexpected shape or dtype for {i}.{key}: {x.shape} {x.dtype}")
         layout = matrix_layout(src.name, profile, key)
         if layout:
-            packed[key] = Packed.pack(x.to(device), *layout, refit=refit)
+            try:
+                packed[key] = Packed.pack(x.to(device), *layout, refit=refit)
+            except ValueError as error:
+                raise ValueError(f"Cannot pack {i}.{key}: {error}") from error
         else:
             keep[key] = x.to(device)
     return install(layer, packed, keep)

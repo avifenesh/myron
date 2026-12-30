@@ -2,8 +2,8 @@
 
 The products in myron/quant/affine/kernels.py are Triton kernels for CUDA. The `cpu` arm imports the package
 over a small stand-in for Triton that runs the same kernel bodies with torch operations, so encode(), decode(),
-grouped(), Packed, Routed and export() are Myron's own code there. The `cuda` arm repeats the numerical checks on
-the compiled kernels and skips without CUDA and Triton.
+grouped(), Packed, Routed and export() are Myron's own code there. The `cuda` arm repeats the checks on the compiled
+kernels and skips without CUDA and Triton.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import importlib
 import importlib.util
 import itertools
@@ -18,11 +19,11 @@ import json
 import sys
 import types
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch.nn as nn
+from safetensors.torch import save_file
 
 MODULES = ("kernels", "weights", "qwen", "checkpoint")
 
@@ -104,23 +105,26 @@ def _affine_on_cpu():
         return {name: importlib.import_module(f"{package.__name__}.{name}") for name in MODULES}
 
 
-class OnDevice(torch.Tensor):
-    """A CPU tensor that passes encode()'s check for CUDA weights."""
-
-    is_cuda = True
-
-
 NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("triton") is None,
                                 reason="needs CUDA and Triton")
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=NEEDS_CUDA)])
 def affine(request, monkeypatch):
-    if request.param == "cpu":
-        monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
-        return types.SimpleNamespace(**_affine_on_cpu(), put=lambda x: x.as_subclass(OnDevice))
-    modules = {name: importlib.import_module(f"myron.quant.affine.{name}") for name in MODULES}
-    return types.SimpleNamespace(**modules, put=torch.Tensor.cuda)
+    """The modules of myron/quant/affine. In the cpu arm, tensors sent to "cuda" stay on the CPU."""
+    if request.param == "cuda":
+        modules = {name: importlib.import_module(f"myron.quant.affine.{name}") for name in MODULES}
+        return types.SimpleNamespace(**modules)
+    to = torch.Tensor.to
+
+    def stay(self, *args, **kwargs):
+        args = ("cpu" if isinstance(a, (str, torch.device)) and torch.device(a).type == "cuda" else a for a in args)
+        return to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", stay)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    return types.SimpleNamespace(**_affine_on_cpu())
 
 
 def _normal(*shape, scale=0.02):
@@ -154,7 +158,7 @@ def test_q9_3_pack_refuses_a_group_that_its_grid_cannot_hold(affine, bits, damag
     w = _normal(16, 128)
     damage(w[3, 64:], 2**bits - 1)
     with pytest.raises(ValueError, match=r"1 of 32 weight groups .*\[3, 1\]"):
-        affine.weights.Packed.pack(affine.put(w), bits, 64)
+        affine.weights.Packed.pack(w.to("cuda"), bits, 64)
 
 
 @pytest.mark.parametrize("bits", [4, 8])
@@ -166,7 +170,7 @@ def test_q9_3_pack_keeps_large_weights_whose_bias_and_step_fit(affine, bits, ref
     w[2] += 60000
     w[3] = torch.linspace(-65000, 65000, 64)
     w[4] = torch.linspace(0, 60000 * steps, 64)
-    layer = affine.weights.Packed.pack(affine.put(w), bits, 64, refit=refit)
+    layer = affine.weights.Packed.pack(w.to("cuda"), bits, 64, refit=refit)
     w = w.float()
     error = affine.kernels.decode(layer.codes, layer.grid, bits, 64).float().cpu() - w
     # Every candidate the encoder accepts beats min/max, which is off by half a step plus the rounding of the
@@ -193,7 +197,7 @@ CASTS = {
 def _frozen_model(affine):
     """One ordinary layer, one packed matrix and one packed expert bank."""
     def pack(bits, *shape):
-        return affine.weights.Packed.pack(affine.put(_normal(*shape)), bits, 64)
+        return affine.weights.Packed.pack(_normal(*shape).to("cuda"), bits, 64)
 
     return nn.ModuleDict({
         "plain": nn.Linear(4, 4, dtype=torch.float64),
@@ -232,7 +236,7 @@ def test_q9_2_a_model_wide_cast_leaves_packed_weights_as_stored(affine, cast, dt
 
 
 def test_q9_2_packed_weights_follow_a_device_move_without_the_cast(affine):
-    layer = affine.weights.Packed.pack(affine.put(_normal(16, 128)), 8, 64)
+    layer = affine.weights.Packed.pack(_normal(16, 128).to("cuda"), 8, 64)
     codes, grid = layer.codes.detach().cpu().clone(), layer.grid.detach().cpu().clone()
     layer.to("cpu", torch.bfloat16)
     assert (layer.codes.device.type, layer.grid.device.type) == ("cpu", "cpu")
@@ -293,13 +297,18 @@ def test_q9_2_kernels_refuse_a_grid_that_a_cast_in_place_has_rounded(affine, par
 # ---------------------------------------------------------------------------
 # Q9-4: export() verified the tokenizer through tokenizer(), which knows the pack layout, then copied the file of
 # the original Qwen4 layout. With --tokenizer <pack> it failed after creating the output directory, or packed a
-# file that nobody had verified. Any input rejected after that directory existed blocked the corrected run.
+# file that nobody had verified. Any export that failed after that point blocked the corrected run.
 # Reached by: `python -m myron.quant.affine.checkpoint q4 l4 SOURCE OUT --tokenizer PACK`.
 # ---------------------------------------------------------------------------
 
 
-class Accepted(Exception):
-    """export() has accepted its inputs and writes the first tensor file."""
+SIZES = dict(vocab_size=128, hidden_size=128, num_hidden_layers=2, head_dim=32, linear_key_head_dim=16,
+             linear_value_head_dim=16, linear_num_key_heads=4, linear_num_value_heads=8)
+CONFIG = {
+    "q38": dict(SIZES, intermediate_size=256),
+    "q4": dict(SIZES, moe_intermediate_size=128, shared_expert_intermediate_size=128, num_experts=2,
+               num_experts_per_tok=1, hc_lowrank=16, ple_layer_ids=[2], ngram_vocab_size_base=100, eos_token_id=1),
+}
 
 
 def _write_tokenizer(path, word):
@@ -307,32 +316,6 @@ def _write_tokenizer(path, word):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     Tokenizer(models.WordLevel({word: 0, "[UNK]": 1}, unk_token="[UNK]")).save(str(path))
-
-
-@pytest.fixture
-def exporter(monkeypatch, tmp_path):
-    """export() up to its first tensor file, with a small pinned tokenizer and no model behind prepare()."""
-    pytest.importorskip("tokenizers")
-    modules = types.SimpleNamespace(**_affine_on_cpu())
-    original = tmp_path / "original"
-    original.mkdir()
-    (original / "config.json").write_text("{}")
-    _write_tokenizer(tmp_path / "pinned.json", "pinned")
-    pinned = modules.qwen.sha256(tmp_path / "pinned.json")
-    for name, source in modules.qwen.SOURCES.items():
-        monkeypatch.setitem(modules.qwen.SOURCES, name, dataclasses.replace(source, tokenizer=pinned))
-
-    prepare = MagicMock()
-    monkeypatch.setattr(modules.checkpoint, "prepare", prepare)
-    monkeypatch.setattr(modules.checkpoint, "skeleton", MagicMock())
-    monkeypatch.setattr(modules.checkpoint, "save_file", MagicMock(side_effect=Accepted))
-
-    def export(name, tokenizer_root, out, profile="l4"):
-        src = types.SimpleNamespace(name=name, root=original, config={})
-        with pytest.raises(Accepted):
-            modules.checkpoint.export(src, profile, out, tokenizer_root)
-
-    return types.SimpleNamespace(run=export, prepare=prepare, pinned=pinned, qwen=modules.qwen)
 
 
 def _directory(root, *files):
@@ -347,6 +330,46 @@ def _directory(root, *files):
     return root
 
 
+@pytest.fixture
+def source(affine, monkeypatch, tmp_path):
+    """Write a small original model and pin its files in SOURCES, as the released ones are."""
+    for name in ("accelerate", "tokenizers", "transformers.models.qwen3_5", "transformers.models.qwen4_moe"):
+        pytest.importorskip(name)
+    qwen = affine.qwen
+
+    def small_table(self, shards):
+        nn.Module.__init__(self)
+        self.parts = tuple(shards)
+        self.weight = self.parts[0]
+
+    # The size of the n-gram table is fixed in the code, not in SOURCES.
+    monkeypatch.setattr(qwen.HostNGrams, "__init__", small_table)
+
+    def write(name):
+        tokenizer = "tokenizer-compat/tokenizer.json" if name == "q4" else "tokenizer.json"
+        root = _directory(tmp_path / f"{name}-original", tokenizer + "!")
+        tensors = {}
+        for key, t in qwen.skeleton(name, CONFIG[name]).state_dict().items():
+            t = _normal(*t.shape) if t.is_floating_point() else t
+            if key == f"{qwen.TABLE}.weight":
+                parts = {f"{qwen.TABLE}.shard_{i}.weight": part.clone() for i, part in enumerate(t.chunk(128))}
+            else:
+                parts = {key: t}
+            tensors |= {qwen.TEXT + k: part for k, part in parts.items()}
+        weights, config = root / "model.safetensors", root / "config.json"
+        index = root / "model.safetensors.index.json"
+        save_file(tensors, weights)
+        config.write_text(json.dumps({"text_config": CONFIG[name]}))
+        index.write_text(json.dumps({"weight_map": dict.fromkeys(tensors, weights.name)}))
+        monkeypatch.setitem(qwen.SOURCES, name, dataclasses.replace(
+            qwen.SOURCES[name], config=qwen.sha256(config), index=qwen.sha256(index),
+            tokenizer=qwen.sha256(root / tokenizer), layers=CONFIG[name]["num_hidden_layers"],
+            manifest=hashlib.sha256(f"{qwen.sha256(weights)}  {weights.name}\n".encode()).hexdigest()))
+        return qwen.Shards(name, root)
+
+    return write
+
+
 LAYOUTS = {
     "q4_pack": ("q4", "drinkme.json", "tokenizer.json!"),
     "q4_pack_with_compat_folder": ("q4", "drinkme.json", "tokenizer.json!", "tokenizer-compat/tokenizer.json"),
@@ -357,37 +380,72 @@ LAYOUTS = {
 
 
 @pytest.mark.parametrize("layout", LAYOUTS.values(), ids=LAYOUTS)
-def test_q9_4_export_packs_the_tokenizer_file_it_verified(exporter, tmp_path, layout):
+def test_q9_4_export_packs_the_tokenizer_file_it_verified(affine, source, tmp_path, layout):
     name, *files = layout
-    out = tmp_path / "out"
-    exporter.run(name, _directory(tmp_path / "tokenizer", *files), out)
-    assert exporter.qwen.sha256(out / "tokenizer.json") == exporter.pinned
-    # The same check as in load(), which reads a finished pack.
-    (out / "drinkme.json").write_text(json.dumps({}))
-    exporter.qwen.tokenizer(name, out)
+    src, out = source(name), tmp_path / "out"
+    affine.checkpoint.export(src, "l4", out, _directory(tmp_path / "tokenizer", *files))
+    assert affine.qwen.sha256(out / "tokenizer.json") == affine.qwen.SOURCES[name].tokenizer
+    affine.checkpoint.load(out, name, "l4")
 
 
-REJECTED = {
+FAILURES = {
     "profile": (ValueError, "Unknown profile"),
     "wrong_tokenizer": (ValueError, "Tokenizer differs from pinned source"),
     "missing_tokenizer": (FileNotFoundError, "tokenizer.json"),
-    "source": (ValueError, "Text tensor census mismatch"),
+    "embedding": (ValueError, "Wrong token embedding"),
+    "nan_in_the_last_layer": (ValueError, r"1\.mlp\.experts\.down_proj: 1 of 256 weight groups"),
+    "interrupted_in_the_last_layer": (KeyboardInterrupt, None),
 }
 
 
-@pytest.mark.parametrize("reason", REJECTED)
-def test_q9_4_a_rejected_export_can_be_run_again(exporter, tmp_path, reason):
-    out = tmp_path / "out"
-    good = _directory(tmp_path / "good", "tokenizer-compat/tokenizer.json!")
-    bad = {"wrong_tokenizer": _directory(tmp_path / "wrong", "tokenizer-compat/tokenizer.json"),
-           "missing_tokenizer": tmp_path / "original"}
-    error, message = REJECTED[reason]
-    if reason == "source":
-        exporter.prepare.side_effect = ValueError(message)
+@pytest.mark.parametrize("reason", FAILURES)
+def test_q9_4_a_failed_export_can_be_run_again(affine, source, tmp_path, reason):
+    src, out = source("q4"), tmp_path / "out"
+    tokenizers = {"wrong_tokenizer": _directory(tmp_path / "wrong", "tokenizer-compat/tokenizer.json"),
+                  "missing_tokenizer": tmp_path / "missing"}
+    read = src.tensor
+
+    def damaged(key):
+        t = read(key)
+        if reason == "embedding" and key.endswith("embed_tokens.weight"):
+            return t.float()
+        if key.endswith("layers.1.mlp.experts.down_proj"):
+            if reason == "nan_in_the_last_layer":
+                t[1, 3, 5] = float("nan")
+            if reason == "interrupted_in_the_last_layer":
+                raise KeyboardInterrupt
+        return t
+
+    src.tensor = damaged
+    error, message = FAILURES[reason]
     with pytest.raises(error, match=message):
-        exporter.run("q4", bad.get(reason, good), out, profile="w8" if reason == "profile" else "l4")
+        affine.checkpoint.export(src, "w8" if reason == "profile" else "l4", out, tokenizers.get(reason))
     assert not out.exists()
-    exporter.prepare.side_effect = None
-    exporter.run("q4", good, out)
+    src.tensor = read
+    affine.checkpoint.export(src, "l4", out)
+    affine.checkpoint.load(out, "q4", "l4")
+
+
+@pytest.mark.parametrize("kind,error", [("below_a_file", NotADirectoryError), ("dangling_link", FileExistsError)])
+def test_q9_4_an_unusable_output_path_fails_before_the_source_is_read(affine, source, tmp_path, kind, error):
+    src, out = source("q4"), tmp_path / "out"
+    src.tensor = lambda key: pytest.fail(f"read {key} first")
+    if kind == "below_a_file":
+        out.write_text("")
+        out = out / "pack"
+    else:
+        out.symlink_to(tmp_path / "missing")
+    with pytest.raises(error):
+        affine.checkpoint.export(src, "l4", out)
+
+
+@pytest.mark.parametrize("created", ["before_the_export", "after_its_first_check"])
+def test_q9_4_export_leaves_a_directory_that_it_did_not_create(affine, source, monkeypatch, tmp_path, created):
+    src, out = source("q4"), tmp_path / "out"
+    out.mkdir()
+    (out / "notes.txt").write_text("keep")
+    if created == "after_its_first_check":
+        monkeypatch.setattr(Path, "exists", lambda path: False)
     with pytest.raises(FileExistsError):
-        exporter.run("q4", good, out)
+        affine.checkpoint.export(src, "l4", out)
+    assert [p.name for p in out.iterdir()] == ["notes.txt"]
