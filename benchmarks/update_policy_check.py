@@ -176,13 +176,14 @@ def verify(device):
             assert torch.equal(saved["ema"]["shadow"]["theta"], shadows[-1].cpu())
             for k, t in moments.items():
                 assert torch.equal(t.cpu(), saved["optimizer"]["state"][0][k])
-            for folder, expected in (("best", shadows[-1]), ("best_raw", raw[-1])):
+            # Validation scored the average, so both exports hold it.
+            for folder in ("best", "best_raw"):
                 weights = torch.load(
                     cfg.run_dir / folder / "weights.pt",
                     weights_only=True,
                     map_location="cpu",
                 )
-                assert torch.equal(weights["theta"], expected.cpu())
+                assert torch.equal(weights["theta"], shadows[-1].cpu())
             history = [
                 json.loads(row)
                 for row in (cfg.run_dir / "log.jsonl").read_bytes().splitlines()
