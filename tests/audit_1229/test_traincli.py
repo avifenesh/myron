@@ -137,3 +137,129 @@ def test_r10_8_rows_without_a_target_are_counted():
     assert [e.row_id for e in encoded] == ["ok"]
     assert [row_id for row_id, _ in encoded.skipped_rows] == ["long", "open"]
     assert "max_length=200" in encoded.skipped_rows[0][1] and "assistant" in encoded.skipped_rows[1][1]
+
+
+# R10-2 and L7-8: a cached verdict holds only under the settings that produced it.
+
+
+@pytest.fixture
+def harvest(tmp_path, monkeypatch, capsys):
+    """Run myron harvest on one output file. state.reply(model, messages, max_tokens) is the teacher."""
+    import myron.harvester as hv
+
+    state = SimpleNamespace(asked=[], reply=None)
+
+    class Teacher:
+        def __init__(self, *, base_url, api_key, model, governor):
+            self.model_cascade, self.governor = tuple(model), governor
+
+        def complete(self, messages, *, temperature, max_tokens, enable_thinking, top_logprobs=None):
+            state.asked.append(messages[1]["content"])
+            text, cut = state.reply(self.model_cascade[0], messages, max_tokens)
+            return hv.ChatCompletionResult(content=text, model_used=self.model_cascade[0], cutoff_reason=cut)
+
+    monkeypatch.setattr(hv, "OpenAICompatibleHarvestClient", Teacher)
+    monkeypatch.setenv("AUDIT_KEY", "x")
+
+    def run(*flags, answers=("391",)):
+        rows = [{"id": f"t{i}", "prompt": f"question {i}?", "answer": a} for i, a in enumerate(answers)]
+        state.asked.clear()
+        code = cli.main([
+            "harvest", "--input-jsonl", str(_jsonl(tmp_path / "in.jsonl", rows)), "--output-jsonl", str(tmp_path / "out.jsonl"),
+            "--api-key-env", "AUDIT_KEY", "--base-url", "http://127.0.0.1:9", "--concurrency", "1", *flags,
+        ])
+        assert code == 0
+        written = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
+        return SimpleNamespace(
+            asked=list(state.asked), written={r["id"]: r["response"] for r in written}, err=capsys.readouterr().err,
+            receipt=json.loads((tmp_path / "out.receipt.json").read_text()),
+        )
+
+    return SimpleNamespace(state=state, run=run)
+
+
+def test_r10_2_cached_traces_are_verified_again(harvest):
+    harvest.state.reply = lambda model, messages, cap: (r"\boxed{5}", "")
+    assert harvest.run().written == {"t0": r"\boxed{5}"}
+    strict = harvest.run("--boxed-exact")
+    assert strict.asked and strict.written == {} and strict.receipt["verified_admitted"] == 0
+    # With the first settings back, the trace that was paid for is good again.
+    loose = harvest.run()
+    assert loose.asked == [] and loose.written == {"t0": r"\boxed{5}"}
+
+
+def test_r10_2_a_corrected_answer_key_changes_both_verdicts(harvest):
+    harvest.state.reply = lambda model, messages, cap: (r"\boxed{5}", "")
+    assert harvest.run("--boxed-exact", answers=("5", "391")).written == {"t0": r"\boxed{5}"}
+    swapped = harvest.run("--boxed-exact", answers=("391", "5"))
+    assert swapped.written == {"t1": r"\boxed{5}"} and set(swapped.asked) == {"question 0?", "question 1?"}
+
+
+def test_r10_2_a_raised_cap_is_tried(harvest):
+    harvest.state.reply = lambda model, messages, cap: ("17*23 = 3", "length") if cap < 1000 else ("391", "")
+    short = harvest.run("--max-solve-tokens", "64")
+    assert short.written == {} and "max_tokens=64 " in short.err and "raise --max-solve-tokens" in short.err
+    full = harvest.run("--max-solve-tokens", "32768")
+    assert full.asked and full.written == {"t0": "391"} and full.err == ""
+
+
+def test_r10_2_a_budget_from_the_control_file_counts(harvest, tmp_path):
+    harvest.state.reply = lambda model, messages, cap: ("wrong", "")
+    control = tmp_path / "control.json"
+    control.write_text(json.dumps({"thinking_budget_tokens": 400}))
+    flags = ("--boxed-exact", "--thinking-budget", "1200", "--control-file", str(control))
+    assert len(harvest.run(*flags).asked) == 2
+    assert harvest.run(*flags).asked == []
+    control.unlink()
+    assert len(harvest.run(*flags).asked) == 2
+
+
+@pytest.mark.parametrize("change", [("--model", "better"), ("--system-prompt", "GOOD"), ("--max-turns", "3")])
+def test_r10_2_a_rejection_does_not_outlive_its_settings(harvest, change):
+    def reply(model, messages, cap):
+        good = model == "better" or messages[0]["content"] == "GOOD" or len(messages) > 4
+        return (r"\boxed{391}" if good else r"\boxed{5}"), ""
+
+    harvest.state.reply = reply
+    first = harvest.run("--boxed-exact")
+    assert len(first.asked) == 2 and first.receipt["rejected_unsolved"] == 1
+    assert harvest.run("--boxed-exact").asked == []
+    assert harvest.run("--boxed-exact", *change).written == {"t0": r"\boxed{391}"}
+    # Back under the first settings the verified trace still stands.
+    assert harvest.run("--boxed-exact").asked == []
+
+
+def test_l7_8_a_ladder_cut_short_by_a_failed_call_is_not_a_rejection(harvest):
+    def flaky(model, messages, cap):
+        if len(messages) > 2:
+            raise RuntimeError("HTTP 503 on teacher")
+        return r"\boxed{5}", ""
+
+    harvest.state.reply = flaky
+    assert harvest.run("--boxed-exact").receipt["call_failed"] == 1
+    harvest.state.reply = lambda model, messages, cap: (r"\boxed{391}" if len(messages) > 2 else r"\boxed{5}", "")
+    assert harvest.run("--boxed-exact").written == {"t0": r"\boxed{391}"}
+
+
+def test_r10_2_a_broken_verifier_stops_before_any_paid_call(tmp_path):
+    import myron.harvester as hv
+
+    class Teacher:
+        calls = 0
+
+        def complete(self, messages, *, temperature, max_tokens, enable_thinking, top_logprobs=None):
+            Teacher.calls += 1
+            return hv.ChatCompletionResult(content="391", model_used="teacher")
+
+    def harvest(verifier):
+        policy = hv.HarvestPolicyConfig(max_concurrency=1, temperature_ladder=(0.0,))
+        run = hv.VerifiedDistillHarvester(Teacher(), verifier, lambda *a: "retry", policy=policy)
+        return run.harvest([hv.HarvestItemSpec("a", "general", "sys", "17*23?")], cache_jsonl=tmp_path / "cache.jsonl")
+
+    def broken(spec, reply):
+        raise RuntimeError("sandbox is down")
+
+    assert harvest(lambda spec, reply: (True, {}))[1].verified_admitted == 1
+    with pytest.raises(RuntimeError, match="sandbox is down"):
+        harvest(broken)
+    assert Teacher.calls == 1

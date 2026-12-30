@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import inspect
 import json
 import os
@@ -13,12 +14,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
 _ANSWER_TAG_MARKERS = ("<hex>", "<code>", "\\boxed{")
+# How _process_one records an attempt that has no complete reply. Any other attempt is the reply itself.
+_CALL_ERROR_RE = re.compile(r"turn_\d+_error:")
+_CUTOFF_RE = re.compile(r"turn_\d+_\w+_cutoff:")
 # A server that enforces thinking_budget ends reasoning at the budget and still finishes with "stop".
 # Reasoning that reaches this fraction of the budget is treated as cut by it.
 _BUDGET_REACHED_FRACTION = 0.95
@@ -841,6 +845,7 @@ class HarvestedTrace:
     total_latency_ms: float = 0.0
     failed_attempts: tuple[str, ...] = ()
     length_cutoffs: int = 0  # teacher calls cut by max_tokens or by the thinking budget (rejected)
+    solve_settings: str = ""  # digest of the prompt settings, models and caps the item was solved under
 
 
 @dataclass(frozen=True)
@@ -877,6 +882,7 @@ class HarvestTelemetryReceipt:
     control_events_applied: tuple[str, ...] = ()
     length_cutoffs: int = 0  # teacher calls cut by max_tokens or the thinking budget; never admitted
     items_with_length_cutoff: int = 0
+    call_failed: int = 0  # items without a verdict because a teacher call failed; the next run retries them
     effective_caps: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -1672,7 +1678,7 @@ class VerifiedDistillHarvester:
                 response="",
                 verified=False,
                 solved_at_turn=None,
-                provenance="rejected_unsolved",
+                provenance="call_failed" if any(map(_CALL_ERROR_RE.match, failed_attempts)) else "rejected_unsolved",
                 cot_compacted=False,
                 cot_word_count=0,
                 api_calls=api_calls,
@@ -1684,6 +1690,39 @@ class VerifiedDistillHarvester:
             ),
             call_lats,
         )
+
+    def _solve_settings(self, item: HarvestItemSpec) -> str:
+        """Digest of what a rejection depends on besides the prompt and the verifier."""
+        p = self.policy
+        settings = (
+            item.system_prompt, getattr(self.client, "model_cascade", ()), p.fast_tier_models, p.heavy_tier_models,
+            p.temperature_ladder, p.max_solve_tokens, p.enable_teacher_thinking, p.turn_thinking_schedule,
+            self._effective_thinking_budget, p.escalation_thinking_budget_tokens, p.parallel_turn1_samples,
+            p.fallback_policy,
+        )
+        return hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:16]
+
+    def _still_rejects(self, item: HarvestItemSpec, reply: str) -> bool:
+        try:
+            return not self.verifier_fn(item, reply)[0]
+        except Exception:  # raising is a rejection, as in _process_one
+            return True
+
+    def _cached_verdict_holds(self, item: HarvestItemSpec, tr: HarvestedTrace) -> bool:
+        """Whether a cached trace answers `item` under the current verifier, answer key and solve settings.
+
+        A verifier that raises on a trace it once passed is broken: the error stops the harvest before it pays for
+        that answer again.
+        """
+        if tr.prompt != item.user_prompt:
+            return False
+        if tr.verified:
+            return bool(self.verifier_fn(item, tr.response)[0])
+        if self.policy.retry_unsolved_cache or tr.solve_settings != self._solve_settings(item):
+            return False
+        if any(map(_CALL_ERROR_RE.match, tr.failed_attempts)):
+            return False
+        return all(_CUTOFF_RE.match(a) or self._still_rejects(item, a) for a in tr.failed_attempts)
 
     def _recompact_cached_managed(
         self,
@@ -1736,7 +1775,8 @@ class VerifiedDistillHarvester:
         now = time.perf_counter()
         elapsed = max(1e-4, now - t0)
         admitted = [t for t in cached_by_id.values() if t.verified]
-        rejected = sum(1 for t in cached_by_id.values() if not t.verified)
+        failed = sum(1 for t in cached_by_id.values() if t.provenance == "call_failed")
+        rejected = len(cached_by_id) - len(admitted) - failed
         kept_toks = sum(max(1, len(t.response) // 4) for t in admitted)
         tot_comp = sum(t.completion_tokens for t in cached_by_id.values())
         tot_prompt = sum(t.prompt_tokens for t in cached_by_id.values())
@@ -1817,6 +1857,7 @@ class VerifiedDistillHarvester:
             "completed_in_cache": len(cached_by_id),
             "verified_admitted": len(admitted),
             "rejected_unsolved": rejected,
+            "call_failed": failed,
             "in_flight_count": len(inflight_list),
             "active_concurrency_limit": cap,
             "effective_thinking_budget_tokens": cur_budget,
@@ -1862,6 +1903,8 @@ class VerifiedDistillHarvester:
                 except Exception:
                     pass
 
+        # The control file may set the thinking budget, which cached rejections are compared under.
+        self._poll_control_and_budgets(t0)
         spec_by_id = {it.task_id: it for it in items}
         cached_by_id: dict[str, HarvestedTrace] = {}
         overbudget_to_recompact: list[HarvestItemSpec] = []
@@ -1872,11 +1915,12 @@ class VerifiedDistillHarvester:
                 d = json.loads(line)
                 d["failed_attempts"] = tuple(d.get("failed_attempts", ()))
                 tr_c = HarvestedTrace(**d)
-                if tr_c.task_id in spec_by_id and tr_c.prompt != spec_by_id[tr_c.task_id].user_prompt:
+                item = spec_by_id.get(tr_c.task_id)
+                if item is not None and not self._cached_verdict_holds(item, tr_c):
                     continue
-                if self.policy.retry_unsolved_cache and not tr_c.verified:
-                    continue
-                cached_by_id[tr_c.task_id] = tr_c
+                known = cached_by_id.get(tr_c.task_id)
+                if tr_c.verified or known is None or not known.verified:
+                    cached_by_id[tr_c.task_id] = tr_c
 
         if self.policy.recompact_overbudget_cache and self.policy.cot_max_words > 0:
             max_allowed = int(self.policy.cot_max_words * 1.45)
@@ -1935,6 +1979,7 @@ class VerifiedDistillHarvester:
                             continue
                         if tr_opt is None:
                             continue
+                        tr_opt = replace(tr_opt, solve_settings=self._solve_settings(spec_by_id[tr_opt.task_id]))
                         with write_lock:
                             cached_by_id[tr_opt.task_id] = tr_opt
                             all_call_lats.extend(lats)
@@ -2034,6 +2079,7 @@ class VerifiedDistillHarvester:
             control_events_applied=tuple(final_snap["control_events_applied"]),
             length_cutoffs=sum(t.length_cutoffs for t in ordered),
             items_with_length_cutoff=sum(1 for t in ordered if t.length_cutoffs > 0),
+            call_failed=sum(1 for t in ordered if t.provenance == "call_failed"),
             effective_caps={
                 "max_solve_tokens": self.policy.max_solve_tokens,
                 "thinking_budget_tokens": self.policy.thinking_budget_tokens,
