@@ -923,6 +923,8 @@ class RoutedMTPRecipe:
             all_scores_mtp.append(0.25 * s_k1 + 0.75 * mtp_acc)
             all_tau.append(mean_tau)
 
+        if not all_true:
+            return SliceMetric(score=float("nan"), count=0)  # nothing was measured, and NaN breaches the gate
         y = np.concatenate(all_true, axis=0)
         S1 = np.concatenate(all_scores_k1, axis=0)
         SM = np.concatenate(all_scores_mtp, axis=0)

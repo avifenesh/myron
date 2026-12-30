@@ -141,6 +141,13 @@ def test_mtp_run_stops_when_the_whole_model_was_cast_below_fp32(tmp_path) -> Non
 # ---------------------------------------------------------------------------
 
 
+def test_an_empty_mtp_slice_is_not_measured() -> None:
+    """It stopped the run with "need at least one array to concatenate"; the other recipes report NaN over 0 rows."""
+    model = _mtp(torch.float32)
+    metric = _mtp_recipe(model).evaluate_slice(TorchTrainState(model=model), "dev", [])
+    assert math.isnan(metric.score) and metric.count == 0
+
+
 def _likelihood_model() -> RoutedAuthorCausalLM:
     torch.manual_seed(0)
     model = RoutedAuthorCausalLM(_CausalLM(), n_authors=4, n_prefix_tokens=2, rank=4)

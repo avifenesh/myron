@@ -197,21 +197,18 @@ class StreamingFastConformerRNNT(nn.Module):
             # One float mask for all layers: each would convert a boolean one and keep its copy for the backward.
             mask = x.new_zeros(mask.shape).masked_fill_(mask, -torch.inf)
             mask = mask.repeat_interleave(self.enc_attns[0].num_heads, dim=0)  # [B * n_heads, T_enc, T_enc]
-            pad = pad.unsqueeze(2)
         for ln1, attn, conv, ln2, ffn in zip(
             self.enc_norms1, self.enc_attns, self.enc_convs, self.enc_norms2, self.enc_ffns
         ):
             h = ln1(x)
             ao, _ = attn(h, h, h, attn_mask=mask, need_weights=False)
             x = x + ao
-            if mel_lengths is not None:
-                x = x.masked_fill(pad, 0.0)
             # Causal depthwise conv inside encoder block so future frames never leak past mask
             c_in = F.pad(x.transpose(1, 2), (2, 0))
             c_out = F.conv1d(c_in, conv.weight, conv.bias, groups=conv.groups)
             x = x + c_out.transpose(1, 2)
             x = x + ffn(ln2(x))
-        return x if mel_lengths is None else x.masked_fill(pad, 0.0)
+        return x if mel_lengths is None else x.masked_fill(pad.unsqueeze(2), 0.0)
 
     def forward_joint(
         self,
