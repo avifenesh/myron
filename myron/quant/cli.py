@@ -354,6 +354,14 @@ def cmd_flash(args):
     return 0
 
 
+def _flash_v2_preset(name):
+    from .flash_v2 import PRESETS  # needs torch, which the planner commands run without
+
+    if name not in PRESETS:
+        raise argparse.ArgumentTypeError(f"invalid choice: {name!r} (choose from {', '.join(sorted(PRESETS))})")
+    return name
+
+
 def cmd_flash_v2(args):
     from .flash_v2 import PRESETS, convert_and_export_tp2_v2
 
@@ -382,12 +390,11 @@ def main(argv=None) -> int:
     flash.add_argument("--text-gib", type=float, default=195, help="Aggregate TP2 text weight limit")
     flash.set_defaults(func=cmd_flash)
 
-    from .flash_v2 import PRESETS as FLASH_V2_PRESETS
-
     flash_v2 = sub.add_parser("flash-v2", help="Full-capability Mistral 5 Flash v2 TP2 quant (Vision + 1M ctx + Concurrency + MTP)")
     flash_v2.add_argument("--source", type=Path, required=True)
     flash_v2.add_argument("--out", type=Path, required=True)
-    flash_v2.add_argument("--preset", default="balanced-mxfp8", choices=sorted(FLASH_V2_PRESETS), help="Dense precision policy preset")
+    flash_v2.add_argument("--preset", default="balanced-mxfp8", type=_flash_v2_preset,
+                          help="Dense precision policy preset (an unknown name prints the list)")
     flash_v2.add_argument("--max-energy-loss", type=float, default=0.0, help="Worst-case per-expert ReLU2 energy loss cap")
     flash_v2.add_argument("--routed-gib", type=float, default=None, help="Optional routed-expert GiB budget")
     flash_v2.add_argument("--percent", type=int, default=50, help="Rank-0 TP2 channel share percent (50-56)")
