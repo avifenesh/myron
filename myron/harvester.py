@@ -21,8 +21,9 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
 _ANSWER_TAG_MARKERS = ("<hex>", "<code>", "\\boxed{")
 # How _process_one records an attempt that has no complete reply. Any other attempt is the reply itself.
-_CALL_ERROR_RE = re.compile(r"turn_\d+_error:")
-_CUTOFF_RE = re.compile(r"turn_\d+_\w+_cutoff:")
+_CALL_ERROR_RE = re.compile(r"(turn_\d+|guided)_error:")
+# Attempts that no verifier can admit.
+_INADMISSIBLE_RE = re.compile(r"(turn_\d+|guided)_\w+_cutoff:|guided_short_derivation:")
 # A server that enforces thinking_budget ends reasoning at the budget and still finishes with "stop".
 # Reasoning that reaches this fraction of the budget is treated as cut by it.
 _BUDGET_REACHED_FRACTION = 0.95
@@ -860,7 +861,7 @@ class HarvestedTrace:
     failed_attempts: tuple[str, ...] = ()
     length_cutoffs: int = 0  # teacher calls cut by max_tokens or by the thinking budget (rejected)
     thinking_budgets: tuple[int | None, ...] = ()  # the budget each turn was asked with; None sends none
-    solve_settings: str = ""  # digest of the prompt settings, models and caps each turn was asked with
+    solve_settings: str = ""  # digest of the prompt settings, models and caps the teacher was asked with
 
 
 @dataclass(frozen=True)
@@ -1518,11 +1519,12 @@ class VerifiedDistillHarvester:
         length_cutoffs = 0
         # The control file and the yield governor can change the settings while the item runs.
         turns: list[tuple[bool, int | None, tuple[str, ...]]] = []
+        guided: tuple[list[dict[str, str]], int] | None = None
 
         def asked_with() -> dict[str, Any]:
             return {
                 "thinking_budgets": tuple(budget for _, budget, _ in turns),
-                "solve_settings": self._solve_settings(item, turns),
+                "solve_settings": self._solve_settings(item, turns, guided),
             }
 
         for turn_idx, temp in enumerate(self.policy.temperature_ladder, start=1):
@@ -1628,27 +1630,16 @@ class VerifiedDistillHarvester:
                 msgs.append({"role": "assistant", "content": short_prev})
                 msgs.append({"role": "user", "content": diag})
 
-        if self.policy.fallback_policy == "oracle_guided_teacher" and self.oracle_hint_fn is not None:
+        guided = self._guided_request(item)
+        if guided is not None:
             if cancel_ev.is_set() or self._stop_now_event.is_set():
                 raise InterruptedError("cancelled_before_oracle_fallback")
-            hint = self.oracle_hint_fn(item)
-            if hint:
-                guided_msgs = [
-                    {"role": "system", "content": item.system_prompt},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"{item.user_prompt}\n\n"
-                            f"[Reference Disassembly / Verification Hint — write the full step-by-step "
-                            f"<think>...</think> derivation from first principles without mentioning any hint, "
-                            f"under {max(120, self.policy.cot_max_words)} words, and reproduce the exact verified final tags]:\n{hint}"
-                        ),
-                    },
-                ]
+            guided_msgs, guided_cap = guided
+            try:
                 res_g = self._call_client_once(
                     guided_msgs,
                     temperature=0.0,
-                    max_tokens=max(950, self.policy.max_compact_tokens),
+                    max_tokens=guided_cap,
                     enable_thinking=False,
                     thinking_budget=None,
                     preferred_models=self.policy.fast_tier_models or None,
@@ -1656,6 +1647,11 @@ class VerifiedDistillHarvester:
                     cancel_event=cancel_ev,
                     slot_task_id=item.task_id,
                 )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                failed_attempts.append(f"guided_error:{exc}")
+            else:
                 api_calls += 1
                 p_toks += res_g.prompt_tokens
                 c_toks += res_g.completion_tokens
@@ -1664,10 +1660,12 @@ class VerifiedDistillHarvester:
                 comb_g = _wrap_tagless_derivation_in_think(res_g.combined_think_response())
                 if res_g.cutoff_reason:
                     length_cutoffs += 1
-                    ok_g = False
+                    failed_attempts.append(f"guided_{res_g.cutoff_reason}_cutoff:{comb_g}")
+                elif _cot_word_count(comb_g) < 25:
+                    failed_attempts.append(f"guided_short_derivation:{comb_g}")
+                elif self._still_rejects(item, comb_g):
+                    failed_attempts.append(comb_g)
                 else:
-                    ok_g, _ = self.verifier_fn(item, comb_g)
-                if ok_g and _cot_word_count(comb_g) >= 25:
                     return (
                         HarvestedTrace(
                             task_id=item.task_id,
@@ -1727,12 +1725,34 @@ class VerifiedDistillHarvester:
         models = getattr(self.client, "enabled_models", None) or getattr(self.client, "model_cascade", ())
         return thinks, budget if thinks and budget > 0 else None, tuple(models)
 
-    def _solve_settings(self, item: HarvestItemSpec, turns: Sequence[tuple[bool, int | None, tuple[str, ...]]]) -> str:
+    def _guided_request(self, item: HarvestItemSpec) -> tuple[list[dict[str, str]], int] | None:
+        """Messages and output cap of the call that follows a failed ladder, or None without a policy or a hint for it."""
+        p = self.policy
+        if p.fallback_policy != "oracle_guided_teacher" or self.oracle_hint_fn is None:
+            return None
+        hint = self.oracle_hint_fn(item)
+        if not hint:
+            return None
+        ask = (
+            f"{item.user_prompt}\n\n"
+            f"[Reference Disassembly / Verification Hint — write the full step-by-step "
+            f"<think>...</think> derivation from first principles without mentioning any hint, "
+            f"under {max(120, p.cot_max_words)} words, and reproduce the exact verified final tags]:\n{hint}"
+        )
+        messages = [{"role": "system", "content": item.system_prompt}, {"role": "user", "content": ask}]
+        return messages, max(950, p.max_compact_tokens)
+
+    def _solve_settings(
+        self,
+        item: HarvestItemSpec,
+        turns: Sequence[tuple[bool, int | None, tuple[str, ...]]],
+        guided: tuple[list[dict[str, str]], int] | None,
+    ) -> str:
         """Digest of what a rejection depends on besides the prompt and the verifier."""
         p = self.policy
         settings = (
             item.system_prompt, turns, p.fast_tier_models, p.heavy_tier_models, p.temperature_ladder,
-            p.max_solve_tokens, p.parallel_turn1_samples, p.fallback_policy,
+            p.max_solve_tokens, p.parallel_turn1_samples, guided,
         )
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:16]
 
@@ -1753,11 +1773,13 @@ class VerifiedDistillHarvester:
         if tr.verified:
             return bool(self.verifier_fn(item, tr.response)[0])
         turns = [self._turn_settings(i) for i, _ in enumerate(self.policy.temperature_ladder, start=1)]
-        if self.policy.retry_unsolved_cache or tr.solve_settings != self._solve_settings(item, turns):
+        if self.policy.retry_unsolved_cache or tr.solve_settings != self._solve_settings(
+            item, turns, self._guided_request(item)
+        ):
             return False
         if any(map(_CALL_ERROR_RE.match, tr.failed_attempts)):
             return False
-        return all(_CUTOFF_RE.match(a) or self._still_rejects(item, a) for a in tr.failed_attempts)
+        return all(_INADMISSIBLE_RE.match(a) or self._still_rejects(item, a) for a in tr.failed_attempts)
 
     def _recompact_cached_managed(
         self,
@@ -1949,7 +1971,7 @@ class VerifiedDistillHarvester:
                         holds = self._cached_verdict_holds(item, tr_c)
                     except Exception as exc:
                         raise RuntimeError(
-                            f"The verifier raised on the cached trace of item {tr_c.task_id!r} in {cache_jsonl}: "
+                            f"The verifier or the hint function raised on the cached trace of item {tr_c.task_id!r} in {cache_jsonl}: "
                             f"{type(exc).__name__}: {exc}"
                         ) from exc
                     if not holds:

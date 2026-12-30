@@ -899,6 +899,86 @@ def test_r10_2_a_compacted_trace_keeps_the_settings_it_was_solved_with(tmp_path)
     assert solved["thinking_budgets"] == [400]
 
 
+@pytest.fixture
+def guided(tmp_path):
+    """Harvest one item whose turn fails, so the oracle-guided call decides. state.reply(prompt, max_tokens) answers it."""
+    import myron.harvester as hv
+
+    state = SimpleNamespace(caps=[], reply=None)
+
+    class Teacher:
+        model_cascade = ("teacher",)
+
+        def complete(self, messages, *, temperature, max_tokens, enable_thinking, top_logprobs=None):
+            prompt, text, cut = messages[1]["content"], "5", ""
+            if "Verification Hint" in prompt:
+                state.caps.append(max_tokens)
+                text, cut = state.reply(prompt, max_tokens)
+            return hv.ChatCompletionResult(content=text, model_used="teacher", cutoff_reason=cut)
+
+    def run(hint="17*23=391", verifier=lambda spec, reply: (reply.endswith(r"\boxed{391}"), {}), **policy):
+        state.caps.clear()
+        settings = hv.HarvestPolicyConfig(
+            max_concurrency=1, temperature_ladder=(0.0,), fallback_policy="oracle_guided_teacher", **policy
+        )
+        harvester = hv.VerifiedDistillHarvester(
+            Teacher(), verifier, lambda *a: "retry", policy=settings, oracle_hint_fn=lambda spec: hint
+        )
+        (trace,), receipt = harvester.harvest([hv.HarvestItemSpec("a", "general", "sys", "17*23?")], tmp_path / "cache.jsonl")
+        return SimpleNamespace(caps=list(state.caps), trace=trace, receipt=receipt)
+
+    return SimpleNamespace(state=state, run=run)
+
+
+DERIVED = "<think>" + "step " * 40 + "</think>"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "solves"),
+    [
+        ({"max_compact_tokens": 1000}, {"max_compact_tokens": 8000}, lambda prompt, cap: cap == 8000),
+        ({}, {"cot_max_words": 300}, lambda prompt, cap: "under 300 words" in prompt),
+        ({}, {"hint": "17*20 + 17*3"}, lambda prompt, cap: "17*20" in prompt),
+        ({"hint": None}, {}, lambda prompt, cap: True),
+    ],
+    ids=["cap", "words", "other hint", "first hint"],
+)
+def test_r10_2_a_guided_rejection_does_not_outlive_its_request(guided, before, after, solves):
+    guided.state.reply = lambda prompt, cap: (DERIVED + r"\boxed{391}", "") if solves(prompt, cap) else (DERIVED, "length")
+    asked = 0 if "hint" in before else 1
+    first = guided.run(**before)
+    assert len(first.caps) == asked and first.receipt.rejected_unsolved == 1 and first.receipt.length_cutoffs == asked
+    assert guided.run(**before).caps == []
+    solved = guided.run(**after)
+    assert len(solved.caps) == 1 and solved.trace.provenance == "oracle_guided_teacher_derivation"
+
+
+def test_r10_2_a_guided_reply_is_judged_again(guided):
+    guided.state.reply = lambda prompt, cap: (DERIVED + "391", "")
+    assert guided.run().receipt.rejected_unsolved == 1
+    assert guided.run().caps == []
+    loose = guided.run(verifier=lambda spec, reply: (reply.endswith("391"), {}))
+    assert loose.caps == [950] and loose.receipt.verified_admitted == 1
+
+
+def test_r10_2_a_guided_reply_without_a_derivation_is_not_paid_for_twice(guided):
+    guided.state.reply = lambda prompt, cap: (r"<think>it says so</think>\boxed{391}", "")
+    assert guided.run().receipt.rejected_unsolved == 1
+    assert guided.run().caps == []
+
+
+def test_l7_8_a_failed_guided_call_is_retried(guided):
+    def down(prompt, cap):
+        raise RuntimeError("HTTP 503 on teacher")
+
+    guided.state.reply = down
+    failed = guided.run()
+    assert failed.receipt.call_failed == 1 and failed.trace.provenance == "call_failed"
+    assert "HTTP 503" in failed.trace.failed_attempts[-1]
+    guided.state.reply = lambda prompt, cap: (DERIVED + r"\boxed{391}", "")
+    assert guided.run().receipt.verified_admitted == 1
+
+
 @pytest.mark.parametrize("change", [("--model", "better"), ("--system-prompt", "GOOD"), ("--max-turns", "3")])
 def test_r10_2_a_rejection_does_not_outlive_its_settings(harvest, change):
     def reply(model, messages, cap):
