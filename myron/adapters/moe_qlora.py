@@ -1127,7 +1127,10 @@ def _inject_2d_lora_adapters(
     use_rslora: bool,
     use_dora: bool,
 ) -> int:
-    """Inject FP32-master `LoRALinear` onto 2D trunk projections (both `nn.Linear` and `QuantizedLinear4bit`)."""
+    """Inject FP32-master `LoRALinear` onto 2D trunk projections (both `nn.Linear` and `QuantizedLinear4bit`).
+
+    "all-linear" leaves out the layers that cannot carry LoRA; an explicit target that selects one raises TypeError.
+    """
     if lora_r <= 0:
         return 0
     from myron.adapters.lora import matches_lora_target
@@ -1146,19 +1149,27 @@ def _inject_2d_lora_adapters(
             p.requires_grad_(False)
 
     is_all = lora_targets == "all-linear"
-    stays_dense = _kept_in_fp32(trunk)
+    in_fp32 = _kept_in_fp32(trunk)
     replacements: list[tuple[nn.Module, str, nn.Module]] = []
     for name, mod in trunk.named_modules():
-        if isinstance(mod, LoRALinear) or _is_router_module(name) or stays_dense(name):
+        if isinstance(mod, LoRALinear) or _is_router_module(name):
             continue
         if isinstance(mod, (nn.Linear, QuantizedLinear4bit)):
             t_name = _canonical_lora_target_name(name)
             if is_all or matches_lora_target(name, lora_targets) or matches_lora_target(t_name, lora_targets):
                 quantized = isinstance(mod, QuantizedLinear4bit) or type(mod).__module__.startswith("bitsandbytes.")
-                if not quantized and not _is_dense_linear(mod):
-                    if is_all:
-                        continue
-                    raise TypeError(f"{name} ({type(mod).__name__}) cannot carry LoRA: it is not a plain linear layer")
+                stays_plain = None
+                if in_fp32(name):
+                    stays_plain = "it is on the model's keep-in-FP32 list, and its caller may read its `.weight`"
+                elif not quantized and not _is_dense_linear(mod):
+                    stays_plain = "it is not a plain linear layer"
+                if stays_plain and is_all:
+                    continue
+                if stays_plain:
+                    raise TypeError(
+                        f"{name} ({type(mod).__name__}) cannot carry LoRA: {stays_plain}. Leave it out of "
+                        "lora_targets, with a longer suffix such as 'self_attn.q_proj' if the name also selects other layers"
+                    )
                 parent_path, _, attr = name.rpartition(".")
                 parent = trunk.get_submodule(parent_path) if parent_path else trunk
                 replacements.append((parent, attr, mod))

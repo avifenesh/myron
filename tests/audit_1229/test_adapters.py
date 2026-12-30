@@ -577,6 +577,36 @@ def test_sparse_attention_indexer_is_neither_quantized_nor_adapted(model_type: s
     torch.testing.assert_close(_hidden(quantized, ids), _hidden(model, ids), atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize("load_in_4bit", [False, True])
+def test_explicit_target_that_must_stay_plain_is_refused(load_in_4bit: bool) -> None:
+    """T5's feed-forward reads `wo.weight.dtype`. "all-linear" leaves `wo` out; asking for it by name is an error."""
+    common = {"load_in_4bit": load_in_4bit, "compute_dtype": torch.float32, "lora_r": 4, "lora_dropout": 0.0}
+
+    def encoder() -> nn.Module:
+        torch.manual_seed(0)
+        cfg = hf.T5Config(vocab_size=128, d_model=32, d_ff=64, d_kv=8, num_layers=2, num_heads=4, dropout_rate=0.0)
+        return hf.T5EncoderModel(cfg).eval()
+
+    for targets in (("wo",), ("q", "v", "wo"), r".*\.wo"):
+        with pytest.raises(TypeError, match=r"DenseReluDense\.wo .*FP32"):
+            wrap_hf_signature_backbone(encoder(), lora_targets=targets, gradient_checkpointing=False, **common)
+    trunk = _classifier(encoder(), **common).backbone
+    adapted = {n.rpartition(".")[2] for n, m in trunk.named_modules() if isinstance(m, LoRALinear)}
+    assert adapted == {"q", "k", "v", "o", "wi"}
+    assert _hidden(trunk).isfinite().all()
+
+
+def test_target_name_shared_with_a_plain_layer_can_be_narrowed() -> None:
+    """DeepSeek-V4 has a `kv_proj` in the attention and one in its compressor, which transformers keeps in FP32."""
+    model = _model("deepseek_v4", **DECODER, **MOE)
+    common = {"lora_r": 4, "lora_moe_experts": False}
+    with pytest.raises(TypeError, match=r"compressor\.kv_proj .*FP32.*lora_targets"):
+        _classifier(copy.deepcopy(model), lora_targets=("kv_proj",), **common)
+    trunk = _classifier(model, lora_targets=("self_attn.kv_proj",), **common).backbone
+    adapted = [n for n, m in trunk.named_modules() if isinstance(m, LoRALinear)]
+    assert adapted == ["layers.0.self_attn.kv_proj", "layers.1.self_attn.kv_proj"]
+
+
 def test_wrapping_in_4bit_frees_the_original_banks() -> None:
     model = _clamped_moe_trunk("deepseek_v4")
     banks = [weakref.ref(m.gate_up_proj) for m in model.modules() if mq.is_hf_3d_experts_module(m)]
