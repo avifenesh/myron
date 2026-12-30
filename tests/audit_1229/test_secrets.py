@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from myron.contracts.data_governance import mark_asset, seal_asset, verify_asset
 from myron.contracts.library_bridge import build_sha256_manifest
@@ -32,6 +33,7 @@ from myron.contracts.secret_scan import resolve_scrump_binary, scan_for_secrets
 # Synthetic shapes, no real credentials.
 HF = "hf_" + "Z9y8X7w6" * 4
 GH = "ghp_" + "A1b2C3d4" * 9
+AWS = "AKIA" + "Z9Y8X7W6" * 2
 LEAK = json.dumps({"prompt": f"HF_TOKEN={HF} GH_TOKEN={GH}"}).encode() + b"\n"
 ROW = json.dumps({"id": 1, "prompt": "a question", "response": "fine"}).encode() + b"\n"
 CLEAN = ROW * 200
@@ -67,12 +69,40 @@ def _zip(members: dict[str, bytes]) -> bytes:
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in members.items():
-            archive.writestr(name, data)
+            # Without the time of the run: one of its bytes can be a line break.
+            archive.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
     return out.getvalue()
 
 
-def _zst(data: bytes) -> bytes:
-    return subprocess.run(["zstd", "-q", "-c"], input=data, capture_output=True, check=True).stdout
+def _zst(data: bytes, level: str = "-3") -> bytes:
+    return subprocess.run(["zstd", "-q", "-c", level], input=data, capture_output=True, check=True).stdout
+
+
+def _apple_double(value: bytes) -> bytes:
+    """What macOS stores as `._NAME` for a file with an extended attribute that holds `value`."""
+    name = b"com.apple.metadata:kMDItemWhereFroms\x00"
+    start = 120 + 11 + len(name)
+    attributes = struct.pack(">4s5I12xHH", b"ATTR", 0, start + len(value), start, len(value), 0, 0, 1)
+    attributes += struct.pack(">IIHB", start, len(value), 0, len(name)) + name + value
+    head = struct.pack(">II16sH", 0x00051607, 0x00020000, b"Mac OS X        ", 2)
+    entries = struct.pack(">6I", 9, 50, 34 + len(attributes), 2, 84 + len(attributes), 0)
+    return head + entries + bytes(34) + attributes
+
+
+def _tar_with_a_damaged_start() -> bytes:
+    return b"\xff" * 512 + _tar({"rows.jsonl.gz": gzip.compress(LEAK)})[512:]
+
+
+def _image_and_its_end(size: int) -> tuple[bytes, bytes]:
+    """A base64 image that ends in 88 characters with the shape of a database key.
+
+    snappy and the fast levels of zstd store new text as it is, and text that comes back as a reference. The part
+    before the end comes back from the start of the image, so the end stands alone in the packed file.
+    """
+    noise = np.random.default_rng(0).integers(0, 256, size, dtype=np.uint8).tobytes()
+    image = base64.b64encode(noise)
+    end = image.replace(b"+", b"").replace(b"/", b"")[86:0:-1] + b"=="
+    return image + image[:3000] + end, end
 
 
 # R2-1, L7-1, L5-2: files above 64 MiB
@@ -346,7 +376,41 @@ def test_text_beside_the_packed_data_is_read(tmp_path: Path, name: str, use_scru
         clean, hits = scan_for_secrets(_dir(tmp_path, files), use_scrump=use_scrump)
         assert not clean
         assert {h.split(":")[2].split(" ")[0] for h in hits} >= {"huggingface_token", "github_token"}
-        assert any(":scrump:github" in h for h in hits) == use_scrump
+        # scrump does not get packed zstd data, see test_piece_of_an_image_in_a_zstd_file_is_not_a_key.
+        assert any(":scrump:github" in h for h in hits) == (use_scrump and not name.endswith("zst"))
+
+
+@pytest.mark.parametrize("form", [tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT, tarfile.PAX_FORMAT])
+@pytest.mark.parametrize("field", ["name", "linkname", "uname", "gname"])
+def test_names_in_a_tar_file_are_read(tmp_path: Path, field: str, form: int, use_scrump: bool) -> None:
+    def scan(value: str) -> tuple[bool, list[str]]:
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w", format=form) as tar:
+            for name in ("a.txt", "b.txt"):
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.SYMTYPE if field == "linkname" else tarfile.REGTYPE
+                if name == "b.txt":
+                    setattr(info, field, value)
+                tar.addfile(info)
+        return scan_for_secrets(_dir(tmp_path, {"x.tar": out.getvalue()}), use_scrump=use_scrump)
+
+    assert scan("someone") == (True, [])
+    clean, hits = scan(AWS)  # short enough for the name of an owner
+    assert not clean and "x.tar:2:aws_access_key (tar headers)" in hits
+
+
+def test_a_key_in_a_name_is_not_printed(tmp_path: Path, use_scrump: bool) -> None:
+    files = {f"{HF}.txt": LEAK, "x.tar": _tar({f"{HF}.txt": LEAK}), "x.zip": _zip({f"{HF}.txt": LEAK})}
+    clean, hits = scan_for_secrets(_dir(tmp_path, files), use_scrump=use_scrump)
+    assert not clean
+    assert {
+        "<huggingface_token>.txt:1:github_token",
+        "x.tar:1:huggingface_token (tar headers)",
+        "x.tar:1:github_token (<huggingface_token>.txt)",
+        "x.zip:1:huggingface_token",
+        "x.zip:1:github_token (<huggingface_token>.txt)",
+    } <= set(hits)
+    assert not any(HF in h for h in hits)
 
 
 def test_archives_inside_archives_are_opened(tmp_path: Path, use_scrump: bool) -> None:
@@ -460,7 +524,10 @@ UNREADABLE = {
     # The first bytes no longer say what the file is, but its name does.
     "damaged_start.jsonl.gz": lambda: b"\x00" + gzip.compress(LEAK)[1:],
     "damaged_start.zip": lambda: bytes(4) + _zip({"rows.jsonl": LEAK})[4:],
-    "damaged_start.tar.gz": lambda: gzip.compress(b"\xff" * 512 + _tar({"rows.jsonl.gz": gzip.compress(LEAK)})[512:]),
+    "damaged_start.tar.gz": lambda: gzip.compress(_tar_with_a_damaged_start()),
+    "damaged_start.tgz": lambda: gzip.compress(_tar_with_a_damaged_start()),
+    "damaged_start.tbz2": lambda: bz2.compress(_tar_with_a_damaged_start()),
+    "damaged_start.TXZ": lambda: lzma.compress(_tar_with_a_damaged_start()),
     "damaged_start.tar": lambda: _tar({"rows.7z": b"\xff" + SEVEN_ZIP}).replace(b"rows.7z", b"\xff" * 7, 1),
     "inner.tar": lambda: _tar({"ok.txt": b"ok", "rows.7z": SEVEN_ZIP}),
 }
@@ -475,6 +542,31 @@ def test_file_that_cannot_be_read_fails_the_scan(tmp_path: Path, name: str, use_
     assert scan_for_secrets(ds / name, use_scrump=use_scrump) == (clean, hits)
     with pytest.raises(ValueError, match="Refusing to mark"):
         mark_asset(ds, asset_id="unread", kind="datasets")
+
+
+def test_files_that_macos_keeps_beside_packed_files(tmp_path: Path, use_scrump: bool) -> None:
+    for value, expected in ((b"a download", True), (f"https://host/x?token={HF}".encode(), False)):
+        beside = _apple_double(value)
+        pair = {"rows.jsonl.gz": gzip.compress(CLEAN), "._rows.jsonl.gz": beside, "._x.zip": beside}
+        archives = {"mac.tar": _tar(pair), "mac.tgz": gzip.compress(_tar(pair)), "mac.zip": _zip(pair)}
+        ds = _dir(tmp_path, {**pair, **archives})
+        clean, hits = scan_for_secrets(ds, use_scrump=use_scrump)
+        assert clean == expected, hits
+        for name in () if expected else ("._rows.jsonl.gz", "._x.zip"):
+            assert f"{name}:1:huggingface_token" in hits
+            for archive in archives:
+                assert f"{archive}:1:huggingface_token ({name})" in hits
+
+
+def test_checkpoint_in_the_older_torch_format_named_tar(tmp_path: Path, use_scrump: bool) -> None:
+    def scan(args: dict[str, str]) -> tuple[bool, list[str]]:
+        state = {"epoch": 1, "args": args, "state_dict": {"w": torch.zeros(64, 64)}}
+        torch.save(state, tmp_path / "checkpoint.pth.tar", _use_new_zipfile_serialization=False)
+        return scan_for_secrets(tmp_path, use_scrump=use_scrump)
+
+    assert scan({"arch": "resnet18"}) == (True, [])
+    clean, hits = scan({"hub_token": HF})
+    assert not clean and any(h.startswith("checkpoint.pth.tar:") and h.endswith(":huggingface_token") for h in hits)
 
 
 def test_names_and_first_bytes_that_only_look_packed(tmp_path: Path, use_scrump: bool) -> None:
@@ -594,14 +686,20 @@ def test_parquet_values_that_do_not_fit_a_python_object(tmp_path: Path) -> None:
 def test_piece_of_an_image_in_a_parquet_file_is_not_a_key(tmp_path: Path) -> None:
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
-    noise = np.random.default_rng(0).integers(0, 256, 6000, dtype=np.uint8).tobytes()
-    image = base64.b64encode(noise).decode()
-    # Text that comes back is a reference in snappy, so the last 88 characters stand alone in the file. They have the
-    # shape of a database key.
-    end = image.replace("+", "").replace("/", "")[86:0:-1] + "=="
+    image, end = _image_and_its_end(6000)
     path = tmp_path / "images.parquet"
-    pq.write_table(pa.table({"image": [image + image[:3000] + end]}), path, compression="snappy", use_dictionary=False)
-    assert end.encode() in path.read_bytes()
+    pq.write_table(pa.table({"image": [image.decode()]}), path, compression="snappy", use_dictionary=False)
+    assert end in path.read_bytes()
+    assert scan_for_secrets(path) == (True, [])
+
+
+@needs_scrump
+@needs_zstd
+def test_piece_of_an_image_in_a_zstd_file_is_not_a_key(tmp_path: Path) -> None:
+    # The text of a zstd block is stored in one piece. A block holds 128 KiB, so the end is in the second one.
+    image, end = _image_and_its_end(128 * 1024 * 3 // 4)
+    path = _dir(tmp_path, {"image.txt.zst": _zst(image, "--fast=5")}) / "image.txt.zst"
+    assert end in path.read_bytes()
     assert scan_for_secrets(path) == (True, [])
 
 

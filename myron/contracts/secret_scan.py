@@ -4,13 +4,21 @@ A scan is clean only when it has read everything. Files of any size and name are
 gzip, bzip2, xz, zstd, tar, zip, SQLite and Parquet files are opened, also one inside another. What stands next to the
 packed data, such as names, comments and metadata, is read too. A file that cannot be read (damaged, encrypted, or
 packed in a format with no decoder here) is a finding, `<file>:0:not_scanned:<reason>`, so the check fails instead of
-passing. One limit remains: text that is encoded (base64, or UTF-16 and UTF-32 without a byte order mark), or that a
-format not named here holds packed inside itself, such as a PDF or a self-extracting program, is not seen.
+passing.
+
+Three limits remain:
+
+- Text that is encoded (base64, or UTF-16 and UTF-32 without a byte order mark), or that a format not named here holds
+  packed inside itself, such as a PDF or a self-extracting program, is not seen.
+- Arrow files (`.arrow`, `.feather`) are read as plain binary data. A key that fills a cell touches the cells beside it
+  and can be missed there, and compressed buffers are not opened.
+- A packed file with damaged first bytes is recognised only by a name such as `rows.jsonl.gz` or `shard.tgz`.
 
 `scrump` (https://github.com/avifenesh/scrump), from `PATH` or `~/.local/bin/scrump`, gets the same text in batches
-(`scrump --records scan --fail-on-hit -`) and parses pcap, hprof, JFR and perf captures itself
-(`scrump scan --fail-on-hit`). The built-in patterns always run, so hosts without `scrump` stay protected. Matched
-secret values are never emitted (`--samples` is never passed).
+(`scrump --records scan --fail-on-hit -`), but not the packed bytes of Parquet and zstd files, and parses pcap, hprof,
+JFR and perf captures itself (`scrump scan --fail-on-hit`). The built-in patterns always run, so hosts without
+`scrump` stay protected. Matched secret values are never emitted (`--samples` is never passed). In the name of a file
+or a member, a key that the built-in patterns know is replaced by the name of its rule.
 """
 
 from __future__ import annotations
@@ -302,6 +310,13 @@ _READ_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+def _without_keys(finding: str) -> str:
+    """The names of files and members can hold a key too."""
+    for name, pattern in SECRET_PATTERNS:
+        finding = pattern.sub(f"<{name}>", finding)
+    return finding
+
+
 def _reason(exc: Exception) -> str:
     return " ".join(str(exc).split()) or type(exc).__name__
 
@@ -331,9 +346,7 @@ class _Streams(io.RawIOBase):
     leave the rest unread without an error.
     """
 
-    def __init__(
-        self, new_decoder: type[bz2.BZ2Decompressor] | type[lzma.LZMADecompressor], packed: BinaryIO
-    ) -> None:
+    def __init__(self, new_decoder: type[bz2.BZ2Decompressor | lzma.LZMADecompressor], packed: BinaryIO) -> None:
         self._new_decoder = new_decoder
         self._decoder = new_decoder()
         self._packed = packed
@@ -406,11 +419,26 @@ _DECODERS: tuple[tuple[re.Pattern[bytes], Callable[[BinaryIO], contextlib.Abstra
     # The second form is the skippable frame that pzstd writes first.
     (re.compile(rb"\x28\xb5\x2f\xfd|[\x50-\x5f]\x2a\x4d\x18"), _unzstd),
 )
-# A file with one of these names that no decoder knows is damaged or packed in another way, unless it is plain text.
-_PACKED_SUFFIXES: frozenset[str] = frozenset(
-    ".7z .br .bz2 .gz .lz4 .lzma .parquet .rar .snappy .tar .tbz2 .tgz .txz .tzst .xz .z .zip .zst".split()
+# Short for .tar.gz, .tar.bz2, .tar.lzma, .tar.xz and .tar.zst, as GNU tar has them.
+_PACKED_TAR_SUFFIXES: frozenset[str] = frozenset(
+    {".taz", ".tbz", ".tbz2", ".tgz", ".tlz", ".txz", ".tz2", ".tzst"}
+)
+# A file with one of these names that no decoder knows is damaged or packed in another way, unless it is plain text or
+# one of the kinds below.
+_PACKED_SUFFIXES: frozenset[str] = _PACKED_TAR_SUFFIXES | frozenset(
+    {".7z", ".br", ".bz2", ".gz", ".lz4", ".lzma", ".parquet", ".rar", ".snappy", ".tar", ".xz", ".z", ".zip", ".zst"}
 )
 _NOT_TEXT_RE = re.compile(rb"[\x00-\x08\x0e-\x1f\xf5-\xff]")  # control bytes, and bytes that UTF-8 never has
+_NOT_PACKED_RE = re.compile(
+    rb"PK\x05\x06"  # an empty zip file
+    rb"|\x00\x05\x16\x07\x00[\x01\x02]\x00\x00"  # AppleDouble: macOS keeps the attributes of x.gz in ._x.gz
+    rb"|\x80[\x02-\x05]"  # a pickle, as torch.save wrote before version 1.6, often to checkpoint.pth.tar
+)
+
+
+def _unpacked_name(name: str) -> str:
+    path = PurePosixPath(name)
+    return f"{path.stem}.tar" if path.suffix.lower() in _PACKED_TAR_SUFFIXES else path.stem
 
 
 class _TarInfo(tarfile.TarInfo):
@@ -546,7 +574,7 @@ class _Scan:
 
     def result(self) -> tuple[bool, list[str]]:
         self._flush()
-        findings = list(dict.fromkeys(self.scrump_hits + self.hits))
+        findings = list(dict.fromkeys(map(_without_keys, self.scrump_hits + self.hits)))
         return not findings, findings
 
     def _scan_stream(self, stream: BinaryIO, name: str, rel: str, member: str, depth: int) -> None:
@@ -565,8 +593,10 @@ class _Scan:
                 raise _Unreadable(f"{kind}, no decoder")
         for magic, decoder in _DECODERS:
             if magic.match(head):
-                with self._scan_as_it_is(stream, rel, member) as file, decoder(file) as unpacked:
-                    self._scan_stream(unpacked, PurePosixPath(name).stem, rel, member, depth + 1)
+                # Fast levels of zstd store long values in pieces of text, like snappy below.
+                as_it_is = self._scan_as_it_is(stream, rel, member, scrump=decoder is not _unzstd)
+                with as_it_is as file, decoder(file) as unpacked:
+                    self._scan_stream(unpacked, _unpacked_name(name), rel, member, depth + 1)
                 return
         # An empty tar file is all zeros.
         if _is_tar(head) or (suffix == ".tar" and head == bytes(tarfile.BLOCKSIZE)):
@@ -575,7 +605,7 @@ class _Scan:
             with self._scan_as_it_is(stream, rel, member) as file:
                 self._scan_zip(file, rel, member, depth)
         elif head.startswith(b"PAR1"):
-            # snappy and LZ4 cut long values, such as images, into pieces that scrump takes for keys.
+            # snappy and LZ4 store long values, such as images, in pieces of text that scrump takes for keys.
             with self._scan_as_it_is(stream, rel, member, scrump=False) as file:
                 self._scan_parquet(file, rel, member)
         elif head.startswith(b"SQLite format 3\x00"):
@@ -590,8 +620,8 @@ class _Scan:
             with self._scan_as_it_is(stream, rel, member) as file:
                 where = f" ({member})" if member else ""
                 self.scrump_hits += _run_scrump_file(self.scrump_exe, file.name, rel, where)
-        elif suffix in _PACKED_SUFFIXES and not head.startswith(b"PK\x05\x06") and _NOT_TEXT_RE.search(head):
-            raise _Unreadable(f"named {suffix}, but damaged or packed in a format with no decoder")
+        elif suffix in _PACKED_SUFFIXES and _NOT_TEXT_RE.search(head) and not _NOT_PACKED_RE.match(head):
+            raise _Unreadable(f"{suffix} data by its name, but damaged or packed in a format with no decoder")
         else:
             self._scan_text(self._parts(stream), rel, member)
 
@@ -610,18 +640,25 @@ class _Scan:
 
     def _scan_tar(self, stream: BinaryIO, rel: str, member: str, depth: int) -> None:
         # ignore_zeros reads on through archives that were joined with cat.
-        with tarfile.open(
-            fileobj=stream, mode="r|", tarinfo=_TarInfo, ignore_zeros=True, errors="replace"
-        ) as archive:
-            headers: dict[str, str] = {}
+        with (
+            tarfile.open(
+                fileobj=stream, mode="r|", tarinfo=_TarInfo, ignore_zeros=True, errors="replace"
+            ) as archive,
+            tempfile.SpooledTemporaryFile(self.part_bytes) as headers,
+        ):
+            pax_headers: dict[str, str] = {}
             while (info := archive.next()) is not None:
                 archive.members.clear()  # tarfile keeps the header of every member it has read
-                if info.pax_headers != headers:
-                    headers = info.pax_headers
-                    self._scan_text([_as_text(headers)], rel, _inside(member, f"{info.name}!pax headers"))
+                names = {"name": info.name, "linkname": info.linkname, "uname": info.uname, "gname": info.gname}
+                if info.pax_headers != pax_headers:
+                    pax_headers = info.pax_headers
+                    names |= {f"pax {key}": value for key, value in pax_headers.items()}
+                headers.write(_as_text(names) + b"\n")
                 # A link has no data of its own, and neither has a directory or a device.
                 if not (info.islnk() or info.issym() or info.isdir() or info.isdev()):
                     self._scan_member(functools.partial(archive.extractfile, info), rel, member, info.name, depth)
+            headers.seek(0)
+            self._scan_text(self._parts(headers), rel, _inside(member, "tar headers"))
 
     def _scan_zip(self, file: BinaryIO, rel: str, member: str, depth: int) -> None:
         start = file.read(tarfile.BLOCKSIZE).index(b"PK\x03\x04")
