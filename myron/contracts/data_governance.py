@@ -786,6 +786,9 @@ def mark_asset(
         )
 
     is_shard_dir = (root / "shard_manifest.json").is_file()
+    if is_shard_dir and src_thinking is not None and src_sha == insp.distillation["source_dataset_sha256"]:
+        if not (src_thinking["thinking_rows"] + src_thinking["non_thinking_rows"] or src_thinking["unread_row_files"]):
+            src_thinking = None  # the capture read this very file, whatever its suffix, so its profile stands
     if thinking_policy != "auto":
         if not is_shard_dir:
             _enforce_thinking_policy(thinking_policy, insp.thinking, _unread_row_files(root), f"'{root}'")

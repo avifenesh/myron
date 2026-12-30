@@ -1059,6 +1059,21 @@ def test_R1_7_a_recorded_profile_does_not_condemn_another_source(tmp_path, recor
         dg.mark_asset(shards, **mark)
 
 
+@pytest.mark.parametrize("name", ["train.json", "train.txt", "train"])
+def test_R1_7_naming_the_captured_file_keeps_its_profile_whatever_its_suffix(tmp_path, name):
+    source, shards = tmp_path / name, tmp_path / "topk"
+    _jsonl(source, [_THINKS] * 3)
+    capture_topk_shards(
+        _TinyLM(), _CharTokenizer(), source, shards, top_k=8, batch_size=1, max_length=64, dtype=torch.float32, device="cpu"
+    )
+    argv = ["data", "mark", str(shards), "--id", "s", "--kind", "datasets", "--ephemeral-distill"]
+    assert cli_main([*argv, "--source-dataset", str(source)]) == 0
+    assert cli_main([*argv, "--source-dataset", str(source), "--thinking-policy", "required"]) == 0
+    recorded = json.loads((shards / "MANIFEST.json").read_text(encoding="utf-8"))["metadata"]["thinking"]
+    assert (recorded["has_thinking"], recorded["thinking_rows"]) == (True, 3)
+    assert dg.verify_asset(shards).errors == []
+
+
 def test_R1_7_a_log_beside_the_shards_is_not_the_data_they_hold(tmp_path):
     shards, source = tmp_path / "shards", tmp_path / "source.jsonl"
     _packed_shards(shards)
