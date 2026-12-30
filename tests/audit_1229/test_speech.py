@@ -1,4 +1,4 @@
-"""Audit 2026-12-29, group `speech`: RNN-T loss and streaming encoder."""
+"""Audit 2026-12-29, group `speech`: RNN-T loss, streaming encoder and ASR reward."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from myron.recipes.audio_mm import (
     AudioRnntBatch,
     StreamingFastConformerRNNT,
     StreamingRnntRecipe,
+    compute_verifiable_asr_reward,
+    word_error_rate_tokens,
 )
 
 N_MELS = 5
@@ -247,3 +249,65 @@ def test_weights_from_before_the_chunk_change_load() -> None:
         "enc_proj.weight": (8, 16), "pred_proj.weight": (8, 8), "joint_out.weight": (7, 8), "joint_out.bias": (7,),
     }  # fmt: skip
     _asr(n_layers=1).load_state_dict({name: torch.zeros(shape) for name, shape in shapes.items()})
+
+
+# ---------------------------------------------------------------------------
+# RC2-5: the reward took the loop penalty from an exact transcript of a text that repeats.
+# ---------------------------------------------------------------------------
+
+
+def _without_penalty(ref: str, hyp: str) -> float:
+    return 1.0 - min(1.5, word_error_rate_tokens(ref.lower().split(), hyp.lower().split()))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "כן כן כן כן כן",
+        "no no no no no",
+        "המספר הוא 1000000000000",
+        "ha ha ha ha ha that is funny",
+        "יאללה יאללה יאללה יאללה בואו",
+        "no no no no wait no no no no no",
+        "1  1  1  1  1",
+    ],
+)
+def test_an_exact_transcript_of_a_text_that_repeats_gets_the_full_reward(text) -> None:
+    assert compute_verifiable_asr_reward(text, text) == 1.0
+    for words in range(1, len(text.split())):
+        assert compute_verifiable_asr_reward(text, " ".join(text.split()[:words])) < 1.0
+
+
+@pytest.mark.parametrize(
+    ("ref", "hyp"),
+    [
+        ("no no no no no", "oh no no no no no"),
+        ("no no no no no", "so no no no no no"),  # the neighbours continue the loop, to the left
+        ("no no no no no", "no no no no no note"),  # and to the right
+        ("מה לא לא לא לא", "מלא לא לא לא לא"),
+        ("no no no no no", "No no no no no stop"),
+        ("no no\nno no  no", "no no no no no"),
+        ("ha ha ha ha ha that is funny", "ha ha ha ha that is funny"),
+    ],
+)
+def test_a_loop_of_the_reference_is_no_hallucination(ref, hyp) -> None:
+    assert compute_verifiable_asr_reward(ref, hyp) == pytest.approx(_without_penalty(ref, hyp))
+
+
+@pytest.mark.parametrize(
+    ("ref", "hyp"),
+    [
+        ("no no no no no", "no no no no no no"),
+        ("כן כן כן כן", "כן כן כן כן כן כן כן כן"),
+        ("call 1000000000000", "call 10000000000000"),
+        ("0 0 0 0 0 0 0 0", "0 0 0 0 0 0 0 0 0"),
+        ("no no no no no", "ha ha ha ha ha"),
+        ("no no no no then we left", "no no no no then we left no no no no"),
+        ("no no no then we left", "no no no no then we left"),
+        ("תודה רבה", "תודה רבה תודה רבה תודה רבה תודה רבה תודה רבה"),
+        ("hello world", "hello" + " " * 12 + "world"),
+        ("yes", "one two three four five six seven eight nine ten eleven twelve thirteen"),
+    ],
+)
+def test_repetition_beyond_the_reference_keeps_its_penalty(ref, hyp) -> None:
+    assert compute_verifiable_asr_reward(ref, hyp) == pytest.approx(_without_penalty(ref, hyp) - 0.6)

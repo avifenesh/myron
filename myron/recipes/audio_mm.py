@@ -34,6 +34,27 @@ def _unexpected_script_joins(text: str) -> Counter[str]:
     )
 
 
+def _reference_has_loops(ref: str, hyp: str) -> bool:
+    """Whether every loop of the hypothesis is in the reference too, once per occurrence."""
+    if hyp == ref:
+        return True
+    ref, hyp = (f" {' '.join(text.lower().split())} " for text in (ref, hyp))
+    loops = list(_REPEAT_RE.finditer(hyp))
+    for loop in loops:
+        width, end = len(loop[1]), loop.end()
+        while end < len(hyp) and hyp[end] == hyp[end - width]:
+            end += 1
+        run = hyp[loop.start() : end]
+        copy = next(n for n in range(1, width + 1) if run[n:] == run[:-n])  # a unit of "0 0 " is two copies
+        # The words around a loop can add less than one copy to it: "so no no" repeats from its first o.
+        size = len(run) - copy + 1
+        found = next((run[i : i + size] for i in range(copy) if run[i : i + size] in ref), None)
+        if found is None:
+            return False
+        ref = ref.replace(found, "\n" + found[len(loop[0]) :], 1)  # the next loop may start in its last letters
+    return bool(loops)  # none are left of a loop of blanks, which only an equal reference excuses
+
+
 @dataclass(frozen=True)
 class AudioRnntBatch:
     mel_features: Tensor  # float32/bf16[B, T_mel, F_mels]
@@ -302,7 +323,9 @@ def compute_verifiable_asr_reward(
         _unexpected_script_joins(hyp_clean) - _unexpected_script_joins(ref_clean)
     ):
         reward -= 0.35
-    if _REPEAT_RE.search(hyp_clean) or len(hyp_clean) > max(60, int(len(ref_clean) * 2.2)):
+    # A loop in the reference is speech, not a hallucination, again once per occurrence.
+    looped = _REPEAT_RE.search(hyp_clean) and not _reference_has_loops(ref_clean, hyp_clean)
+    if looped or len(hyp_clean) > max(60, int(len(ref_clean) * 2.2)):
         reward -= 0.60
 
     return float(reward)
