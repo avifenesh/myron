@@ -1,0 +1,449 @@
+{
+ "name": "myron train picks activation checkpointing by itself",
+ "date": "2026-12-30",
+ "code": "Compared with fe53c33. Each number is one run, all on the same card and day.",
+ "hardware": "RTX PRO 6000 Blackwell Server Edition 96 GB, driver 595.112.07, 28 CPU cores",
+ "software": {
+  "python": "3.12.15",
+  "torch": "2.15.0+cu132",
+  "transformers": "5.27.1",
+  "peft": "0.22.0",
+  "triton": "3.9.0",
+  "trl": "1.20.0"
+ },
+ "script": "experiments/auto_checkpointing_1230/bench_train.py",
+ "setup": {
+  "adapter": "r16 a32 all-linear on a BF16 base, AdamW, EMA 0.9 (the defaults of myron train)",
+  "batch": "4 rows per micro-batch and 2 micro-batches per step, unless the options say otherwise",
+  "data": "400 synthetic chat rows of at most 2,048 tokens, written by the script",
+  "data_sha256": "a8cfc24ea345e9d34f01cecb71f598b3a0c642b0f85044523f818aec08c23f3f",
+  "measured": "supervised tokens per second of whole training steps, from step 10 to the last"
+ },
+ "runs": [
+  {
+   "code": "fe53c33",
+   "model": "Qwen/Qwen3-1.7B",
+   "options": "none",
+   "allocator": "default",
+   "steps": 100,
+   "supervised_tokens_per_s": [15089.0, 15041.2, 15038.0],
+   "ms_per_step": [349.7, 350.9, 350.9],
+   "checkpointed_layers": 28,
+   "peak_allocated_gib": 4.96,
+   "peak_reserved_gib": 5.99,
+   "final_loss": [4.5999, 4.6006, 4.5999]
+  },
+  {
+   "code": "this change",
+   "model": "Qwen/Qwen3-1.7B",
+   "options": "none",
+   "allocator": "set by myron train",
+   "steps": 100,
+   "supervised_tokens_per_s": [22067.9, 21785.3, 21906.4],
+   "ms_per_step": [239.1, 242.2, 240.9],
+   "checkpointed_layers": 0,
+   "peak_allocated_gib": 19.67,
+   "peak_reserved_gib": 19.77,
+   "final_loss": [4.601, 4.5999, 4.6009]
+  },
+  {
+   "code": "this change",
+   "model": "Qwen/Qwen3-1.7B",
+   "options": "--grad-ckpt-fraction 1",
+   "allocator": "set by myron train",
+   "steps": 100,
+   "supervised_tokens_per_s": [15576.3, 15418.2, 15438.9],
+   "ms_per_step": [338.8, 342.3, 341.8],
+   "checkpointed_layers": 28,
+   "peak_allocated_gib": 4.96,
+   "peak_reserved_gib": 5.08,
+   "final_loss": [4.6014, 4.6012, 4.6006]
+  },
+  {
+   "code": "fe53c33",
+   "model": "Qwen/Qwen3-8B",
+   "options": "none",
+   "allocator": "default",
+   "steps": 60,
+   "supervised_tokens_per_s": [4374.9, 4363.6, 4374.3],
+   "ms_per_step": [1203.3, 1206.4, 1203.5],
+   "checkpointed_layers": 36,
+   "peak_allocated_gib": 19.3,
+   "peak_reserved_gib": 22.7,
+   "final_loss": [4.604, 4.6034, 4.6041]
+  },
+  {
+   "code": "this change",
+   "model": "Qwen/Qwen3-8B",
+   "options": "none",
+   "allocator": "set by myron train",
+   "steps": 60,
+   "supervised_tokens_per_s": [6289.9, 6276.5, 6283.0],
+   "ms_per_step": [836.9, 838.7, 837.9],
+   "checkpointed_layers": 0,
+   "peak_allocated_gib": 55.72,
+   "peak_reserved_gib": 56.0,
+   "final_loss": [4.6025, 4.602, 4.6029]
+  },
+  {
+   "code": "fe53c33",
+   "model": "Qwen/Qwen3-8B",
+   "options": "--batch-size 8 --grad-accum 1",
+   "allocator": "default",
+   "steps": 60,
+   "supervised_tokens_per_s": [4393.3, 4391.9, 4386.9],
+   "ms_per_step": [1198.2, 1198.6, 1200.0],
+   "checkpointed_layers": 36,
+   "peak_allocated_gib": 22.59,
+   "peak_reserved_gib": 27.23,
+   "final_loss": [4.604, 4.604, 4.6052]
+  },
+  {
+   "code": "this change",
+   "model": "Qwen/Qwen3-8B",
+   "options": "--batch-size 8 --grad-accum 1",
+   "allocator": "set by myron train",
+   "steps": 60,
+   "supervised_tokens_per_s": [5855.2, 5854.0, 5861.9],
+   "ms_per_step": [899.1, 899.3, 898.1],
+   "checkpointed_layers": 6,
+   "peak_allocated_gib": 83.06,
+   "peak_reserved_gib": 83.51,
+   "final_loss": [4.6055, 4.6045, 4.6051]
+  },
+  {
+   "code": "this change",
+   "model": "Qwen/Qwen3-1.7B",
+   "options": "none",
+   "allocator": "set by myron train",
+   "free_gib": 14.0,
+   "steps": 300,
+   "supervised_tokens_per_s": [17961.1, 17956.0, 18104.7],
+   "ms_per_step": [293.3, 293.4, 291.0],
+   "checkpointed_layers": 15,
+   "peak_allocated_gib": 11.52,
+   "peak_reserved_gib": 11.62,
+   "final_loss": [4.587, 4.5869, 4.5863]
+  },
+  {
+   "code": "this change",
+   "model": "Qwen/Qwen3-1.7B",
+   "options": "--grad-ckpt-fraction 1",
+   "allocator": "default",
+   "free_gib": 14.0,
+   "steps": 300,
+   "supervised_tokens_per_s": [15557.6, 15502.7, 15546.4],
+   "ms_per_step": [338.6, 339.8, 338.9],
+   "checkpointed_layers": 28,
+   "peak_allocated_gib": 4.96,
+   "peak_reserved_gib": 5.91,
+   "final_loss": [4.5867, 4.5867, 4.5867]
+  }
+ ],
+ "allocator": {
+  "note": "expandable_segments:True set in the environment, before myron train set it itself",
+  "runs": [
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-1.7B",
+    "options": "none",
+    "allocator": "default",
+    "steps": 100,
+    "supervised_tokens_per_s": [22006.4, 22002.5, 22010.3],
+    "ms_per_step": [239.8, 239.8, 239.8],
+    "checkpointed_layers": 0,
+    "peak_allocated_gib": 19.78,
+    "peak_reserved_gib": 38.12,
+    "final_loss": [4.6008, 4.6001, 4.6012]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-1.7B",
+    "options": "none",
+    "allocator": "expandable_segments:True",
+    "steps": 100,
+    "supervised_tokens_per_s": [22062.0, 22055.0, 22050.7],
+    "ms_per_step": [239.2, 239.3, 239.3],
+    "checkpointed_layers": 0,
+    "peak_allocated_gib": 19.67,
+    "peak_reserved_gib": 19.77,
+    "final_loss": [4.6011, 4.6012, 4.6003]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-8B",
+    "options": "none",
+    "allocator": "default",
+    "steps": 60,
+    "supervised_tokens_per_s": [6275.7, 6265.5, 6269.6],
+    "ms_per_step": [838.8, 840.2, 839.7],
+    "checkpointed_layers": 0,
+    "peak_allocated_gib": 55.72,
+    "peak_reserved_gib": 94.03,
+    "final_loss": [4.6025, 4.6039, 4.603]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-8B",
+    "options": "none",
+    "allocator": "expandable_segments:True",
+    "steps": 60,
+    "supervised_tokens_per_s": [6296.7, 6292.9],
+    "ms_per_step": [836.0, 836.5],
+    "checkpointed_layers": 0,
+    "peak_allocated_gib": 55.72,
+    "peak_reserved_gib": 56.0,
+    "final_loss": [4.6039, 4.6032]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-8B",
+    "options": "--batch-size 8 --grad-accum 1",
+    "allocator": "default",
+    "steps": 60,
+    "supervised_tokens_per_s": [5815.3, 5815.4, 5815.6],
+    "ms_per_step": [905.2, 905.2, 905.2],
+    "checkpointed_layers": 6,
+    "peak_allocated_gib": 83.16,
+    "peak_reserved_gib": 94.16,
+    "final_loss": [4.6049, 4.6049, 4.6043]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-8B",
+    "options": "--batch-size 8 --grad-accum 1",
+    "allocator": "expandable_segments:True",
+    "steps": 60,
+    "supervised_tokens_per_s": [5861.2, 5859.3],
+    "ms_per_step": [898.2, 898.5],
+    "checkpointed_layers": 6,
+    "peak_allocated_gib": 83.06,
+    "peak_reserved_gib": 83.51,
+    "final_loss": [4.6048, 4.6048]
+   }
+  ]
+ },
+ "queued_ema_copy": {
+  "update_ms_on_an_idle_gpu": {
+   "fe53c33": [13.21, 13.28, 13.34],
+   "this change": [1.32, 1.27, 1.3]
+  },
+  "tensors": 392,
+  "parameters": 17432576,
+  "averages_sha256": "aa8f2dec5378a1f2f3395fd2ad273dd3e481b89375214538c2eb0c4c1df0e636",
+  "runs": [
+   {
+    "code": "fe53c33",
+    "model": "Qwen/Qwen3-1.7B",
+    "options": "--grad-ckpt-fraction 0",
+    "allocator": "default",
+    "steps": 100,
+    "supervised_tokens_per_s": [20789.9, 20768.3, 20755.0],
+    "ms_per_step": [253.8, 254.1, 254.3],
+    "checkpointed_layers": 0,
+    "peak_allocated_gib": 19.75,
+    "peak_reserved_gib": 38.1,
+    "final_loss": [4.6012, 4.6009, 4.6006]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-1.7B",
+    "options": "none",
+    "allocator": "default",
+    "steps": 100,
+    "supervised_tokens_per_s": [22013.9, 21988.5, 22010.1],
+    "ms_per_step": [239.7, 240.0, 239.8],
+    "checkpointed_layers": 0,
+    "peak_allocated_gib": 19.78,
+    "peak_reserved_gib": 38.12,
+    "final_loss": [4.6009, 4.6002, 4.6014]
+   },
+   {
+    "code": "fe53c33",
+    "model": "Qwen/Qwen3-1.7B",
+    "options": "none",
+    "allocator": "default",
+    "steps": 100,
+    "supervised_tokens_per_s": [15089.0, 15041.2, 15038.0],
+    "ms_per_step": [349.7, 350.9, 350.9],
+    "checkpointed_layers": 28,
+    "peak_allocated_gib": 4.96,
+    "peak_reserved_gib": 5.99,
+    "final_loss": [4.5999, 4.6006, 4.5999]
+   },
+   {
+    "code": "this change",
+    "model": "Qwen/Qwen3-1.7B",
+    "options": "--grad-ckpt-fraction 1",
+    "allocator": "default",
+    "steps": 100,
+    "supervised_tokens_per_s": [15546.8, 15553.6, 15652.3],
+    "ms_per_step": [339.4, 339.3, 337.2],
+    "checkpointed_layers": 28,
+    "peak_allocated_gib": 4.96,
+    "peak_reserved_gib": 5.91,
+    "final_loss": [4.6012, 4.6014, 4.5998]
+   }
+  ]
+ },
+ "spare_memory": {
+  "note": "Qwen3-1.7B, default allocator. The name gives the free memory and the percentage of it left alone while the layers are chosen. With none left alone, a step ran out of memory and the run went on with every layer checkpointed",
+  "runs": [
+   {
+    "tag": "14GiB-spare-0",
+    "supervised_tokens_per_s": 15927.6,
+    "ms_per_step": 332.3,
+    "checkpointed_layers": 28,
+    "peak_reserved_gib": 13.2,
+    "final_loss": 4.5873
+   },
+   {
+    "tag": "14GiB-spare-5",
+    "supervised_tokens_per_s": 18265.9,
+    "ms_per_step": 288.4,
+    "checkpointed_layers": 14,
+    "peak_reserved_gib": 13.19,
+    "final_loss": 4.587
+   },
+   {
+    "tag": "14GiB-spare-10",
+    "supervised_tokens_per_s": 18019.3,
+    "ms_per_step": 292.4,
+    "checkpointed_layers": 15,
+    "peak_reserved_gib": 13.19,
+    "final_loss": 4.587
+   },
+   {
+    "tag": "14GiB-spare-20",
+    "supervised_tokens_per_s": 17540.1,
+    "ms_per_step": 300.4,
+    "checkpointed_layers": 18,
+    "peak_reserved_gib": 13.2,
+    "final_loss": 4.5864
+   },
+   {
+    "tag": "14GiB-all",
+    "supervised_tokens_per_s": 15523.6,
+    "ms_per_step": 339.4,
+    "checkpointed_layers": 28,
+    "peak_reserved_gib": 5.91,
+    "final_loss": 4.5873
+   },
+   {
+    "tag": "10GiB-spare-5",
+    "supervised_tokens_per_s": 16835.4,
+    "ms_per_step": 312.9,
+    "checkpointed_layers": 21,
+    "peak_reserved_gib": 9.15,
+    "final_loss": 4.5866
+   },
+   {
+    "tag": "10GiB-spare-10",
+    "supervised_tokens_per_s": 16663.8,
+    "ms_per_step": 316.2,
+    "checkpointed_layers": 22,
+    "peak_reserved_gib": 9.18,
+    "final_loss": 4.5867
+   },
+   {
+    "tag": "10GiB-all",
+    "supervised_tokens_per_s": 15539.8,
+    "ms_per_step": 339.0,
+    "checkpointed_layers": 28,
+    "peak_reserved_gib": 5.91,
+    "final_loss": 4.587
+   }
+  ]
+ },
+ "shared_memory_rule": {
+  "note": "Simulated: the rule for GPUs that share memory with the CPU, told that 14 GiB are available. Not run on a GB10 yet",
+  "run": {
+   "supervised_tokens_per_s": 18362.7,
+   "ms_per_step": 286.9,
+   "checkpointed_layers": 14,
+   "peak_reserved_gib": 12.17,
+   "final_loss": 4.5869
+  }
+ },
+ "last_layers_8": {
+  "script": "benchmarks/bench_qwen_style.py q38 a100 --last-layers 8",
+  "model": "Qwen/Qwen3.8-27B, W8 pack",
+  "median_ms_per_step_by_length": {
+   "fe53c33": {
+    "512": [401.1, 401.1, 401.1],
+    "1024": [673.4, 674.0, 674.0],
+    "2048": [1217.2, 1218.0, 1218.5]
+   },
+   "this change": {
+    "512": [162.3, 162.2, 162.3],
+    "1024": [271.4, 271.4, 271.5],
+    "2048": [470.0, 470.5, 470.7]
+   }
+  },
+  "tokens_per_s_at_2048": {
+   "fe53c33": [1682.5, 1681.4, 1680.7],
+   "this change": [4357.1, 4352.6, 4351.1]
+  },
+  "peak_allocated_gib_at_2048": {
+   "fe53c33": 35.6,
+   "this change": 34.51
+  },
+  "largest_loss_difference": 0.0021
+ },
+ "campaign_c_loop": {
+  "note": "Qwen3-1.7B, the training loop of Campaign C alone. The campaign scripts still checkpoint every layer on both sides",
+  "supervised_tokens_per_s": {
+   "fe53c33, every layer checkpointed": [14636.2, 14644.6, 14584.9],
+   "fe53c33, no layer checkpointed": [20571.3, 20535.0, 20505.7],
+   "this change, every layer checkpointed": [15176.2, 15113.9, 15166.2],
+   "this change, no layer checkpointed": [21645.0, 21615.2, 21579.8],
+   "this change, no layer checkpointed, no EMA": [22063.1, 21990.4, 22002.8],
+   "TRL 1.20.0, every layer checkpointed": [7390.2, 7477.9, 7454.8],
+   "TRL 1.20.0, no layer checkpointed": [9992.7, 9993.8, 9979.0]
+  }
+ },
+ "slice6_silence": [
+  {
+   "steps": 40,
+   "seed": 0,
+   "best_score": 0.5,
+   "hallucination_before": 1.0,
+   "hallucination_after": 0.0
+  },
+  {
+   "steps": 40,
+   "seed": 1,
+   "best_score": 0.5,
+   "hallucination_before": 1.0,
+   "hallucination_after": 0.0
+  },
+  {
+   "steps": 40,
+   "seed": 2,
+   "best_score": 0.5,
+   "hallucination_before": 1.0,
+   "hallucination_after": 0.0
+  },
+  {
+   "steps": 150,
+   "seed": 0,
+   "best_score": 1.0,
+   "hallucination_before": 1.0,
+   "hallucination_after": 0.0
+  },
+  {
+   "steps": 150,
+   "seed": 1,
+   "best_score": 1.0,
+   "hallucination_before": 1.0,
+   "hallucination_after": 0.0
+  },
+  {
+   "steps": 150,
+   "seed": 2,
+   "best_score": 1.0,
+   "hallucination_before": 1.0,
+   "hallucination_after": 0.0
+  }
+ ]
+}

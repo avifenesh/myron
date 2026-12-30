@@ -4,11 +4,49 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-30 18:55 Jerusalem · `myron train` picks activation checkpointing by itself
+
+`myron train` checkpointed every decoder layer, also on a nearly empty card. It now tries the widest micro-batch before the first step and checkpoints only the layers whose activations do not fit in free memory. This is the next step named in the entry on partial activation checkpointing.
+
+Default flags on one RTX PRO 6000 (96 GB), r16 adapters, best of three runs, supervised tok/s:
+
+| Run | fe53c33 | now | | layers checkpointed | memory held |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3-1.7B | 15,089 | 22,068 | 1.46x | 28 → 0 of 28 | 6.0 → 19.8 GiB |
+| Qwen3-8B | 4,375 | 6,290 | 1.44x | 36 → 0 of 36 | 22.7 → 56.0 GiB |
+| Qwen3-8B, `--batch-size 8 --grad-accum 1` | 4,393 | 5,862 | 1.33x | 36 → 6 of 36 | 27.2 → 83.5 GiB |
+
+When another process leaves only 14 GiB, the 1.7B run checkpoints 15 of its 28 layers and reaches 18,105 tok/s, against 15,558 with all of them. The final losses agree to 0.002.
+
+Three changes make the difference:
+
+- **The choice.** `--grad-ckpt-fraction auto` is the new default. It runs the widest micro-batch for real, first with no layer checkpointed and then by bisection. Only memory that is free at that moment counts, so a teacher server on the same card keeps what it holds. A tenth of the free memory is left alone: with 14 GiB free and nothing left alone, a run ran out of memory. If a step still does, the runner checkpoints every layer from there on and repeats the step. Other recipes can do the same with an `on_out_of_memory()` hook.
+- **The EMA.** Averaging the adapter on the CPU took 13 ms of every step while the GPU waited. The weights now leave the GPU in one queued copy and are averaged during the next step. An update takes 1.3 ms and the averages are the same to the last bit. This part alone gives 5.9% without checkpointing and 3.7% with it.
+- **The allocator.** Micro-batches differ in width, and PyTorch kept separate blocks for them: 94 GiB for the 8B run that needs 56. `myron train` now sets `PYTORCH_ALLOC_CONF=expandable_segments:True`, unless that variable is set already. Code that calls `train_causal_lm` has to set it itself, before the first CUDA allocation.
+
+What changes for a user: runs take more GPU memory than before. `--grad-ckpt-fraction 1` brings back the lowest use.
+
+On a GB10 the CPU shares the memory, and the kernel kills processes when it runs out. There the rule counts what Linux can free and leaves a fifth of the memory to the host. This is tested on the PRO 6000 with a simulated limit of 14 GiB (14 of 28 layers, 18,363 tok/s), not yet on a Spark.
+
+Also measured on this card:
+
+- `myron train-style --last-layers 8` with the full Qwen3.8 W8 pack: 470 ms instead of 1,217 ms per step at 2,048 tokens (2.6x), 271 instead of 673 at 1,024 and 162 instead of 401 at 512. The losses agree to 0.002.
+- The training loop of Campaign C on its own: 21,645 tok/s with no layer checkpointed, 14,645 on fe53c33 with all of them. TRL 1.20.0 gains from the same switch, from 7,478 to 9,994. The campaign scripts still checkpoint every layer on both sides.
+- The silence benchmark of slice 6 now trains for 150 steps. After 40 steps the model output nothing, on speech either: 0% hallucination, but a score of 0.5. After 150 it transcribes the speech rows and stays silent on noise. It scores 1.0 on three seeds.
+
+Fixed as well: `myron coserve verify` compares its unpacked integers with compressed-tensors again. The package moved that function in 0.15.0. The check was skipped from then on, and `verify` still said `exact`.
+
+Tests: 3,550 pass on the PRO 6000 and 3,442 on a Mac. One fails there, as on main: `test_vision_qual_requires_both_colors_and_label` needs the `openai` package. Not run on any machine: 18 tests that need a Qwen4 module that mlx-lm 0.32.2 does not have, one that needs a Qwen4 checkpoint, and those for exllamav3 and for the A100.
+
+Numbers: `benchmarks/receipts/auto_checkpointing_pro6000.json`. Script: `experiments/auto_checkpointing_1230/bench_train.py`.
+
+---
+
 ## 2026-12-30 08:45 Jerusalem · Correctness audit of the quantization, contract, command and tool code
 
 The audit of 26 December covered the training math. This one read the quantization toolkit, the data contracts, the commands, the adapters, the MLX runner, the drafters and the tools at fe53c33, file by file, and then looked across files for precision, reruns, atomic writes, concurrency and receipts. 200 findings were checked a second time: 197 hold, 191 of them shown by a script that runs the real code, and 3 do not. Many describe one defect from different sides. They come to about 165.
 
-This entry covers 108 of the 197. Each code fix has a test in `tests/audit_1229/` that fails on fe53c33 (1,109 cases there, controls included). The exceptions need CUDA, Triton, MLX or pyarrow, which the test machine does not have, and are skipped there.
+This entry covers 108 of the 197. Each code fix has a test in `tests/audit_1229/` that fails on fe53c33 (1,109 cases there, controls included). The exceptions need CUDA, Triton, MLX or pyarrow. The first test machine had none of them and skipped those cases. They have since passed on an RTX PRO 6000 and with MLX installed.
 
 | Area | Main defects on fe53c33 |
 | --- | --- |
@@ -32,7 +70,7 @@ What changes for a user:
 - `myron audit-leak` and the preflight fail on rows whose question they cannot read, and name the columns.
 - `myron quant export` redoes the BF16 passes and the importance matrix in every run, skips finished compressed-tensors formats, and reports `UNGATED` for an export without a gate. A `FAIL` still exits 0.
 - Routed MTP training needs more memory: by estimate 1.3 GiB more per step at hidden size 2,560 with four horizons.
-- `myron train-style --last-layers N` now back-propagates the top N blocks only. With `--last-layers 8` on a 64-block model of the Qwen3.8 layout, small and with random weights, a step takes 1.07 s instead of 2.07 s on the CPU and 0.10 s instead of 0.34 s on MPS. The losses are the same. Not timed on CUDA yet.
+- `myron train-style --last-layers N` now back-propagates the top N blocks only. With `--last-layers 8` on a 64-block model of the Qwen3.8 layout, small and with random weights, a step takes 1.07 s instead of 2.07 s on the CPU and 0.10 s instead of 0.34 s on MPS. The losses are the same. The full model on CUDA is in the entry above: up to 2.6x.
 - DFlash2 tau, co-serve TTFT, co-serve training rates and sauce ablation percentages cannot be compared with earlier logs.
 
 Still open: 58 confirmed findings of lower severity in the harvester, the speech and signature recipes, the 4090 proof, the importers and the tools; 18 in the Flash v2 files, which are being changed on another branch; 9 about published figures, which stay as they are; and 4 others: `docs/quant` links to the old drinkme layout, receipt checksum lists that name `__pycache__` files, the `asr_transducer_loss` sample on the web page, and the INT8 and INT4 drafter packers, which round their scales to FP16 after choosing the codes. The training recipes, Tether, GRPO, the loss kernels, the harvester, the campaign drivers and part of the bench scripts had no full second reading.
