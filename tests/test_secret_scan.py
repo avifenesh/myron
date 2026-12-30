@@ -84,7 +84,7 @@ def test_real_scrump_detects_nested_archive_and_record_batches_without_leaking_v
     assert scrump_exe is not None and os.access(scrump_exe, os.X_OK)
 
     pat = _synthetic_gh_pat()
-    # 1. Nested tar.gz archive containing a secret member (invisible to text-only regex pass).
+    # 1. Nested tar.gz archive containing a secret member.
     arc_dir = tmp_path / "archive_only"
     arc_dir.mkdir()
     (arc_dir / "README.md").write_text("# Clean metadata\n", encoding="utf-8")
@@ -95,9 +95,10 @@ def test_real_scrump_detects_nested_archive_and_record_batches_without_leaking_v
         info.size = len(secret_bytes)
         tf.addfile(info, io.BytesIO(secret_bytes))
 
-    # Without scrump, archive-only secret is unseen by plain-text regex fallback:
+    # Without scrump, the built-in patterns read the archive member:
     ok_no_scrump, hits_no_scrump = scan_for_secrets(arc_dir, use_scrump=False)
-    assert ok_no_scrump and hits_no_scrump == []
+    assert not ok_no_scrump
+    assert hits_no_scrump == ["capture.tar.gz:1:github_token (nested/trace.txt)"]
 
     # With scrump, format-aware tar scanning catches the nested member and blocks mark_asset:
     ok_scrump, hits_scrump = scan_for_secrets(arc_dir, use_scrump=True)

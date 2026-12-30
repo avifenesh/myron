@@ -1,18 +1,46 @@
-"""Audit of 29 December 2026: the built-in key patterns of the secret scan."""
+"""Audit of 29 December 2026: a secret scan reads every file of an asset, or names the one it could not read."""
 
 from __future__ import annotations
 
+import bz2
+import contextlib
+import gzip
+import hashlib
+import io
 import json
+import lzma
+import os
+import pickle
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from myron.contracts.secret_scan import scan_for_secrets
+from myron.contracts.data_governance import mark_asset, seal_asset, verify_asset
+from myron.contracts.library_bridge import build_sha256_manifest
+from myron.contracts.secret_scan import resolve_scrump_binary, scan_for_secrets
 
 # Synthetic shapes, no real credentials.
 HF = "hf_" + "Z9y8X7w6" * 4
+GH = "ghp_" + "A1b2C3d4" * 9
+LEAK = json.dumps({"prompt": f"HF_TOKEN={HF} GH_TOKEN={GH}"}).encode() + b"\n"
 ROW = json.dumps({"id": 1, "prompt": "a question", "response": "fine"}).encode() + b"\n"
 CLEAN = ROW * 200
+
+needs_scrump = pytest.mark.skipif(resolve_scrump_binary() is None, reason="scrump is not installed")
+needs_zstd = pytest.mark.skipif(shutil.which("zstd") is None, reason="the zstd command is not installed")
+
+
+@pytest.fixture(params=[False, pytest.param(True, marks=needs_scrump)], ids=["patterns", "scrump"])
+def use_scrump(request: pytest.FixtureRequest) -> bool:
+    return request.param
 
 
 def _dir(root: Path, files: dict[str, bytes]) -> Path:
@@ -21,6 +49,159 @@ def _dir(root: Path, files: dict[str, bytes]) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     return root
+
+
+def _tar(members: dict[str, bytes]) -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def _zip(members: dict[str, bytes]) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return out.getvalue()
+
+
+def _zst(data: bytes) -> bytes:
+    return subprocess.run(["zstd", "-q", "-c"], input=data, capture_output=True, check=True).stdout
+
+
+# R2-1, L7-1, L5-2: files above 64 MiB
+
+
+def test_file_over_64_mib_is_read_to_its_last_row(tmp_path: Path) -> None:
+    row = json.dumps({"id": "1", "prompt": "x" * 1000, "response": "ok"}).encode() + b"\n"
+    rows = 64 * 1024 * 1024 // len(row) + 1
+    ds = _dir(tmp_path / "ds", {"train.jsonl": row * rows + LEAK})
+    expected = [f"train.jsonl:{rows + 1}:huggingface_token", f"train.jsonl:{rows + 1}:github_token"]
+
+    assert scan_for_secrets(ds / "train.jsonl", use_scrump=False) == (False, expected)
+    with pytest.raises(ValueError, match=r"Refusing to mark asset .*train\.jsonl:"):
+        mark_asset(ds, asset_id="big", kind="datasets")
+
+
+def test_keys_on_the_edges_of_a_file_read_in_parts(tmp_path: Path, use_scrump: bool) -> None:
+    part = 64 * 1024
+    # One line: a key starts at every offset around the first edge, and is found once.
+    for start in range(part - len(HF) - 1, part + 12):
+        path = _dir(tmp_path, {"line.json": b"-" * start + HF.encode() + b"-" * 2 * part}) / "line.json"
+        for cap in (0, 2 * part):
+            found = scan_for_secrets(path, max_bytes_per_file=cap, use_scrump=False)
+            assert found == (False, ["line.json:1:huggingface_token"])
+
+    # Many lines: every key at its own line.
+    ds = _dir(tmp_path / "ds", {"train.jsonl": b"".join(LEAK if i % 37 == 0 else ROW for i in range(1, 9001))})
+    clean, hits = scan_for_secrets(ds, max_bytes_per_file=2 * part, use_scrump=use_scrump)
+    assert not clean
+    assert [h for h in hits if h.endswith(":huggingface_token")] == [
+        f"train.jsonl:{i}:huggingface_token" for i in range(37, 9001, 37)
+    ]
+
+
+@needs_scrump
+def test_scrump_gets_archives_and_captures_of_any_size(tmp_path: Path) -> None:
+    packet = LEAK + bytes(2048)
+    pcap = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1) + struct.pack("<IIII", 1, 0, *[len(packet)] * 2)
+    tar = _tar({"trace.txt": LEAK, "pad.bin": bytes(100_000)})
+    ds = _dir(tmp_path, {"capture.tar": tar, "net.pcap": pcap + packet})
+    clean, hits = scan_for_secrets(ds, max_bytes_per_file=1024)
+    assert not clean
+    for name in ("capture.tar", "net.pcap"):
+        assert any(h.startswith(f"{name}:scrump:github") for h in hits)
+
+
+@needs_scrump
+def test_digest_of_a_large_file_is_still_a_witness(tmp_path: Path) -> None:
+    plan = CLEAN * 20
+    index = json.dumps({"protocols": {"plan.jsonl": hashlib.sha256(plan).hexdigest()}}).encode()
+    pkg = _dir(tmp_path, {"protocols/plan.jsonl": plan, "index.json": index})
+    assert scan_for_secrets(pkg, max_bytes_per_file=1024) == (True, [])
+
+
+# R2-4: which files a directory scan reads
+
+
+NAMES = (
+    *(".env", ".env.local", ".netrc", "README", "config.ini", "id_rsa", "launch.sh", "nb.ipynb", "notes.tsv"),
+    *("rows.jsonl.bak", "run.log", "train.py", "args.jsonl", "prod.env"),
+)
+
+
+def test_directory_scan_reads_files_of_any_name(tmp_path: Path, use_scrump: bool) -> None:
+    ds = _dir(tmp_path / "ds", {name: LEAK for name in NAMES})
+    clean, hits = scan_for_secrets(ds, use_scrump=use_scrump)
+    assert not clean
+    for name in NAMES:
+        found = [h for h in hits if h.startswith(f"{name}:")]
+        assert f"{name}:1:huggingface_token" in found
+        assert scan_for_secrets(ds / name, use_scrump=use_scrump) == (False, found)
+    assert all(HF not in h and GH not in h for h in hits)
+
+
+def test_asset_with_a_dotenv_or_a_log_cannot_be_marked_or_sealed(tmp_path: Path) -> None:
+    for name in (".env", "run.log"):
+        asset = _dir(tmp_path / name.strip("."), {"train.jsonl": CLEAN, name: LEAK})
+        with pytest.raises(ValueError, match="huggingface_token"):
+            mark_asset(asset, asset_id="leaky", kind="datasets")
+        # The manifest of an asset that an older scan let through.
+        build_sha256_manifest(asset, asset_id="leaky", kind="datasets")
+        receipt = verify_asset(asset)
+        assert not receipt.passed and f"{name}:1:huggingface_token" in receipt.secret_findings
+        with pytest.raises(ValueError, match="Pre-seal verification failed"):
+            seal_asset(asset, remote_root=str(tmp_path / "archive"))
+    assert not (tmp_path / "archive").exists()
+
+
+def test_text_inside_binary_files_is_read(tmp_path: Path, use_scrump: bool) -> None:
+    noise = np.random.default_rng(0).integers(0, 256, 300_001, dtype=np.uint8).tobytes()
+    weights = (np.random.default_rng(1).standard_normal(100_000) * 0.02).astype(np.float16).tobytes()
+    ds = _dir(tmp_path / "clean", {"a.bin": noise, "b.safetensors": weights, "c.npy": bytes(100_000)})
+    assert scan_for_secrets(ds, use_scrump=use_scrump) == (True, [])
+
+    # What a trainer leaves behind: a pickled configuration with the token that was passed to it. The pickle puts
+    # the length of a string right before it, and 76, the length of the second one, is the letter L.
+    args = pickle.dumps({"lr": 1e-4, "hub_token": HF, "github": GH})
+    for shift in range(8):
+        ds = _dir(tmp_path / "leak", {"training_args.bin": noise[: 100_000 + shift] + args + noise})
+        clean, hits = scan_for_secrets(ds, max_bytes_per_file=1024, use_scrump=use_scrump)
+        assert not clean
+        assert {h.rpartition(":")[2] for h in hits} >= {"huggingface_token", "github_token"}
+        assert any(":scrump:github" in h for h in hits) == use_scrump
+
+
+def test_utf16_text_is_read(tmp_path: Path, use_scrump: bool) -> None:
+    text = "first line\r\n" + LEAK.decode()
+    ds = _dir(tmp_path, {"windows.log": text.encode("utf-16"), "be.txt": b"\xfe\xff" + text.encode("utf-16-be")})
+    clean, hits = scan_for_secrets(ds, use_scrump=use_scrump)
+    assert not clean
+    assert {"windows.log:2:huggingface_token", "be.txt:2:huggingface_token"} <= set(hits)
+
+
+def test_links_and_unreadable_paths_are_not_reported_clean(tmp_path: Path) -> None:
+    outside = _dir(tmp_path / "outside", {"rows.jsonl": LEAK})
+    ds = _dir(tmp_path / "ds", {"ok.txt": b"ok", "locked/rows.jsonl": LEAK})
+    (ds / "link.jsonl").symlink_to(outside / "rows.jsonl")
+    (ds / "linked").symlink_to(outside, target_is_directory=True)
+    (ds / "locked").chmod(0)
+    try:
+        clean, hits = scan_for_secrets(ds, use_scrump=False)
+    finally:
+        (ds / "locked").chmod(0o700)
+    assert not clean
+    assert {"link.jsonl:1:huggingface_token", "linked:0:not_scanned:linked directory"} <= set(hits)
+    if os.geteuid():
+        assert any(h.startswith("locked:0:read_error:") for h in hits)
+
+    assert not scan_for_secrets(ds / "link.jsonl", use_scrump=False)[0]
+    clean, hits = scan_for_secrets(tmp_path / "no_such_file.jsonl", use_scrump=False)
+    assert not clean and hits[0].startswith("no_such_file.jsonl:0:read_error:")
 
 
 # R2-2, L7-1: private keys without scrump
@@ -40,6 +221,215 @@ def test_private_key_headers(tmp_path: Path, kind: str) -> None:
 def test_public_pem_blocks_are_clean(tmp_path: Path, label: str) -> None:
     block = f"-----BEGIN {label}-----\n{'b3BlbnNzaC1r' * 5}\n-----END {label}-----\n".encode()
     assert scan_for_secrets(_dir(tmp_path, {"notes.txt": block}), use_scrump=False) == (True, [])
+
+
+# R2-3: compressed files and archives
+
+
+PACKERS = {
+    "gz": gzip.compress,
+    "bz2": bz2.compress,
+    "xz": lzma.compress,
+    "lzma": lambda data: lzma.compress(data, format=lzma.FORMAT_ALONE),
+    "zst": _zst,
+}
+
+
+@pytest.mark.parametrize("ext", [pytest.param(ext, marks=needs_zstd if ext == "zst" else ()) for ext in PACKERS])
+def test_compressed_shards_are_opened(tmp_path: Path, ext: str, use_scrump: bool) -> None:
+    pack = PACKERS[ext]
+    archive = _tar({"a.txt": b"ok", "n/rows.jsonl": LEAK})
+    leaky = _dir(tmp_path / "leaky", {f"rows.jsonl.{ext}": pack(CLEAN + LEAK), f"x.tar.{ext}": pack(archive)})
+    clean, hits = scan_for_secrets(leaky, use_scrump=use_scrump)
+    assert not clean
+    assert {
+        f"rows.jsonl.{ext}:201:huggingface_token",
+        f"rows.jsonl.{ext}:201:github_token",
+        f"x.tar.{ext}:1:huggingface_token (n/rows.jsonl)",
+        f"x.tar.{ext}:1:github_token (n/rows.jsonl)",
+    } <= set(hits)
+    for name in (f"rows.jsonl.{ext}", f"x.tar.{ext}"):
+        assert any(h.startswith(f"{name}:scrump:github") for h in hits) == use_scrump
+        assert not scan_for_secrets(leaky / name, use_scrump=use_scrump)[0]
+
+    shards = {f"data/train.jsonl.{ext}": pack(CLEAN), f"x.tar.{ext}": pack(_tar({"a.jsonl": CLEAN}))}
+    ds = _dir(tmp_path / "shards", shards)
+    assert scan_for_secrets(ds, use_scrump=use_scrump) == (True, [])
+    mark_asset(ds, asset_id="shards", kind="datasets")
+    assert verify_asset(ds).passed
+
+
+def test_archives_inside_archives_are_opened(tmp_path: Path, use_scrump: bool) -> None:
+    rows = {"n/rows.jsonl": LEAK}
+    ds = _dir(
+        tmp_path,
+        {
+            "gz_in.tar": _tar({"rows.jsonl.gz": gzip.compress(LEAK)}),
+            "tgz_in.tar": _tar({"ok.txt": b"ok", "in.tgz": gzip.compress(_tar(rows))}),
+            "zip_in.tar": _tar({"in.zip": _zip(rows)}),
+            "gz_in.zip": _zip({"rows.jsonl.gz": gzip.compress(LEAK)}),
+            "zip_in.zip": _zip({"in.zip": _zip(rows)}),
+            "two.tar": _tar({"ok.txt": b"ok"}) + _tar(rows),
+        },
+    )
+    clean, hits = scan_for_secrets(ds, use_scrump=use_scrump)
+    assert not clean
+    assert {h for h in hits if ":github_token" in h} == {
+        "gz_in.tar:1:github_token (rows.jsonl.gz)",
+        "tgz_in.tar:1:github_token (in.tgz!n/rows.jsonl)",
+        "zip_in.tar:1:github_token (in.zip!n/rows.jsonl)",
+        "gz_in.zip:1:github_token (rows.jsonl.gz)",
+        "zip_in.zip:1:github_token (in.zip!n/rows.jsonl)",
+        "two.tar:1:github_token (n/rows.jsonl)",
+    }
+
+
+def test_sqlite_cells_are_read(tmp_path: Path, use_scrump: bool) -> None:
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    with contextlib.closing(sqlite3.connect(ds / "trace.db")) as db:
+        db.execute('create table "a ""quoted"" name"(name text, value text, size integer)')
+        db.execute("create table clean(id integer primary key, note text)")
+        db.executemany("insert into clean values (?, ?)", ((i, f"question {i}") for i in range(500)))
+        db.commit()
+        assert scan_for_secrets(ds, use_scrump=use_scrump) == (True, [])
+
+        # Neighbouring cells touch in the file, and a long cell is cut into pages there.
+        db.execute('insert into "a ""quoted"" name" values (?, ?, ?)', ("token", HF, 1))
+        db.execute("insert into clean(note) values (?)", ("-".join([GH] * 2000),))
+        db.commit()
+    clean, hits = scan_for_secrets(ds, max_bytes_per_file=1024, use_scrump=use_scrump)
+    assert not clean
+    assert 'trace.db:2:huggingface_token (a "quoted" name)' in hits
+    assert "trace.db:501:github_token (clean)" in hits
+    assert any(h.startswith("trace.db:scrump:github") for h in hits) == use_scrump
+    packed = _dir(tmp_path / "packed", {"trace.db.gz": gzip.compress((ds / "trace.db").read_bytes())})
+    assert "trace.db.gz:501:github_token (clean)" in scan_for_secrets(packed, use_scrump=use_scrump)[1]
+
+
+def test_sqlite_file_with_open_changes_or_damage_fails_the_scan(tmp_path: Path, use_scrump: bool) -> None:
+    path = tmp_path / "kv.db"
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.execute("pragma journal_mode = wal")
+        db.create_function("known_elsewhere", 1, lambda _value: True)
+        db.execute("create table kv(name text, value text check (known_elsewhere(value)))")
+        db.execute("pragma wal_checkpoint(truncate)")
+        assert scan_for_secrets(tmp_path, use_scrump=use_scrump) == (True, [])
+        db.execute("insert into kv values ('HF_TOKEN', ?)", (HF,))
+        db.commit()
+        clean, hits = scan_for_secrets(tmp_path, use_scrump=use_scrump)
+        assert not clean
+        assert "kv.db-wal:0:not_scanned:SQLite write-ahead log, no decoder" in hits
+    # Closing the database moves the row into the file.
+    assert scan_for_secrets(tmp_path, use_scrump=False) == (False, ["kv.db:2:huggingface_token (kv)"])
+
+    data = path.read_bytes()
+    path.write_bytes(data[:2000] + bytes(40) + data[2000:])
+    clean, hits = scan_for_secrets(tmp_path, use_scrump=use_scrump)
+    assert not clean and hits[0].startswith("kv.db:0:not_scanned:"), hits
+
+
+# What cannot be read is reported
+
+
+def _damaged_tar() -> bytes:
+    data = bytearray(_tar({"a.txt": b"ok", "b.txt": LEAK}))
+    data[1024 + 148 : 1024 + 156] = b"garbage!"  # the checksum of the second header
+    return bytes(data)
+
+
+def _encrypted_zip() -> bytes:
+    data = bytearray(_zip({"rows.jsonl": LEAK}))
+    data[6] |= 1
+    data[data.index(b"PK\x01\x02") + 8] |= 1
+    return bytes(data)
+
+
+def _packed_again_and_again() -> bytes:
+    data = LEAK
+    for _ in range(40):
+        data = gzip.compress(data)
+    return data
+
+
+SEVEN_ZIP = b"7z\xbc\xaf\x27\x1c" + bytes(100)
+UNREADABLE = {
+    "cut.jsonl.gz": lambda: gzip.compress(CLEAN)[:-20],
+    "cut.jsonl.xz": lambda: lzma.compress(CLEAN)[:-20],
+    "cut.zip": lambda: _zip({"rows.jsonl": LEAK})[:-30],
+    "cut.tar": lambda: _tar({"rows.jsonl": CLEAN})[:2000],
+    "damaged.tar": _damaged_tar,
+    "damaged.db": lambda: b"SQLite format 3\x00" + b"\xff" * 5000,
+    "locked.zip": _encrypted_zip,
+    "deep.gz": _packed_again_and_again,
+    "rows.7z": lambda: SEVEN_ZIP,
+    "rows.lz4": lambda: b"\x04\x22\x4d\x18" + bytes(100),
+    "inner.tar": lambda: _tar({"ok.txt": b"ok", "rows.7z": SEVEN_ZIP}),
+}
+
+
+@pytest.mark.parametrize("name", UNREADABLE)
+def test_file_that_cannot_be_read_fails_the_scan(tmp_path: Path, name: str, use_scrump: bool) -> None:
+    ds = _dir(tmp_path, {"train.jsonl": CLEAN, name: UNREADABLE[name]()})
+    clean, hits = scan_for_secrets(ds, use_scrump=use_scrump)
+    assert not clean
+    assert hits and all(h.startswith(f"{name}:0:") for h in hits)
+    assert scan_for_secrets(ds / name, use_scrump=use_scrump) == (clean, hits)
+    with pytest.raises(ValueError, match="Refusing to mark"):
+        mark_asset(ds, asset_id="unread", kind="datasets")
+
+
+@needs_zstd
+def test_zstd_frames_damage_and_a_missing_decoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # pzstd starts a file with a frame that a decoder skips.
+    skipped = struct.pack("<II", 0x184D2A50, 4) + b"size"
+    path = _dir(tmp_path, {"rows.jsonl.zst": skipped + _zst(CLEAN) + _zst(LEAK)}) / "rows.jsonl.zst"
+    assert "rows.jsonl.zst:201:github_token" in scan_for_secrets(path, use_scrump=False)[1]
+
+    path.write_bytes(_zst(CLEAN)[:-20])
+    clean, hits = scan_for_secrets(path, use_scrump=False)
+    assert not clean and hits[0].startswith("rows.jsonl.zst:0:not_scanned:")
+
+    path.write_bytes(_zst(CLEAN))
+    assert scan_for_secrets(path, use_scrump=False) == (True, [])
+    monkeypatch.setattr("myron.contracts.secret_scan.shutil.which", lambda _name: None)
+    clean, hits = scan_for_secrets(path, use_scrump=False)
+    assert not clean and hits[0].startswith("rows.jsonl.zst:0:not_scanned:")
+
+
+def test_parquet_without_pyarrow_fails_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    ds = _dir(tmp_path, {"train.parquet": b"PAR1" + bytes(100) + b"PAR1"})
+    clean, hits = scan_for_secrets(ds, use_scrump=False)
+    assert not clean and hits[0].startswith("train.parquet:0:not_scanned:")
+
+
+def test_parquet_rows_are_read(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    rows = [{"text": f"row {i}", "meta": {"tags": ["ok"], "raw": b"\x89PNG"}} for i in range(3000)]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "train.parquet", compression="zstd")
+    assert scan_for_secrets(tmp_path, use_scrump=False) == (True, [])
+    rows[2500]["meta"]["tags"] = ["ok", HF]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "train.parquet", compression="zstd")
+    assert scan_for_secrets(tmp_path, use_scrump=False) == (False, ["train.parquet:2501:huggingface_token"])
+    (tmp_path / "train.parquet").write_bytes(b"PAR1" + bytes(100) + b"PAR1")
+    clean, hits = scan_for_secrets(tmp_path, use_scrump=False)
+    assert not clean and hits[0].startswith("train.parquet:0:not_scanned:")
+
+
+# Found while reading files above 64 MiB: scrump takes pieces of an image for keys
+
+
+@needs_scrump
+def test_piece_of_a_base64_payload_is_not_a_key(tmp_path: Path) -> None:
+    piece = "AIza" + "Sy4" * 11 + "Sy"  # the shape of a Google key
+    payload = "iVBORw0KGgo" * 200 + piece + "AAAANSUhEUg" * 200
+    rows = json.dumps({"image": f"data:image/png;base64,{payload}"}).encode()
+    assert scan_for_secrets(_dir(tmp_path / "image", {"rows.jsonl": rows})) == (True, [])
+    # On its own it is reported.
+    clean, hits = scan_for_secrets(_dir(tmp_path / "key", {"rows.jsonl": json.dumps({"key": piece}).encode()}))
+    assert not clean and "rows.jsonl:scrump:google_api_key" in hits
 
 
 # Found on the way: a key right after an escaped character of a JSON row
