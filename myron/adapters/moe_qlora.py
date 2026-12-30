@@ -32,6 +32,7 @@ import json
 import math
 import os
 import shutil
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -712,13 +713,13 @@ def _unsupported_experts(mod: nn.Module) -> str | None:
     return f"it also owns {sorted(other)}" if other else None
 
 
-def _experts_to_wrap(trunk: nn.Module, *, required: bool) -> list[tuple[str, nn.Module, str, nn.Module]]:
+def _experts_to_wrap(trunk: nn.Module, *, wanted: bool) -> list[tuple[str, nn.Module, str, nn.Module]]:
     """(name, parent, attribute, module) of every expert bank `MoeExpertsLoRA` can replace.
 
-    When 4-bit storage or expert LoRA is `required`, a bank that cannot be replaced is an error: leaving it dense
-    and unadapted would silently drop most of the request. Otherwise the HF module keeps running as it is.
+    The other banks stay dense and frozen. When 4-bit storage or expert LoRA is `wanted`, a warning says so.
     """
     banks: list[tuple[str, nn.Module, str, nn.Module]] = []
+    kept: dict[tuple[str, str], list[str]] = {}
     for name, mod in trunk.named_modules():
         if not is_hf_3d_experts_module(mod):
             continue
@@ -726,11 +727,14 @@ def _experts_to_wrap(trunk: nn.Module, *, required: bool) -> list[tuple[str, nn.
         if reason is None:
             parent_path, _, attr = name.rpartition(".")
             banks.append((name, trunk.get_submodule(parent_path) if parent_path else trunk, attr, mod))
-        elif required:
-            raise TypeError(
-                f"{type(mod).__name__} at {name!r} cannot be stored in 4-bit or given expert LoRA: {reason}. Pass "
-                "load_in_4bit=False and lora_moe_experts=False to keep these experts frozen as they are"
-            )
+        elif wanted:
+            kept.setdefault((type(mod).__name__, reason), []).append(name)
+    for (kind, reason), names in kept.items():
+        more = f" and {len(names) - 1} more" if len(names) > 1 else ""
+        warnings.warn(
+            f"{kind} at {names[0]!r}{more} stay dense and frozen, without 4-bit storage or expert LoRA: {reason}",
+            stacklevel=4,
+        )
     return banks
 
 
@@ -762,6 +766,14 @@ def _is_dense_linear(mod: nn.Module) -> bool:
     """
     cls = type(mod)
     return isinstance(mod, nn.Linear) and (cls.forward is nn.Linear.forward or cls.__name__ == "FalconLinear")
+
+
+def _why_no_lora(name: str, mod: nn.Module, in_fp32: Callable[[str], bool]) -> str | None:
+    """Why a linear layer of a trunk cannot carry LoRA, or None if it can. `in_fp32` is `_kept_in_fp32(trunk)`."""
+    if in_fp32(name):
+        return "it is on the model's keep-in-FP32 list, and its caller may read its `.weight`"
+    quantized = isinstance(mod, QuantizedLinear4bit) or type(mod).__module__.startswith("bitsandbytes.")
+    return None if quantized or _is_dense_linear(mod) else "it is not a plain linear layer"
 
 
 def _resolve_safetensors_map(snapshot_dir: Path) -> dict[str, Path]:
@@ -1030,7 +1042,7 @@ def _stream_load_quantized_trunk(
     trunk.to("meta")
 
     expert_rank = lora_r if lora_moe_experts else 0
-    expert_banks = _experts_to_wrap(trunk, required=load_in_4bit or expert_rank > 0)
+    expert_banks = _experts_to_wrap(trunk, wanted=load_in_4bit or expert_rank > 0)
 
     with contextlib.closing(_TrunkCheckpoint(snapshot_dir, trunk)) as checkpoint:
         # 1. Replace 3D fused MoE expert modules and stream expert weights one expert at a time (< 16 MiB RAM).
@@ -1157,12 +1169,7 @@ def _inject_2d_lora_adapters(
         if isinstance(mod, (nn.Linear, QuantizedLinear4bit)):
             t_name = _canonical_lora_target_name(name)
             if is_all or matches_lora_target(name, lora_targets) or matches_lora_target(t_name, lora_targets):
-                quantized = isinstance(mod, QuantizedLinear4bit) or type(mod).__module__.startswith("bitsandbytes.")
-                stays_plain = None
-                if in_fp32(name):
-                    stays_plain = "it is on the model's keep-in-FP32 list, and its caller may read its `.weight`"
-                elif not quantized and not _is_dense_linear(mod):
-                    stays_plain = "it is not a plain linear layer"
+                stays_plain = _why_no_lora(name, mod, in_fp32)
                 if stays_plain and is_all:
                     continue
                 if stays_plain:
@@ -1214,7 +1221,7 @@ def wrap_hf_signature_backbone(
     )
     expert_rank = lora_r if lora_moe_experts else 0
 
-    for _, parent, attr, raw_exp in _experts_to_wrap(backbone, required=load_in_4bit or expert_rank > 0):
+    for _, parent, attr, raw_exp in _experts_to_wrap(backbone, wanted=load_in_4bit or expert_rank > 0):
         setattr(
             parent,
             attr,

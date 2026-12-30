@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import sys
+import warnings
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -558,6 +559,27 @@ def test_linear_subclass_with_its_own_forward_is_left_alone(tmp_path: Path) -> N
         _classifier(model, lora_r=4, lora_targets=("o_a_proj",))
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "glm_moe_dsa", "hy_v4"])
+def test_causal_lm_trains_with_all_linear_around_the_layers_that_cannot_carry_lora(model_type: str) -> None:
+    """Review of 30 December: only the signature loader left these layers out, and `myron train` still failed on them."""
+    config = {**DECODER, "num_key_value_heads": 4, **MOE, **({} if model_type == "deepseek_v4" else {"index_topk": 4})}
+    torch.manual_seed(0)
+    model = hf.AutoModelForCausalLM.from_config(hf.AutoConfig.for_model(model_type, **config)).float()
+    ids = _ids(2, 24)  # rows longer than index_topk, so that the indexer selects tokens
+    with torch.no_grad():
+        want = model.eval()(ids).logits
+    wrapped = myron_hf.wrap_hf_causal_lm(
+        model, lora_r=4, dtype=torch.float32, device="cpu", gradient_checkpointing=False, load_tokenizer=False
+    )
+    logits = F.linear(wrapped.backbone_fn(ids), wrapped.lm_head_weight)
+    torch.testing.assert_close(logits, want, atol=1e-5, rtol=1e-5)
+    logits.square().mean().backward()
+    adapted = {n for n, m in wrapped.trunk.named_modules() if isinstance(m, LoRALinear)}
+    assert {n.rpartition(".")[2] for n in adapted} >= {"gate_proj", "up_proj", "down_proj"}
+    plain = ("o_a_proj", "compressor.", "indexer.weights_proj")
+    assert not [n for n in adapted if any(part in n for part in plain)]
+
+
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "hy_v4"])
 def test_sparse_attention_indexer_is_neither_quantized_nor_adapted(model_type: str) -> None:
     """The indexer casts its input to `weights_proj.weight.dtype`, so transformers keeps that layer out of 4-bit."""
@@ -624,16 +646,27 @@ def test_wrapping_in_4bit_frees_the_original_banks() -> None:
     assert all(ref() is None for ref in banks)
 
 
-def test_trunk_with_unsupported_experts_is_refused_or_left_as_it_is() -> None:
-    model = _model("gpt_oss", **DECODER, **MOE)
+@pytest.mark.parametrize("model_type", ["gpt_oss", "nemotron_h"])
+@pytest.mark.parametrize("from_path", [False, True])
+def test_experts_that_cannot_be_wrapped_stay_dense_and_frozen(tmp_path: Path, model_type: str, from_path: bool) -> None:
+    """Review of 30 December: the default call refused trunks that it used to load without a word about their experts."""
+    model = _model(model_type, **DECODER, **MOE)
     ref = _hidden(model)
-    common = {"compute_dtype": torch.float32, "lora_r": 4, "lora_dropout": 0.0, "gradient_checkpointing": False}
-    for asked in ({"load_in_4bit": True, "lora_moe_experts": False}, {"load_in_4bit": False, "lora_moe_experts": True}):
-        with pytest.raises(TypeError, match="GptOssExperts"):
-            wrap_hf_signature_backbone(model, **common, **asked)
-        assert torch.equal(_hidden(model), ref)
-    trunk = wrap_hf_signature_backbone(model, **common, load_in_4bit=False, lora_moe_experts=False)
-    torch.testing.assert_close(_hidden(trunk), ref, atol=1e-6, rtol=1e-6)
+    banks = {n: m for n, m in model.named_modules() if mq.is_hf_3d_experts_module(m)}
+    model.save_pretrained(tmp_path)
+    for four_bit, expert_lora in ((True, True), (True, False), (False, True)):
+        source = tmp_path if from_path else copy.deepcopy(model)
+        with pytest.warns(UserWarning, match=rf"{type(next(iter(banks.values()))).__name__}.* stay dense and frozen"):
+            trunk = _classifier(source, lora_r=4, load_in_4bit=four_bit, lora_moe_experts=expert_lora).backbone
+        for name, bank in banks.items():
+            kept = trunk.get_submodule(name)
+            assert type(kept) is type(bank) and not any(p.requires_grad for p in kept.parameters())
+            assert all(map(torch.equal, kept.parameters(), bank.parameters()))
+        assert any(isinstance(m, LoRALinear) for m in trunk.modules())
+        torch.testing.assert_close(_hidden(trunk), ref, atol=float("inf") if four_bit else 1e-6, rtol=1e-6)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _classifier(tmp_path if from_path else model, lora_r=4, load_in_4bit=False, lora_moe_experts=False)
 
 
 # =====================================================================================

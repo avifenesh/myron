@@ -21,6 +21,7 @@ from safetensors.torch import load_file, save_file
 from torch import Tensor
 
 from myron.adapters.lora import LoRALinear, inject_lora, matches_lora_target, merged_lora, pattern_value
+from myron.adapters.moe_qlora import _kept_in_fp32, _why_no_lora
 from myron.adapters.sidecars import DeltaSidecar
 
 DEFAULT_LORA_TARGETS: tuple[str, ...] = (
@@ -376,10 +377,14 @@ def wrap_hf_causal_lm(
     model.requires_grad_(False)
     lora_root = _resolve_lora_text_root(trunk)
     if lora_r > 0:
+        plain: list[str] = []
         if lora_targets == "all-linear":
             resolved_targets: Sequence[str] | str = _discover_all_linear_leaf_names(
                 lora_root, exclude_Module=head_linear
             )
+            in_fp32 = _kept_in_fp32(lora_root)
+            linear = ((name, mod) for name, mod in lora_root.named_modules() if isinstance(mod, nn.Linear))
+            plain = [name for name, mod in linear if _why_no_lora(name, mod, in_fp32)]
         elif isinstance(lora_targets, str):
             resolved_targets = lora_targets
         else:
@@ -392,6 +397,7 @@ def wrap_hf_causal_lm(
             dropout=lora_dropout,
             use_rslora=use_rslora,
             use_dora=use_dora,
+            exclude_modules=plain,
         )
         if n_inj == 0:
             raise ValueError(
