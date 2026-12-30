@@ -79,14 +79,15 @@ def _texts(args):
 
 def _request(args, fmt, source, data, gpu):
     """The part of a receipt that is known before the export: what it is made from, and how."""
+    skipped = "--no-gate" if args.no_gate else formats.vllm_gate_blocked(fmt, gpu.get("capability"))
+    read = dict(calibration=fmt.calibrated, heldout=not skipped)
     request = dict(receipt_version=receipt.VERSION, **source, format=fmt.name, scheme=fmt.scheme,
-                   algorithm=fmt.algorithm, data=data)
+                   algorithm=fmt.algorithm, data={k: v for k, v in data.items() if read[k]})
     if fmt.kind == "compressed":
         request.update(ignore=[*formats.DEFAULT_IGNORE, *args.ignore], trust_remote_code=args.trust_remote_code)
         if fmt.calibrated:
             request.update(calib_samples=args.calib_samples or CALIB_SAMPLES,
                            calib_length=args.calib_length or CALIB_LENGTH)
-    skipped = "--no-gate" if args.no_gate else formats.vllm_gate_blocked(fmt, gpu.get("capability"))
     if skipped:
         request["gate"] = dict(skipped=skipped)
     else:
@@ -94,11 +95,20 @@ def _request(args, fmt, source, data, gpu):
     return request
 
 
-def _finished(out, request):
-    """The receipt of a finished export of this same request whose files are still the ones it lists, or None."""
-    done = receipt.finished(out)
-    same = done and all(done.get(k) == v for k, v in request.items())
-    return done if same and receipt.files(out, done["files"]) == done["files"] else None
+def _difference(out, request):
+    """Why the content of `out` is not a finished export of this same request, or None when it is."""
+    done = receipt.read(out)
+    if done is None:
+        return "it has no receipt"
+    if "failed" in done:
+        return f"its last attempt failed: {done['failed'].splitlines()[0][:200]}"
+    if done.get("receipt_version") != receipt.VERSION:
+        return "its receipt is from an earlier version of Myron, which could record another export's gate numbers"
+    if other := [k for k, v in request.items() if done.get(k) != v]:
+        return f"its receipt differs in {', '.join(other)}"
+    if receipt.files(out, done["files"]) != done["files"]:
+        return "its files are not the ones its receipt lists"
+    return None
 
 
 def _check_disk(out, fmts, src):
@@ -134,16 +144,15 @@ def run(args):
         out, request = args.out / fmt.name, _request(args, fmt, source, data, gpu)
         if fmt.kind != "compressed" or not compressed.occupied(out):
             todo.append((fmt, request))
-        elif done := _finished(out, request):
-            results[fmt.name] = _summary(done)
-            judged = done["verdict"]["verdict"]
-            print(f"{fmt.name}: already exported, verdict {judged} -> {out / receipt.NAME}", flush=True)
+        elif why := _difference(out, request):
+            taken.append(f"{out} is not empty, and {why}")
         else:
-            taken.append(str(out))
+            results[fmt.name] = _summary(receipt.read(out))
+            judged = results[fmt.name]["verdict"]["verdict"]
+            print(f"{fmt.name}: already exported, verdict {judged} -> {out / receipt.NAME}", flush=True)
     if taken:
-        raise ValueError(f"{', '.join(taken)}: not empty, and not a finished export of this same request. Nothing was "
-                         "exported. Leave the format out to keep what is there, delete it to export it again, or "
-                         "choose another --out")
+        raise ValueError(f"{'; '.join(taken)}. Nothing was exported. Leave the format out to keep what is there, "
+                         "delete it to export it again, or choose another --out")
     if not todo:
         return results
 
@@ -192,16 +201,20 @@ def _gguf_name(source, fmt):
     return f"{Path(source).name}-{fmt.scheme}.gguf"
 
 
-def _write_receipt(out, fmt, rec):
-    """Write `rec` as the receipt of `out`. A GGUF folder can hold several models: myron-export.json is the last
-    one's, and the receipt it replaces moves beside the file it describes."""
+def _write_receipt(out, fmt, rec, made=None):
+    """Write `rec` as the receipt of `out`, and put the finished GGUF `made` in its place there. A GGUF folder can
+    hold several models: myron-export.json is the last one's, and the receipt it replaces moves beside the file it
+    describes."""
     if fmt.kind != "gguf":
         return receipt.write(out, rec)
-    file, last = _gguf_name(rec["source"], fmt), receipt.read(out)
+    file, last, moves = _gguf_name(rec["source"], fmt), receipt.read(out), []
+    if made:
+        rec = dict(rec, files=receipt.files(made.parent, [file]))
+        moves.append((made, out / file))
     other = last and _gguf_name(last["source"], fmt)
-    if last and other != file and not ("failed" in rec and "failed" not in last):
-        (out / receipt.NAME).replace(out / f"{other}.{receipt.NAME}")
-    path = receipt.write(out, rec, names=[file])
+    if last and other != file and not ("failed" in rec and receipt.finished(out, file)):
+        moves.append((out / receipt.NAME, out / f"{other}.{receipt.NAME}"))
+    path = receipt.write(out, rec, file, moves)
     if path.name == receipt.NAME:
         (out / f"{file}.{receipt.NAME}").unlink(missing_ok=True)
     return path
@@ -210,7 +223,7 @@ def _write_receipt(out, fmt, rec):
 def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, shared):
     out = args.out / fmt.name
     start = time.perf_counter()
-    skipped = "gate" in rec
+    skipped, made = "gate" in rec, None
     if fmt.kind == "compressed":
         rec["export"] = compressed.export(src, fmt, out, cal_ids, ignore=rec["ignore"],
                                           trust_remote_code=args.trust_remote_code)
@@ -251,9 +264,9 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
                 shared["imatrix"] = work / "imatrix.gguf", size
             imat, size = shared["imatrix"]
         rec["export"] = dict(seconds=gguf.quantize(bin_dir, base, made, fmt.scheme, imat), imatrix=size)
-        # A finished export stays in place until the one that replaces it is finished too. Without one, the file
-        # goes there now, so that a gate that crashes leaves it beside its failure record.
-        if receipt.finished(out) is None:
+        # Beside finished exports the file waits in the work directory until it is finished too. Without any it goes
+        # to its place now, so that a gate that crashes leaves it beside its failure record.
+        if receipt.finished(out, target.name) is None:
             made = Path(shutil.move(made, target))
         label = gguf.LLAMA_CPP_TAG if commit == gguf.LLAMA_CPP_COMMIT else "unpinned"
         rec["versions"] = dict(llama_cpp=label, llama_cpp_commit=commit,
@@ -267,11 +280,10 @@ def _one(args, fmt, rec, src, cal_texts, held_texts, cal_ids, held_ids, work, sh
             rec["verdict"] = verdict.judge(fmt, rec["gate"])
             if rec["verdict"]["verdict"] == "FAIL" and not args.no_repair:
                 rec["repair"] = _repair_gguf(gguf, bin_dir, base, made, fmt, imat, held_txt, work, args, rec)
-        shutil.move(made, target)
     if skipped:
         rec["verdict"] = verdict.judge(fmt, rec["gate"])
     rec["wall_seconds"] = round(time.perf_counter() - start, 1)
-    path = _write_receipt(out, fmt, rec)
+    path = _write_receipt(out, fmt, rec, made)
     result = _summary(rec)
     print(f"{fmt.name}: {json.dumps(result, default=str)[:400]} -> {path}", flush=True)
     return result

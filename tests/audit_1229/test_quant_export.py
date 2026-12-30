@@ -443,8 +443,16 @@ def test_the_same_command_again_makes_only_what_is_missing(lab, tmp_path, monkey
     assert record(out, "gguf-q8_0")["verdict"]["verdict"] == "PASS"
 
 
-@pytest.mark.parametrize("change", ["settings", "checkpoint", "held-out text", "gate", "exported file"])
-def test_a_finished_export_of_something_else_is_refused_and_left_alone(lab, tmp_path, capsys, change):
+@pytest.mark.parametrize("change, reason", [
+    ("settings", "differs in ignore."),
+    ("checkpoint", "differs in source_files."),
+    ("held-out text", "differs in data."),
+    ("gate", "differs in data, gate_windows, gate_length."),
+    ("exported file", "files are not the ones its receipt lists"),
+    ("older receipt", "receipt is from an earlier version"),
+    ("no receipt", "has no receipt"),
+])
+def test_a_finished_export_of_something_else_is_refused_and_left_alone(lab, tmp_path, capsys, change, reason):
     model, out, extra = lab.model("model-A"), tmp_path / "exports", ()
     assert lab.export(model, "fp8", out, *(("--no-gate",) if change == "gate" else ())) == 0
     if change == "settings":
@@ -455,12 +463,41 @@ def test_a_finished_export_of_something_else_is_refused_and_left_alone(lab, tmp_
         lab.text("held", rows=21)
     elif change == "exported file":
         (out / "fp8" / "config.json").write_text("{}")
+    elif change == "older receipt":
+        older = {k: v for k, v in record(out, "fp8").items() if k != "receipt_version"}
+        (out / "fp8" / "myron-export.json").write_text(json.dumps(older))
+    elif change == "no receipt":
+        (out / "fp8" / "myron-export.json").unlink()
     before = contents(out)
     lab.scored()
     status = lab.export(model, "nvfp4,fp8", out, *extra)
     assert contents(out) == before
     assert status == 2 and lab.scored() == []
-    assert str(out / "fp8") in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert str(out / "fp8") in said and reason in said
+
+
+def test_a_checkpoint_whose_gate_failed_is_refused_as_such(lab, tmp_path, capsys):
+    model, works = lab.model("model-A"), lab.vllm_python
+    lab.vllm_python = _executable(tmp_path / "python", "#!/bin/sh\necho out of memory; exit 1\n")
+    assert lab.export(model, "fp8", tmp_path) == 1
+    lab.vllm_python = works
+    assert lab.export(model, "fp8", tmp_path) == 2
+    assert "last attempt failed: RuntimeError: vLLM scoring failed" in capsys.readouterr().err
+
+
+def test_a_text_an_export_never_reads_is_not_part_of_its_request(lab, tmp_path):
+    model = lab.model("model-A")
+    assert lab.export(model, "fp8", tmp_path / "gated") == 0
+    assert list(record(tmp_path / "gated", "fp8")["data"]) == ["heldout"]
+    lab.scored()
+    assert lab.export(model, "fp8,nvfp4", tmp_path / "gated", cal=lab.cal2) == 0
+    assert str(tmp_path / "gated" / "fp8") not in lab.scored()
+    assert record(tmp_path / "gated", "nvfp4")["data"]["calibration"]["path"] == str(lab.cal2)
+
+    assert lab.export(model, "nvfp4", tmp_path / "ungated", "--no-gate") == 0
+    assert list(record(tmp_path / "ungated", "nvfp4")["data"]) == ["calibration"]
+    assert lab.export(model, "nvfp4", tmp_path / "ungated", "--no-gate", held=lab.held2) == 0
 
 
 def test_a_finished_export_of_a_hub_model_is_known_by_its_revision(lab, hub, tmp_path):
@@ -557,6 +594,78 @@ def test_ggufs_of_two_models_in_one_folder_keep_a_receipt_each(lab, tmp_path):
     assert lab.export(first, "gguf-q8_0", tmp_path) == 0
     assert record(tmp_path, "gguf-q8_0")["source"] == str(first) and not older.exists()
     assert json.loads((folder / "model-B-Q8_0.gguf.myron-export.json").read_text()) == latest
+
+
+@pytest.mark.parametrize("since", ["the second one was deleted", "the second one failed", "the second one was stopped"])
+def test_a_failed_attempt_leaves_an_older_export_alone(lab, tmp_path, monkeypatch, since):
+    first, second, folder = lab.model("model-A"), lab.model("model-B"), tmp_path / "gguf-q8_0"
+    assert lab.export(first, "gguf-q8_0", tmp_path) == 0
+    if since == "the second one was stopped":
+        with monkeypatch.context() as patch:
+            _stop_while_hashing(patch, "model-B-Q8_0.gguf")
+            with pytest.raises(KeyboardInterrupt):
+                lab.export(second, "gguf-q8_0", tmp_path)
+    else:
+        assert lab.export(second, "gguf-q8_0", tmp_path) == 0
+        (folder / "model-B-Q8_0.gguf").unlink()
+        (folder / "myron-export.json").unlink()
+    if since == "the second one failed":
+        (lab.llama / "fail-llama-perplexity").touch()
+        assert lab.export(second, "gguf-q8_0", tmp_path) == 1
+        assert "disk full" in record(tmp_path, "gguf-q8_0")["failed"]
+    before = contents(folder)
+    assert before["model-A-Q8_0.gguf"] == b"Q8_0[BF16[model-A]]"
+
+    (first / "weights.txt").write_text("step-2000")
+    (lab.llama / "fail-llama-perplexity").touch()
+    assert lab.export(first, "gguf-q8_0", tmp_path) == 1
+    after = contents(folder)
+    failure = json.loads(after.pop("myron-export.failed.json", "{}"))
+    assert after == before
+    assert failure["source"] == str(first) and "disk full" in failure["failed"] and failure["files"] == {}
+
+    assert lab.export(first, "gguf-q8_0", tmp_path) == 0
+    assert (folder / "model-A-Q8_0.gguf").read_text() == "Q8_0[BF16[step-2000]]"
+    assert record(tmp_path, "gguf-q8_0")["files"] == receipt.files(folder, ["model-A-Q8_0.gguf"])
+    assert not (folder / "model-A-Q8_0.gguf.myron-export.json").exists()
+
+
+def _stop_while_hashing(patch, name):
+    real = receipt.sha256
+
+    def sha256(path):
+        if Path(path).name == name:
+            raise KeyboardInterrupt
+        return real(path)
+
+    patch.setattr(receipt, "sha256", sha256)
+
+
+@pytest.mark.parametrize("trouble", ["stopped while the new file is hashed", "no space for the receipt"])
+def test_a_gguf_takes_its_place_only_with_its_receipt(lab, tmp_path, monkeypatch, trouble):
+    model, folder = lab.model("model-A"), tmp_path / "gguf-q8_0"
+    assert lab.export(model, "gguf-q8_0", tmp_path) == 0
+    before = contents(folder)
+    (model / "weights.txt").write_text("step-2000")
+    with monkeypatch.context() as patch:
+        if trouble.startswith("stopped"):
+            _stop_while_hashing(patch, "model-A-Q8_0.gguf")
+            with pytest.raises(KeyboardInterrupt):
+                lab.export(model, "gguf-q8_0", tmp_path)
+        else:
+            real, full = Path.write_text, [True]
+
+            def write_text(path, *args, **kwargs):
+                if path.suffix == ".part" and full:
+                    full.clear()
+                    raise OSError(28, "No space left on device")
+                return real(path, *args, **kwargs)
+
+            patch.setattr(Path, "write_text", write_text)
+            assert lab.export(model, "gguf-q8_0", tmp_path) == 1
+    after = contents(folder)
+    after.pop("myron-export.failed.json", None)
+    assert after == before
 
 
 def test_a_gguf_that_fails_its_gate_is_kept_with_its_repair_attempts(lab, tmp_path):

@@ -5,6 +5,7 @@ import importlib.metadata as md
 import json
 from pathlib import Path
 import platform
+import shutil
 
 NAME = "myron-export.json"
 FAILED = "myron-export.failed.json"
@@ -58,29 +59,42 @@ def gpu():
     return dict(name=platform.processor() or platform.machine())
 
 
-def read(out):
+def read(out, name=NAME):
     """The receipt in `out`, or None when there is none or only part of one, as a full disk leaves it."""
     try:
-        return json.loads((Path(out) / NAME).read_text())
+        return json.loads((Path(out) / name).read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
 
-def finished(out):
-    """The receipt of the finished export in `out`, or None."""
-    record = read(out)
-    return record if record and "failed" not in record else None
+def finished(out, file=None):
+    """The receipt of a finished export in `out` that a failed attempt must leave alone, or None. For a GGUF `file`
+    that is myron-export.json, whichever model it is about, or the receipt beside the file."""
+    for name in (NAME, f"{file}.{NAME}") if file else (NAME,):
+        record = read(out, name)
+        if record and "failed" not in record:
+            return record
+    return None
 
 
-def write(out, record, names=None):
+def write(out, record, file=None, moves=()):
     """Write the receipt of an export, or the record of a failed one, which has the key `failed`. A failure never
-    replaces the receipt of a finished export: it goes to myron-export.failed.json beside it."""
+    replaces the receipt of a finished export: it goes to myron-export.failed.json beside it.
+
+    A GGUF receipt is about one `file`. `moves` are (from, to) pairs that belong to the receipt. They happen when it
+    is complete on disk: whatever fails or is interrupted before that leaves the older files and receipts in place."""
     out, failed = Path(out), "failed" in record
-    beside = failed and finished(out) is not None
-    record = dict(record, files={} if beside else files(out, names))
+    beside = failed and finished(out, file) is not None
+    listed = {} if beside else record.get("files") or files(out, [file] if file else None)
     path = out / (FAILED if beside else NAME)
     part = path.with_suffix(".part")
-    part.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    try:
+        part.write_text(json.dumps(dict(record, files=listed), indent=2, allow_nan=False) + "\n")
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    for old, new in moves:
+        shutil.move(old, new)
     part.replace(path)
     if not failed:
         (out / FAILED).unlink(missing_ok=True)
