@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time what a warm oMLX prefix cache saves: a cold long prompt, the next turn, a sibling task, a repeat, and the
+"""Time what a warm oMLX prefix cache saves: a first long prompt, the next turn, a sibling task, a repeat, and the
 same prompt after a server restart.
 
 usage: cache_probe.py PORT MODEL PANEL.jsonl --size 100000 --session NAME --phase first|restart --out FILE
@@ -13,6 +13,11 @@ Every request is streamed. Per request the report holds two times to the first t
   ttft_s         the server's own figure (usage.time_to_first_token), under the key the earlier receipts used.
 model_load_s is the load time the server reports (it reports loads above one second, else null), server_total_s
 its own total, wall_s this client's clock for the whole request.
+
+The first row is called cold, or first_cached when the server restored part of the prompt from an earlier run of the
+session (a server that reports no figure leaves cached_tokens null under cold). next_turn follows the model's visible
+answer, or a fixed one of about 300 words when there was none, as when --max-tokens ends inside the reasoning. Its
+row says which ("assistant": "model" or "fixed") and how long that answer was (assistant_chars).
 """
 import argparse
 import json
@@ -22,6 +27,31 @@ import urllib.request
 TASK_A = "Write a detailed, well organized summary of the text above in about 300 words."
 TASK_B = "List the ten most important named people, places or works in the text above, one line each."
 FOLLOW = "Now give the same summary as five short bullet points."
+# The answer the next turn follows when the model showed none: it adds as many new tokens as a real one.
+ANSWER = """The text above is a set of encyclopedia articles, placed one after another without a common theme. Each \
+article opens with a short definition of its subject and then moves through that subject in sections, so the \
+collection reads as a series of separate portraits and not as one argument.
+
+People take up the largest share. The biographies follow a similar order: family and early years, education, the work \
+that made the person known, the later career, and the judgement of critics and historians. They rely on dates, places \
+and the titles of works to keep the account in sequence.
+
+A second group covers places and structures. These articles give the location first, then the history of settlement \
+or construction, and then the present use. Figures for area, height, population and cost appear often, usually with \
+the source they were taken from.
+
+A third group deals with nature. Species are introduced by their scientific name, their appearance and their range, \
+followed by diet, reproduction and conservation status. The language is more technical here, and the authors state \
+clearly where the evidence is thin or where specialists disagree.
+
+The remaining articles describe events and works of art: battles, storms, sports seasons, songs, films and games. \
+They explain the background, give a short account of what happened, and end with the consequences or the reception. \
+Reviews are quoted in brief, both favourable and critical, and sales or casualty figures are compared with earlier \
+cases.
+
+Across the whole text the tone stays neutral. Claims are tied to sources, opinions are attributed to the people who \
+held them, and uncertain points are marked as such. A reader who wants the main idea of any article can find it in \
+the opening paragraph, while the later sections hold the detail, the numbers and the exceptions that support it."""
 
 
 def read_stream(lines, clock):
@@ -110,9 +140,11 @@ def main():
     first = [{"role": "user", "content": doc + TASK_A}]
     report = {"size": args.size, "phase": args.phase}
 
-    def run(name, messages):
+    def run(name, messages, **sent):
         answer, row = ask(args.port, args.model, messages, args.max_tokens, args.timeout)
-        report[name] = row
+        if name == "cold" and row["cached_tokens"]:
+            name = "first_cached"
+        row = report[name] = {**row, **sent}
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=1)
         print(name, json.dumps(row), flush=True)
@@ -120,8 +152,10 @@ def main():
 
     if args.phase == "first":
         answer = run("cold", first)
-        run("next_turn", first + [{"role": "assistant", "content": answer or "(no answer)"},
-                                  {"role": "user", "content": FOLLOW}])
+        whose = "model" if answer.strip() else "fixed"
+        reply = answer if whose == "model" else ANSWER
+        run("next_turn", first + [{"role": "assistant", "content": reply}, {"role": "user", "content": FOLLOW}],
+            assistant=whose, assistant_chars=len(reply))
         run("sibling_task", [{"role": "user", "content": doc + TASK_B}])
         run("repeat", first)
     else:
