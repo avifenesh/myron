@@ -1106,7 +1106,7 @@ def test_R1_7_forbidden_covers_the_row_files_that_ship_with_the_shards(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("name", "reason"), [("ds", "part/more.parquet"), ("pool.parquet", "no rows were inspected")], ids=["in_part", "at_all"]
+    ("name", "reason"), [("ds", "part/more.csv"), ("pool.parquet", "no rows were inspected")], ids=["in_part", "at_all"]
 )
 def test_R1_7_a_source_that_was_not_read_is_not_certified_by_a_later_mark(tmp_path, name, reason):
     shards, readable, source = tmp_path / "shards", tmp_path / "readable.jsonl", tmp_path / name
@@ -1115,7 +1115,7 @@ def test_R1_7_a_source_that_was_not_read_is_not_certified_by_a_later_mark(tmp_pa
     if name == "ds":
         _jsonl(source / "train.jsonl", [_THINKS])
         (source / "part").mkdir()
-        (source / "part" / "more.parquet").write_bytes(b"PAR1")
+        (source / "part" / "more.csv").write_text("prompt,response\nq,a\n", encoding="utf-8")
         dg.mark_asset(source, asset_id="ds", kind="datasets")
     else:
         source.write_bytes(b"PAR1")
@@ -1125,6 +1125,16 @@ def test_R1_7_a_source_that_was_not_read_is_not_certified_by_a_later_mark(tmp_pa
     with pytest.raises(ValueError, match=f"'required' cannot be certified.*{reason}"):
         dg.mark_asset(shards, thinking_policy="required", **mark)
     dg.mark_asset(shards, thinking_policy="required", source_dataset_path=readable, **mark)
+
+
+def test_a_file_that_was_not_scanned_is_not_called_a_secret(tmp_path):
+    ds = tmp_path / "ds"
+    _jsonl(ds / "train.jsonl", [_PLAIN])
+    (ds / "more.parquet").write_bytes(b"PAR1")
+    with pytest.raises(ValueError) as refused:
+        dg.mark_asset(ds, asset_id="ds", kind="datasets")
+    assert "Not scanned for secrets: more.parquet" in str(refused.value)
+    assert "Secret detected" not in str(refused.value)
 
 
 # ---------------------------------------------------------------------------

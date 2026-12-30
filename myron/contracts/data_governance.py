@@ -283,6 +283,12 @@ def _holds_unread_rows(path: Path) -> bool:
         return first.startswith(b"{") and first.endswith(b"}") and second.startswith(b"{")
 
 
+def _scan_problems(hits: Sequence[str]) -> list[str]:
+    """The secret scan's findings in words: a file it could not read blocks an asset too, but is not a secret."""
+    unread = (":0:not_scanned:", ":0:read_error")
+    return [f"{'Not scanned for secrets' if any(u in h for u in unread) else 'Secret detected'}: {h}" for h in hits]
+
+
 def _unread_row_files(root: Path) -> list[str]:
     files = (Path(base) / name for base, _, names in os.walk(root) for name in names)
     return sorted(fp.relative_to(root).as_posix() for fp in files if _holds_unread_rows(fp))
@@ -769,7 +775,7 @@ def mark_asset(
 
     clean_secrets, secret_hits = scan_for_secrets(root)
     if not clean_secrets:
-        raise ValueError(f"Refusing to mark asset containing secret pattern(s): {', '.join(secret_hits[:5])}")
+        raise ValueError(f"Refusing to mark asset after the secret scan: {'; '.join(_scan_problems(secret_hits[:5]))}")
 
     src_sha = ""
     src_thinking: dict[str, Any] | None = None
@@ -953,7 +959,7 @@ def verify_asset(
     if check_secrets:
         ok_sec, secret_hits = scan_for_secrets(root)
         if not ok_sec:
-            errors.extend(f"Secret detected: {h}" for h in secret_hits)
+            errors.extend(_scan_problems(secret_hits))
 
     for m_chk in (NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER, SEALED_MARKER, "MANIFEST.json", "README.md"):
         mp_chk = root / m_chk
