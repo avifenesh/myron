@@ -34,7 +34,9 @@ class _Item:
     exact: set[str]
     semantic: list[str]
     outputs: list[str]
+    nested: list[str]
     other: list[str]
+    tools: list[str]
     system: list[str]
     media: list[str]
     explicit: bool
@@ -65,7 +67,7 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 exact.add(normalize_text(" ".join(text.inputs)))
                 exact.discard("")
             group = group_key(row)
-            said = text.inputs + text.outputs + text.other + text.system
+            said = text.inputs + text.outputs + text.nested + text.other + text.tools + text.system
             if not (said or spec or raw_hex or group):
                 raise ValueError(f"No auditable text or group at line {line_no}")
             # A scene break or an emoji has no word that could overlap. It cannot make a file auditable either.
@@ -77,7 +79,9 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 exact,
                 spec if focused else text.inputs,
                 text.outputs,
+                [] if focused else text.nested,
                 [] if focused else text.other,
+                [] if focused else text.tools,
                 [] if focused else text.system,
                 # The recordings of one transcript are one held-out text, not many questions.
                 [] if row.get("text") else text.media,
@@ -134,14 +138,21 @@ def run_leak_audit(
     audit_field: str | None = None,
     hex_shingle_k: int = 24,
     boilerplate_min_eval_df: int = 4,
+    running_text: bool = False,
 ) -> AuditReceipt:
     """Check full questions, individual user turns, task specifications and group IDs.
 
     Responses, reasoning, system prompts and tool turns can copy a held-out task. Shared short
-    answer labels alone are insufficient evidence. Held-out answers, system prompts, tool turns and
-    columns the guard does not know are compared by complete k-word spans. The same system prompt
-    on both sides is a setting, not a leak. A question or an answer made of numbers, such as a grid
-    or token ids, is compared as text.
+    answer labels alone are insufficient evidence. Held-out answers are compared by complete k-word
+    spans. A question or an answer made of numbers, such as a grid or token ids, is compared as text.
+
+    What comes with a held-out question is not the question. Its system prompt and the columns that
+    the guard does not know count only in the questions and answers of the training rows: the same
+    system prompt, rubric or document beside other questions is no leak. Tool calls and their results
+    do not count. A column that tells eval rows with the same question apart is part of the question.
+
+    `running_text` says that a training row is a whole conversation or a piece of a corpus as one
+    text, where nothing tells a system prompt from a question.
 
     A row whose question sits in an unknown column is unauditable and fails the audit. Name that
     column with `audit_field`. When a row names its content, with `audit_field`, `spec_text`,
@@ -149,8 +160,8 @@ def run_leak_audit(
     `raw_hex`, an unknown column is named in `unread_fields` but does not fail the audit.
 
     A run of up to 48 words that many eval rows share is a prompt wrapper, not evidence. Rows whose
-    only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer run is held-out
-    content, whether the eval rows share all of it or a training text repeats that much shared text
+    only overlap is a wrapper, or text that came with a held-out question, are counted in
+    `boilerplate_only_rows`. A longer run is held-out content, whether the eval rows share all of it or a training text repeats that much shared text
     in a row. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
 
     Count each training row at most once per criterion. A row without a single word has nothing to
@@ -160,7 +171,7 @@ def run_leak_audit(
         raise ValueError("Provide both training and evaluation inputs")
     groups: set[str] = set()
     exact: set[str] = set()
-    content, settings = _HeldOutSpans(shingle_k), _HeldOutSpans(shingle_k)
+    held: list[_Item] = []
     explicit: set[bytes] = set()
     unread: Counter[str] = Counter()
     unauditable = 0
@@ -180,19 +191,32 @@ def run_leak_audit(
                 hex_guard.register_held_out_text(item.raw_hex)
             if item.explicit:
                 explicit.update(gram for s in item.semantic for gram in word_shingles(s, shingle_k))
-            other, answers, system = long(item.other), long(item.outputs), long(item.system)
-            # Repeated samples of one question are one row, or the question would pass for a wrapper. The same
-            # words about another document, picture or clip are another question.
-            question = tuple((item.semantic + other + item.media or answers) + system)
-            content.add_row(question, ([] if item.explicit else item.semantic) + answers + other)
-            settings.add_row(question, system)
+            held.append(item)
+
+    # The columns that every eval row with the same question has alike, which is all of them for a question asked once.
+    alike: dict[tuple[str, ...], set[str]] = {}
+    for item in held:
+        asked = tuple(item.semantic)
+        alike[asked] = alike.get(asked, set(item.other)).intersection(item.other)
+    content, settings = _HeldOutSpans(shingle_k), _HeldOutSpans(shingle_k)
+    tools: set[bytes] = set()
+    for item in held:
+        beside = alike[tuple(item.semantic)]
+        subject = long([s for s in item.other if s not in beside])
+        answers, system = long(item.outputs), long(item.system)
+        # Repeated samples of one question are one row, or the question would pass for a wrapper. The same words about
+        # another document, picture or clip are another question.
+        question = tuple((item.semantic + subject + item.media or answers) + system)
+        content.add_row(question, ([] if item.explicit else item.semantic) + answers + long(item.nested) + subject)
+        settings.add_row(question, system + long([s for s in item.other if s in beside]))
+        tools.update(gram for s in item.tools for gram in word_shingles(s, shingle_k))
 
     tasks, task_wrapper = content.split(boilerplate_min_eval_df, _WRAPPER_WORDS)
-    # A system prompt that many eval rows share is a setting, however long it is.
+    # A system prompt or a column that many eval rows share is a setting, however long it is.
     banned_settings, settings_wrapper = settings.split(boilerplate_min_eval_df, math.inf)
     banned = explicit | tasks
-    banned_anywhere = banned | banned_settings if banned_settings else banned
-    wrapper = (task_wrapper | settings_wrapper) - banned_anywhere
+    banned_speech = banned if running_text or not banned_settings else banned | banned_settings
+    harmless = (task_wrapper | settings_wrapper | banned_settings | tools) - banned
     shared_text = task_wrapper - settings_wrapper - banned_settings
 
     def copies(spans: list[bytes], evidence: set[bytes]) -> bool:
@@ -223,15 +247,17 @@ def run_leak_audit(
             hex_exact, hex_sh = hex_guard.is_text_leaked(item.raw_hex)
             copied = bool(item.exact & exact) or any(normalize_text(s) in exact for s in item.outputs)
             exact_hits += copied or hex_exact
-            spans = [word_spans(s, shingle_k) for s in item.semantic + item.outputs + item.other]
+            speech = [word_spans(s, shingle_k) for s in item.semantic + item.outputs + item.nested]
+            beside = [word_spans(s, shingle_k) for s in item.other + item.tools]
             shared = (
                 hex_sh
-                or any(copies(grams, banned_anywhere) for grams in spans)
+                or any(copies(grams, banned_speech) for grams in speech)
+                or any(copies(grams, banned) for grams in beside)
                 or any(map(system_leaks, item.system))
             )
             shingle_hits += shared
             boilerplate_only += not (shared or copied or hex_exact) and any(
-                not wrapper.isdisjoint(grams) for grams in spans
+                not harmless.isdisjoint(grams) for grams in speech + beside
             )
     return AuditReceipt(
         passed=not any((blocked, groups_hit, shingle_hits, exact_hits, nonspeech_hits, unauditable)),

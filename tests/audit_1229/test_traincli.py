@@ -705,6 +705,37 @@ def test_r10_9_a_jsonl_beside_shards_of_unknown_origin_is_not_enough(tmp_path, s
         shards.train("leaky", shard_dir=out, eval_jsonl=leaked, train_jsonl=other)
 
 
+@pytest.mark.parametrize("held_rows", [2, 30])
+def test_what_comes_with_a_question_is_no_leak_in_shards(tmp_path, held_rows):
+    """Review of 30 December: the audit of the rows passed and the audit of their shards then refused them."""
+    rule = "You write machine code. Think step by step, then give nothing but the final bytes in hexadecimal digits."
+    rows = [{**r, "system": rule} for r in TRAIN]
+    held = [{**EVAL[0], "prompt": f"Which opcode returns the constant {i}?", "system": rule} for i in range(held_rows)]
+    capture_topk_shards(
+        _ToyLM(), _CharTokenizer(), rows, tmp_path / "shards", top_k=16, batch_size=2, dtype=torch.float32, device="cpu"
+    )
+    run = {"mode": "topk_kd", "train_jsonl": None, "shard_dir": tmp_path / "shards", "total_steps": 2, "max_length": 512}
+    clean = _jsonl(tmp_path / "clean.jsonl", held)
+    leaked = _jsonl(tmp_path / "leaked.jsonl", [{**held[0], "prompt": TRAIN[0]["prompt"]}, *held[1:]])
+    assert _train(tmp_path / "run", eval_jsonl=clean, **run)[0].completed_steps == 2
+    with pytest.raises(RuntimeError, match="share text with eval_jsonl"):
+        _train(tmp_path / "leaky", eval_jsonl=leaked, **run)
+
+
+def test_the_preflight_audit_names_the_way_to_compare_one_column(tmp_path):
+    rule = "You write machine code. Think step by step, then give nothing but the final bytes in hexadecimal digits."
+    sides = {
+        f"{side}_jsonl": _jsonl(
+            tmp_path / f"{side}.jsonl",
+            [{"prompt": f"{rule} Routine: {side} {i}", "task": f"{side} {i}", "response": "C3"} for i in range(3)],
+        )
+        for side in ("train", "eval")
+    }
+    with pytest.raises(RuntimeError, match="exact_hits=0, shingle_hits=3, .*--audit-field"):
+        _train(tmp_path / "all", **sides)
+    assert _train(tmp_path / "one", audit_field="task", total_steps=2, **sides)[0].completed_steps == 2
+
+
 # R10-2 and L7-8: a cached verdict holds only under the settings that produced it.
 
 

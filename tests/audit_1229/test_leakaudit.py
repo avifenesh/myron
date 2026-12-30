@@ -664,6 +664,80 @@ def test_many_recordings_of_a_transcript_are_no_wrapper(tmp_path):
     assert _audit(tmp_path, [leaked], held).shingle_hits == 1
 
 
+# Review of 30 December: text that comes with a question is not the question. Agent and retrieval rows of one pipeline
+# share tool output, and rows of one template share a column, so ordinary splits were refused.
+
+
+def _agent(ask, wrote, seen, reply):
+    return {"messages": [_user(ask), _tool_call(json.dumps({"text": wrote})), {"role": "tool", "content": seen}, _said(reply)]}
+
+
+def _said(text):
+    return {"role": "assistant", "content": text}
+
+
+HEADER = _filler(901, 80)
+CONTEXTS = {
+    "column of every row": lambda i: {"prompt": _filler(i, 30), "response": _filler(-i, 20), "rubric": HEADER},
+    "column of few rows": lambda i: {"prompt": _filler(i, 30), "response": "ok", "style": _filler(800 + i % 9, 60)},
+    "tool output of every row": lambda i: _agent(_filler(i, 30), "ls", HEADER, _filler(-i, 20)),
+    "documents of one pool": lambda i: _agent(_filler(i, 15), "search", _filler(700 + i % 20, 80), _filler(-i, 20)),
+    "file read and written": lambda i: _agent(_filler(i, 30), *(("ls", HEADER) if i % 2 else (HEADER, "done")), "ok"),
+}
+
+
+@pytest.mark.parametrize("name", CONTEXTS)
+@pytest.mark.parametrize("held_rows", [5, 50])
+def test_context_on_both_sides_is_no_leak(tmp_path, name, held_rows):
+    row = CONTEXTS[name]
+    held = [{"id": f"e{i}", **row(i)} for i in range(1, held_rows + 1)]
+    train = [{"id": f"t{i}", **row(i)} for i in range(100, 160)]
+    receipt = _audit(tmp_path, train, held)
+    assert receipt.passed and receipt.shingle_hits == 0
+    shared = {text for i in range(1, held_rows + 1) for text in _context(row(i))}
+    assert receipt.boilerplate_only_rows == sum(not shared.isdisjoint(_context(row(i))) for i in range(100, 160)) > 0
+    # The question and the answer are still held out, wherever a training row has them.
+    for leaked in (held[1].get("prompt") or held[1]["messages"][0]["content"], _filler(-2, 20)):
+        if leaked in json.dumps(held):
+            copy = {"id": "t1", **_agent("List the files", "ls", "You asked: " + leaked, "ok")}
+            assert _audit(tmp_path, [copy], held).shingle_hits == 1
+
+
+def _context(row):
+    texts = [row.get("rubric"), row.get("style")]
+    for turn in row.get("messages", ()):
+        if turn["role"] == "tool":
+            texts.append(turn["content"])
+        for call in turn.get("tool_calls", ()):
+            texts.append(json.loads(call["function"]["arguments"])["text"])
+    return {text for text in texts if text and len(text.split()) >= 12}
+
+
+def test_a_column_that_tells_questions_apart_is_part_of_them(tmp_path):
+    ask = "Solve the problem below."
+    held = [{"id": f"e{i}", "prompt": ask, "problem": _filler(i, 40), "rubric": HEADER} for i in range(1, 31)]
+    own = {"id": "t1", "prompt": "Solve it.", "problem": _filler(99, 40), "rubric": HEADER, "response": "ok"}
+    assert _audit(tmp_path, [own], held).passed
+    receipt = _audit(tmp_path, [{**own, "problem": held[3]["problem"]}], held)
+    assert not receipt.passed and receipt.shingle_hits == 1
+
+
+def test_a_column_of_an_eval_row_is_held_out_from_questions_and_answers(tmp_path):
+    held = [{"id": f"e{i}", "question": _filler(i, 15), "context": _filler(500 + i // 5, 80)} for i in range(50)]
+    document = _filler(503, 80)
+    for train in ({"text": document}, {"prompt": "Sum it up", "response": document}):
+        assert _audit(tmp_path, [{"id": "t1", **train}], held).shingle_hits == 1
+    own = {"id": "t1", "question": _filler(99, 15), "context": document, "answer": "ok"}
+    receipt = _audit(tmp_path, [own], held)
+    assert receipt.passed and receipt.boilerplate_only_rows == 1
+
+
+@pytest.mark.parametrize("key", ["audio", "audio_id", "audio_filepath"])
+def test_a_clip_without_a_digest_is_not_certified_under_any_name(key):
+    rows = [{"id": i, key: "clip.wav", "text": f"words {i}", "split": split} for i, split in enumerate(("train", "test"))]
+    assert LeakageGuard().audit_rows(rows).invalid_audio_hashes == 2
+
+
 # R2-10: rows without a single word
 
 

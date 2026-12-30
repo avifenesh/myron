@@ -199,7 +199,7 @@ _WRITERS = {
         ("assistant", "gpt", "model", "assistant_content", "assistant_reasoning", "assistant_raw"), "outputs"
     ),
     **dict.fromkeys(("system", "developer"), "system"),
-    **dict.fromkeys(("tool", "function", "observation", "ipython", "environment"), "other"),
+    **dict.fromkeys(("tool", "function", "observation", "ipython", "environment"), "tools"),
 }
 # The keys of a chat message that hold its text.
 _SAID = ("content", "value", "text", "parts")
@@ -241,7 +241,9 @@ _TOKEN_RE = re.compile(r"[\w.:/@-]+", flags=re.ASCII)
 class RowText:
     """The text of one row by writer, without duplicates.
 
-    `other` holds tool results and the text of columns and chat roles the guard does not know.
+    `nested` holds the values inside JSON in a question or an answer, and parts of an answer such as thinking.
+    `other` holds the text of columns and chat roles the guard does not know.
+    `tools` holds tool calls and their results.
     `media` tells the pictures and clips of a question apart. It is no text to compare.
     `unread` names the columns with unknown text when no question was read from the row, because
     then nothing says which text is the task.
@@ -249,8 +251,10 @@ class RowText:
 
     inputs: list[str]
     outputs: list[str]
+    nested: list[str]
     system: list[str]
     other: list[str]
+    tools: list[str]
     media: list[str]
     unread: tuple[str, ...]
 
@@ -306,9 +310,9 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     count as text only in a question or an answer: masks and sample arrays repeat in every row.
     """
     if row.keys() <= _LABELS:
-        return RowText([], [], [], [], [], ())
+        return RowText([], [], [], [], [], [], [], ())
     found: dict[str, list[str]] = {
-        **{writer: [] for writer in ("inputs", "outputs", "system", "other")},
+        **{writer: [] for writer in ("inputs", "outputs", "nested", "system", "other", "tools")},
         "media": [text for column in _MEDIA for text in _strings(row.get(column))],
         "unknown": [],
     }
@@ -321,7 +325,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
                 if text[0] in "{[":
                     # Tool arguments and results are often JSON in a string, with every line break escaped.
                     with suppress(RecursionError):  # The string itself is already filed, however deep it nests.
-                        add(_decoded(text), "system" if writer == "system" else "other")
+                        add(_decoded(text), {"inputs": "nested", "outputs": "nested", "unknown": "other"}.get(writer, writer))
         elif isinstance(value, Mapping) and _is_message(value, writer):
             add_message(value)
         elif isinstance(value, (list, tuple, Mapping)):
@@ -350,21 +354,23 @@ def read_row(row: Mapping[str, Any]) -> RowText:
                         said += _strings(part, numbers=True)
                     elif isinstance(part.get("text"), str):
                         said.append(part["text"])
-                        sent |= add_part({k: v for k, v in part.items() if k not in ("type", "text")}, asks)
+                        sent |= add_part({k: v for k, v in part.items() if k not in ("type", "text")}, writer)
                     else:
-                        sent |= add_part(part, asks, numbers=True)
+                        sent |= add_part(part, writer, numbers=True)
                 add("\n".join(said), writer)
             elif key not in _TURN_LABELS:
+                kind = _PART_RE.search(key)
                 if asks:
-                    sent |= add_part({key: value}, asks)
+                    sent |= add_part({key: value}, writer)
                 else:
-                    add(value, writer)
+                    add(value, "tools" if kind and not kind[1] else writer)
         if asks and sent and not any(map(_is_prose, found["unknown"][before:])):
             writer = "other"  # The user sent media or a tool result alone, so the turn hides no question.
         writers.add(writer)
 
-    def add_part(part: Mapping[str, Any], asks: bool, numbers: bool = False) -> bool:
+    def add_part(part: Mapping[str, Any], writer: str, numbers: bool = False) -> bool:
         """File what a turn holds beside its text. Tell if that is media or a tool result."""
+        asks = writer in ("inputs", "unknown")
         rest = {}
         sent = False
         # The type of a part covers all of it. Without a type, each key speaks for itself.
@@ -376,8 +382,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
             sent = True
             if kind[1] and asks:
                 found["media"] += _strings(piece)
-            add(piece, "other", numbers and not kind[1])
-        add(rest, "unknown" if asks else "other", numbers)
+            add(piece, "other" if kind[1] else "tools", numbers and not kind[1])
+        add(rest, {"inputs": "unknown", "outputs": "nested"}.get(writer, writer), numbers)
         return sent
 
     def add_turn(turn: Any, column: str) -> None:
@@ -434,12 +440,6 @@ def read_row(row: Mapping[str, Any]) -> RowText:
         found["inputs"] += told  # A question column without a user turn: its text is the task.
     found["other"] += found.pop("unknown")
     return RowText(*(list(dict.fromkeys(texts)) for texts in found.values()), unread)
-
-
-def text_fields(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    """Return deduplicated user inputs and model outputs without crossing message boundaries."""
-    text = read_row(row)
-    return text.inputs, text.outputs
 
 
 @dataclass(frozen=True)
@@ -566,16 +566,15 @@ class LeakageGuard:
             text = read_row(row)
             for column in text.unread:
                 unread[column] = unread.get(column, 0) + 1
-            spoken, unspoken = text.inputs + text.outputs, text.system + text.other
+            spoken, unspoken = text.inputs + text.outputs, text.nested + text.system + text.other + text.tools
             if spoken and row.get("is_nonspeech", False):
                 nonspeech_nonempty += 1
             hits = [self.is_text_leaked(s) for s in spoken]
             exact_hits += any(ex for ex, _ in hits)
             shingle_hits += any(sh for _, sh in hits) or any(self.is_text_leaked(s)[1] for s in unspoken)
 
-            audio_key = row.get("audio_id")
-            if audio_key is None:
-                audio_key = row.get("audio")
+            names = (row.get(column) for column in ("audio_id", "audio", "audio_filepath"))
+            audio_key = next((name for name in names if name is not None), None)
             hashes: set[str] = set()
             malformed = False
             for field_name in ("audio_md5", "pcm_md5"):

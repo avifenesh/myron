@@ -65,7 +65,10 @@ def _shares_eval_text(texts: Sequence[str], eval_jsonl: str | Path, shingle_k: i
     with tempfile.TemporaryDirectory() as tmp:
         rows = Path(tmp) / "text.jsonl"
         rows.write_text("".join(json.dumps({"text": text}) + "\n" for text in texts), encoding="utf-8")
-        if not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed:
+        audit = run_leak_audit(
+            [rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field, running_text=True
+        )
+        if not audit.passed:
             return True
     # The audit cannot tell where a prompt starts in running text, so it misses prompts shorter than a shingle.
     held = "\n".join(f" {normalize_text(text)} " for text in texts)
@@ -136,6 +139,8 @@ def _audit_shards(
             f"`myron data mark {shlex.quote(str(shard_dir))} --id ID --kind datasets{flag} --source-dataset JSONL` "
             "and pass the same JSONL as train_jsonl"
         )
+    if not hasattr(tok, "decode"):
+        return f"the shards in {shard_dir} hold token ids, and the tokenizer has no decode. Not compared with eval_jsonl. {way_out}"
     texts = [tok.decode(ids, skip_special_tokens=False) for batch in batches for ids in batch.input_ids.tolist()]
     _, short = _eval_prompts(eval_jsonl, audit_field)
     turns = _user_turns(tok, texts) if short else set()
@@ -464,7 +469,9 @@ def train_causal_lm(
             raise RuntimeError(
                 f"Pre-flight LeakageGuard blocked training: exact_hits={audit.exact_text_hits}, "
                 f"shingle_hits={audit.shingle_hits}, group_overlap={audit.train_val_group_overlap}, "
-                f"unauditable_rows={audit.unauditable_rows} (unread fields: {', '.join(audit.unread_fields) or 'none'})"
+                f"unauditable_rows={audit.unauditable_rows} (unread fields: {', '.join(audit.unread_fields) or 'none'}). "
+                "If the rows only share the text around their questions, name the question's own column with audit_field "
+                "(--audit-field)"
             )
 
     if subspace_text is None:
@@ -1296,7 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--id", required=True, dest="asset_id", help="Canonical asset identifier")
     p_dm.add_argument("--kind", required=True, help="datasets, evals, corpora, checkpoints, receipts, or harness")
     p_dm.add_argument("--version", default="v1")
-    p_dm.add_argument("--held-out", action="store_true", help="Mark as held-out evaluation benchmark (writes NEVER-TRAIN.txt)")
+    p_dm.add_argument("--held-out", action="store_true", help="Mark as held out (writes NEVER-TRAIN.txt). Data needs kind evals")
     p_dm.add_argument("--never-train", action="store_true", help="Forbid training without marking as evaluation benchmark")
     p_dm.add_argument("--ephemeral-distill", action="store_true", help="Mark as temporary teacher distillation artifact eligible for post-use cleanup")
     p_dm.add_argument("--thinking-policy", choices=("auto", "required", "forbidden"), default="auto")
