@@ -1214,6 +1214,13 @@ def wrap_hf_signature_backbone(
     device: torch.device | str | None = None,
 ) -> nn.Module:
     """Adapt an already-instantiated HF trunk (dense or sparse MoE) with optional NF4 + FP32-master LoRA."""
+    if lora_r > 0 and any(
+        isinstance(m, LoRALinear) or (isinstance(m, MoeExpertsLoRA) and m.rank > 0) for m in backbone.modules()
+    ):
+        raise ValueError(
+            "the trunk already carries LoRA adapters, and new ones would train on top of them. Pass a freshly loaded "
+            "trunk, or keep the first classifier and give it another adapter with load_signature_pretrained()"
+        )
     dev = (
         torch.device(device)
         if device is not None
@@ -1509,6 +1516,16 @@ def _fsync(path: Path) -> None:
         os.fsync(stream.fileno())
 
 
+def _expert_settings(experts: MoeExpertsLoRA) -> dict[str, Any]:
+    """The `reset_adapter` arguments that give another bank the LoRA settings of this one."""
+    return {
+        "rank": experts.rank,
+        "alpha": experts.alpha,
+        "use_rslora": experts.use_rslora,
+        "dropout": float(getattr(experts.drop, "p", 0.0)),
+    }
+
+
 def _write_signature_export(
     classifier: OrthogonalSignatureClassifier, out: Path, base_model_name_or_path: str
 ) -> None:
@@ -1527,12 +1544,7 @@ def _write_signature_export(
     settings: dict[str, dict[str, Any]] = {}
     for name, mod in backbone.named_modules():
         if isinstance(mod, MoeExpertsLoRA) and mod.rank > 0:
-            settings[name] = {
-                "rank": mod.rank,
-                "alpha": mod.alpha,
-                "use_rslora": mod.use_rslora,
-                "dropout": float(getattr(mod.drop, "p", 0.0)),
-            }
+            settings[name] = _expert_settings(mod)
             for attr in _EXPERT_LORA:
                 expert_tensors[f"{name}.{attr}"] = getattr(mod, attr).detach().cpu().float().contiguous()
     if expert_tensors:
@@ -1574,8 +1586,8 @@ def _move_committed_export(dest: Path) -> None:
     shutil.rmtree(done, ignore_errors=True)
 
 
-def _read_expert_adapters(adir: Path) -> dict[str, tuple[dict[str, Any], dict[str, Tensor]]]:
-    """(settings, tensors) of every expert bank's LoRA in an export, by module name."""
+def _read_expert_adapters(adir: Path) -> dict[str, tuple[dict[str, Any] | None, dict[str, Tensor]]]:
+    """(settings, tensors) of every expert bank's LoRA in an export, by module name. None for unknown settings."""
     path = adir / _EXPERT_LORA_FILE
     if not path.is_file():
         return {}
@@ -1594,13 +1606,13 @@ def _read_expert_adapters(adir: Path) -> dict[str, tuple[dict[str, Any], dict[st
         settings = json.loads(stored)
         if settings.keys() != tensors.keys():
             raise KeyError(f"{path} has settings for {sorted(settings)} but tensors for {sorted(tensors)}")
-    return {name: (settings[name], group) for name, group in tensors.items()}
+    return {name: (settings.get(name), group) for name, group in tensors.items()}
 
 
 def _expert_settings_from_peft_config(
     adir: Path, tensors: Mapping[str, Mapping[str, Tensor]]
 ) -> dict[str, dict[str, Any]]:
-    """Expert LoRA settings of an export written before they were stored with the tensors.
+    """Expert LoRA settings of an export written before they were stored with the tensors, or {} if nothing tells.
 
     `load_hf_signature_classifier` gives the experts the settings of the 2D LoRA, which `adapter_config.json` holds.
     """
@@ -1608,10 +1620,7 @@ def _expert_settings_from_peft_config(
     cfg_path = adir / "adapter_config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     if set(ranks.values()) != {cfg.get("r")} or cfg.get("rank_pattern") or cfg.get("alpha_pattern"):
-        raise ValueError(
-            f"{adir / _EXPERT_LORA_FILE} does not record the alpha and rsLoRA setting of its expert LoRA, and "
-            "adapter_config.json beside it does not settle them. Save the export again from the trained classifier"
-        )
+        return {}
     return {
         name: {
             "rank": rank,
@@ -1630,7 +1639,8 @@ def load_signature_pretrained(
     """Restore 2D PEFT LoRA, 3D MoE expert LoRA, and FP32 readout/orthogonal head weights.
 
     The adapters come back as they were exported: rank, alpha, rsLoRA setting and dropout are the export's, whatever
-    the classifier was built with. LoRA that the export does not cover may stay only while it is untrained.
+    the classifier was built with (an older export that does not say takes the classifier's for the experts, with a
+    warning). LoRA that the export does not cover may stay only while it is untrained.
     """
     from myron.hf import load_peft_pretrained
 
@@ -1647,6 +1657,9 @@ def load_signature_pretrained(
     experts = {name: m for name, m in backbone.named_modules() if isinstance(m, MoeExpertsLoRA)}
     if unknown := sorted(adapters.keys() - experts.keys()):
         raise KeyError(f"The classifier has no MoE experts at {unknown}, for which {adir} has LoRA weights")
+    unknown_settings = [name for name, (settings, _) in adapters.items() if settings is None]
+    for name in unknown_settings:
+        adapters[name] = (_expert_settings(experts[name]), adapters[name][1])
     for name, (settings, tensors) in adapters.items():
         for attr, shape in experts[name].lora_shapes(settings["rank"]).items():
             if tuple(tensors[attr].shape) != shape:
@@ -1663,6 +1676,14 @@ def load_signature_pretrained(
             "a newly built classifier"
         )
 
+    if unknown_settings:
+        own = experts[unknown_settings[0]]
+        warnings.warn(
+            f"{adir / _EXPERT_LORA_FILE} does not record the alpha and rsLoRA setting of its expert LoRA, and "
+            "adapter_config.json beside it does not settle them. It is loaded with the settings of the classifier: "
+            f"alpha={own.alpha}, use_rslora={own.use_rslora}",
+            stacklevel=2,
+        )
     loaded = 0
     if has_2d_lora:
         trainable = [p for m in experts.values() for p in m.parameters() if p.requires_grad]

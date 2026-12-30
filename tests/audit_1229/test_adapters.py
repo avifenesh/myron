@@ -897,18 +897,34 @@ def test_export_without_expert_settings_takes_them_from_the_peft_config(tmp_path
 
 
 @pytest.mark.parametrize("case", ["no_2d_adapter", "alpha_differs_per_module"])
-def test_export_without_expert_settings_is_refused_when_they_are_unknown(
+def test_export_without_expert_settings_takes_the_classifiers_when_nothing_else_settles_them(
     tmp_path: Path, olmoe_dir: Path, case: str
 ) -> None:
+    """Review of 30 December: these older exports loaded before the branch and were refused in it."""
     clf = _trained(olmoe_dir, 3, **({"lora_targets": ("no_such_layer",)} if case == "no_2d_adapter" else {}))
     if case == "alpha_differs_per_module":
         first = next(m for m in clf.backbone.modules() if isinstance(m, LoRALinear))
         first.reset_adapter(alpha=2.0, dropout=0.0, use_rslora=False, use_dora=False)
     out = save_signature_pretrained(clf, tmp_path / "out")
-    load_signature_pretrained(_classifier(olmoe_dir, lora_r=4), out)
     _drop_expert_settings(out)
-    with pytest.raises(ValueError, match="alpha"):
-        load_signature_pretrained(_classifier(olmoe_dir, lora_r=4), out)
+    alpha = _experts_of(clf)[0].alpha
+    fresh = _classifier(olmoe_dir, lora_r=4, lora_alpha=alpha)
+    with pytest.warns(UserWarning, match=rf"does not record .* alpha={alpha}, use_rslora=False"):
+        load_signature_pretrained(fresh, out)
+    assert _same(_outputs(fresh), _outputs(clf))
+    with pytest.raises(ValueError, match="shape"):  # its rank is known, and is not the classifier's
+        load_signature_pretrained(_classifier(olmoe_dir, lora_r=2, lora_alpha=alpha), out)
+
+
+@pytest.mark.parametrize("kw", [{}, {"lora_targets": ("no_such_layer",)}, {"lora_moe_experts": False}], ids=str)
+def test_second_lora_on_the_same_trunk_is_refused(kw: dict[str, object]) -> None:
+    """Review of 30 December: a second fold on one trunk object trained on top of the first fold's adapters."""
+    trunk = _model("olmoe", **DECODER, **MOE)
+    _classifier(trunk, lora_r=4, load_in_4bit=False, **kw)
+    before = [(n, type(m)) for n, m in trunk.named_modules()]
+    with pytest.raises(ValueError, match="already carries LoRA"):
+        _classifier(trunk, lora_r=4, load_in_4bit=False, **kw)
+    assert [(n, type(m)) for n, m in trunk.named_modules()] == before
 
 
 def _edit_expert_file(out: Path, rename=lambda k: k, change=lambda k, v: v) -> None:
