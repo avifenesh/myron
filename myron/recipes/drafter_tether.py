@@ -305,6 +305,8 @@ class ZeroKvDrafterRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[DrafterAnchorBatch]
     ) -> SliceMetric:
+        """Mean expected tokens per cycle over anchors; count is the number of anchors. A slice without anchors scores
+        NaN, which the gate treats as a breach."""
         assert state.extra is not None
         tau_sum = 0.0
         recall_sum = 0.0
@@ -325,6 +327,8 @@ class ZeroKvDrafterRecipe:
             recall_sum += met["recall_at_m"] * cnt
             n_anchors += cnt
 
-        mean_tau = tau_sum / max(1, n_anchors)
-        mean_rec = recall_sum / max(1, n_anchors)
-        return SliceMetric(score=mean_tau, count=max(1, n_anchors), aux={"recall_at_m": mean_rec})
+        if not n_anchors:
+            return SliceMetric(score=float("nan"), count=0)
+        return SliceMetric(
+            score=tau_sum / n_anchors, count=n_anchors, aux={"recall_at_m": recall_sum / n_anchors}
+        )

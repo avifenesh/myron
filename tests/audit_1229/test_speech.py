@@ -1,7 +1,8 @@
-"""Audit 2026-12-29, group `speech`: RNN-T loss, streaming encoder and ASR reward."""
+"""Audit 2026-12-29, group `speech`: RNN-T loss, streaming encoder, ASR reward and empty slices."""
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from types import SimpleNamespace
@@ -10,7 +11,9 @@ import pytest
 import torch
 
 from myron.backends.torch_cuda.kernels import rnnt_loss as kernel
-from myron.backends.torch_cuda.runner import TorchTrainState
+from myron.backends.torch_cuda.runner import CudaEngineRunner, TorchTrainState
+from myron.contracts.val_delta import ValDeltaGate
+from myron.protocol import RunConfig, SliceMetric, SliceScores
 from myron.recipes.audio_mm import (
     AudioRnntBatch,
     StreamingFastConformerRNNT,
@@ -18,6 +21,7 @@ from myron.recipes.audio_mm import (
     compute_verifiable_asr_reward,
     word_error_rate_tokens,
 )
+from myron.recipes.drafter_tether import ZeroKvDrafterRecipe
 
 N_MELS = 5
 # Clip lengths with every remainder modulo the subsampling stride of 4, and a clip of one mel frame.
@@ -311,3 +315,62 @@ def test_a_loop_of_the_reference_is_no_hallucination(ref, hyp) -> None:
 )
 def test_repetition_beyond_the_reference_keeps_its_penalty(ref, hyp) -> None:
     assert compute_verifiable_asr_reward(ref, hyp) == pytest.approx(_without_penalty(ref, hyp) - 0.6)
+
+
+# ---------------------------------------------------------------------------
+# RC2-7: a slice without a clip scored 0.0 over one clip, and the gate promoted it.
+# ---------------------------------------------------------------------------
+
+
+def _hallucinating() -> StreamingFastConformerRNNT:
+    model = _asr(n_layers=1)
+    torch.nn.init.constant_(model.joint_out.bias[4:5], 100.0)
+    return model
+
+
+def _assert_held(metric: SliceMetric) -> None:
+    assert math.isnan(metric.score) and metric.count == 0 and not metric.aux
+    gate = ValDeltaGate()
+    for step in (0, 100):
+        decision = gate.evaluate(SliceScores(step, metric.score, {"dev": metric}))
+        assert [name for name, _, _ in decision.breaches] == ["dev"]
+        assert not decision.promote_best and not decision.save_best_raw
+
+
+def test_an_empty_slice_is_held() -> None:
+    model = _asr(n_layers=1)
+    _assert_held(_recipe(model).evaluate_slice(TorchTrainState(model=model), "dev", []))
+
+
+def test_an_empty_slice_of_the_drafter_recipe_is_held() -> None:
+    recipe = ZeroKvDrafterRecipe(lambda: None, [], {})
+    state = TorchTrainState(model=None, extra={"embed_fn": None, "lm_head_weight": None})
+    _assert_held(recipe.evaluate_slice(state, "dev", []))
+
+
+def test_a_spent_generator_is_an_empty_slice() -> None:
+    model = _hallucinating()
+    recipe, state = _recipe(model), TorchTrainState(model=model)
+    clips = [torch.zeros(16, N_MELS)] * 2
+    batches = (batch for batch in [_batch(clips, [[], []], frames=16)])
+    metric = recipe.evaluate_slice(state, "dev", batches)
+    assert (metric.score, metric.count) == (0.0, 2)
+    assert metric.aux == {"nonspeech_clips": 2, "nonspeech_hallucination_rate": 1.0}
+    _assert_held(recipe.evaluate_slice(state, "dev", batches))
+
+
+def test_a_slice_without_silence_has_no_hallucination_rate() -> None:
+    model = _hallucinating()
+    batch = _batch([torch.zeros(16, N_MELS)] * 3, [[4], [5], [6]], frames=16)
+    metric = _recipe(model).evaluate_slice(TorchTrainState(model=model), "dev", [batch])
+    assert metric.count == 3 and metric.aux == {"nonspeech_clips": 0}
+
+
+def test_a_run_with_an_empty_slice_finishes_without_a_best(tmp_path) -> None:
+    batch = _batch(_clips(), [[2, 3], [1], [4, 4, 5], [], [6]])
+    cfg = RunConfig(tmp_path, total_steps=2, warmup_steps=0, eval_every=1, ckpt_every=1)
+    receipt = CudaEngineRunner(cfg).run(_recipe(_asr(n_layers=1), [batch, batch], {"dev": []}))
+    assert receipt.completed_steps == 2 and receipt.best_primary is None
+    assert not list(tmp_path.glob("best*/weights.pt"))
+    rows = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
+    assert [row["slices"]["dev"]["count"] for row in rows if row["event"] == "eval"] == [0, 0, 0]

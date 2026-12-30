@@ -385,6 +385,9 @@ class StreamingRnntRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[AudioRnntBatch]
     ) -> SliceMetric:
+        """Mean over clips of 1 - token WER, or 1 for a non-speech clip that stays silent; count is the number of clips.
+        The hallucination rate is over the non-speech clips and left out where there are none. An empty slice scores
+        NaN, which the gate treats as a breach."""
         model: StreamingFastConformerRNNT = state.model  # type: ignore[assignment]
         tot_score = 0.0
         tot_items = 0
@@ -410,9 +413,9 @@ class StreamingRnntRecipe:
                     wer = word_error_rate_tokens(ref, hyp)
                     tot_score += max(0.0, 1.0 - wer)
 
-        hal_rate = nonspeech_hallucinations / max(1, nonspeech_total) if nonspeech_total else 0.0
-        return SliceMetric(
-            score=tot_score / max(1, tot_items),
-            count=max(1, tot_items),
-            aux={"nonspeech_hallucination_rate": hal_rate},
-        )
+        if not tot_items:
+            return SliceMetric(score=float("nan"), count=0)
+        aux: dict[str, float] = {"nonspeech_clips": nonspeech_total}
+        if nonspeech_total:
+            aux["nonspeech_hallucination_rate"] = nonspeech_hallucinations / nonspeech_total
+        return SliceMetric(score=tot_score / tot_items, count=tot_items, aux=aux)
