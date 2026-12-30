@@ -2716,7 +2716,7 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "recipes/asr_transducer.py",
       tag: "Bounded RNN-T",
       summary: "Intra-utterance bounded RNN-T projection with fp32 feature grad accumulation, Triton edge/FP64 wavefront kernels, pooled microbatch scales, and torch-free NumPy beam search.",
-      code: `loss = asr_transducer_loss(enc, pred, joiner, targets, enc_lens, tgt_lens,
+      code: `loss = asr_transducer_loss(joiner, enc, pred, targets, enc_lens, tgt_lens, vocab_size=V,
     accumulate_feature_grads_fp32=True, edge_backend="triton", alignment_backend="triton")
 joint_cb = TransducerJoint(scalar_joint, batch_joint=batch_joint)
 scorer = TransducerStateScorer(initial, step, joint_cb, batch_step=batch_step, fingerprint=fp)
@@ -2729,7 +2729,7 @@ cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_
       path: "adapters/moe_qlora.py",
       tag: "3D-MoE QLoRA",
       summary: "Streaming meta-skeleton 4-bit NF4 double-quantization for 2D projections and 3D sparse-MoE expert banks, paired with checkpointed packed_varlen and OrthogonalSignatureHead.",
-      code: `clf = load_hf_signature_classifier("allenai/OLMoE-1B-7B-0125", num_classes=18, load_in_4bit=True, lora_r=16)
+      code: `clf = load_hf_signature_classifier("allenai/OLMoE-1B-7B-0125", n_target_classes=18, load_in_4bit=True, lora_r=16)
 # Stream-quantizes v4/v5 3D experts (gate_up_proj, down_proj) in <1 GiB host RAM; coalesced argsort/bincount routing
 # Checkpointed zero-pad packed_varlen_states + 6-depth selective_trunk_states + PartialResume quant_state digest.`,
       invariants: "L4 22.04 GiB: Qwen3-Embedding-4B 2.80–3.05× faster (15.03→6.78 GiB); OLMoE-1B-7B 8.01 GiB (HF PEFT OOMs at load); A100 Qwen3-30B-A3B 26.10 GiB; 0.0 CUDA restart diff.",
