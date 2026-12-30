@@ -1257,7 +1257,7 @@ def seal_asset(
         )
     asset_id = str(entry["id"]).strip()
     version = str(entry.get("version") or "v1").strip()
-    if not asset_id or not version or not {".", ".."}.isdisjoint(f"{asset_id}/{version}".split("/")):
+    if not asset_id or not version or not {"", ".", ".."}.isdisjoint(f"{asset_id}/{version}".split("/")):
         # overwrite_remote empties the target, which must not be the folder of other versions or assets.
         raise ValueError(f"'{c_kind}/{asset_id}/{version}' names no directory of its own; mark '{root}' with a plain id and version")
     remote_root = remote_root.strip()

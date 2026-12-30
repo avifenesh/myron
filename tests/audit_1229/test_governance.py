@@ -827,8 +827,8 @@ def test_R1_9_overwrite_leaves_the_remote_equal_to_the_local_asset(tmp_path, mon
 @pytest.mark.parametrize("remote_root", ["fake:lib", "archive"], ids=["rclone", "local"])
 @pytest.mark.parametrize(
     "field",
-    [{"version": " "}, {"version": ".."}, {"asset_id": " "}, {"asset_id": "../ow"}],
-    ids=["blank_version", "parent_version", "blank_id", "parent_id"],
+    [{"version": " "}, {"version": ".."}, {"version": "/"}, {"asset_id": " "}, {"asset_id": "../ow"}, {"asset_id": "/"}],
+    ids=["blank_version", "parent_version", "slash_version", "blank_id", "parent_id", "slash_id"],
 )
 def test_R1_9_overwrite_cannot_reach_beyond_one_version(tmp_path, monkeypatch, rclone, remote_root, field):
     monkeypatch.chdir(tmp_path)
