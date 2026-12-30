@@ -243,14 +243,49 @@ def test_q9_2_packed_weights_follow_a_device_move_without_the_cast(affine):
     assert (layer.codes.dtype, layer.grid.dtype) == (torch.uint8, torch.float16)
 
 
+def _grids_to(dtype):
+    """Cast every grid through p.data, which no module method sees."""
+    def cast(model):
+        for name, p in model.named_parameters():
+            if name.endswith(".grid"):
+                p.data = p.data.to(dtype)
+
+    return cast
+
+
+def _peft_kbit_training(model):
+    """The standard first step of QLoRA. It casts FP16 and BF16 parameters to FP32 through p.data."""
+    pytest.importorskip("peft").prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+
+
+def _peft_bf16(model):
+    """Casts every frozen parameter through p.data, the codes too."""
+    pytest.importorskip("peft.utils.other").cast_mixed_precision_params(model, torch.bfloat16)
+
+
+def _peft_bf16_then_kbit_training(model):
+    """Leaves the grids in FP32 like the exact upcast, but rounded to BF16 before it."""
+    _peft_bf16(model)
+    _peft_kbit_training(model)
+
+
 @pytest.mark.parametrize("part", ["dense", "experts"])
-@pytest.mark.parametrize("name", ["codes", "grid"])
-def test_q9_2_kernels_refuse_storage_that_was_cast_in_place(affine, part, name):
-    """PEFT's cast_mixed_precision_params assigns p.data for every frozen parameter; no module method sees it."""
+@pytest.mark.parametrize("cast", [_grids_to(torch.float32), _peft_kbit_training], ids=["data", "peft_kbit_training"])
+def test_q9_2_an_fp32_grid_gives_the_same_results(affine, part, cast):
     model = _frozen_model(affine)
-    layer = model["dense"] if part == "dense" else model["experts"].gate_up_proj
-    p = getattr(layer, name)
-    p.data = p.data.to(torch.bfloat16)
+    before = _run_frozen(model, part)
+    cast(model)
+    assert {p.dtype for name, p in model.named_parameters() if name.endswith(".grid")} == {torch.float32}
+    for name, t in _run_frozen(model, part).items():
+        assert torch.equal(t, before[name]), f"the upcast changed the {name}"
+
+
+@pytest.mark.parametrize("part", ["dense", "experts"])
+@pytest.mark.parametrize("cast", [_grids_to(torch.bfloat16), _peft_bf16, _peft_bf16_then_kbit_training],
+                         ids=["data", "peft_bf16", "peft_bf16_then_kbit_training"])
+def test_q9_2_kernels_refuse_a_grid_that_a_cast_in_place_has_rounded(affine, part, cast):
+    model = _frozen_model(affine)
+    cast(model)
     with pytest.raises(ValueError, match="uint8 codes and an FP16 grid"):
         _run_frozen(model, part)
 

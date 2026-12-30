@@ -46,7 +46,7 @@ def _encode(X, W, Grid, G: tl.constexpr, BITS: tl.constexpr, ROWS: tl.constexpr,
 
 def _check_range(x, bits, group):
     # _encode improves on the min/max grid of each group. Without a finite one it would keep its zero defaults,
-    # or accept a refit that collapses the group. aminmax propagates NaN.
+    # or accept a refit, which can collapse the group. aminmax propagates NaN.
     low, high = (t.float() for t in x.unflatten(-1, (-1, group)).aminmax(dim=-1))
     lost = ~torch.stack((low, (high - low) / (2**bits - 1))).to(torch.float16).isfinite().all(0)
     if lost.any():
@@ -88,9 +88,11 @@ def _decode(W, Grid, Y, G: tl.constexpr, BITS: tl.constexpr, ROWS: tl.constexpr)
 
 
 def _check_stored(w, grid):
-    # The kernels read any dtype, and a grid rounded to BF16 decodes to other weights without an error.
-    if w.dtype != torch.uint8 or grid.dtype != torch.float16:
-        raise ValueError(f"Expected uint8 codes and an FP16 grid, got {w.dtype} and {grid.dtype}")
+    # The kernels read any dtype, and PEFT casts frozen parameters in place. FP32 holds every FP16 step and bias
+    # exactly, but a grid rounded to BF16 decodes to other weights without an error. Codes that are no longer uint8
+    # show that a cast went over every parameter, and then an FP32 grid may have been BF16 on the way.
+    if w.dtype != torch.uint8 or grid.dtype not in (torch.float16, torch.float32):
+        raise ValueError(f"Expected uint8 codes and an FP16 grid or its FP32 upcast, got {w.dtype} and {grid.dtype}")
 
 
 def decode(w, grid, bits, group):
