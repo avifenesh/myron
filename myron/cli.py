@@ -11,6 +11,7 @@ import re
 import shlex
 import sys
 import tempfile
+import warnings
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,12 +25,12 @@ from myron.contracts.data_governance import (
     clean_workspace_storage,
     ephemeral_payload_sha256,
     inspect_asset_content,
-    is_ephemeral_asset,
     mark_asset,
     mark_distill_consumed,
     restore_sealed_asset,
     seal_asset,
     verify_asset,
+    why_not_ephemeral,
 )
 from myron.contracts.jsonl_audit import _items, run_leak_audit
 from myron.contracts.leak_guard import normalize_text
@@ -391,11 +392,8 @@ def train_causal_lm(
             assert_trainable_input(Path(shard_dir))
         except (PermissionError, ValueError) as exc:
             raise RuntimeError(f"Pre-flight LeakageGuard blocked training: {exc}") from exc
-        if clean_used_shards and not is_ephemeral_asset(shard_dir):
-            raise ValueError(
-                f"clean_used_shards purges only an EPHEMERAL-DISTILL asset of its own, and '{shard_dir}' is not one: mark "
-                "it with `myron data mark --ephemeral-distill`, or train without the option and keep the shards"
-            )
+        if clean_used_shards and (reason := why_not_ephemeral(shard_dir)):
+            raise ValueError(f"clean_used_shards cannot purge '{shard_dir}': {reason}. Without the option the shards stay")
     if eval_jsonl is not None and train_jsonl is not None and isinstance(train_jsonl, (str, Path)) and isinstance(eval_jsonl, (str, Path)):
         audit = run_leak_audit(
             [train_jsonl],
@@ -466,7 +464,7 @@ def train_causal_lm(
             dropped["eval"] = _dropped_eval_rows(eval_jsonl, eval_slices, max_length)
 
         mode_norm = mode.strip().lower()
-        shards_read = ""
+        shards_read: str | None = None  # stays None in a mode that loads none
         if (pref_beta is not None or pref_anchor_weight is not None) and mode_norm not in ("smpo", "dpo", "pref"):
             raise ValueError(f"pref_beta / pref_anchor_weight apply to smpo/dpo only, not mode='{mode}'")
         if mode_norm == "sft":
@@ -651,15 +649,19 @@ def train_causal_lm(
                     "peft_adapter_dir": str(exported_peft),
                 },
             )
+            consumed: dict[str, Any] = {}
             if shards_read and (mark_shards_used or clean_used_shards):
-                mark_distill_consumed(
+                consumed = mark_distill_consumed(
                     shard_dir,
                     run_id=run_path.name,
                     metrics_summary={"best_step": receipt.best_step, "best_primary": receipt.best_primary},
                     payload_sha256=shards_read,
                 )
-                if clean_used_shards:
-                    clean_workspace_storage([shard_dir], clean_consumed_distill=True, dry_run=False)
+            if clean_used_shards and shard_dir is not None and not (
+                consumed and clean_workspace_storage([shard_dir], clean_consumed_distill=True, dry_run=False).cleaned
+            ):
+                why = f"mode='{mode}' does not read shards" if shards_read is None else "they changed after this run loaded them"
+                warnings.warn(f"clean_used_shards left the shards in '{shard_dir}': {why}", stacklevel=2)
         dctx.barrier()
         return receipt, peft_dest
     finally:

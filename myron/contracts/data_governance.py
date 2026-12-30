@@ -1528,63 +1528,105 @@ def restore_sealed_asset(
     return verify_asset(root, check_secrets=False)
 
 
-def is_ephemeral_asset(asset_dir: str | Path) -> bool:
-    """Whether a directory is a temporary asset of its own, which a run may mark consumed and a clean may purge.
-
-    EPHEMERAL-DISTILL.txt does not decide alone. A MANIFEST.json beside it that records another lifecycle wins, and so
-    does one above it that lists these files, because that asset stops verifying as soon as they change.
-    """
-    root = Path(asset_dir).resolve()
-    marker = root / EPHEMERAL_DISTILL_MARKER
-    if marker.is_symlink() or not marker.is_file() or (root / SEALED_MARKER).exists():
-        return False
-    for holder in (root, *root.parents):
+def _claim_from_above(path: Path) -> str:
+    """Why the files below `path` belong to an asset further up, which stops verifying when they change. Empty if none."""
+    for holder in path.parents:
         man_p = holder / "MANIFEST.json"
         if not man_p.is_file():
             continue
         try:
             doc = json.loads(man_p.read_text(encoding="utf-8"))
+            if {"registry_entry", "manifest", "files"}.isdisjoint(doc):
+                continue  # the manifest of something else, like a web app
             library = "registry_entry" in doc
-            if holder == root:
-                if library or (doc.get("metadata") or {}).get("lifecycle") not in (None, "", "ephemeral_distill"):
-                    return False
-                continue
             base = holder / "data" if library else holder
-            if root.is_relative_to(base):
-                prefix = "" if root == base else f"{root.relative_to(base).as_posix()}/"
+            if path.is_relative_to(base):
+                prefix = "" if path == base else f"{path.relative_to(base).as_posix()}/"
                 files = doc["manifest"]["files"] if library else doc["files"]
                 if any(str(rec["path"]).startswith(prefix) for rec in files):
-                    return False
+                    return f"'{man_p}' lists these files, so they belong to that asset"
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
-            return False  # an unreadable manifest may be claiming these files
-    return True
+            return f"'{man_p}' cannot be read as an asset manifest, and it may list these files"
+    return ""
+
+
+def _ephemeral_marker(root: Path) -> dict[str, Any]:
+    """What EPHEMERAL-DISTILL.txt records. Empty for a plain note, which declares the asset just as well."""
+    try:
+        return dict(json.loads((root / EPHEMERAL_DISTILL_MARKER).read_text(encoding="utf-8")))
+    except (TypeError, ValueError):
+        return {}
+
+
+def why_not_ephemeral(asset_dir: str | Path) -> str:
+    """Why a run must not mark a directory consumed and a clean must not purge it. Empty for a temporary asset of its own.
+
+    EPHEMERAL-DISTILL.txt does not decide alone. A MANIFEST.json beside it that records another lifecycle wins, and so
+    does one above it that lists these files.
+    """
+    root = Path(asset_dir).resolve()
+    if (root / SEALED_MARKER).exists():
+        return "it is a sealed stub"
+    if claim := _claim_from_above(root):
+        return claim
+    declare = f"if it is temporary, declare that with `myron data mark '{root}' --id ID --kind datasets --ephemeral-distill`"
+    marker, man_p = root / EPHEMERAL_DISTILL_MARKER, root / "MANIFEST.json"
+    try:
+        if man_p.is_file():
+            entry = json.loads(man_p.read_text(encoding="utf-8"))
+            if "registry_entry" in entry:
+                return "its MANIFEST.json belongs to a version of the training library"
+            lifecycle = (entry.get("metadata") or {}).get("lifecycle") or "ephemeral_distill"
+            if lifecycle != "ephemeral_distill":
+                return f"its MANIFEST.json records the lifecycle '{lifecycle}'; {declare}"
+        if marker.is_symlink() or not marker.is_file():
+            return f"it has no {EPHEMERAL_DISTILL_MARKER}; {declare}"
+        doc = _ephemeral_marker(root)
+        if "auto_purge_after_use" in doc and "logit_softcap" not in doc:
+            # Runs used to mark whatever shards they had read. A capture and `data mark` always record the softcap.
+            return f"its {EPHEMERAL_DISTILL_MARKER} was written by a run of an older version; {declare}"
+    except (AttributeError, TypeError, ValueError, OSError) as exc:
+        return f"its marker or MANIFEST.json cannot be read: {exc}"
+    return ""
 
 
 def ephemeral_payload_sha256(asset_dir: str | Path) -> str:
-    """Digest of the data in an ephemeral asset: file names, recorded hashes and the sizes on disk.
+    """Digest of the data in an ephemeral asset: file names, hashes and sizes.
 
-    Consumption is recorded against it. Marking or stamping the same files again keeps it. A new manifest changes it,
-    and so does a file rewritten under the old one. Files a purge has already deleted count with their recorded size,
-    so a purge cut short can go on. Empty when the directory is no ephemeral asset or no manifest says what it holds.
+    Consumption is recorded against it. Marking or stamping the same files again keeps it. Other data under the same
+    names changes it, also while its writer has not replaced the manifest yet. Files a purge has already deleted count
+    as the manifest lists them, so a purge cut short can go on. Empty when the directory is no ephemeral asset, when no
+    manifest says what it holds, and when it has a batch the manifest does not list, which means one is being written.
     """
     root = Path(asset_dir)
     shard_man, man = root / "shard_manifest.json", root / "MANIFEST.json"
-    if not is_ephemeral_asset(root) or not (shard_man.is_file() or man.is_file()):
+    listing = shard_man if shard_man.is_file() else man
+    if not listing.is_file() or why_not_ephemeral(root):
         return ""
     payload = []
     try:
-        if shard_man.is_file():
+        listed_ns = listing.stat().st_mtime_ns
+        doc = json.loads(listing.read_text(encoding="utf-8"))
+        if listing == shard_man:
             records = [
                 (str(rec[name]), rec.get(sha), rec.get(size))
-                for rec in json.loads(shard_man.read_text(encoding="utf-8"))["batches"]
+                for rec in doc["batches"]
                 for name, sha, size in (("file", "sha256", "bytes"), ("meta_file", "meta_sha256", "meta_bytes"))
             ]
+            if {p.name for p in root.iterdir() if _SHARD_FILE_RE.fullmatch(p.name)} - {rec[0] for rec in records}:
+                return ""
         else:
-            files = json.loads(man.read_text(encoding="utf-8"))["files"]
-            records = [(r["path"], r["sha256"], r["bytes"]) for r in files if r["path"] not in _GOVERNANCE_ROOT_MARKERS]
+            # A shard_manifest.json that is listed but gone stays in: without it these are no longer the shards a run read.
+            skip = _GOVERNANCE_ROOT_MARKERS - {shard_man.name}
+            records = [(rec["path"], rec["sha256"], rec["bytes"]) for rec in doc["files"] if rec["path"] not in skip]
         for name, sha, size in records:
             fp = root / name
-            payload.append((name, sha or sha256_file(fp), fp.stat().st_size if fp.is_file() else size))
+            if fp.is_file():
+                stat = fp.stat()
+                size = stat.st_size
+                if max(stat.st_mtime_ns, stat.st_ctime_ns) > listed_ns:  # ctime, as a copy can bring an old mtime along
+                    sha = None  # written after the manifest, whose hash may be that of an earlier file
+            payload.append((name, sha or sha256_file(fp), size))
     except (AttributeError, KeyError, TypeError, ValueError, OSError):
         return ""
     return hashlib.sha256(json.dumps(sorted(payload)).encode("utf-8")).hexdigest()
@@ -1593,10 +1635,10 @@ def ephemeral_payload_sha256(asset_dir: str | Path) -> str:
 def _consumed_runs(root: Path) -> list[dict[str, Any]]:
     """The runs recorded in the marker that consumed the data now in `root`, not data that was there before it."""
     try:
-        runs = json.loads((root / EPHEMERAL_DISTILL_MARKER).read_text(encoding="utf-8")).get("consumed_by_runs")
+        runs = _ephemeral_marker(root).get("consumed_by_runs")
         payload = ephemeral_payload_sha256(root) if runs else ""
         return [run for run in runs if run.get("payload_sha256") == payload] if payload else []
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError):
         return []  # an unreadable record proves nothing
 
 
@@ -1613,7 +1655,7 @@ def mark_distill_consumed(
     taken their place since. Without it the run counts as having read what is in the directory now.
 
     Returns the updated marker, or {} when there is nothing to record: the shards the run read are gone, or they are not
-    a temporary asset of their own (see `is_ephemeral_asset`). Training on a permanent dataset does not make it
+    a temporary asset of their own (see `why_not_ephemeral`). Training on a permanent dataset does not make it
     disposable.
     """
     root = Path(shard_dir)
@@ -1624,7 +1666,7 @@ def mark_distill_consumed(
     if not payload or (payload_sha256 and payload_sha256 != payload):
         return {}
 
-    doc = json.loads(ephem_p.read_text(encoding="utf-8"))
+    doc = _ephemeral_marker(root) or {"marker": "EPHEMERAL-DISTILL", "id": root.name}
     consumed = list(doc.get("consumed_by_runs") or [])
     consumed.append(
         {
@@ -1665,6 +1707,16 @@ def mark_distill_consumed(
     return doc
 
 
+def _files_of_this_asset(root: Path) -> Iterator[Path]:
+    """Every file below `root`, except in directories that are assets of their own."""
+    for base, dirs, names in os.walk(root):
+        here = Path(base)
+        if here != root and not _ASSET_MARKERS.isdisjoint((*dirs, *names)):
+            dirs[:] = []
+            continue
+        yield from (here / name for name in names)
+
+
 def _ephemeral_files(root: Path) -> list[Path]:
     """The files that make up an ephemeral asset, the manifest that identifies them last so that a purge can be resumed.
 
@@ -1680,12 +1732,7 @@ def _ephemeral_files(root: Path) -> list[Path]:
         found = [p for p in root.iterdir() if p.name in own or _SHARD_FILE_RE.fullmatch(p.name)]
     else:
         own = {str(rec["path"]) for rec in json.loads(man.read_text(encoding="utf-8"))["files"]}
-        for base, dirs, names in os.walk(root):
-            here = Path(base)
-            if here != root and not _ASSET_MARKERS.isdisjoint((*dirs, *names)):
-                dirs[:] = []
-                continue
-            found += [here / name for name in names if (here / name).relative_to(root).as_posix() in own]
+        found = [p for p in _files_of_this_asset(root) if p.relative_to(root).as_posix() in own]
     found = [p for p in found if p.parent != root or p.name not in _GOVERNANCE_ROOT_MARKERS]
     found += [*((root / "README.md", man) if man.is_file() else ()), shard_man]
     return [p for p in found if p.is_file() and not p.is_symlink()]
@@ -1696,7 +1743,7 @@ def _ephemeral_candidate(
 ) -> CleanupCandidate | None:
     """What a purge of a directory with an EPHEMERAL-DISTILL marker would free, or None while its files have to stay."""
     try:
-        files = _ephemeral_files(root) if is_ephemeral_asset(root) else []
+        files = [] if why_not_ephemeral(root) else _ephemeral_files(root)
         size = sum(fp.stat().st_size for fp in files)
         changed_s = max(fp.stat().st_mtime for fp in (root / EPHEMERAL_DISTILL_MARKER, *files))
     except (AttributeError, KeyError, TypeError, ValueError, OSError):
@@ -1719,11 +1766,7 @@ def _purge_ephemeral(root: Path, reason: str) -> int:
     The runs that consumed the files move into the receipt: whatever comes into the directory next is unused.
     """
     before = _dir_bytes(root)
-    marker = root / EPHEMERAL_DISTILL_MARKER
-    try:
-        doc = dict(json.loads(marker.read_text(encoding="utf-8")))
-    except (TypeError, ValueError):
-        doc = {}
+    doc = _ephemeral_marker(root)
     deleted = 0
     for fp in _ephemeral_files(root):
         deleted += fp.stat().st_size
@@ -1741,7 +1784,8 @@ def _purge_ephemeral(root: Path, reason: str) -> int:
     }
     (root / PURGE_RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     if doc:
-        marker.write_text(json.dumps({**doc, "consumed_by_runs": []}, indent=2) + "\n", encoding="utf-8")
+        text = json.dumps({**doc, "consumed_by_runs": []}, indent=2) + "\n"
+        (root / EPHEMERAL_DISTILL_MARKER).write_text(text, encoding="utf-8")
     return max(0, before - _dir_bytes(root))
 
 
@@ -1772,6 +1816,7 @@ def clean_workspace_storage(
 
     A purge deletes the files the ephemeral asset's own manifests list and nothing else below its marker. Shards count as
     consumed when a run recorded the digest of what is there now, so older records without one do not make them a candidate.
+    A step_* checkpoint stays when it holds an asset or belongs to one. `protected_skipped` names what was kept.
     """
     root_paths = [Path(r).resolve() for r in roots]
     before_bytes = sum(_dir_bytes(r) for r in root_paths if r.exists())
@@ -1809,7 +1854,7 @@ def clean_workspace_storage(
                 ephemeral = judge(cur)
                 if ephemeral is not None:
                     candidates.append(ephemeral)
-                elif any(p.is_file() and p.name not in (EPHEMERAL_DISTILL_MARKER, PURGE_RECEIPT) for p in cur.iterdir()):
+                elif any(p.name not in (EPHEMERAL_DISTILL_MARKER, PURGE_RECEIPT) for p in _files_of_this_asset(cur)):
                     protected_skipped.append(str(cur))
                 continue
 
@@ -1817,8 +1862,9 @@ def clean_workspace_storage(
                 for child in sorted(cur.iterdir()):
                     if child.is_dir() and not child.is_symlink() and re.fullmatch(r"step_\d+", child.name):
                         sz = _dir_bytes(child)
-                        if any(not _ASSET_MARKERS.isdisjoint((*sub, *names)) for _, sub, names in os.walk(child)):
-                            protected_skipped.append(str(child))  # a marker or a manifest: more than a checkpoint
+                        holds_asset = any(not _ASSET_MARKERS.isdisjoint((*sub, *names)) for _, sub, names in os.walk(child))
+                        if holds_asset or _claim_from_above(child):
+                            protected_skipped.append(str(child))
                         elif sz > 0:
                             candidates.append(
                                 CleanupCandidate(

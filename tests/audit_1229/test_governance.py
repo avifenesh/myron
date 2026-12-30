@@ -52,17 +52,26 @@ def _marker(root: Path) -> dict:
     return json.loads((root / dg.EPHEMERAL_DISTILL_MARKER).read_text(encoding="utf-8"))
 
 
-def _packed_shards(root: Path, first_token: int = 1, batches: int = 1) -> None:
-    """Shards from an external packer: no hashes in the manifest, and no marker written or refreshed."""
+def _hashes(root: Path) -> dict[str, str]:
+    return {n: sha256_file(root / n) for n in _names(root)}
+
+
+def _packed_shards(
+    root: Path, first_token: int = 1, batches: int = 1, logprob: float = -1.5, written: list[int] | None = None
+) -> None:
+    """Shards from an external packer: no hashes in the manifest, and no marker written or refreshed.
+
+    `written` stops it after these batches. The manifest comes last, so it is not there yet or still the old one.
+    """
     root.mkdir(parents=True, exist_ok=True)
     records = []
-    for i in range(batches):
+    for i in range(batches) if written is None else written:
         ids = np.arange(first_token + i, first_token + i + 5, dtype=np.int32)
         shard = pack_topk_logits(
             ids[:-1],
             np.asarray([0, 1, 1, 1], dtype=np.uint8),
             np.tile(np.arange(4, dtype=np.int32), (4, 1)),
-            np.full((4, 4), -1.5, dtype=np.float32),
+            np.full((4, 4), logprob, dtype=np.float32),
         )
         save_topk_shard(shard, root / f"batch_{i:04d}.safetensors")
         np.savez_compressed(
@@ -71,6 +80,8 @@ def _packed_shards(root: Path, first_token: int = 1, batches: int = 1) -> None:
         records.append(
             {"file": f"batch_{i:04d}.safetensors", "meta_file": f"batch_{i:04d}_meta.npz", "batch_size": 1, "seq_len": 5}
         )
+    if written is not None:
+        return
     doc = {"num_batches": batches, "num_examples": batches, "top_k": 4, "vocab_size": 32, "batches": records}
     (root / "shard_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
 
@@ -111,6 +122,19 @@ class _TinyLM(nn.Module):
 
     def forward(self, input_ids, attention_mask=None):
         return SimpleNamespace(logits=self.lm_head(self.model(input_ids).last_hidden_state))
+
+
+def _out_of_memory(teacher: nn.Module, at: int) -> nn.Module:
+    """The teacher fails in its forward number `at`. On disk this is also what a capture leaves while that batch runs."""
+    calls = []
+
+    def fail(*_):
+        calls.append(1)
+        if len(calls) == at:
+            raise RuntimeError("out of memory")
+
+    teacher.model.register_forward_hook(fail)
+    return teacher
 
 
 class _CharTokenizer:
@@ -295,13 +319,71 @@ def test_R1_1_marker_left_by_the_defect_does_not_condemn_a_permanent_dataset(tmp
     assert dg.verify_asset(shards).errors == []
 
 
-def test_R1_1_clean_used_shards_refuses_shards_that_are_not_ephemeral(tmp_path):
+_DEFECT_MARKER = {  # what a finished run used to write into shards that nobody had marked
+    "marker": "EPHEMERAL-DISTILL", "id": "shards", "kind": "datasets", "version": "v1",
+    "created_at_utc": "2026-12-20T00:00:00Z", "teacher_model": "", "source_dataset_sha256": "",
+    "auto_purge_after_use": True, "consumed_by_runs": [{"run_id": "run0", "consumed_at_utc": "2026-12-20T00:00:00Z"}],
+}
+
+
+@pytest.mark.parametrize(
+    ("layout", "reason", "marking_helps"),
+    [
+        ("undeclared", "has no EPHEMERAL-DISTILL.txt", True),
+        ("permanent", "records the lifecycle 'trainable_dataset'", True),
+        ("marked_by_the_defect", "written by a run of an older version", True),
+        ("library", "teacher/MANIFEST.json' lists these files", False),
+        ("inside_an_ephemeral_asset", "teacher/MANIFEST.json' lists these files", False),
+        ("below_a_malformed_manifest", "teacher/MANIFEST.json' cannot be read", False),
+    ],
+)
+def test_R1_1_clean_used_shards_refuses_and_names_the_reason(tmp_path, layout, reason, marking_helps):
+    asset = tmp_path / "teacher"
+    shards = asset / "data"
+    _packed_shards(shards)
+    if layout == "permanent":
+        dg.mark_asset(shards, asset_id="kept", kind="datasets")
+    elif layout == "marked_by_the_defect":
+        (shards / dg.EPHEMERAL_DISTILL_MARKER).write_text(json.dumps(_DEFECT_MARKER), encoding="utf-8")
+    elif layout == "library":
+        _library_export(asset)
+    elif layout == "inside_an_ephemeral_asset":
+        dg.mark_asset(asset, asset_id="camp", kind="datasets", ephemeral_distill=True)
+    elif layout == "below_a_malformed_manifest":
+        dg.mark_asset(shards, asset_id="s", kind="datasets", ephemeral_distill=True)
+        (asset / "MANIFEST.json").write_text(json.dumps({"files": ["index.js"]}), encoding="utf-8")
+    before = _hashes(asset)
+    with pytest.raises(ValueError, match="clean_used_shards cannot purge") as refusal:
+        _train_kd(shards, tmp_path / "run", clean_used_shards=True)
+    assert reason in str(refusal.value)
+    assert ("myron data mark" in str(refusal.value)) == marking_helps
+    assert _hashes(asset) == before and not (tmp_path / "run").exists()
+    if marking_helps:
+        assert cli_main(["data", "mark", str(shards), "--id", "s", "--kind", "datasets", "--ephemeral-distill"]) == 0
+        _train_kd(shards, tmp_path / "run", clean_used_shards=True)
+        assert _names(shards) == sorted([dg.EPHEMERAL_DISTILL_MARKER, RECEIPT])
+
+
+def test_R1_1_marker_the_defect_wrote_into_undeclared_shards_does_not_condemn_them(tmp_path):
     shards = tmp_path / "shards"
     _packed_shards(shards)
-    before = _names(shards)
-    with pytest.raises(ValueError, match="EPHEMERAL-DISTILL"):
-        _train_kd(shards, tmp_path / "run", clean_used_shards=True)
-    assert _names(shards) == before and not (tmp_path / "run").exists()
+    (shards / dg.EPHEMERAL_DISTILL_MARKER).write_text(json.dumps(_DEFECT_MARKER), encoding="utf-8")
+    before = _hashes(shards)
+    _train_kd(shards, tmp_path / "run1")
+    receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
+    assert _hashes(shards) == before
+
+
+def test_R1_1_a_manifest_that_is_not_ours_does_not_claim_the_shards_below_it(tmp_path):
+    shards = tmp_path / "app" / "topk"
+    _packed_shards(shards)
+    dg.mark_asset(shards, asset_id="s", kind="datasets", ephemeral_distill=True)
+    (tmp_path / "app" / "MANIFEST.json").write_text(json.dumps({"name": "web app", "icons": []}), encoding="utf-8")
+    _train_kd(shards, tmp_path / "run1")
+    assert [r["run_id"] for r in _marker(shards)["consumed_by_runs"]] == ["run1"]
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert [c.path for c in receipt.cleaned] == [str(shards)]
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +437,8 @@ def test_R1_6_purge_of_marked_traces_takes_only_what_was_marked(tmp_path):
         ]
     )
     assert not (traces / "data" / "part").exists()
+    again = dg.clean_workspace_storage([tmp_path], dry_run=False)  # the run is still there, and nobody will purge it
+    assert again.cleaned == [] and str(traces) in again.protected_skipped
 
 
 def test_R1_6_files_that_no_manifest_accounts_for_are_reported_not_deleted(tmp_path):
@@ -399,6 +483,26 @@ def test_R1_6_checkpoint_pruning_leaves_a_step_directory_that_holds_an_asset(tmp
     assert dg.verify_asset(run / "step_0020" / "probe").errors == []
 
 
+@pytest.mark.parametrize("owner", ["run", "version_above", "library_version_above"])
+def test_R1_6_checkpoint_pruning_leaves_step_directories_that_an_asset_lists(tmp_path, owner):
+    version = tmp_path / "student" / "v1"
+    run = version if owner == "run" else version / "data" / "seed0"
+    for name in ("best", "step_0010"):
+        (run / name).mkdir(parents=True)
+        (run / name / "weights.pt").write_bytes(b"weights")
+    if owner == "library_version_above":
+        _library_export(version)
+    else:
+        dg.mark_asset(version, asset_id="student", kind="checkpoints")
+    other = tmp_path / "other"
+    shutil.copytree(run / "best", other / "best")
+    shutil.copytree(run / "best", other / "step_0010")
+    receipt = dg.clean_workspace_storage([tmp_path], clean_intermediate_checkpoints=True, dry_run=False)
+    assert [c.path for c in receipt.cleaned] == [str(other / "step_0010")]
+    assert receipt.protected_skipped == [str(run / "step_0010")]
+    assert verify_sha256_manifest(version) == (True, [])
+
+
 # ---------------------------------------------------------------------------
 # R1-2: consumption was a property of the directory, so shards captured into a used one counted as used and the next
 # clean deleted them unread.
@@ -423,19 +527,103 @@ def test_R1_2_recaptured_shards_start_unused(tmp_path, purged):
     assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
 
 
-def test_R1_2_clean_during_a_recapture_deletes_nothing(tmp_path):
+@pytest.mark.parametrize("first_clean", [1, 2], ids=["before_the_first_batch", "after_the_first_batch"])
+def test_R1_2_clean_during_a_recapture_keeps_every_new_batch(tmp_path, first_clean):
     shards = tmp_path / "shards"
     prompts = ["add two", "add three", "add four"]
     _capture(shards, prompts)
     dg.mark_distill_consumed(shards, run_id="run1")
-    cleaned = []
-    teacher = _TinyLM()
-    teacher.model.register_forward_hook(
-        lambda *_: cleaned.extend(dg.clean_workspace_storage([tmp_path], dry_run=False).cleaned)
-    )
+    teacher, purges = _TinyLM(), []
+
+    def clean(*_):
+        purges.append(len(purges) + 1 >= first_clean and dg.clean_workspace_storage([tmp_path], dry_run=False).cleaned != [])
+
+    teacher.model.register_forward_hook(clean)
     _capture(shards, prompts, teacher=teacher)
-    assert cleaned == []
+    # Until the first new batch is written, the directory still holds the used shards of the old capture.
+    assert purges == [first_clean == 1, False, False]
     assert len(load_offline_topk_batches(shards)) == 3
+
+
+@pytest.mark.parametrize("progress", ["same_names", "older_mtimes", "another_batch", "manifest_removed"])
+def test_R1_2_clean_leaves_a_packer_that_is_still_writing_alone(tmp_path, progress):
+    shards = tmp_path / "shards"
+    _packed_shards(shards, batches=3)
+    dg.mark_asset(shards, asset_id="s", kind="datasets", ephemeral_distill=True)
+    dg.mark_distill_consumed(shards, run_id="run1")
+    assert len(dg.clean_workspace_storage([tmp_path], dry_run=True).cleaned) == 1
+    old = {p.name: p.stat() for p in shards.iterdir()}
+    if progress == "manifest_removed":
+        (shards / "shard_manifest.json").unlink()
+    new = [3] if progress == "another_batch" else [0, 1]
+    _packed_shards(shards, logprob=-2.5, written=new)  # the same rows from another teacher give files of the same size
+    for i in new:
+        name = f"batch_{i:04d}.safetensors"
+        if progress != "another_batch":
+            assert (shards / name).stat().st_size == old[name].st_size
+        if progress == "older_mtimes":  # rsync -a from the machine that captured them
+            os.utime(shards / name, ns=(old[name].st_mtime_ns, old[name].st_mtime_ns))
+    before = _hashes(shards)
+    receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
+    assert _hashes(shards) == before
+
+
+@pytest.mark.parametrize("cleaner", ["the_run", "another_session"])
+@pytest.mark.parametrize("writer", ["capture", "capture_same_teacher", "packer"])
+def test_R1_2_a_run_that_ends_during_a_recapture_leaves_the_new_batches(tmp_path, monkeypatch, recwarn, writer, cleaner):
+    shards = tmp_path / "shards"
+    prompts, teacher = ["add two", "add three", "add four"], _TinyLM()
+    if writer == "packer":
+        _packed_shards(shards, batches=3)
+    else:
+        _capture(shards, prompts, teacher=teacher)
+    dg.mark_asset(shards, asset_id="s", kind="datasets", ephemeral_distill=True)
+    train, new = CudaEngineRunner.run, {}
+
+    def train_while_two_of_three_batches_are_replaced(self, recipe):  # the old ones are in memory by now
+        if writer == "packer":
+            _packed_shards(shards, logprob=-2.5, written=[0, 1])
+        else:
+            with pytest.raises(RuntimeError, match="out of memory"):
+                _capture(shards, prompts, teacher=_out_of_memory(teacher if "same" in writer else _TinyLM(), at=3))
+        new.update({n: h for n, h in _hashes(shards).items() if n.startswith(("batch_0000", "batch_0001"))})
+        return train(self, recipe)
+
+    monkeypatch.setattr(CudaEngineRunner, "run", train_while_two_of_three_batches_are_replaced)
+    _train_kd(shards, tmp_path / "run", clean_used_shards=cleaner == "the_run")
+    dg.clean_workspace_storage([tmp_path], dry_run=False)
+    assert len(new) == 4 and new.items() <= _hashes(shards).items()
+    said = [str(w.message) for w in recwarn if "changed after this run loaded them" in str(w.message)]
+    assert len(said) == (cleaner == "the_run")
+
+
+@pytest.mark.parametrize("ephemeral", [False, True], ids=["permanent", "ephemeral"])
+def test_R1_2_capture_that_fails_before_its_first_batch_changes_nothing(tmp_path, ephemeral):
+    shards = tmp_path / "shards"
+    _packed_shards(shards, batches=2)
+    dg.mark_asset(shards, asset_id="kept", kind="datasets", ephemeral_distill=ephemeral)
+    (shards / RECEIPT).write_text("{}", encoding="utf-8")
+    dg.mark_asset(shards, asset_id="kept", kind="datasets", ephemeral_distill=ephemeral)
+    before = _hashes(shards)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _capture(shards, ["add nine"], teacher=_out_of_memory(_TinyLM(), at=1))
+    assert _hashes(shards) == before
+    dg.assert_trainable_input(shards)
+
+
+def test_R1_2_a_capture_cut_short_does_not_pass_for_the_one_it_was_replacing(tmp_path):
+    shards = tmp_path / "shards"
+    prompts = ["add nine", "add ten"]
+    _capture(shards, prompts)
+    manifest = json.loads((shards / "shard_manifest.json").read_text(encoding="utf-8"))
+    del manifest["sha256_stamped"]  # as an external packer writes it, so no hash tells the two teachers apart
+    manifest["batches"] = [{k: v for k, v in b.items() if "sha256" not in k} for b in manifest["batches"]]
+    (shards / "shard_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _capture(shards, prompts, teacher=_out_of_memory(_TinyLM(), at=2))
+    with pytest.raises(FileNotFoundError, match="shard_manifest.json"):
+        load_offline_topk_batches(shards)
 
 
 def test_R1_2_records_follow_the_shards_through_a_remark_and_a_refill(tmp_path):
@@ -480,17 +668,8 @@ def test_R1_2_capture_that_is_not_ephemeral_drops_an_older_marker(tmp_path):
 
 def test_R1_2_batches_of_an_interrupted_capture_can_expire(tmp_path):
     shards = tmp_path / "shards"
-    teacher = _TinyLM()
-    calls = []
-
-    def stop_at_second_batch(*_):
-        calls.append(1)
-        if len(calls) == 2:
-            raise RuntimeError("out of memory")
-
-    teacher.model.register_forward_hook(stop_at_second_batch)
     with pytest.raises(RuntimeError, match="out of memory"):
-        _capture(shards, ["add two", "add three"], teacher=teacher)
+        _capture(shards, ["add two", "add three"], teacher=_out_of_memory(_TinyLM(), at=2))
     assert (shards / "batch_0000.safetensors").is_file() and not (shards / "shard_manifest.json").exists()
     receipt = dg.clean_workspace_storage([tmp_path], max_unconsumed_distill_age_hours=0, dry_run=False)
     assert len(receipt.cleaned) == 1
@@ -507,7 +686,8 @@ def test_R1_2_a_run_consumes_the_shards_it_read_not_the_ones_it_finds_at_the_end
         return train(self, recipe)
 
     monkeypatch.setattr(CudaEngineRunner, "run", recapture_then_train)
-    _train_kd(shards, tmp_path / "run", clean_used_shards=True)
+    with pytest.warns(UserWarning, match="changed after this run loaded them"):
+        _train_kd(shards, tmp_path / "run", clean_used_shards=True)
     assert _marker(shards)["consumed_by_runs"] == [] and len(load_offline_topk_batches(shards)) == 1
     receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
     assert receipt.cleaned == [] and receipt.protected_skipped == [str(shards)]
@@ -549,12 +729,22 @@ def test_R1_2_shards_that_arrive_between_the_scan_and_the_purge_survive(tmp_path
 def test_R1_2_a_run_that_did_not_load_the_shards_does_not_consume_them(tmp_path):
     shards = tmp_path / "shards"
     _capture(shards, ["add two"])
-    train_causal_lm(
-        _TinyLM(), out_dir=tmp_path / "run", mode="sft", train_jsonl=[{"prompt": "add two", "response": "4"}],
-        shard_dir=shards, clean_used_shards=True, tokenizer=_CharTokenizer(), lora_r=2, total_steps=1, batch_size=1,
-        grad_accum=1, dtype=torch.float32, gradient_checkpointing=False,
-    )
+    with pytest.warns(UserWarning, match="mode='sft' does not read shards"):
+        train_causal_lm(
+            _TinyLM(), out_dir=tmp_path / "run", mode="sft", train_jsonl=[{"prompt": "add two", "response": "4"}],
+            shard_dir=shards, clean_used_shards=True, tokenizer=_CharTokenizer(), lora_r=2, total_steps=1, batch_size=1,
+            grad_accum=1, dtype=torch.float32, gradient_checkpointing=False,
+        )
     assert _marker(shards)["consumed_by_runs"] == [] and len(load_offline_topk_batches(shards)) == 1
+
+
+def test_R1_2_a_run_can_consume_shards_whose_marker_is_a_plain_note(tmp_path):
+    shards = tmp_path / "shards"
+    _packed_shards(shards)
+    (shards / dg.EPHEMERAL_DISTILL_MARKER).write_text("temporary shards\n", encoding="utf-8")
+    _train_kd(shards, tmp_path / "run1")
+    assert [r["run_id"] for r in _marker(shards)["consumed_by_runs"]] == ["run1"]
+    assert [c.path for c in dg.clean_workspace_storage([tmp_path], dry_run=False).cleaned] == [str(shards)]
 
 
 def test_R1_2_cov_documented_flow_still_purges_used_shards(tmp_path):

@@ -1038,26 +1038,18 @@ def capture_topk_shards(
     eff_k = min(int(top_k), vocab_sz)
 
     teacher_label = str(teacher_or_id) if owns_teacher else str(getattr(getattr(teacher, "config", None), "_name_or_path", "") or teacher.__class__.__name__)
-    # Before the first batch: the marker of an earlier capture here names other shards and may call them consumed, and a
-    # clean in another session can come by while this one is still writing.
-    marker_p = out_dir / EPHEMERAL_DISTILL_MARKER
-    if mark_ephemeral:
-        ephem_doc = {
-            "marker": "EPHEMERAL-DISTILL",
-            "id": out_dir.name,
-            "kind": "datasets",
-            "version": "v1",
-            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "teacher_model": teacher_label,
-            "logit_softcap": eff_softcap,
-            "source_dataset_sha256": source_sha,
-            "auto_purge_after_use": True,
-            "consumed_by_runs": [],
-        }
-        marker_p.write_text(json.dumps(ephem_doc, indent=2) + "\n", encoding="utf-8")
-    else:
-        marker_p.unlink(missing_ok=True)
-    (out_dir / PURGE_RECEIPT).unlink(missing_ok=True)
+    ephem_doc = {
+        "marker": "EPHEMERAL-DISTILL",
+        "id": out_dir.name,
+        "kind": "datasets",
+        "version": "v1",
+        "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "teacher_model": teacher_label,
+        "logit_softcap": eff_softcap,
+        "source_dataset_sha256": source_sha,
+        "auto_purge_after_use": True,
+        "consumed_by_runs": [],
+    }
 
     total_shard_bytes = 0
     total_dense_fp16_bytes = 0
@@ -1101,6 +1093,15 @@ def capture_topk_shards(
         flat_toks = ids[:, :-1].reshape(-1).numpy().astype(np.int32)
         flat_mask = (lbl[:, 1:].reshape(-1).numpy() != -100).astype(np.uint8)
         shard = pack_topk_logits(flat_toks, flat_mask, all_ids, all_lp)
+        if not batch_records:
+            # With the first batch, what an earlier capture left here stops being true. Its manifest would pass a mix of
+            # two teachers off as complete, and its marker may call the shards consumed while a clean comes by.
+            if mark_ephemeral:
+                (out_dir / EPHEMERAL_DISTILL_MARKER).write_text(json.dumps(ephem_doc, indent=2) + "\n", encoding="utf-8")
+            else:
+                (out_dir / EPHEMERAL_DISTILL_MARKER).unlink(missing_ok=True)
+            (out_dir / "shard_manifest.json").unlink(missing_ok=True)
+            (out_dir / PURGE_RECEIPT).unlink(missing_ok=True)
         fname = f"batch_{b_idx:04d}.safetensors"
         s_path = out_dir / fname
         save_topk_shard(shard, s_path)
