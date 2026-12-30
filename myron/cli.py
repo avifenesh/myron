@@ -141,9 +141,6 @@ def _claim_run_dir(run_dir: Path, settings: Mapping[str, Any], total_steps: int)
             changes.append({"at_step": step, "from": before, "to": total_steps})
         done = " (nothing left to train, exporting again)" if step == total_steps else ""
         print(f"[train] {run_dir}: resuming at step {step} of {total_steps}{done}", file=sys.stderr)
-    else:
-        # A receipt left here describes an earlier run.
-        (run_dir / "stage_receipt.json").unlink(missing_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
     record = {"settings": settings, "total_steps": total_steps, "total_steps_changes": changes}
     _write_json(path, record)
@@ -175,7 +172,11 @@ def _dropped_eval_rows(
     return {name: n - scored[name] for name, n in sorted(rows.items()) if n > scored[name]}
 
 
-def _finished_receipt(run_dir: Path, receipt: StageReceipt) -> tuple[StageReceipt, int]:
+def _record_sha256(record: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def _finished_receipt(run_dir: Path, receipt: StageReceipt, record: Mapping[str, Any]) -> tuple[StageReceipt, int]:
     """The receipt of a run that was already complete, and the step its last session started from.
 
     A call that had nothing left to train measured neither a loss nor a training time.
@@ -183,7 +184,8 @@ def _finished_receipt(run_dir: Path, receipt: StageReceipt) -> tuple[StageReceip
     path = run_dir / "stage_receipt.json"
     if path.exists():
         saved = json.loads(path.read_text(encoding="utf-8"))
-        if saved["completed_steps"] == receipt.completed_steps:
+        # An earlier run in this directory leaves its receipt until the next export.
+        if saved.get("run_identity_sha256") == _record_sha256(record):
             fields = {f.name: saved[f.name] for f in dataclasses.fields(StageReceipt)}
             return StageReceipt(**fields), saved["resumed_from_step"]
     # That session ended before it could export. Its last loss is in the step log.
@@ -475,7 +477,9 @@ def train_causal_lm(
         runner = CudaEngineRunner(cfg, gate=gate)
         receipt = runner.run(recipe)
         if resumed_from == receipt.completed_steps > 0:
-            receipt, resumed_from = dctx.broadcast_object(_finished_receipt(run_path, receipt) if dctx.is_main else None)
+            receipt, resumed_from = dctx.broadcast_object(
+                _finished_receipt(run_path, receipt, record) if dctx.is_main else None
+            )
 
         exported_peft: Path | None = None
         peft_dest = Path(export_peft_dir) if export_peft_dir is not None else (run_path / "peft_adapter")
@@ -509,6 +513,7 @@ def train_causal_lm(
                     **record["settings"],
                     "total_steps": total_steps,
                     "total_steps_changes": record["total_steps_changes"],
+                    "run_identity_sha256": _record_sha256(record),
                     # elapsed_seconds covers the steps after this one.
                     "resumed_from_step": resumed_from,
                     "warmup_steps": cfg.warmup_steps,

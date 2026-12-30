@@ -205,9 +205,11 @@ def test_r10_1_a_failed_export_can_be_finished(tmp_path, monkeypatch):
     assert _same(_adapter(peft), _adapter(straight_peft))
 
 
-def test_r10_1_a_receipt_of_an_earlier_run_is_not_taken_over(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("steps", "seed"), [((12,), 7), ((6, 12), 42)], ids=["other seed", "other schedule"])
+def test_r10_1_a_receipt_of_an_earlier_run_is_not_taken_over(tmp_path, monkeypatch, steps, seed):
     run = tmp_path / "run"
-    earlier, _ = _train(run)
+    for total_steps in steps:
+        earlier, _ = _train(run, total_steps=total_steps)
     shutil.rmtree(run / "ckpt")
 
     def full(*args, **kwargs):
@@ -215,10 +217,24 @@ def test_r10_1_a_receipt_of_an_earlier_run_is_not_taken_over(tmp_path, monkeypat
 
     with monkeypatch.context() as patch, pytest.raises(OSError, match="disk full"):
         patch.setattr(WrappedCausalLM, "save_peft_pretrained", full)
-        _train(run, seed=7)
-    rec, _ = _train(run, seed=7)
-    straight, _ = _train(tmp_path / "straight", seed=7)
+        _train(run, seed=seed)
+    rec, _ = _train(run, seed=seed)
+    straight, _ = _train(tmp_path / "straight", seed=seed)
     assert rec.final_loss == straight.final_loss != earlier.final_loss
+
+
+def test_r10_1_a_receipt_stays_with_its_adapter_until_the_next_export(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    _, peft = _train(run)
+    receipt, adapter = _receipt(run), _adapter(peft)
+    # Campaign scripts delete the checkpoint of a finished run.
+    shutil.rmtree(run / "ckpt")
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        _stop_after(patch, 0)
+        _train(run, seed=7)
+    assert _same(_adapter(peft), adapter) and _receipt(run) == receipt
+    _train(run, seed=7)
+    assert not _same(_adapter(peft), adapter) and _receipt(run)["seed"] == 7
 
 
 def test_r10_1_total_steps_may_grow_but_not_fall_behind_the_checkpoint(tmp_path, capsys):
