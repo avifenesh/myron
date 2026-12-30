@@ -326,6 +326,8 @@ def main():
     c.add_argument("--chunk", type=int, default=128)
     c.set_defaults(func=run_compare)
     args = ap.parse_args()
+    if not Path(args.out).parent.is_dir():
+        ap.error(f"--out: the directory of {args.out} does not exist")
     args.func(args)
 
 

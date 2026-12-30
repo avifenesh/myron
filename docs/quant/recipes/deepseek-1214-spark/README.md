@@ -9,14 +9,14 @@ Run these commands **once on your laptop or another machine that can SSH into bo
 Both Sparks need NVIDIA Docker, `rsync`, a working RoCE link between them, and SSH access that can run Docker without a password. Use these commands if you already put the weights in `~/models/deepseek-1214-exl3` or `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` on both Sparks:
 
 ```bash
-git clone --depth 1 https://github.com/avifenesh/drinkme.git drinkme-1214
-cd drinkme-1214/recipes/deepseek-1214-spark
+git clone --depth 1 https://github.com/avifenesh/myron.git
+cd myron/docs/quant/recipes/deepseek-1214-spark
 python3 pair.py launch --head spark-a --worker spark-b
 ```
 
 - **Different folder?** Add `--model /absolute/path/on/both/sparks` to the last line. Use the directory containing `model.safetensors.index.json`, not the path on your laptop.
 - **Missing weights or Engram files?** Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) on both Sparks and add `--download` to the last line. Allow **407 GB per Spark** plus space for the image and caches. A fresh download goes to `~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` unless you set `--model`.
-- **Already cloned `drinkme`?** Run `git pull --ff-only` from your checkout of `main` or `serve/deepseek-1214-spark`, then `cd recipes/deepseek-1214-spark` from the repository root. The original `6016159` snapshot predates `launch` and `ask`.
+- **Already cloned `drinkme`?** That repository is archived, and its `main` has this same recipe in `recipes/deepseek-1214-spark`. Changes land in Myron now, and the launcher finds the caches it already made on the Sparks. The original `6016159` snapshot predates `launch` and `ask`.
 
 `launch` finds the RoCE ports, pulls the pinned image if needed, verifies the weights, builds the CUDA extensions and starts both ranks. `--download` fetches only missing files from the two pinned revisions. The first verification reads 407 GB on each Spark. In my [fresh-clone check](RESULTS.md#first-launch-from-a-public-clone), compilation took about five minutes per Spark in parallel, then startup took another five minutes.
 

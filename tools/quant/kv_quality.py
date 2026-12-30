@@ -29,6 +29,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--out")
     args = ap.parse_args()
+    if args.out and not os.path.isdir(os.path.dirname(args.out) or "."):
+        ap.error(f"--out: the directory of {args.out} does not exist")
     profile = Profile(types.SimpleNamespace(model=args.model, format="affine8", chunk=args.chunk,
                                             capture="1,13,25,37,49", real_depths="", final_layer=False))
     lm = profile.lm

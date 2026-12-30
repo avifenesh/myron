@@ -21,6 +21,7 @@ row says which ("assistant": "model" or "fixed") and how long that answer was (a
 """
 import argparse
 import json
+import os
 import time
 import urllib.request
 
@@ -127,6 +128,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if not os.path.isdir(os.path.dirname(args.out) or "."):
+        ap.error(f"--out: the directory of {args.out} does not exist")
     texts = []
     with open(args.panel, encoding="utf-8") as fh:
         next(fh)

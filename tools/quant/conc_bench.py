@@ -2,10 +2,12 @@
 """Sessions decoding at the same time: N task prompts sent together, sampled with the model card's settings.
 
 usage: conc_bench.py PORT MODEL TASKS.jsonl --names python,essay,sql --rounds 3 --max-tokens 384 --out FILE
-Reports each request's own decode speed and the tokens per second of the whole round.
+Reports each request's own decode speed and the tokens per second of the whole round. The file is rewritten after every
+counted round, with an "incomplete" entry until the last one.
 """
 import argparse
 import json
+import os
 import secrets
 import statistics
 import threading
@@ -36,9 +38,18 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=384)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.rounds < 1:
+        ap.error("--rounds: at least one round is needed")
+    if not os.path.isdir(os.path.dirname(args.out) or "."):
+        ap.error(f"--out: the directory of {args.out} does not exist")
+    prompts = {}
     with open(args.tasks, encoding="utf-8") as fh:
-        prompts = {row["name"]: row["prompt"] for row in map(json.loads, filter(str.strip, fh))}
+        for row in map(json.loads, filter(str.strip, fh)):
+            if prompts.setdefault(row["name"], row["prompt"]) != row["prompt"]:
+                ap.error(f'{args.tasks} has two different tasks named "{row["name"]}"')
     names = args.names.split(",")
+    if unknown := sorted(set(names) - set(prompts)):
+        ap.error(f"--names: {args.tasks} has no task named {', '.join(unknown)}")
     rounds = []
     for number in range(args.rounds + 1):
         out = [None] * len(names)
@@ -54,15 +65,18 @@ def main():
         wall = max(r["end"] for r in out) - min(r["start"] for r in out)
         row = {"each_tok_s": [r["decode_tok_s"] for r in out], "tokens": tokens, "round_tok_s": round(tokens / wall, 2)}
         print(json.dumps(row), flush=True)
-        if number:  # the first round warms the kernels and is not counted
-            rounds.append(row)
-    each = [x for r in rounds for x in r["each_tok_s"]]
-    report = {"sessions": len(names), "names": names, "rounds": rounds,
-              "each_tok_s_median": statistics.median(each), "each_tok_s_best": max(each),
-              "round_tok_s_median": statistics.median(r["round_tok_s"] for r in rounds),
-              "round_tok_s_best": max(r["round_tok_s"] for r in rounds)}
-    with open(args.out, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=1)
+        if not number:  # the first round warms the kernels and is not counted
+            continue
+        rounds.append(row)
+        each = [x for r in rounds for x in r["each_tok_s"]]
+        report = {"sessions": len(names), "names": names, "rounds": rounds,
+                  "each_tok_s_median": statistics.median(each), "each_tok_s_best": max(each),
+                  "round_tok_s_median": statistics.median(r["round_tok_s"] for r in rounds),
+                  "round_tok_s_best": max(r["round_tok_s"] for r in rounds)}
+        if number < args.rounds:
+            report["incomplete"] = f"{number} of {args.rounds} rounds"
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=1)
     print(json.dumps({k: v for k, v in report.items() if k != "rounds"}))
 
 

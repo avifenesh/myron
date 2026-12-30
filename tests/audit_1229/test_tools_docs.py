@@ -302,6 +302,104 @@ def test_cache_probe_restart_phase_keeps_its_rows(serve, panel, tmp_path, monkey
 
 
 # ---------------------------------------------------------------------------
+# conc_bench.py, depth_decode.py and the other probes with --out: a finished round is in the file, and a mistake in the
+# command line is found before the first request.
+# ---------------------------------------------------------------------------
+
+
+def probe(monkeypatch, name, *argv):
+    monkeypatch.setattr(sys, "argv", [f"{name}.py", *argv])
+    script(name).main()
+
+
+def test_conc_bench_writes_every_finished_round(serve, tmp_path, monkeypatch, capsys):
+    out = tmp_path / "rounds.json"
+    path = tasks(tmp_path, "a", "b")
+    port, _ = serve(answers())
+    probe(monkeypatch, "conc_bench", port, "m", path, "--names", "a", "--rounds", "2", "--out", str(out))
+    report = json.loads(out.read_text())
+    # Request 1 warms the kernels.
+    assert report["each_tok_s_median"] == 22.5 and report["each_tok_s_best"] == 23.0
+    assert [r["each_tok_s"] for r in report["rounds"]] == [[22.0], [23.0]]
+    assert list(report) == ["sessions", "names", "rounds", "each_tok_s_median", "each_tok_s_best", "round_tok_s_median",
+                            "round_tok_s_best"]
+
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+    port, _ = serve(answers(fail_at=3))
+    with pytest.raises(SystemExit, match="round 2"):
+        probe(monkeypatch, "conc_bench", port, "m", path, "--names", "a", "--rounds", "3", "--out", str(out))
+    report = json.loads(out.read_text())
+    assert [r["each_tok_s"] for r in report["rounds"]] == [[22.0]] and report["incomplete"] == "1 of 3 rounds"
+
+
+def test_conc_bench_refuses_two_tasks_with_one_name(serve, tmp_path, monkeypatch, capsys):
+    path, out = tmp_path / "tasks.jsonl", str(tmp_path / "rounds.json")
+    rows = [{"name": "a", "prompt": "Task one."}, {"name": "a", "prompt": "Task two."}, {"name": "b", "prompt": "Task b."}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    port, asked = serve(answers())
+    with pytest.raises(SystemExit) as stop:
+        probe(monkeypatch, "conc_bench", port, "m", str(path), "--names", "a,b", "--out", out)
+    assert stop.value.code == 2 and '"a"' in capsys.readouterr().err and asked == []
+    # The same row twice is one task, and one task can fill several sessions.
+    path.write_text("".join(json.dumps(r) + "\n" for r in (rows[0], rows[0], rows[2])))
+    probe(monkeypatch, "conc_bench", port, "m", str(path), "--names", "a,a,b", "--rounds", "1", "--out", out)
+    assert len(asked) == 6
+
+
+def test_depth_decode_writes_every_finished_run(serve, panel, tmp_path, monkeypatch, capsys):
+    def reply(n):
+        if n == fail_at:
+            return 500, b"out of memory"
+        return 200, json.dumps({"usage": {**usage(n), "prompt_tokens_details": {"cached_tokens": 64}}}).encode()
+
+    out, fail_at = tmp_path / "depth.json", None
+    argv = ("m", panel, "--size", "100", "--session", "s", "--out", str(out))
+    port, _ = serve(reply)
+    probe(monkeypatch, "depth_decode", port, *argv, "--runs", "3")
+    report = json.loads(out.read_text())
+    assert list(report) == ["size", "runs", "decode_tok_s_median", "decode_tok_s_best"]
+    assert [r["decode_tok_s"] for r in report["runs"]] == [22.0, 23.0, 24.0]
+    assert report["decode_tok_s_median"] == 23.0 and report["decode_tok_s_best"] == 24.0
+
+    fail_at = 4
+    port, _ = serve(reply)
+    with pytest.raises(urllib.error.HTTPError):
+        probe(monkeypatch, "depth_decode", port, *argv, "--runs", "3")
+    report = json.loads(out.read_text())
+    assert [r["decode_tok_s"] for r in report["runs"]] == [22.0, 23.0] and report["incomplete"] == "2 of 3 runs"
+
+
+@pytest.mark.parametrize("name, argv, bad", [
+    ("conc_bench", ("{tasks}", "--names", "a", "--out", "{dir}/x.json", "--rounds", "0"), "--rounds"),
+    ("conc_bench", ("{tasks}", "--names", "a,c", "--out", "{dir}/x.json"), "--names"),
+    ("conc_bench", ("{tasks}", "--names", "a", "--out", "{dir}/missing/x.json"), "--out"),
+    ("depth_decode", ("{panel}", "--size", "100", "--session", "s", "--out", "{dir}/x.json", "--runs", "0"), "--runs"),
+    ("depth_decode", ("{panel}", "--size", "100", "--session", "s", "--out", "{dir}/missing/x.json"), "--out"),
+    ("conc_depth", ("{panel}", "--size", "100", "--session", "s", "--out", "{dir}/missing/x.json"), "--out"),
+    ("cache_probe", ("{panel}", "--session", "s", "--phase", "first", "--out", "{dir}/missing/x.json"), "--out"),
+])
+def test_probes_refuse_a_bad_command_line_before_the_first_request(name, argv, bad, serve, panel, tmp_path, monkeypatch, capsys):
+    port, asked = serve(answers())
+    names = {"tasks": tasks(tmp_path, "a", "b"), "panel": panel, "dir": str(tmp_path)}
+    with pytest.raises(SystemExit) as stop:
+        probe(monkeypatch, name, port, "m", *(word.format(**names) for word in argv))
+    assert stop.value.code == 2 and f"error: {bad}" in capsys.readouterr().err
+    assert asked == []
+
+
+@pytest.mark.parametrize("name, argv", [
+    ("glimmer_gate", ("hidden", "bf16", "model", "--panel", "p.jsonl")),
+    ("glimmer_gate", ("compare", "bf16", "ref", "ref.safetensors", "mlx", "model", "run.safetensors")),
+    ("kv_quality", ("model", "p.jsonl")),
+])
+def test_scoring_tools_find_a_missing_output_directory_before_they_load_a_model(name, argv, request, tmp_path, monkeypatch, capsys):
+    request.getfixturevalue("mlx")
+    with pytest.raises(SystemExit) as stop:
+        probe(monkeypatch, name, *argv, "--out", str(tmp_path / "missing/x"))
+    assert stop.value.code == 2 and "error: --out" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
 # The MLX code runs on a small NumPy module in place of mlx.core. The packages around it import as empty ones.
 # ---------------------------------------------------------------------------
 
@@ -680,8 +778,10 @@ def test_receipt_checksum_lists_match_the_files_beside_them():
 # The commands and links in the benchmark README and the quantization pages.
 # ---------------------------------------------------------------------------
 
-COMMAND_PAGES = ["benchmarks/README.md", *(f"docs/quant/{p.name}" for p in sorted((ROOT / "docs/quant").glob("*.md")))]
-LINK_PAGES = ["benchmarks/README.md", *(str(p.relative_to(ROOT)) for p in sorted((ROOT / "docs/quant").rglob("*.md")))]
+COMMAND_PAGES = ["benchmarks/README.md", *(f"docs/quant/{p.name}" for p in sorted((ROOT / "docs/quant").glob("*.md"))),
+                 "docs/quant/recipes/deepseek-1214-spark/README.md"]
+LINK_PAGES = ["benchmarks/README.md", *(str(p.relative_to(ROOT)) for where in ("docs/quant", "experiments")
+                                        for p in sorted((ROOT / where).rglob("*.md")))]
 
 
 def prose(page):

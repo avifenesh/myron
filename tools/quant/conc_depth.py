@@ -9,6 +9,7 @@ The size is in groups of four characters. Read prompt_tokens for the actual toke
 import argparse
 import http.client
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -97,6 +98,8 @@ def main():
     tasks = RECALL if args.recall else TASKS
     if not 1 <= args.sessions <= len(tasks) or min(args.size, args.rounds, args.max_tokens) <= 0:
         ap.error(f"Use 1 to {len(tasks)} sessions and positive sizes, rounds and token counts")
+    if not os.path.isdir(os.path.dirname(args.out) or "."):
+        ap.error(f"--out: the directory of {args.out} does not exist")
     doc = document(args.panel, args.domain, args.size, args.session, plain=args.plain)
     report = {"size": args.size, "sessions": args.sessions, "rounds": []}
     if args.recall:

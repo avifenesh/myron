@@ -3,9 +3,11 @@
 
 usage: depth_decode.py PORT MODEL PANEL.jsonl --size 280000 --session NAME --runs 5 --max-tokens 256 --out FILE
 The prompt bytes equal cache_probe.py's first request for the same size and session, so a stored prefix is reused.
+The file is rewritten after every counted run, with an "incomplete" entry until the last one.
 """
 import argparse
 import json
+import os
 import statistics
 import urllib.request
 
@@ -25,6 +27,10 @@ def main():
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs: at least one run is needed")
+    if not os.path.isdir(os.path.dirname(args.out) or "."):
+        ap.error(f"--out: the directory of {args.out} does not exist")
     texts = []
     with open(args.panel, encoding="utf-8") as fh:
         next(fh)
@@ -51,13 +57,16 @@ def main():
         print(json.dumps(row), flush=True)
         if run and not row["cached_tokens"]:
             raise SystemExit("the prompt was not restored from the cache")
-        if run:  # the first request after a start compiles kernels and is not counted
-            rows.append(row)
-    report = {"size": args.size, "runs": rows,
-              "decode_tok_s_median": statistics.median(r["decode_tok_s"] for r in rows),
-              "decode_tok_s_best": max(r["decode_tok_s"] for r in rows)}
-    with open(args.out, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=1)
+        if not run:  # the first request after a start compiles kernels and is not counted
+            continue
+        rows.append(row)
+        report = {"size": args.size, "runs": rows,
+                  "decode_tok_s_median": statistics.median(r["decode_tok_s"] for r in rows),
+                  "decode_tok_s_best": max(r["decode_tok_s"] for r in rows)}
+        if run < args.runs:
+            report["incomplete"] = f"{run} of {args.runs} runs"
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=1)
     print(json.dumps({k: v for k, v in report.items() if k != "runs"}))
 
 
