@@ -946,7 +946,7 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     out_p = Path(args.output_jsonl)
     traces, rec = harvester.harvest(specs, cache_jsonl=out_p.with_suffix(".cache.jsonl"))
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    with out_p.open("w", encoding="utf-8") as f:
+    with out_p.open("w", encoding="utf-8", errors="backslashreplace") as f:  # half an emoji has no UTF-8, only a JSON escape
         for tr in traces:
             if tr.verified:
                 f.write(
@@ -989,7 +989,7 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     if cut := _unsolved_attempts("length_cutoff"):
         _report_cutoffs(cut, f"max_tokens={args.max_solve_tokens}", "raise --max-solve-tokens if this is not intended")
     if cut := _unsolved_attempts("thinking_budget_cutoff"):
-        # The control file and the yield governor change the budget during a run. The next run starts with `coming`.
+        # The control file changes the budget during a run. The next run starts with `coming`.
         budgets = sorted({budget for attempts in cut for _, budget in attempts})
         controlled = rec.effective_caps["control_file_thinking_budget_tokens"]
         coming = args.thinking_budget if controlled is None else controlled

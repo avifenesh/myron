@@ -228,7 +228,30 @@ myron harvest \
   --control-file runs/harvest_control.json
 ```
 
-Edit `runs/harvest_control.json` atomically mid-flight (`action` with `run`, `pause`, `drain`, `stop` or `cancel_stragglers`, and `max_concurrency`, `thinking_budget_tokens`, `rpm_limit`, `tpm_limit`, `disabled_models`, `hedge_after_s`, `max_stream_seconds`, `straggler_cutoff_s`) without restarting or dropping in-flight completions.
+`runs/harvest_control.json` steers the run. It is read again whenever it changes, so write the new version beside it and rename it into place. Every key is optional, and a setting stays in force until the file changes it:
+
+```json
+{
+  "action": "run",
+  "max_concurrency": 16,
+  "thinking_budget_tokens": 2000,
+  "hedge_after_s": 45,
+  "max_stream_seconds": 600,
+  "disabled_models": ["qwen3.8-flash"],
+  "rpm_limit": 120,
+  "tpm_limit": 400000,
+  "straggler_cutoff_s": 90
+}
+```
+
+- `run` starts new items. A file without an action means `run`, so it ends a pause.
+- `pause` starts no new item until the next `run`, and `drain` ends the harvest. Both let the items in flight finish.
+- `stop` cuts the calls in flight and ends the harvest. A `stop` or `drain` left over from an earlier run is ignored.
+- `cancel_stragglers` cuts, once, the items that have been in flight for longer than `straggler_cutoff_s`.
+
+`max_concurrency` can rise to twice `--concurrency`. 0 switches off `thinking_budget_tokens`, `hedge_after_s`, `max_stream_seconds`, `rpm_limit` or `tpm_limit`. `control_events_applied` in the status file and the receipt lists what was applied, and every key, action or value that was ignored because the harvester does not know it.
+
+Ctrl-C cuts the calls in flight too, and writes no output file. Every finished trace is in `data/verified_traces.cache.jsonl`, and the same command goes on from there.
 
 ### 4. Strict Data Governance, Thinking & Ephemeral Distillation Marking, and Google Drive Sealing
 

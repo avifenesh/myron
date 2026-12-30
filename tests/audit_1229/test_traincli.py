@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import json
 import re
 import shlex
@@ -912,10 +913,15 @@ def test_r10_2_the_hint_names_the_budget_of_the_control_file(harvest, tmp_path):
     assert f"raise thinking_budget_tokens in {control} " in cut.err and "--thinking-budget" not in cut.err
 
 
-def test_r10_2_the_hint_names_the_budget_the_yield_governor_left(harvest):
+def test_r10_2_the_hint_names_the_budget_the_yield_governor_left(harvest, monkeypatch):
+    import myron.harvester as hv
+
+    # The governor is off unless a caller of the harvester sets a floor.
+    monkeypatch.setattr(hv, "HarvestPolicyConfig", functools.partial(hv.HarvestPolicyConfig, min_token_yield_floor=0.30))
+
     def reply(model, messages, cap):
         # Short answers after much reasoning make the governor lower the budget.
-        return (r"\boxed{391}" + " " * 4000, "") if harvest.state.budgets[-1] == 2000 else ("39", "thinking_budget")
+        return (r"\boxed{391}" + " " * 400, "") if harvest.state.budgets[-1] == 2000 else ("39", "thinking_budget")
 
     harvest.state.reply = reply
     flags, answers = ("--boxed-exact", "--max-turns", "1", "--thinking-budget", "2000"), ("391",) * 12

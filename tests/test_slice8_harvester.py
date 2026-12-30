@@ -779,9 +779,11 @@ def test_http_401_oauth_refresh_429_quota_word_preservation_and_rpm_roofline(tmp
                 cot_max_words=0,
                 min_tok_per_s=0.0,
                 live_status_path=live_p,
+                deadline_seconds=1.0,
             ),
         )
-        # Seed 5 of 6 items so we don't wait 60s in unit test, while total_items=6 > rpm_limit=2 triggers rpm_governor roofline!
+        # 5 of 11 items are in the cache. The 6 that are left > rpm_limit=2 trigger the rpm_governor roofline, and the
+        # deadline ends the wait for the bucket.
         from dataclasses import asdict
         from myron.harvester import HarvestedTrace
 
@@ -802,7 +804,7 @@ def test_http_401_oauth_refresh_429_quota_word_preservation_and_rpm_roofline(tmp
                     completion_tokens=12,
                 )
                 cf.write(json.dumps(asdict(tr)) + "\n")
-        specs = [HarvestItemSpec(f"r{i}", "mc", "sys", f"p{i}") for i in range(6)]
+        specs = [HarvestItemSpec(f"r{i}", "mc", "sys", f"p{i}") for i in range(11)]
         _, _ = harvester.harvest(specs, cache_jsonl=cache_p)
         snap = json.loads(live_p.read_text(encoding="utf-8"))
         assert snap["pace_vs_ceiling"]["ceiling_bottleneck"] == "rpm_governor"
