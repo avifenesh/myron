@@ -22,6 +22,7 @@ checkpoint was trained on.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import glob
@@ -1348,9 +1349,10 @@ def evaluate_validation(
         tot_exp += st["exp_tok"]
         tot_loss += st["loss"]
         tot_rec += st["rec64"]
-    summary["overall_loss"] = round(tot_loss / max(1, tot_n), 4)
-    summary["overall_recall_k"] = round(tot_rec / max(1, tot_n), 4)
-    summary["overall_expected_tokens_per_cycle"] = round(tot_exp / max(1, tot_n), 3)
+    mean = lambda total: total / tot_n if tot_n else math.nan  # no rows measure nothing, which is not a score of 0
+    summary["overall_loss"] = round(mean(tot_loss), 4)
+    summary["overall_recall_k"] = round(mean(tot_rec), 4)
+    summary["overall_expected_tokens_per_cycle"] = round(mean(tot_exp), 3)
     if long_stats["n"] > 0:
         ln_n = long_stats["n"]
         summary["long_ctx_4k_plus"] = {
@@ -1706,6 +1708,40 @@ def main() -> None:
     started = time.time()
 
     is_master = args.dp_rank == 0
+
+    if args.ablation_v1:
+        cfg = Qwen4TetherConfig(**Qwen4TetherConfig.v1_compat_defaults())
+    elif args.tether_v4:
+        win_sz = args.kv_window_size if args.kv_window_size > 0 else (512 if args.v4_gdn else 128)
+        sink_sz = args.kv_sink_tokens if args.kv_sink_tokens >= 0 else 8
+        cfg = Qwen4TetherConfig.v4_defaults(
+            num_draft_layers=args.num_draft_layers,
+            use_gdn_state_readout=args.v4_gdn,
+            use_trilinear_selector=args.v4_selector,
+            kv_window_size=win_sz,
+            kv_sink_tokens=sink_sz,
+        )
+        cfg.slot0_weight_boost = args.slot0_weight_boost
+        cfg.ple_dropout = args.ple_dropout
+    elif args.tether_v3:
+        cfg = Qwen4TetherConfig.v3_defaults()
+        cfg.slot0_weight_boost = args.slot0_weight_boost
+    else:
+        cfg = Qwen4TetherConfig(
+            feedback_from_slot0=args.feedback_from_slot0,
+            slot0_weight_boost=args.slot0_weight_boost,
+        )
+
+    split = args.dp_world_size * max(1, int(args.grad_accum_steps))
+    count_weighted = bool(cfg.use_trilinear_selector or cfg.feedback_from_slot0)
+    if split > 1 and not count_weighted:
+        raise ValueError(
+            "Tether with slot-1 token feedback (no --feedback-from-slot0, no selector) cannot split a step "
+            f"over {split} micro-batches/ranks exactly: its base and shortlist losses divide by different "
+            "weight sums on the same parameters. Use --feedback-from-slot0, the trilinear selector, or "
+            "--grad-accum-steps 1 on one GPU."
+        )
+
     from vllm import LLM
 
     snap_candidates = (
@@ -1760,27 +1796,33 @@ def main() -> None:
             ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
             tok_fail_path.unlink(missing_ok=True)
             try:
-                with ctx.Pool(
-                    processes=n_workers,
+                # Not a multiprocessing.Pool: that one waits forever for the rows of a worker that was killed.
+                pool = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=n_workers,
+                    mp_context=ctx,
                     initializer=_init_mp_tok_worker,
                     initargs=(model_path, args.max_seq_len),
-                ) as pool:
+                )
+                try:
                     tokenized, _tok_errors = collect_tokenized(
-                        pool.imap(_run_mp_tok_worker, raw_rows, chunksize=256),
+                        pool.map(_run_mp_tok_worker, raw_rows, chunksize=256),
                         len(raw_rows),
                         log=lambda m: print(m, flush=True),
                     )
+                finally:
+                    pool.shutdown(cancel_futures=True)
             except BaseException as exc:
                 # Tell the waiting ranks instead of leaving them polling for a cache that never comes.
                 tok_fail_path.parent.mkdir(parents=True, exist_ok=True)
                 tok_fail_path.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
                 raise
+            def dump(path: str) -> None:
+                with open(path, "wb") as cf:
+                    pickle.dump(tokenized, cf, protocol=pickle.HIGHEST_PROTOCOL)
+
             try:
                 tok_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_p = tok_cache_path.with_suffix(".pkl.tmp")
-                with open(tmp_p, "wb") as cf:
-                    pickle.dump(tokenized, cf, protocol=pickle.HIGHEST_PROTOCOL)
-                tmp_p.replace(tok_cache_path)
+                _atomic_write(tok_cache_path, dump)
                 print(f"[train] Saved tokenized cache to {tok_cache_path} ({len(tokenized)} rows)", flush=True)
             except Exception as exc:
                 if args.dp_world_size == 1:
@@ -1838,6 +1880,8 @@ def main() -> None:
             f"domains={dom_c} train_toks={tot_train_toks:,} assistant_toks={tot_asst_toks:,}",
             flush=True,
         )
+        if not val_data:
+            print("[train] No validation rows: latest/ gets the weights, and no step is saved as best/", flush=True)
 
     if args.max_batch_tokens > 0:
         max_batched = max(16384, args.max_seq_len + 256, args.max_batch_tokens + 1024)
@@ -1864,39 +1908,6 @@ def main() -> None:
     )
     runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
     target_model = runner.get_model()
-
-    if args.ablation_v1:
-        cfg = Qwen4TetherConfig(**Qwen4TetherConfig.v1_compat_defaults())
-    elif args.tether_v4:
-        win_sz = args.kv_window_size if args.kv_window_size > 0 else (512 if args.v4_gdn else 128)
-        sink_sz = args.kv_sink_tokens if args.kv_sink_tokens >= 0 else 8
-        cfg = Qwen4TetherConfig.v4_defaults(
-            num_draft_layers=args.num_draft_layers,
-            use_gdn_state_readout=args.v4_gdn,
-            use_trilinear_selector=args.v4_selector,
-            kv_window_size=win_sz,
-            kv_sink_tokens=sink_sz,
-        )
-        cfg.slot0_weight_boost = args.slot0_weight_boost
-        cfg.ple_dropout = args.ple_dropout
-    elif args.tether_v3:
-        cfg = Qwen4TetherConfig.v3_defaults()
-        cfg.slot0_weight_boost = args.slot0_weight_boost
-    else:
-        cfg = Qwen4TetherConfig(
-            feedback_from_slot0=args.feedback_from_slot0,
-            slot0_weight_boost=args.slot0_weight_boost,
-        )
-
-    split = args.dp_world_size * max(1, int(args.grad_accum_steps))
-    count_weighted = bool(cfg.use_trilinear_selector or cfg.feedback_from_slot0)
-    if split > 1 and not count_weighted:
-        raise ValueError(
-            "Tether with slot-1 token feedback (no --feedback-from-slot0, no selector) cannot split a step "
-            f"over {split} micro-batches/ranks exactly: its base and shortlist losses divide by different "
-            "weight sums on the same parameters. Use --feedback-from-slot0, the trilinear selector, or "
-            "--grad-accum-steps 1 on one GPU."
-        )
 
     capturer = TeacherFeatureCapture(
         target_model,
@@ -2146,7 +2157,8 @@ def main() -> None:
             }
             if "long_ctx_4k_plus" in val0:
                 base_long_exp = float(val0["long_ctx_4k_plus"]["expected_tokens_per_cycle"])
-            save_tether_checkpoint(model, out_dir / "best", 0, val0, split=split_record)
+            if val_data:
+                save_tether_checkpoint(model, out_dir / "best", 0, val0, split=split_record)
         if dp_nccl is not None:
             sync_v = torch.tensor([best_exp_tok if is_master else 0.0], dtype=torch.float32, device=device)
             dp_nccl.all_reduce(sync_v, out_tensor=sync_v)
@@ -2380,7 +2392,7 @@ def main() -> None:
                         model,
                         out_dir / "latest",
                         global_step,
-                        val_sum,
+                        val_sum if val_data else None,
                         train_state=build_tether_train_state(
                             model,
                             optimizer,
@@ -2409,11 +2421,8 @@ def main() -> None:
             break
 
     if is_master:
-        print(
-            f"[train] DONE {global_step} steps in {time.perf_counter()-t_run0:.1f}s "
-            f"(best val expected_tokens_per_cycle={best_exp_tok:.3f}) -> {out_dir}",
-            flush=True,
-        )
+        best = f"best val expected_tokens_per_cycle={best_exp_tok:.3f}" if val_data else "no validation rows"
+        print(f"[train] DONE {global_step} steps in {time.perf_counter()-t_run0:.1f}s ({best}) -> {out_dir}", flush=True)
 
 
 if __name__ == "__main__":

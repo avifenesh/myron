@@ -287,7 +287,7 @@
 - **Scope, first cut:**
   - `myron/tether/model.py`: Tether v1–v4 (v4: 393M dense trunk, rank-256 trilinear selector codebooks, zero draft KV, reads 5 QSA KV caches and 5 GDN states of the target, PLE 3-gram lookup).
   - `myron/tether/train.py`: online trainer with an in-process vLLM FP8 teacher; DPACE survival-weighted top-16 shortlist loss, top-128 soft KL, hidden L1 to the teacher's pre-head state, DAgger on-policy rollouts, per-domain non-regression guard on `best/`. New for 40 GB cards: `--cpu-offload-gb` (teacher weights in host RAM) and `TETHER_TOK_WORKERS` (caps tokenizer processes on small-RAM hosts).
-  - `myron/tether/vllm_patch.py`: patches vLLM's `qwen4_moe` to expose the hyper-connection state.
+  - `myron/tether/vllm_patch.py`: registers `qwen4_moe` in vLLM 0.35.0 (0.36.0 and later have it). `train.py` reads the target state with its own hooks.
   - `myron tether {train,patch-vllm}`.
 - **Files:** `myron/tether/`, `myron/cli.py`, `tests/tether/`.
 - **Gate:** the retrain (warm start from v4 mega-final, 184,927 conversations incl. 10,222 new multilingual + prose) must beat the published v4 on the per-domain validation (expected tokens per cycle) with no domain regressing, and on memra's 24-prompt Qwen4 4090 benchmark (Tether at depth 5 cutoff 0.3, 268.7 tok/s at 2.49 tokens per round) raise tokens per round.

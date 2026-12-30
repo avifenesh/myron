@@ -10,6 +10,7 @@ import collections
 import contextlib
 import itertools
 import json
+import math
 import os
 import pickle
 import random
@@ -370,7 +371,7 @@ def test_bases_packed_before_the_change_decode_as_before(tmp_path):
 
 # One rank: the real main() up to the teacher load, with a stand-in tokenizer. argv: a JSON object, see _Ranks.start.
 RANK = """
-import json, os, sys, time, types
+import json, os, pickle, sys, time, types
 opt = json.loads(sys.argv[1])
 import myron.tether.train as T
 
@@ -402,6 +403,11 @@ def key(*args):
 def broken(*args, **kw):
     raise OSError(28, "No space left on device")
 
+def dump(obj, f, real=pickle.dump, **kw):
+    real(obj, f, **kw)
+    print("DUMPED", flush=True)
+    until(opt["replace"])
+
 sys.modules["vllm"] = types.SimpleNamespace(LLM=LLM)
 T.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: Tok())
 T.torch.cuda.get_device_properties = lambda i: types.SimpleNamespace(total_memory=2**36)
@@ -410,8 +416,10 @@ T.tok_cache_key, T._init_mp_tok_worker = key, worker
 T.tokenize_conversation_with_assistant_mask = lambda tok, rec, n: ([7] * 40, [True] * 40)
 if opt.get("build") == "broken":
     T.collect_tokenized = broken
+if opt.get("replace"):
+    pickle.dump = dump
 sys.argv = ["train", "--model-path", "m", "--harvest-glob", opt["harvest"], "--cache-dir", opt["cache"],
-            "--dp-rank", str(opt["rank"]), "--dp-world-size", str(opt.get("ranks", 2))]
+            "--feedback-from-slot0", "--dp-rank", str(opt["rank"]), "--dp-world-size", str(opt.get("ranks", 2))]
 T.main()
 """
 
@@ -498,6 +506,27 @@ def test_a_waiting_rank_reports_the_error_of_rank_0(ranks):
     assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
     assert zero.proc.returncode and one.proc.returncode
     assert "No space left on device" in one.said().splitlines()[-1]
+
+
+def test_a_killed_tokenizer_worker_stops_every_rank(ranks):
+    one, zero = ranks.start(1), ranks.start(0, build="endless")
+    assert ranks.until(lambda: "WORKER" in zero.said()), zero.said()
+    os.kill(int(zero.said().split("WORKER ")[1].split()[0]), signal.SIGKILL)
+    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None, 20), zero.said()
+    assert zero.proc.returncode and one.proc.returncode
+    assert "BrokenProcessPool" in one.said().splitlines()[-1]
+
+
+def test_two_single_gpu_runs_can_write_the_same_cache_at_once(ranks, tmp_path):
+    first = ranks.start(0, ranks=1, replace=str(tmp_path / "go"))
+    assert ranks.until(lambda: "DUMPED" in first.said()), first.said()
+    second = ranks.start(0, ranks=1)
+    assert ranks.until(lambda: second.proc.poll() is not None)
+    (tmp_path / "go").touch()
+    assert ranks.until(lambda: first.proc.poll() is not None)
+    for run in (first, second):
+        assert "Saved tokenized cache" in run.said() and "TEACHER" in run.said(), run.said()
+    assert [p.name for p in ranks.cache.iterdir()] == [ranks.file.name + ".pkl"]
 
 
 def test_ranks_load_a_cache_from_before_the_change(ranks):
@@ -789,6 +818,27 @@ def test_a_run_without_validation_trains_as_it_did_before(tether, long):
     assert (run.batches, run.validated) == _batches_by_position(tether, 700, size, 0)
 
 
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_run_without_validation_saves_no_step_as_the_best(tether, tmp_path, warm):
+    """It has no score that could say which step is the best one."""
+    tether(range(100), "first")
+    start = ["--warm-start-v2", tmp_path / "first" / "latest"] if warm else []
+    out, flags = tmp_path / "out", ["--val-size", 0]
+    tether(range(300), "out", *flags, *start, stop_after=20)
+    rest = tether(range(300), "out", *flags, "--resume-from", out / "latest")
+    assert rest.validated == [] and "Resumed exact training state" in rest.said
+    assert "best val" not in rest.said and "no validation rows" in rest.said.splitlines()[-1]
+    assert [p.name for p in out.iterdir()] == ["latest"] and (out / "latest" / "model.safetensors").is_file()
+    assert json.loads((out / "latest" / "training_meta.json").read_text())["val_summary"] is None
+
+
+def test_a_step_that_cannot_be_split_is_refused_before_the_corpus_is_read(tether, capsys):
+    with pytest.raises(ValueError, match="cannot split a step"):
+        tether(range(100), "out", "--grad-accum-steps", 2)
+    assert "Loaded" not in capsys.readouterr().out
+    tether.llm.assert_not_called()
+
+
 def test_a_corpus_without_an_unseen_row_is_refused_before_the_teacher_loads(tether, tmp_path):
     tether(range(100), "first", "--val-size", 0)
     start = ("--warm-start-v2", tmp_path / "first" / "latest")
@@ -823,8 +873,10 @@ class _DFlash2:
         import myron.dflash2.train as mod
 
         self.mod, self.tmp, self.capsys, self.monkeypatch = mod, tmp_path, capsys, monkeypatch
-        net, pack, tau = torch.nn.Linear(1, 1), mod.pack, itertools.count(1)
+        net, pack, evaluate, tau = torch.nn.Linear(1, 1), mod.pack, mod.evaluate, itertools.count(1)
         net.cuda = lambda: net
+        zeros = torch.zeros
+        monkeypatch.setattr(torch, "zeros", lambda *size, device=None: zeros(*size))
 
         def packed(rows, budget):
             self.now.append([self.number(r) for r in rows])
@@ -836,11 +888,11 @@ class _DFlash2:
             export_state_dict=lambda model: {"w": torch.ones(1)},
             Teacher=lambda *a: SimpleNamespace(run=lambda rows: [(None, None)] * len(rows)),
             seq_loss=lambda *a, **k: None,
-            evaluate=lambda *a: ([0.5], next(tau), 1.0),
+            evaluate=lambda *a: ([0.5], next(tau), 1.0) if a[3] else evaluate(*a),
             pack=packed,
         ).items():
             monkeypatch.setattr(mod, name, stand_in)
-        monkeypatch.setattr(mod.D2Config, "from_json", lambda path: SimpleNamespace(taps=()))
+        monkeypatch.setattr(mod.D2Config, "from_json", lambda path: SimpleNamespace(taps=(), block=8))
         from safetensors.torch import save_file
 
         (tmp_path / "old").mkdir()
@@ -920,6 +972,13 @@ def test_dflash2_holds_out_the_only_conversation_that_is_new(dflash2):
     dflash2(dflash2.singles(range(10)), "old", "first", "--eval-rows", 0)
     for n in range(100, 120):
         assert dflash2(dflash2.singles([*range(10), n]), "first/last", f"second{n}", "--eval-rows", 1).validated == [n]
+
+
+def test_dflash2_reports_no_score_without_held_out_rows(dflash2, tmp_path):
+    run = dflash2(dflash2.singles(range(50)), "old", "out", "--eval-rows", 0)
+    assert len(run.trained) == 50 and not (tmp_path / "out" / "best").exists()
+    scores = [json.loads(line)["tau"] for line in (tmp_path / "out" / "train.jsonl").open() if "tau" in line]
+    assert len(scores) == 2 and all(math.isnan(tau) for tau in scores)
 
 
 def test_dflash2_refuses_data_without_an_unseen_conversation(dflash2):

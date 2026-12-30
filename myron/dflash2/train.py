@@ -481,6 +481,8 @@ def evaluate(model, cfg, teacher, batches, args):
                 reach += alpha.cumprod(-1).sum(0)  # alpha is 0 past the end of the row
                 n += valid.float().sum(0)
     model.train()
+    if not lcount:  # no rows measure nothing, which is not a tau of 1
+        return [math.nan] * (cfg.block - 1), math.nan, math.nan
     a, tau = tau_from(asum, reach, n)
     e = (ex / en.clamp(min=1)).tolist()
     print(f"[d2]   diag alpha_unary {e[0]:.4f} unary_ce {e[1]:.4f} sel_ce {e[2]:.4f}", flush=True)
