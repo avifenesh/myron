@@ -1393,7 +1393,8 @@ def build_slice11_real_x86_and_hebrew_datasets(
     he = build_hebrew_retention_splits()
 
     def _read_jsonl(p: Path) -> list[dict[str, Any]]:
-        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        with p.open(encoding="utf-8") as rows:
+            return [json.loads(ln) for ln in rows if ln.strip()]
 
     def _write_jsonl(p: Path, rows: Sequence[Mapping[str, Any]]) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,7 @@ ceiling relief, and post-use cleanup of ephemeral distillation shards.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import filecmp
 import fnmatch
 import functools
@@ -1243,6 +1244,25 @@ def _file_states(root: Path) -> dict[str, tuple[int, int]]:
     return {fp.relative_to(root).as_posix(): ((st := fp.lstat()).st_size, st.st_mtime_ns) for fp in files}
 
 
+def _sync(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:  # some network file systems have no fsync for a directory
+        if exc.errno != errno.EINVAL or not path.is_dir():
+            raise
+    finally:
+        os.close(fd)
+
+
+def _sync_tree(root: Path) -> None:
+    """Put every file under `root` and its name on disk, so that a power cut after this cannot take one."""
+    for base, _, names in os.walk(root):
+        for path in (*(Path(base) / name for name in names), Path(base)):
+            _sync(path)
+    _sync(root.parent)
+
+
 def _stage_for(root: Path, use: str) -> Path:
     """A new directory whose files can be renamed into `root`.
 
@@ -1284,6 +1304,7 @@ def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any], archived: Mapping[st
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(stage / SEALED_MARKER, root / SEALED_MARKER)
+        _sync(root)
         return doc
 
     try:
@@ -1481,6 +1502,8 @@ def seal_asset(
 
     stub: dict[str, Any] = {}
     if purge_local_payload:
+        if _is_local_archive_root(remote_root):
+            _sync_tree(dest_dir)  # also when an earlier run made the copy: from here on it is the only one
         stub = _purge_to_stub(
             root,
             {

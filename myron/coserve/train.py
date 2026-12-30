@@ -106,7 +106,8 @@ def push(endpoint, name, path, timeout=60.0):
 
 
 def read_jsonl_texts(path, field="text"):
-    return [json.loads(line)[field] for line in Path(path).read_text().splitlines() if line.strip()]
+    with open(path, encoding="utf-8") as rows:
+        return [json.loads(line)[field] for line in rows if line.strip()]
 
 
 def init_adapter(base, out, targets, rank, alpha, served_name):

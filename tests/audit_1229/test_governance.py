@@ -913,6 +913,50 @@ def test_R1_4_kill_before_any_step_leaves_a_whole_asset_or_a_restorable_stub(tmp
     assert seen[0] == "verified" and seen[-1] == "sealed_stub"
 
 
+@pytest.mark.parametrize("copied", [False, True], ids=["one_run", "copied_by_an_earlier_run"])
+def test_a_local_archive_is_on_disk_before_the_payload_goes(tmp_path, monkeypatch, copied):
+    ds, archive = tmp_path / "ds", tmp_path / "archive"
+    before = _three_part_dataset(ds)
+    payload = {(ds / "data" / f"part{i}.jsonl").stat().st_ino for i in range(3)}
+    if copied:
+        dg.seal_asset(ds, remote_root=str(archive), purge_local_payload=False)
+    synced, order = set(), []
+    fsync, unlink = os.fsync, os.unlink
+
+    def record_fsync(fd):
+        synced.add(os.fstat(fd).st_ino)
+        fsync(fd)
+
+    def record_unlink(path, *args, **kwargs):
+        if os.lstat(path).st_ino in payload:
+            order.append(set(synced))
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(os, "unlink", record_unlink)
+    dg.seal_asset(ds, remote_root=str(archive), purge_local_payload=True)
+    [copy] = (p.parent for p in archive.rglob("MANIFEST.json"))
+    needed = {p.stat().st_ino for p in (copy, copy.parent, *copy.rglob("*"), ds, ds / dg.SEALED_MARKER) if p.exists()}
+    needed.discard((ds / dg.SEALED_MARKER).stat().st_ino)  # it is written once more at the end, with the totals
+    assert len(order) == 3 and all(needed <= seen for seen in order)
+    monkeypatch.undo()
+    assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
+
+
+def test_an_archive_that_does_not_reach_the_disk_keeps_the_payload(tmp_path, monkeypatch):
+    ds = tmp_path / "ds"
+    before = _three_part_dataset(ds)
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fsync", full)
+        with pytest.raises(OSError, match="No space"):
+            dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    assert _assert_whole_or_restorable(ds, before) == "verified"
+
+
 # ---------------------------------------------------------------------------
 # Review of 30 December: a restore replaced the stub's directory, with everything that had come into it since the seal.
 # ---------------------------------------------------------------------------
