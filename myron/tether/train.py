@@ -1469,13 +1469,17 @@ def load_tether_train_state(
     return {k: st[k] for k in ("global_step", "epoch", "next_batch", "extra")}
 
 
-def resumed_split(ckpt_dir: Path) -> RowSplit:
-    """The split of the interrupted run whose training state is in `ckpt_dir`."""
+def interrupted_run(ckpt_dir: Path) -> tuple[RowSplit, bool]:
+    """The split of the run whose training state is in `ckpt_dir`, and whether it is a warm-started one."""
     path = str(ckpt_dir / TRAIN_STATE_FILE)
     extra = torch.load(path, map_location="cpu", weights_only=False, mmap=True)["extra"]
     if "row_split" in extra:
-        return RowSplit.from_bytes(extra["row_split"])
-    return RowSplit(by_position=True, gap=f"the run in {ckpt_dir} began before checkpoints named the rows behind them")
+        split = RowSplit.from_bytes(extra["row_split"])
+    else:
+        gap = f"the run in {ckpt_dir} began before checkpoints named the rows behind them"
+        split = RowSplit(by_position=True, gap=gap)
+    # A warm-started run measures a baseline before its first step, and no other run does.
+    return split, extra.get("base_overall_exp") is not None
 
 
 def tether_resume_signature(args: Any, *, grad_accum: int, total_steps: int, tok_cache_id: str) -> dict[str, Any]:
@@ -1793,7 +1797,7 @@ def main() -> None:
     tokenization, start_dir = tokenization_id(tok), args.resume_from or args.warm_start_v2
     resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
     if resume:
-        start = resumed_split(Path(args.resume_from))
+        start, was_warm_started = interrupted_run(Path(args.resume_from))
     else:
         start = RowSplit.of_checkpoint(start_dir, tokenization) if start_dir else RowSplit()
     if is_master and start.gap and not resume:
@@ -1942,6 +1946,9 @@ def main() -> None:
                 f"(new/skipped={len(skipped)}; bound_selector={model.candidate_selector is not None})",
                 flush=True,
             )
+        if resume:
+            # The interrupted run goes on with its optimizer groups, and with its frozen trunk if it had one.
+            warm_started_v3 = was_warm_started
     elif args.warm_start_v2:
         v2_sd = load_file(str(Path(args.warm_start_v2) / "model.safetensors"))
         loaded, skipped = model.warm_start_from_v2_state_dict(

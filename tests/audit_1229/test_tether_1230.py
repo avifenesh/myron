@@ -534,11 +534,14 @@ def test_two_runs_that_need_the_same_cache_build_it_once(ranks):
 
 
 class _Drafter(torch.nn.Module):
-    """One weight with the interface of the Tether model that main() and the checkpoints use."""
+    """A trunk weight and a new weight, with the interface of the Tether model that main() and the checkpoints use."""
 
     def __init__(self, cfg):
         super().__init__()
         self.pre_head_norm = torch.nn.Linear(1, 1, bias=False)
+        self.attention_conv = torch.nn.Linear(1, 1, bias=False)
+        for p in self.parameters():
+            torch.nn.init.ones_(p)
         self.candidate_selector = self.token_feedback = None
         self.config = SimpleNamespace(save_pretrained=lambda directory: None)
 
@@ -546,7 +549,7 @@ class _Drafter(torch.nn.Module):
         return None
 
     def forward_training(self, *args, **kw):
-        return self.pre_head_norm.weight, None, None
+        return self.pre_head_norm.weight + self.attention_conv.weight, None, None
 
     def warm_start_from_v2_state_dict(self, weights, **kw):
         return len(weights), []
@@ -566,7 +569,7 @@ class _Tether:
 
         self.mod, self.tmp, self.capsys, self.llm = mod, tmp_path, capsys, mock.MagicMock()
         self.tok = SimpleNamespace(chat_template="x", special_tokens_map={}, get_vocab=lambda: {"a": 0})
-        self.plan = mod.plan_epoch_batches
+        self.plan, evaluate_validation = mod.plan_epoch_batches, mod.evaluate_validation
         batch = dict.fromkeys("anchors max_l ctx_valid bonus_emb anchor_hidden kv_padded prefix_emb bonus_ple_emb "
                               "prefix_ple_embs bonus_ids prev2_ids prev1_ids gdn_states teacher_mixed_h target_top_ids "
                               "target_top_lp valid_mask prefix_ids total_tokens".split(), 0)
@@ -583,6 +586,8 @@ class _Tether:
 
         def evaluate(model, llm, capturer, rows, **kw):
             self.now.validated = [self.number(r) for r in rows]
+            if not rows:
+                return evaluate_validation(model, llm, capturer, rows, **kw)
             return {"overall_expected_tokens_per_cycle": 2.0, "by_domain": {}}
 
         monkeypatch.setenv("TETHER_STUDENT_DEVICE", "cpu")
@@ -718,6 +723,22 @@ def test_an_interrupted_run_continues_with_its_split(tether, tmp_path, parent):
     assert part.validated == rest.validated == whole.validated
     third = tether(range(1200), "third", "--warm-start-v2", tmp_path / "part" / "best")
     assert not set(third.validated) & set(whole.trained)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("flags", ["", "--tether-v3", "--tether-v4 --v4-gdn"], ids=["v2", "v3", "v4"])
+def test_an_interrupted_run_ends_with_the_weights_of_an_uninterrupted_one(tether, tmp_path, flags, warm):
+    """A run that started from another drafter has its own optimizer groups, and does not train the trunk at first."""
+    flags = [*flags.split(), "--freeze-trunk-steps", 20]
+    tether(range(100), "first", *flags)
+    start = ["--warm-start-v2", tmp_path / "first" / "latest"] if warm else []
+    tether(range(400), "whole", *flags, *start)
+    tether(range(400), "part", *flags, *start, stop_after=10)
+    tether(range(400), "part", *flags, "--resume-from", tmp_path / "part" / "latest")
+    whole, part = (torch.load(tmp_path / out / "latest" / "training_state.pt", weights_only=False)
+                   for out in ("whole", "part"))
+    assert whole["global_step"] == part["global_step"] == 47
+    assert whole["model"] == part["model"] and len(whole["model"]) == 2
 
 
 def _split_by_position(rows, val_size):
