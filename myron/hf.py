@@ -568,8 +568,9 @@ def save_peft_pretrained(
     if modules_to_save:
         adapter_cfg["modules_to_save"] = sorted(set(modules_to_save))
     final_dir = Path(out_dir)
-    final_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".tmp_peft_", dir=final_dir) as tmp:
+    final_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Beside a new directory, which then appears only with a complete export. Inside one that is there already.
+    with tempfile.TemporaryDirectory(prefix=".tmp_peft_", dir=final_dir if final_dir.exists() else final_dir.parent) as tmp:
         tmp_dir = Path(tmp)
         save_file(peft_tensors or sidecar_tensors, str(tmp_dir / "adapter_model.safetensors"))
         if peft_tensors and sidecar_tensors:
@@ -577,6 +578,7 @@ def save_peft_pretrained(
         if extra_meta:
             (tmp_dir / "myron_meta.json").write_text(json.dumps(dict(extra_meta), indent=2) + "\n", encoding="utf-8")
         (tmp_dir / "adapter_config.json").write_text(json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8")
+        final_dir.mkdir(exist_ok=True)
         for name in _PEFT_EXPORT_FILES:
             if (tmp_dir / name).exists():
                 os.replace(tmp_dir / name, final_dir / name)

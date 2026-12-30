@@ -389,9 +389,11 @@ def test_r10_5_a_failed_export_leaves_the_last_one(tmp_path, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr("myron.hf.save_file", full)
-    with pytest.raises(OSError, match="disk full"):
-        save_peft_pretrained(net, out)
-    assert _files(tmp_path) == before and [p.name for p in tmp_path.iterdir()] == ["ad"]
+    # A first export that fails leaves no directory that could pass for an adapter.
+    for target in (out, tmp_path / "adapters" / "v0"):
+        with pytest.raises(OSError, match="disk full"):
+            save_peft_pretrained(net, target)
+    assert _files(tmp_path) == before and {p.name for p in tmp_path.rglob("*") if p.is_dir()} == {"ad", "adapters"}
     with pytest.raises(ValueError, match="found 0 LoRALinear"):
         save_peft_pretrained(nn.Linear(2, 2), tmp_path / "none")
     assert not (tmp_path / "none").exists()
@@ -462,6 +464,19 @@ def test_r10_8_rows_without_a_target_are_counted():
 def test_r10_8_a_slice_that_lost_every_row_stops_the_run(tmp_path, rows):
     with pytest.raises(ValueError, match="dev_mc.*max_length=200"):
         _train(tmp_path / "run", eval_jsonl=rows, max_length=200)
+
+
+class _NoTemplateTokenizer(_CharTokenizer):
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        raise ValueError("chat_template is not set")
+
+
+def test_r10_8_the_error_does_not_blame_the_rows_alone(tmp_path):
+    with pytest.warns(UserWarning, match="first: row_00000: .*chat_template is not set"):
+        with pytest.raises(ValueError, match="dev_math, dev_mc.* the warning before this names the first reason"):
+            _train(tmp_path / "run", tokenizer=_NoTemplateTokenizer())
+    with pytest.raises(ValueError, match="eval_jsonl has no rows"):
+        _train(tmp_path / "run", eval_jsonl=_jsonl(tmp_path / "empty.jsonl", []))
 
 
 def test_r10_8_the_receipt_counts_dropped_rows(tmp_path):
