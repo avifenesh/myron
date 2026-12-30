@@ -356,7 +356,7 @@
   ]
  },
  "shared_memory_rule": {
-  "note": "Simulated: the rule for GPUs that share memory with the CPU, told that 14 GiB are available. Not run on a GB10 yet",
+  "note": "Simulated: the rule for GPUs that share memory with the CPU, told that 14 GiB are available. The runs on a DGX Spark are in auto_checkpointing_gb10.json",
   "run": {
    "supervised_tokens_per_s": 18362.7,
    "ms_per_step": 286.9,

@@ -153,7 +153,7 @@ receipt, peft_dir = train_causal_lm(
 )
 ```
 
-On CUDA, Myron first tries the widest micro-batch and turns activation checkpointing off for every layer whose activations fit in free memory. Pass `gradient_checkpointing=True` (`--grad-ckpt-fraction 1`) for the lowest memory use.
+On CUDA, Myron first tries the widest micro-batch and turns activation checkpointing off for every layer whose activations fit in free memory. On a DGX Spark it leaves a fifth of the shared memory to the host. Pass `gradient_checkpointing=True` (`--grad-ckpt-fraction 1`) for the lowest memory use.
 
 Load the exported `peft_dir` directly in `transformers` / `peft` or `vLLM` **without importing `myron`**:
 

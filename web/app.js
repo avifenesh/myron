@@ -2977,6 +2977,15 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "myron train --subspace-text FILE. The base model reads 4,096 tokens of general text once. For each layer input, Myron keeps the directions that hold 90% of the energy and projects LoRA A off them at the start and after every optimizer step. DoRA, other trainable weights, and general text that is not plain UTF-8 or holds eval prompts are refused. A checkpoint resumes only under the same text and energy.",
       gate: "MEASURED on one DGX Spark (Qwen3-1.7B-Base, tulu-3, three seeds an arm): the WikiText loss rise fell from 0.0176 to 0.0013 and the C4 rise from 0.0094 to 0.0014. Held-out task loss rose by 0.003. Random directions of the same count gave no gain. A repeat on an L4 with calibration text from another WikiText split (two seeds) gave 0.0189 to 0.0006 and 0.0096 to 0.0013. Not tested on MoE or larger models. Receipt: benchmarks/receipts/lora_subspace_guard_gb10.json.",
     },
+    {
+      id: 19,
+      status: "SHIPPED",
+      label: ["Activation", "checkpointing"],
+      short: "19 · Auto checkpointing",
+      title: "Slice 19 [MEASURED & SHIPPED] · myron train Picks Activation Checkpointing by Itself",
+      ships: "--grad-ckpt-fraction auto is the default. Before the first step Myron runs the widest micro-batch and checkpoints only the layers whose activations do not fit in free GPU memory. A tenth of the free memory stays unused. On a DGX Spark, where the CPU shares the memory, a fifth of all memory is left to the host. If a step still runs out of memory, every layer is checkpointed from then on and the step is repeated. The adapter EMA leaves the GPU in one queued copy: 1.3 ms per step instead of 13.",
+      gate: "MEASURED with the default flags against fe53c33, r16 adapters, best of three runs, supervised tok/s. RTX PRO 6000: Qwen3-1.7B 15,089 to 22,068 (1.46x), Qwen3-8B 4,375 to 6,290 (1.44x). DGX Spark: Qwen3-1.7B 2,607 to 3,631 (1.39x). With 24 rows per micro-batch on the Spark, Myron checkpointed 6 of 28 layers, reached 3,280 instead of 2,607 and left 31.4 GiB to the host. Runs hold more GPU memory: 19.8 GiB instead of 6.0 for the 1.7B run. Receipts: benchmarks/receipts/auto_checkpointing_pro6000.json and auto_checkpointing_gb10.json.",
+    },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
   const compactSlices = window.matchMedia("(max-width: 760px)");

@@ -200,7 +200,8 @@ def _fitted_checkpointing(wrapped: Any, recipe: Any, cfg: RunConfig, dctx: Any) 
     if dctx.is_main:
         print(
             f"[train] activation checkpointing on {count} of {layers} layers: free GPU memory holds the activations "
-            f"of {'all' if not count else layers - count} for the widest micro-batch ({_trunk_tokens(widest):,} tokens)",
+            f"of {'all' if not count else layers - count} for the widest micro-batch ({_trunk_tokens(widest):,} tokens)"
+            + (". Out-of-memory messages above this line come from trying more" if count else ""),
             file=sys.stderr,
         )
     with contextlib.ExitStack() as limit:

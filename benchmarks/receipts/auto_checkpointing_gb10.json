@@ -1,0 +1,147 @@
+{
+ "name": "myron train picks activation checkpointing by itself on a DGX Spark",
+ "date": "2026-12-30",
+ "code": "8dcac27 (this change) compared with fe53c33. Each number is one run, all on the same unit and evening.",
+ "hardware": "DGX Spark: GB10, 121.7 GiB shared by CPU and GPU, driver 580.196.07. No other GPU process",
+ "software": {
+  "torch": "2.15.0+cu132",
+  "transformers": "5.27.1",
+  "peft": "0.22.0",
+  "triton": "3.9.0",
+  "kernels": "0.19.3"
+ },
+ "script": "experiments/auto_checkpointing_1230/bench_train.py",
+ "setup": {
+  "model": "Qwen/Qwen3-1.7B (28 decoder layers)",
+  "adapter": "r16 a32 all-linear on a BF16 base, AdamW, EMA 0.9 (the defaults of myron train)",
+  "batch": "4 rows per micro-batch and 2 micro-batches per step, unless the options say otherwise",
+  "data": "400 synthetic chat rows of at most 2,048 tokens, written by the script",
+  "data_sha256": "a8cfc24ea345e9d34f01cecb71f598b3a0c642b0f85044523f818aec08c23f3f",
+  "measured": "supervised tokens per second of whole training steps, from step 10 to the last. MemAvailable of Linux, read 20 times a second"
+ },
+ "runs": [
+  {
+   "code": "fe53c33",
+   "options": "none",
+   "steps": 60,
+   "supervised_tokens_per_s": [2605.3, 2607.3, 2604.8],
+   "ms_per_step": [2020.6, 2019.0, 2021.0],
+   "checkpointed_layers": 28,
+   "peak_allocated_gib": 4.96,
+   "peak_reserved_gib": 5.99,
+   "final_loss": [4.6174, 4.6161, 4.617],
+   "memavailable_gib_before": [116.9, 116.9, 116.9],
+   "memavailable_gib_least": [108.6, 108.7, 108.7]
+  },
+  {
+   "code": "this change",
+   "options": "none",
+   "steps": 60,
+   "supervised_tokens_per_s": [3630.9, 3630.4, 3629.5],
+   "ms_per_step": [1449.8, 1450.1, 1450.4],
+   "checkpointed_layers": 0,
+   "peak_allocated_gib": 19.67,
+   "peak_reserved_gib": 19.77,
+   "final_loss": [4.6169, 4.6158, 4.616],
+   "memavailable_gib_before": [116.9, 116.9, 116.9],
+   "memavailable_gib_least": [94.1, 94.0, 94.0]
+  },
+  {
+   "code": "fe53c33",
+   "options": "--batch-size 24 --grad-accum 1",
+   "steps": 24,
+   "supervised_tokens_per_s": [2607.1, 2600.6],
+   "ms_per_step": [6305.7, 6321.4],
+   "checkpointed_layers": 28,
+   "peak_allocated_gib": 12.47,
+   "peak_reserved_gib": 17.52,
+   "final_loss": [4.6992, 4.6987],
+   "memavailable_gib_before": [116.8, 116.7],
+   "memavailable_gib_least": [97.0, 96.8]
+  },
+  {
+   "code": "this change",
+   "options": "--batch-size 24 --grad-accum 1",
+   "steps": 24,
+   "supervised_tokens_per_s": [3280.0, 3278.8],
+   "ms_per_step": [5012.0, 5013.8],
+   "checkpointed_layers": 6,
+   "peak_allocated_gib": 80.83,
+   "peak_reserved_gib": 81.43,
+   "final_loss": [4.7006, 4.7008],
+   "memavailable_gib_before": [116.9, 116.7],
+   "memavailable_gib_least": [31.4, 31.6]
+  },
+  {
+   "code": "this change",
+   "options": "none",
+   "steps": 40,
+   "another_program": "holds CPU memory until 38 GiB are available",
+   "supervised_tokens_per_s": [2959.8],
+   "ms_per_step": [1682.2],
+   "checkpointed_layers": 18,
+   "peak_allocated_gib": 9.8,
+   "peak_reserved_gib": 9.86,
+   "final_loss": [4.6477],
+   "memavailable_gib_before": [37.9],
+   "memavailable_gib_least": [25.5]
+  },
+  {
+   "code": "this change",
+   "options": "none",
+   "steps": 40,
+   "another_program": "holds CPU memory until 28 GiB are available",
+   "supervised_tokens_per_s": [2695.1],
+   "ms_per_step": [1847.4],
+   "checkpointed_layers": 28,
+   "peak_allocated_gib": 4.93,
+   "peak_reserved_gib": 5.06,
+   "final_loss": [4.6484],
+   "memavailable_gib_before": [27.9],
+   "memavailable_gib_least": [20.1]
+  }
+ ],
+ "memory_gib": {
+  "note": "cuda_free is torch.cuda.mem_get_info. After 60 GiB of files were read, it counts the page cache as taken, and MemAvailable does not",
+  "is_integrated": true,
+  "start": {
+   "MemTotal": 121.7,
+   "MemFree": 112.4,
+   "MemAvailable": 116.4,
+   "Cached": 4.7,
+   "cuda_free": 112.2,
+   "cuda_total": 121.7,
+   "available_share": 0.754
+  },
+  "with 20 GiB on the GPU": {
+   "MemTotal": 121.7,
+   "MemFree": 91.9,
+   "MemAvailable": 95.9,
+   "Cached": 4.7,
+   "cuda_free": 91.9,
+   "cuda_total": 121.7,
+   "available_share": 0.752
+  },
+  "after reading files": {
+   "MemTotal": 121.7,
+   "MemFree": 51.8,
+   "MemAvailable": 115.9,
+   "Cached": 64.8,
+   "cuda_free": 51.8,
+   "cuda_total": 121.7,
+   "available_share": 0.752,
+   "read_gib": 60.1
+  }
+ },
+ "tests": {
+  "files": [
+   "tests/test_grad_ckpt_fraction.py",
+   "tests/test_out_of_memory.py",
+   "tests/test_slice8_harvester.py"
+  ],
+  "passed": 71,
+  "skipped": 0,
+  "failed": 0
+ },
+ "processes_killed_by_the_kernel": 0
+}

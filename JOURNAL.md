@@ -26,9 +26,18 @@ Three changes make the difference:
 
 What changes for a user: runs take more GPU memory than before. `--grad-ckpt-fraction 1` brings back the lowest use.
 
-On a GB10 the CPU shares the memory, and the kernel kills processes when it runs out. There the rule counts what Linux can free and leaves a fifth of the memory to the host. This is tested on the PRO 6000 with a simulated limit of 14 GiB (14 of 28 layers, 18,363 tok/s), not yet on a Spark.
+On a GB10 the CPU shares the memory, and the kernel kills processes when it runs out. There the rule counts what Linux can free and leaves a fifth of the memory (24.3 GiB) to the host. Qwen3-1.7B on one DGX Spark:
 
-Also measured on this card:
+| Run | fe53c33 | now | | layers checkpointed | least memory left to the host |
+| --- | --- | --- | --- | --- | --- |
+| default flags | 2,607 | 3,631 | 1.39x | 28 → 0 of 28 | 94.0 GiB |
+| `--batch-size 24 --grad-accum 1` | 2,607 | 3,280 | 1.26x | 28 → 6 of 28 | 31.4 GiB |
+| another program leaves 38 GiB | | 2,960 | | 18 of 28 | 25.5 GiB |
+| another program leaves 28 GiB | | 2,695 | | 28 of 28 | 20.1 GiB |
+
+In the last row the run does not fit beside the reserve even with every layer checkpointed. It takes the least it can and goes on. The kernel killed nothing. `torch.cuda.mem_get_info` is no guide there: after 60 GiB of files were read it reported 51.8 GiB free, and Linux could free 115.9.
+
+Also measured on the PRO 6000:
 
 - `myron train-style --last-layers 8` with the full Qwen3.8 W8 pack: 470 ms instead of 1,217 ms per step at 2,048 tokens (2.6x), 271 instead of 673 at 1,024 and 162 instead of 401 at 512. The losses agree to 0.002.
 - The training loop of Campaign C on its own: 21,645 tok/s with no layer checkpointed, 14,645 on fe53c33 with all of them. TRL 1.20.0 gains from the same switch, from 7,478 to 9,994. The campaign scripts still checkpoint every layer on both sides.
@@ -36,9 +45,9 @@ Also measured on this card:
 
 Fixed as well: `myron coserve verify` compares its unpacked integers with compressed-tensors again. The package moved that function in 0.15.0. The check was skipped from then on, and `verify` still said `exact`.
 
-Tests: 3,550 pass on the PRO 6000 and 3,442 on a Mac. One fails there, as on main: `test_vision_qual_requires_both_colors_and_label` needs the `openai` package. Not run on any machine: 18 tests that need a Qwen4 module that mlx-lm 0.32.2 does not have, one that needs a Qwen4 checkpoint, and those for exllamav3 and for the A100.
+Tests: 3,550 pass on the PRO 6000 and 3,442 on a Mac. On the Spark the 71 tests of the new memory and EMA code pass. One fails there, as on main: `test_vision_qual_requires_both_colors_and_label` needs the `openai` package. Not run on any machine: 18 tests that need a Qwen4 module that mlx-lm 0.32.2 does not have, one that needs a Qwen4 checkpoint, and those for exllamav3 and for the A100.
 
-Numbers: `benchmarks/receipts/auto_checkpointing_pro6000.json`. Script: `experiments/auto_checkpointing_1230/bench_train.py`.
+Numbers: `benchmarks/receipts/auto_checkpointing_pro6000.json` and `auto_checkpointing_gb10.json`. Script: `experiments/auto_checkpointing_1230/bench_train.py`.
 
 ---
 

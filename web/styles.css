@@ -818,6 +818,7 @@ figure.plate figcaption strong {
   font-size: 0.86rem;
   color: var(--plate-ink);
   max-width: none;
+  overflow-wrap: anywhere;
 }
 
 /* Working Journal Ledger */
