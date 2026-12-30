@@ -121,7 +121,7 @@ def _files(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-# R10-3: the exported adapter is the one the receipt describes.
+# R10-3 and R10-4: the exported adapter is the one the receipt describes.
 
 
 def _score(peft_dir):
@@ -146,6 +146,19 @@ def test_r10_3_the_exported_adapter_has_the_reported_score(tmp_path, ema_decay, 
     rec, peft = _train(run, ema_decay=ema_decay, large_slice_tol=tolerance, small_slice_tol=tolerance)
     assert _receipt(run)["exported_checkpoint_source"] == source
     assert _score(peft) == pytest.approx(getattr(rec, field), abs=1e-6)
+
+
+def test_r10_4_eval_every_zero_exports_the_trained_weights(tmp_path):
+    run = tmp_path / "run"
+    rec, peft = _train(run, eval_every=0)
+    assert _receipt(run)["exported_checkpoint_source"] == "final_step"
+    trained = torch.load(run / "ckpt/latest/trainer_state.pt", map_location="cpu", weights_only=False)["model"]
+    exported = _adapter(peft)
+    for name in ("q_proj", "o_proj"):
+        lora_b = exported[f"base_model.model.model.{name}.lora_B.weight"]
+        assert lora_b.abs().sum() > 0 and torch.equal(lora_b, trained[f"model.{name}.lora_b"])
+    # Nothing scored the trained weights, so the receipt must not offer a score for them.
+    assert rec.best_primary is None and rec.best_raw_primary is None
 
 
 # R10-5: an export replaces its own files and nothing else.
@@ -257,6 +270,29 @@ def test_r10_8_rows_without_a_target_are_counted():
     assert [e.row_id for e in encoded] == ["ok"]
     assert [row_id for row_id, _ in encoded.skipped_rows] == ["long", "open"]
     assert "max_length=200" in encoded.skipped_rows[0][1] and "assistant" in encoded.skipped_rows[1][1]
+
+
+@pytest.mark.filterwarnings("ignore:tokenize_chat_dataset")
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{**r, "prompt": LONG} for r in EVAL],
+        [EVAL[0], {**EVAL[1], "prompt": LONG}],
+        [EVAL[0], {"slice": "dev_mc", "messages": [{"role": "user", "content": "no answer here"}]}],
+    ],
+    ids=["every slice", "one of two slices", "no assistant turn"],
+)
+def test_r10_8_a_slice_that_lost_every_row_stops_the_run(tmp_path, rows):
+    with pytest.raises(ValueError, match="dev_mc.*max_length=200"):
+        _train(tmp_path / "run", eval_jsonl=rows, max_length=200)
+
+
+def test_r10_8_the_receipt_counts_dropped_rows(tmp_path):
+    train, held_out = TRAIN + [{**TRAIN[0], "prompt": LONG}], EVAL + [{**EVAL[0], "prompt": LONG}]
+    with pytest.warns(UserWarning, match="skipped 1/7") as seen:
+        _train(tmp_path / "run", train_jsonl=train, eval_jsonl=held_out, max_length=200, total_steps=2)
+    assert any("skipped 1/3" in str(w.message) for w in seen)
+    assert _receipt(tmp_path / "run")["dropped_rows"] == {"train": 1, "eval": {"dev_math": 1}}
 
 
 # R10-9: Top-K shards are audited too, from the JSONL they were captured from or from their own token ids.

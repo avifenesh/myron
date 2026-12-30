@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -45,6 +46,31 @@ def _shares_eval_text(texts: Sequence[str], eval_jsonl: str | Path, shingle_k: i
     held = "\n".join(f" {normalize_text(text)} " for text in texts)
     prompts = (p for item in _items(Path(eval_jsonl), audit_field) for p in item.exact)
     return any(len(p.split()) >= 4 and f" {p} " in held for p in prompts)
+
+
+def _count_rows(rows: str | Path | Sequence[Any]) -> int:
+    from myron.data import load_jsonl_rows
+
+    return len(load_jsonl_rows(rows)) if isinstance(rows, (str, Path)) else len(rows)
+
+
+def _dropped_eval_rows(
+    eval_jsonl: str | Path | Sequence[Mapping[str, Any]], slices: Mapping[str, Sequence[Any]], max_length: int
+) -> dict[str, int]:
+    """Rows per slice that gave nothing to score. A slice that lost every row would leave the gate unnoticed."""
+    from myron.data import load_jsonl_rows
+
+    names = [str(row.get("slice") or "default") for row in load_jsonl_rows(eval_jsonl)]
+    rows = Counter("val" if name == "default" else name for name in names)
+    scored = {name: sum(len(b.input_ids) for b in batches) for name, batches in slices.items()}
+    lost = sorted(rows.keys() - scored.keys())
+    if lost or not rows:
+        raise ValueError(
+            f"eval_jsonl has no row to score in {', '.join(lost) or 'any slice'}, so the gate would not cover it: a row "
+            f"needs an assistant turn that starts within max_length={max_length} tokens. Raise max_length, or fix or "
+            "remove these rows"
+        )
+    return {name: n - scored[name] for name, n in sorted(rows.items()) if n > scored[name]}
 
 
 def train_causal_lm(
@@ -179,17 +205,19 @@ def train_causal_lm(
             )
             subspace = guard.summary()
 
-        eval_slices = (
-            build_eval_slices(
+        ev_every = eval_every if eval_every is not None else max(10, total_steps // 2)
+        eval_slices: dict[str, Any] = {}
+        dropped: dict[str, Any] = {"train": 0, "eval": {}}
+        # Without evals during training, a step-0 eval would make the untrained adapter the best one seen.
+        if eval_jsonl is not None and ev_every > 0:
+            eval_slices = build_eval_slices(
                 tok,
                 eval_jsonl,
                 batch_size=batch_size,
                 max_length=max_length,
                 eval_cot_stub=eval_cot_stub,
             )
-            if eval_jsonl is not None
-            else {}
-        )
+            dropped["eval"] = _dropped_eval_rows(eval_jsonl, eval_slices, max_length)
 
         mode_norm = mode.strip().lower()
         if (pref_beta is not None or pref_anchor_weight is not None) and mode_norm not in ("smpo", "dpo", "pref"):
@@ -206,6 +234,7 @@ def train_causal_lm(
                 world_size=dctx.world_size,
                 seed=seed,
             )
+            dropped["train"] = _count_rows(train_jsonl) - sum(len(b.input_ids) for b in train_batches)
             recipe: Any = SftPreferenceRecipe(
                 model_builder=wrapped.as_builder(),
                 train_batches=train_batches,
@@ -224,6 +253,7 @@ def train_causal_lm(
             pref_batches = build_preference_batches(
                 tok, train_jsonl, batch_size=max(1, batch_size // 2), max_length=max_length
             )
+            dropped["train"] = _count_rows(train_jsonl) - sum(len(b.chosen_ids) for b in pref_batches)
             recipe = SftPreferenceRecipe(
                 model_builder=wrapped.as_builder(),
                 train_batches=pref_batches,
@@ -269,7 +299,6 @@ def train_causal_lm(
         else:
             raise ValueError(f"Unsupported training mode '{mode}'. Choose from: sft, smpo, dpo, topk_kd")
 
-        ev_every = eval_every if eval_every is not None else (max(10, total_steps // 2) if eval_slices else 0)
         ck_every = ckpt_every if ckpt_every is not None else max(10, total_steps // 2)
         cfg = RunConfig(
             run_dir=run_path,
@@ -278,7 +307,7 @@ def train_causal_lm(
             warmup_steps=warmup_steps if warmup_steps is not None else max(1, total_steps // 10),
             weight_decay=weight_decay,
             grad_accum=grad_accum,
-            eval_every=ev_every,
+            eval_every=ev_every if eval_slices else 0,
             ckpt_every=ck_every,
             ema_decay=ema_decay,
             save_trainable_only=True,
@@ -325,6 +354,7 @@ def train_causal_lm(
                         **dataclasses.asdict(receipt),
                         "mode": mode_norm,
                         "world_size": dctx.world_size,
+                        "dropped_rows": dropped,
                         "trainable_params": wrapped.trainable_params,
                         "split_parity_max_err": wrapped.split_parity_max_err,
                         "hub_kernels": wrapped.hub_kernels,
@@ -767,7 +797,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--pref-anchor-weight", type=float, default=None,
                       help="smpo/dpo SFT anchor weight on the chosen response; default: the mode's own default")
     p_tr.add_argument("--ema-decay", type=float, default=0.90)
-    p_tr.add_argument("--eval-every", type=int, default=None)
+    p_tr.add_argument(
+        "--eval-every", type=int, default=None,
+        help="Evaluate every N steps and after the last one (default: half of --steps, at least 10). 0 turns evaluation "
+        "off: --eval-jsonl is then only audited, and the last step is exported",
+    )
     p_tr.add_argument("--ckpt-every", type=int, default=None)
     p_tr.add_argument("--primary-metric", default="primary", help="Target eval slice name to optimize (default: uniform slice mean)")
     p_tr.add_argument("--large-slice-tol", type=float, default=-0.015, help="ValDeltaGate regression tolerance for slices with N>=75")
