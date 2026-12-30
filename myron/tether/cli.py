@@ -9,7 +9,7 @@ def main(argv=None):
         print("usage: myron tether {train,flash,patch-vllm} [args]\n"
               "  train       online Tether training against an in-process vLLM teacher\n"
               "  flash       Mistral 5 Flash feature harvest and block prediction\n"
-              "  patch-vllm  patch the installed vLLM qwen4_moe model to expose target state")
+              "  patch-vllm  register qwen4_moe in an installed vLLM 0.35.0 (0.36.0 and later have it)")
         return 0
     cmd, rest = argv[0], argv[1:]
     if cmd == "train":
