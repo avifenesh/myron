@@ -1,8 +1,8 @@
 """Audit 2026-12-29, group `passes`: what Pass 0 and Pass 1 take over from earlier runs, and how parallel parts wait.
 
-The tests call the real run_pass0, load_real_pass0_stats, pass1_sauce.main and wait_parts. The modules that the passes
-import from --scripts (dsv41q, p4_*) and ExLlamaV3 are small CPU stand-ins here, and tensor files hold shapes only, so
-a layer of 384 experts takes kilobytes instead of gigabytes.
+The tests call the real run_pass0, load_real_pass0_stats, pass1_sauce.main, wait_parts and the launcher script. The
+modules that the passes import from --scripts (dsv41q, p4_*) and ExLlamaV3 are small CPU stand-ins here, and tensor
+files hold shapes only, so a layer of 384 experts takes kilobytes instead of gigabytes.
 """
 
 from __future__ import annotations
@@ -10,7 +10,10 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -26,6 +29,8 @@ from myron.quant import gpu_lease, pass1_sauce, sauce_encoder
 from myron.quant.allocator import load_real_pass0_stats
 from myron.quant.cli import main as quant_cli
 from myron.quant.pass0_1214 import run_pass0
+
+LAUNCHER = Path(pass1_sauce.__file__).parents[2] / "tools" / "quant" / "run_full_1214_spark1m.sh"
 
 
 def load_seqs(path, max_seqs):
@@ -800,3 +805,77 @@ def test_q3_4_a_part_number_runs_once_in_a_directory(build, clock):
     lock.close()
     assert build() == 0
     assert build() == 0
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-4: the launcher waited for the parts in order, and called modules that python -m cannot run
+# ------------------------------------------------------------------------------------------------
+
+
+def bash_with_wait_n():
+    for bash in filter(os.path.exists, (shutil.which("bash") or "", "/opt/homebrew/bin/bash", "/usr/local/bin/bash")):
+        version = subprocess.check_output([bash, "-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"])
+        if int(version) >= 403:
+            return bash
+
+
+@pytest.fixture
+def launch(tmp_path):
+    """Run the real launcher with a stand-in for python. `case` is what it does with its arguments."""
+    bash = bash_with_wait_n()
+    if bash is None:
+        pytest.skip("wait -n needs bash 4.3 or later")
+    calls = tmp_path / "calls"
+    started = []
+
+    def run(case):
+        python = tmp_path / "python"
+        python.write_text(f'#!/bin/sh\necho "$$ $*" >> "{calls}"\ncase "$*" in\n{case}\nesac\n')
+        python.chmod(0o755)
+        env = {**os.environ, "PYTHON": str(python), "DRINKME_DSV41_CKPT": "ckpt",
+               "DRINKME_RUN_DIR": str(tmp_path / "run"), "DRINKME_DSV41_OUT_CKPT": str(tmp_path / "final" / "ckpt")}
+        started.append(subprocess.Popen([bash, str(LAUNCHER)], cwd=tmp_path, env=env, start_new_session=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+        output, _ = started[-1].communicate(timeout=30)
+        lines = [line.split(" ", 1) for line in calls.read_text().splitlines()]
+        return started[-1].returncode, output, {int(pid): arguments for pid, arguments in lines}
+
+    yield run
+    for p in started:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("end, status", [("exit 3", 3), ("sleep 1; exit 3", 3), ("kill -9 $$", 137)],
+                         ids=["at once", "later", "killed"])
+def test_q3_4_the_launcher_stops_every_part_when_one_fails(launch, end, status):
+    code, output, calls = launch(f'*"--part 2/4"*) {end} ;;\n*pass1_sauce*) exec sleep 60 ;;')
+    assert code == status
+    assert "full_pass1_p" in output  # where to read why
+    assert len(calls) == 4 and all("pass1_sauce" in arguments for arguments in calls.values())
+    assert not any(map(alive, calls))
+
+
+def test_q3_4_the_launcher_goes_on_when_all_parts_are_done(launch):
+    code, _, calls = launch('*"--part 0/4"*) sleep 1 ;;\n*pass1_sauce*) ;;\n*) exit 7 ;;')
+    assert code == 7
+    assert sorted(re.search(r"--part (\S+)", a)[1] for a in calls.values() if "--part" in a) == [
+        "0/4", "1/4", "2/4", "3/4"]
+    assert "encode_drafter_1214" in list(calls.values())[-1]
+
+
+def test_q3_4_the_launcher_calls_modules_that_python_can_run():
+    modules = re.findall(r'"\$PY" -m (\S+)', LAUNCHER.read_text())
+    assert len(modules) == 2
+    for name in modules:
+        done = subprocess.run([sys.executable, "-m", name, "--help"], capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr

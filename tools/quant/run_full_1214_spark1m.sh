@@ -18,7 +18,7 @@ mkdir -p "$SAUCE/experts" "$SAUCE/dense" "$SAUCE/drafter" "$RUN/logs" "$RUN/kld_
 echo "[1/4] Launching 4-GPU 40-Layer 2D-Staircase + Secret-Sauce Pass-1 + Fused Dense + Head..."
 PIDS=()
 for g in 0 1 2 3; do
-  "$PY" -m drinkme.pass1_sauce \
+  "$PY" -m myron.quant.pass1_sauce \
     --gpu "$g" --part "${g}/4" --layers "0-39" \
     --ckpt "$CKPT" --cal "$CAL" --index "$IDX" \
     --plan "$RUN/plan_1214_spark1m_2d_sauce.json" \
@@ -27,12 +27,19 @@ for g in 0 1 2 3; do
     >> "$RUN/logs/full_pass1_p${g}.log" 2>&1 &
   PIDS+=($!)
 done
-for pid in "${PIDS[@]}"; do
-  wait "$pid"
+# The first part that fails ends the run: the others would only wait for its files.
+for _ in "${PIDS[@]}"; do
+  wait -n || {
+    status=$?
+    echo "A Pass-1 part ended with status $status, stopping the others. See $RUN/logs/full_pass1_p*.log" >&2
+    kill $(jobs -pr) 2>/dev/null || true
+    wait
+    exit "$status"
+  }
 done
 
 echo "[2/4] Encoding 1214 DSpark Drafter (mtp.0-2 dense K5/main_proj K6 + routed experts K3)..."
-"$PY" -m drinkme.encode_drafter_1214 \
+"$PY" -m myron.quant.encode_drafter_1214 \
   --gpu 0 --ckpt "$CKPT" --hcap "$HCAP" --scripts "$SCRIPTS" \
   --out-dir "$SAUCE/drafter" --expert-k 3 \
   > "$RUN/logs/drafter_1214.log" 2>&1
