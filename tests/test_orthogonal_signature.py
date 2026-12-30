@@ -184,7 +184,7 @@ def test_default_head_state_dict_and_loss_match_8b865ce(tmp_path: Path) -> None:
 
     loss_default, _ = compute_orthogonal_signature_loss(clf, batch)
     assert torch.allclose(loss_default, ref_total, rtol=0.0, atol=1e-7)
-    assert abs(float(loss_default.item()) - 9.639679908752441) <= 1e-6
+    assert abs(float(loss_default.item()) - 9.639679908752441) <= 1e-5  # x86 and ARM differ by 2e-6
 
     loss_signed, _ = compute_orthogonal_signature_loss(clf, batch, signed_sibling_boost=True)
     assert abs(float(loss_signed.item()) - float(loss_default.item())) > 1e-4

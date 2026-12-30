@@ -145,11 +145,14 @@ class _PackedW8(nn.Module):
 
 
 def _coserve_packed_w8() -> nn.Module:
+    """The real one. Its kernels are Triton on CUDA, take BF16 and pack at least 1,024 codes."""
     pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("the packed kernels need CUDA")
     from myron.coserve.base import PackedLinear
 
-    codes = torch.randint(20, 235, (16, 16), dtype=torch.uint8)
-    return PackedLinear(codes, torch.full((16, 1, 2), 1e-3, dtype=torch.float16), 8, 16)
+    codes = torch.randint(20, 235, (64, 16), dtype=torch.uint8, device="cuda")
+    return PackedLinear(codes, torch.full((64, 1, 2), 1e-3, dtype=torch.float16, device="cuda"), 8, 16)
 
 
 QUANTIZED_BASES = {
@@ -179,6 +182,9 @@ def test_merged_lora_refuses_quantized_base_and_touches_nothing(kind: str, entry
     torch.manual_seed(0)
     net = _TwoLinears(QUANTIZED_BASES[kind]())
     x = torch.randn(3, 16)
+    if kind == "coserve_w8":
+        net.first.base.to(torch.bfloat16)
+        net, x = net.cuda(), x.to("cuda", torch.bfloat16)
     first, packed = net.first.base.weight, net.second.base.weight
     before = (first.detach().clone(), packed.detach().clone())
     out = net(x).detach()
@@ -555,7 +561,9 @@ def test_linear_subclass_with_its_own_forward_is_left_alone(tmp_path: Path) -> N
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "hy_v4"])
 def test_sparse_attention_indexer_is_neither_quantized_nor_adapted(model_type: str) -> None:
     """The indexer casts its input to `weights_proj.weight.dtype`, so transformers keeps that layer out of 4-bit."""
-    model = _model(model_type, **DECODER, **MOE, index_topk=4)
+    # Both use MLA, with one key per head. With fewer key heads the plain GLM model fails as well, except on macOS,
+    # where the attention kernel does not compare the shapes.
+    model = _model(model_type, **{**DECODER, "num_key_value_heads": 4}, **MOE, index_topk=4)
     ids = _ids(2, 24)  # rows longer than index_topk, so that the indexer selects tokens
     adapted = wrap_hf_signature_backbone(
         copy.deepcopy(model), compute_dtype=torch.float32, lora_r=4, lora_dropout=0.0, gradient_checkpointing=False
