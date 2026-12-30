@@ -237,8 +237,12 @@ def load_alpha_json(path: str) -> Dict[int, float]:
 
 
 def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, ExpertLayerStats]:
-    """Load real pass-0 layer_XX.json statistics (including agentic/code/decision domain shares if present)."""
+    """Load real pass-0 layer_XX.json statistics (including agentic/code/decision domain shares if present).
+
+    All layers must come from one run: files without an input digest (older ones) are compared by token count alone.
+    """
     out: Dict[int, ExpertLayerStats] = {}
+    runs: Dict[Tuple[Optional[str], int], List[int]] = {}
     for l in range(num_layers):
         p = os.path.join(stats_dir, f"layer_{l:02d}.json")
         d = _read_mapping(p)
@@ -274,6 +278,12 @@ def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, Exp
             tshare=vector(d["tshare"]),
             decision_share=dshare,
         )
+        runs.setdefault((d.get("input_digest"), int(tokens)), []).append(l)
+    if len(runs) > 1:
+        found = "; ".join(f"{digest or 'no digest'}, {tokens} tokens: layers {', '.join(map(str, layers))}"
+                          for (digest, tokens), layers in runs.items())
+        raise ValueError(f"{stats_dir} has layers of different Pass-0 runs ({found}). "
+                         "Run Pass 0 to the end, or into a new directory")
     return out
 
 

@@ -7,17 +7,48 @@ Outputs layer_00.json .. layer_39.json 100% compatible with p4_pass0.py / p4_all
   - decision_count: per-expert routed count on RTAQ decision tokens
   - decision_tshare: per-expert ||g y_e||^2 / ||r_t||^2 summed over RTAQ decision tokens
   - engram_H (optional): exact input Hessians for layers.{1,14}.engram.wkv saved to <out>/hcap/
+  - input_digest: identifies the calibration sequences, their index and the checkpoint the layer was measured on
+
+A run replaces every layer file in <out>. One that stops early leaves layers of two runs there, which the digest tells
+apart: load_real_pass0_stats refuses such a directory.
 """
 
 import argparse
+import glob
+import hashlib
 import json
 import os
 import sys
 import time
-from typing import List
+from pathlib import Path
+from typing import List, Optional
+
+from .artifacts import sha
 
 
 DECISION_IDS_1214 = {1, 128806, 128807, 128808, 128809, 128814, 128821, 128822, 128825, 128829, 128838}
+
+
+def short_digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def file_digest(path: str) -> Optional[str]:
+    return sha(Path(path))[:16] if os.path.isfile(path) else None
+
+
+def checkpoint_digest(ckpt_dir: str) -> str:
+    """Identify a checkpoint by its config, its index, and the size and middle 64 KiB of every shard.
+
+    Config and index are not enough: DeepSeek-V4.1-Flash and its 1017 release have the same two files.
+    """
+    found = [file_digest(os.path.join(ckpt_dir, name)) for name in ("config.json", "model.safetensors.index.json")]
+    for path in sorted(glob.glob(os.path.join(ckpt_dir, "*.safetensors"))):
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(size // 2)
+            found.append([os.path.basename(path), size, hashlib.sha256(f.read(65536)).hexdigest()])
+    return short_digest(found)
 
 
 def run_pass0(
@@ -43,6 +74,7 @@ def run_pass0(
 
     seqs = load_seqs(cal_path, max_seqs)
     n_tok = sum(len(x) for x in seqs)
+    inputs = [file_digest(cal_path), file_digest(index_path), checkpoint_digest(ckpt_dir), len(seqs)]
 
     dec_flags_list: List[torch.Tensor] = []
     for sq_ids in seqs:
@@ -183,6 +215,7 @@ def run_pass0(
         rec = st.to_json()
         rec.update(
             layer=l,
+            input_digest=short_digest(inputs),
             decision_tokens=n_dec_total,
             decision_count=dec_count.tolist(),
             decision_tshare=dec_tshare.tolist(),
@@ -190,10 +223,9 @@ def run_pass0(
             run_s=round(time.time() - t2, 1),
         )
         path = os.path.join(out_dir, f"layer_{l:02d}.json")
-        if not os.path.exists(path):
-            with open(path + ".tmp", "w") as f:
-                json.dump(rec, f)
-            os.replace(path + ".tmp", path)
+        with open(path + ".tmp", "w") as f:
+            json.dump(rec, f)
+        os.replace(path + ".tmp", path)
 
         c = st.count
         print(
