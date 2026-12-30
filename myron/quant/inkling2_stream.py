@@ -8,6 +8,7 @@ a dedicated fast directory instead of INKLING_WORK/states. Keep it through
 handoff. A restart reuses the bound directory, including legacy drive slots.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ from experiments.qwen_machine_code import pack_myron_shards_from_hidden as bridg
 
 from .artifacts import sha
 from .doors import MODELS
+from .expert_shards import _sync, _sync_dir
 from .inkling2 import Inkling2SmallConfig
 from .replay_storage import replay_directory
 
@@ -46,16 +48,31 @@ def log(*args):
     print(time.strftime("%FT%T%z"), *args, flush=True)
 
 
+def sync_dir(path):
+    """Put the names in a directory on disk. Some network file systems have no such call and answer EINVAL."""
+    try:
+        _sync_dir(path)
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+
+
 def atomic(path, obj):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
+    _sync(tmp)
     tmp.replace(path)
+    sync_dir(path.parent)
 
 
-def save(path, tensors):
+def save(path, tensors, *, sync_name=True):
+    """A file under its final name is complete, also after a power cut: a resumed run trusts what exists."""
     tmp = path.with_suffix(".tmp")
     save_file(tensors, str(tmp))
+    _sync(tmp)
     tmp.replace(path)
+    if sync_name:
+        sync_dir(path.parent)
 
 
 def response(r):
@@ -181,9 +198,14 @@ def transfer(src, dst, digest):
         shutil.copyfile(src, tmp)
         if sha(tmp) != digest:
             raise IOError(f"Copy mismatch: {dst}")
+        _sync(tmp)
         tmp.replace(dst)
     elif sha(dst) != digest:
         raise IOError(f"Conflicting file: {dst}")
+    else:
+        _sync(dst)  # a run that was killed may have copied it just now
+    # Until here the source is the only copy that survives a power cut.
+    sync_dir(dst.parent)
     src.unlink()
 
 
@@ -247,7 +269,8 @@ def write_state(tag, idx, layer, x):
     if layer % 6 == 0:
         j = 1 + layer // 6
         save(slot_path(tag, idx, f"b{j}"), {"x": x[:, :, j].half().contiguous().cpu()})
-    save(slot_path(tag, idx, f"s{layer + 1}"), {"x": state.cpu()})
+    # advance() syncs the names of these once, after the last batch.
+    save(slot_path(tag, idx, f"s{layer + 1}"), {"x": state.cpu()}, sync_name=False)
 
 
 def prepare_sites(mod):
@@ -300,6 +323,9 @@ def advance(model, layer, tag, group):
         write_state(tag, idx, layer, x)
         if idx % 64 == 0:
             log(tag, layer, idx, "elapsed", round(time.monotonic() - start, 2))
+    if group:
+        # On disk before the record of this layer, after which the states before the layer are deleted.
+        sync_dir(slot_path(tag, group[0].batch_index, f"s{layer + 1}").parent)
 
 
 def retire_states(tag, group, layer):
