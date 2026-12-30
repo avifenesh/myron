@@ -6,11 +6,17 @@ Every test runs Myron's own code on CPU. Only the GPU model, vLLM and the size o
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
+import pickle
 import runpy
+import signal
+import subprocess
 import sys
+import time
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -352,3 +358,167 @@ def test_bases_packed_before_the_change_decode_as_before(tmp_path):
     step = scale.float().item()
     assert torch.equal(net["linear"](torch.eye(64))[:4, 0], torch.tensor([-7.0, 7.0, 0.0, -8.0]) * step)
     assert torch.equal(net["table"].dequant_all(torch.float32), q8.float() * step)
+
+
+# ---------------------------------------------------------------------------
+# L6-10: the ranks that wait for rank 0's token cache
+# ---------------------------------------------------------------------------
+
+# One rank: the real main() up to the teacher load, with a stand-in tokenizer. argv: a JSON object, see _Ranks.start.
+RANK = """
+import json, os, sys, time, types
+opt = json.loads(sys.argv[1])
+import myron.tether.train as T
+
+class Tok:
+    chat_template, special_tokens_map = "x", {}
+    def get_vocab(self):
+        return {"a": 0}
+
+class LLM:
+    def __init__(self, **kw):
+        print("TEACHER", flush=True)
+        os._exit(0)
+
+def until(name):
+    while not os.path.exists(name):
+        time.sleep(0.05)
+
+def worker(*args):
+    print("WORKER", os.getpid(), flush=True)
+    if opt.get("build") == "endless":
+        time.sleep(600)
+
+def key(*args):
+    print("READY", flush=True)
+    if opt.get("after"):
+        until(opt["after"])
+    return "k"
+
+def broken(*args, **kw):
+    raise OSError(28, "No space left on device")
+
+sys.modules["vllm"] = types.SimpleNamespace(LLM=LLM)
+T.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: Tok())
+T.torch.cuda.get_device_properties = lambda i: types.SimpleNamespace(total_memory=2**36)
+T.TOK_WAIT_LOG_S, T.TOK_GONE_S = 0.5, opt.get("gone", 4)
+T.tok_cache_key, T._init_mp_tok_worker = key, worker
+T.tokenize_conversation_with_assistant_mask = lambda tok, rec, n: ([7] * 40, [True] * 40)
+if opt.get("build") == "broken":
+    T.collect_tokenized = broken
+sys.argv = ["train", "--model-path", "m", "--harvest-glob", opt["harvest"], "--cache-dir", opt["cache"],
+            "--dp-rank", str(opt["rank"]), "--dp-world-size", str(opt.get("ranks", 2))]
+T.main()
+"""
+
+
+class _Ranks:
+    """Ranks of a two-GPU run, each a process of its own."""
+
+    def __init__(self, tmp_path):
+        self.tmp, self.running = tmp_path, []
+        self.cache = tmp_path / "cache"
+        self.cache.mkdir()
+        self.file = self.cache / "tok_cache_k_n1_L2048"
+        (tmp_path / "rows.jsonl").write_text('{"id": "a"}\n')
+
+    def start(self, rank, **opt):
+        opt = dict(rank=rank, harvest=str(self.tmp / "rows.jsonl"), cache=str(self.cache), **opt)
+        log = open(self.tmp / f"log{len(self.running)}.txt", "w+")
+        proc = subprocess.Popen([sys.executable, "-c", RANK, json.dumps(opt)], stdout=log, stderr=subprocess.STDOUT,
+                                env={**os.environ, "TETHER_TOK_WORKERS": "1"}, start_new_session=True)
+        rank = SimpleNamespace(proc=proc, said=lambda: Path(log.name).read_text())
+        self.running.append(rank)
+        return rank
+
+    def until(self, check, seconds=60):
+        """Whether check() came true in time."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if check():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def stop(self):
+        for rank in self.running:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(rank.proc.pid, signal.SIGKILL)  # with the workers a killed rank 0 left behind
+            rank.proc.wait()
+
+
+@pytest.fixture
+def ranks(tmp_path):
+    started = _Ranks(tmp_path)
+    yield started
+    started.stop()
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_waiting_rank_notices_that_rank_0_was_killed(ranks, tmp_path, late):
+    """late: rank 0 is gone before rank 1, still reading its corpus, looks for the first time."""
+    one = ranks.start(1, gone=1, after=str(tmp_path / "go") if late else "")
+    assert ranks.until(lambda: "READY" in one.said()), one.said()
+    zero = ranks.start(0, build="endless")
+    assert ranks.until(lambda: "WORKER" in zero.said()), zero.said()
+    time.sleep(1.5)
+    zero.proc.kill()  # not its tokenizer worker, as the OOM killer does
+    zero.proc.wait()
+    (tmp_path / "go").touch()
+    assert ranks.until(lambda: one.proc.poll() is not None, 20), f"rank 1 still waits: {one.said()}"
+    assert one.proc.returncode != 0
+    assert "rank 0" in one.said().splitlines()[-1] and str(ranks.file) in one.said().splitlines()[-1]
+
+
+def test_a_rank_that_comes_first_waits_through_the_traces_of_an_earlier_run(ranks):
+    hour_ago = time.time() - 3600
+    for suffix, text in ((".failed", "OSError: the disk was full\n"), (".lock", "4242\n")):
+        ranks.file.with_suffix(suffix).write_text(text)
+        os.utime(ranks.file.with_suffix(suffix), (hour_ago, hour_ago))
+    one = ranks.start(1, gone=1)
+    waits = lambda: [line for line in one.said().splitlines() if "waiting for rank 0" in line]
+    assert ranks.until(lambda: len(waits()) >= 3 or one.proc.poll() is not None)
+    time.sleep(3)
+    assert one.proc.poll() is None, one.said()
+    assert str(ranks.file) in waits()[0] and "the disk was full" in waits()[0]
+
+    zero = ranks.start(0)
+    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
+    assert "TEACHER" in zero.said() and "TEACHER" in one.said()
+    assert not ranks.file.with_suffix(".failed").exists()
+
+
+def test_a_waiting_rank_reports_the_error_of_rank_0(ranks):
+    one = ranks.start(1)
+    zero = ranks.start(0, build="broken")
+    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
+    assert zero.proc.returncode and one.proc.returncode
+    assert "No space left on device" in one.said().splitlines()[-1]
+
+
+def test_ranks_load_a_cache_from_before_the_change(ranks):
+    ranks.file.with_suffix(".pkl").write_bytes(pickle.dumps([([7] * 40, [True] * 40, "math")]))
+    both = [ranks.start(1), ranks.start(0)]
+    assert ranks.until(lambda: all(rank.proc.poll() is not None for rank in both))
+    for rank in both:
+        assert "TEACHER" in rank.said() and "WORKER" not in rank.said() and "waiting" not in rank.said()
+
+
+def test_one_gpu_trains_without_a_writable_cache_directory(ranks):
+    ranks.cache.chmod(0o555)
+    only = ranks.start(0, ranks=1)
+    assert ranks.until(lambda: only.proc.poll() is not None)
+    assert "TEACHER" in only.said() and "could not write tok_cache" in only.said()
+    ranks.cache.chmod(0o755)
+
+
+def test_two_runs_that_need_the_same_cache_build_it_once(ranks):
+    first = ranks.start(0, build="endless")
+    assert ranks.until(lambda: "WORKER" in first.said()), first.said()
+    one, zero = ranks.start(1), ranks.start(0)
+    assert ranks.until(lambda: "READY" in one.said() and "READY" in zero.said())
+    time.sleep(2)
+    assert "WORKER" not in zero.said()
+    first.proc.kill()  # the second run takes over, and its other rank does not mistake that for its own rank 0
+    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
+    assert "TEACHER" in zero.said() and "TEACHER" in one.said()

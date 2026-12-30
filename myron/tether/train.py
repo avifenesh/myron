@@ -17,6 +17,8 @@ Key v3 upgrades (`--tether-v3`):
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import glob
 import json
 import math
@@ -25,7 +27,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
@@ -306,6 +308,101 @@ def collect_tokenized(items: Any, total: int, log: Callable[[str], None] = print
             f"first: {errors[0][0]}: {errors[0][1][:200]}"
         )
     return tokenized, errors
+
+
+TOK_WAIT_LOG_S = 60.0
+# How long rank 0 may be away before the other ranks give up. NFS can hide a new file for a minute.
+TOK_GONE_S = 90.0
+
+
+@contextlib.contextmanager
+def _tok_build_lock(cache: Path) -> Iterator[None]:
+    """Rank 0 holds `<cache>.lock` while it builds the token cache, so that the other ranks see whether it is alive.
+
+    A record lock belongs to the process and ends with it. An flock would pass to the forked tokenizer workers, and
+    those can outlive a rank 0 that was killed.
+    """
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with open(cache.with_suffix(".lock"), "a+", encoding="utf-8") as f:
+        next_log = 0.0
+        while True:
+            try:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                if time.monotonic() >= next_log:
+                    next_log = time.monotonic() + TOK_WAIT_LOG_S
+                    f.seek(0)
+                    print(f"[train] another run ({f.read().strip()}) is building {cache}, waiting for it", flush=True)
+                time.sleep(1.0)
+            except OSError as exc:
+                print(f"[train] Warning: no locks in {cache.parent} ({exc}), other ranks cannot see rank 0 die", flush=True)
+                break
+        f.truncate(0)
+        f.write(f"{os.uname().nodename} pid {os.getpid()}\n")
+        f.flush()
+        yield
+
+
+def _lock_is_held(path: Path) -> bool | None:
+    """Whether a process holds the lock on `path`. None: there is no such file, or it cannot be locked."""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            return True
+        except OSError:
+            return None
+    return False
+
+
+def _text_since(path: Path, t: float = 0.0) -> str:
+    """The text of a file written at time `t` or later, else ''."""
+    try:
+        return path.read_text(encoding="utf-8").strip() if path.stat().st_mtime >= t else ""
+    except OSError:
+        return ""
+
+
+def _wait_for_tok_cache(cache: Path, rank: int, started: float) -> None:
+    """Wait until rank 0 has written `cache`. Raises when rank 0 failed, or began to build it and is gone.
+
+    `started` is the time this rank started. A .lock or .failed file from before belongs to an earlier run, so a rank
+    that comes before rank 0 goes on waiting.
+    """
+    lock, failed = cache.with_suffix(".lock"), cache.with_suffix(".failed")
+    begin, next_log, away, seen = time.monotonic(), 0.0, None, False
+    while not cache.is_file():
+        now, held = time.monotonic(), _lock_is_held(lock)
+        seen = seen or held is True
+        begun, error = _text_since(lock, started), _text_since(failed, 0.0 if seen else started)
+        # Some shared filesystems show a lock on its own machine only. There, a lock that looks free proves nothing.
+        gone = held is False and (seen or begun.startswith(f"{os.uname().nodename} pid "))
+        if held or not (error or gone):
+            away = None
+        elif away is None:
+            away = now
+        elif now - away >= (3.0 if error else TOK_GONE_S):  # time for another run that needs the same cache to take over
+            if error:
+                raise RuntimeError(f"rank 0 failed to build {cache}: {error}")
+            raise RuntimeError(f"rank 0 ({_text_since(lock)}) was killed or crashed before it had written {cache}")
+        if now >= next_log:
+            next_log = now + TOK_WAIT_LOG_S
+            if held:
+                state = "it is at work"
+            elif away is not None:
+                state = "it has stopped"
+            elif begun:
+                state = "it has begun"
+            else:
+                older = _text_since(failed)
+                state = "it has not begun" + (f", an earlier run failed: {older}" if older else "")
+            print(f"[train] rank {rank} is waiting for rank 0 to write {cache} ({(now - begin) / 60:.0f} min): {state}", flush=True)
+        time.sleep(1.0)
 
 
 class TeacherFeatureCapture:
@@ -1497,6 +1594,7 @@ def main() -> None:
     ap.add_argument("--dp-port", type=int, default=29541, help="Localhost port for StatelessProcessGroup NCCL gradient sync")
     ap.add_argument("--compile-student", action="store_true", help="torch.compile static-shape student submodules (.forward) for Blackwell SM120 fusion")
     args = ap.parse_args()
+    started = time.time()
 
     is_master = args.dp_rank == 0
     from vllm import LLM
@@ -1534,14 +1632,18 @@ def main() -> None:
     tok_cache_id = tok_cache_key(tok, raw_rows, args.max_seq_len)
     tok_cache_path = Path(args.cache_dir) / f"tok_cache_{tok_cache_id}_n{len(raw_rows)}_L{args.max_seq_len}.pkl"
     tok_fail_path = tok_cache_path.with_suffix(".failed")
-    if tok_cache_path.is_file():
-        with open(tok_cache_path, "rb") as cf:
-            tokenized = pickle.load(cf)
-        if is_master:
-            print(f"[train] Loaded cached tokenized corpus from {tok_cache_path} ({len(tokenized)} rows)", flush=True)
-    else:
-        # Rank 0 builds and atomically writes the tokenized cache using multi-core Pool (before CUDA init!)
-        if is_master:
+    if not is_master:
+        _wait_for_tok_cache(tok_cache_path, args.dp_rank, started)
+    # A single rank has nobody waiting for it, and may be unable to write to the cache directory.
+    with_lock = args.dp_world_size > 1 and not tok_cache_path.is_file()
+    with _tok_build_lock(tok_cache_path) if with_lock else contextlib.nullcontext():
+        if tok_cache_path.is_file():
+            with open(tok_cache_path, "rb") as cf:
+                tokenized = pickle.load(cf)
+            if is_master:
+                print(f"[train] Loaded cached tokenized corpus from {tok_cache_path} ({len(tokenized)} rows)", flush=True)
+        else:
+            # Rank 0 builds and atomically writes the tokenized cache using multi-core Pool (before CUDA init!)
             import multiprocessing as mp
 
             n_workers = int(os.environ.get("TETHER_TOK_WORKERS", "0")) or min(32, max(1, (os.cpu_count() or 8) - 2))
@@ -1578,13 +1680,6 @@ def main() -> None:
                     # The other ranks read the corpus from this file only.
                     tok_fail_path.write_text(f"cache write failed: {exc}\n", encoding="utf-8")
                     raise
-        else:
-            while not tok_cache_path.is_file():
-                if tok_fail_path.is_file():
-                    raise RuntimeError(f"rank 0 failed to build {tok_cache_path}: {tok_fail_path.read_text().strip()}")
-                time.sleep(1.0)
-            with open(tok_cache_path, "rb") as cf:
-                tokenized = pickle.load(cf)
 
     # Normalize 3-tuples from older caches to 4-tuples `(ids, mask, domain, n_turns)`
     tokenized_4: list[tuple[list[int], list[bool], str, int]] = [
