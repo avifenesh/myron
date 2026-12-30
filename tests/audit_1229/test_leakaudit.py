@@ -22,11 +22,16 @@ then explain the time and space complexity in detail"""
 SHORT = "What is the capital city of France and why"
 USER = {"role": "user", "content": "Sort a list of numbers"}
 REPLY = {"role": "assistant", "content": "ok"}
+COHERE = [{"role": "USER", "message": SHORT}, {"role": "CHATBOT", "message": "Paris"}]
 
 
 def _tool_call(arguments):
     call = {"type": "function", "function": {"name": "ask", "arguments": arguments}}
     return {"role": "assistant", "content": None, "tool_calls": [call]}
+
+
+def _user(content):
+    return {"role": "user", "content": content}
 
 
 def _write(path, rows):
@@ -183,6 +188,17 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
         ({"id": "e1", "chosen": [{"role": "customer", "content": SHORT}, REPLY], "rejected": "no"}, {"chosen": 1}),
         ({"id": "e1", "problem": SHORT, "chosen": [REPLY], "rejected": [REPLY]}, {"problem": 1}),
         ({"id": "e1", "problem": SHORT, "input": "", "output": "x"}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "prompt": ""}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "question": " ", "answer": "x"}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "instruction": "", "input": "", "output": "x"}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "text": ""}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "messages": [_user("")]}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "messages": [_user(None), REPLY]}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "turns": [{"user": "", "assistant_content": "ok"}]}, {"problem": 1}),
+        ({"id": "e1", "messages": COHERE}, {"messages": 1}),
+        ({"id": "e1", "messages": [{"role": "user", "message": SHORT}, REPLY]}, {"messages": 1}),
+        ({"id": "e1", "messages": [_user({"content_type": "text", "parts": [SHORT]})]}, {"messages": 1}),
+        ({"id": "e1", "messages": [_user([{"type": "text", "content": SHORT}]), REPLY]}, {"messages": 1}),
     ],
     ids=[
         "long",
@@ -193,6 +209,17 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
         "unknown role in an answer",
         "beside answers stored as chats",
         "beside an empty Alpaca input",
+        "beside an empty prompt",
+        "beside a blank question",
+        "beside an empty instruction",
+        "beside an empty text",
+        "beside an empty user turn",
+        "beside an answered empty user turn",
+        "beside an empty Tether turn",
+        "Cohere",
+        "user turn under another key",
+        "ChatGPT export",
+        "text part under another key",
     ],
 )
 def test_a_row_without_a_known_question_is_not_certified(tmp_path, held, columns):
@@ -257,14 +284,47 @@ def test_a_message_must_be_an_object(tmp_path, message):
 
 
 def test_the_mixed_audit_reports_unread_rows_too():
-    receipt = LeakageGuard().audit_rows([{"id": "t1", "problem": SHORT}, {"id": "t2", "prompt": SHORT, "topic": "map work"}])
-    assert not receipt.passed and receipt.unauditable_rows == 1 and receipt.unread_fields == {"problem": 1}
+    guard = LeakageGuard()
+    guard.register_held_out_text(TASK)
+    clean = {"id": "t2", "prompt": SHORT, "topic": "map work"}
+    for unread in ({"problem": SHORT}, {"prompt": "", "problem": SHORT}, {"problem": SHORT, "pcm_md5": "1" * 32}):
+        receipt = guard.audit_rows([{"id": "t1", **unread}, clean])
+        assert not receipt.passed and receipt.unauditable_rows == 1 and receipt.unread_fields == {"problem": 1}
+
+
+@pytest.mark.parametrize("column", ["sentence", "title"])
+def test_the_mixed_audit_needs_no_text_when_none_is_held_out(column):
+    """Groups, digests and licences are all there is to compare, so an unread column is only named."""
+    said = ["The birch canoe slid on the smooth planks", "Glue the sheet to the dark blue background"]
+    rows = [{"split": s, "group_id": s, "audio_id": s, column: text} for s, text in zip(("train", "dev"), said)]
+    digested = [{**row, "pcm_md5": digest * 32} for row, digest in zip(rows, "12")]
+    licensed = [{"license": "CC0", column: said[0]}, {"license": "CC0", column: said[1]}]
+    lookup = {"train": np.array([13, 5], dtype=np.int16), "dev": np.array([7, 9], dtype=np.int16)}
+    for receipt in (
+        LeakageGuard().audit_rows(digested),
+        LeakageGuard().audit_rows(rows, audio_lookup=lookup),
+        LeakageGuard(allowed_licenses={"CC0"}).audit_rows(licensed),
+    ):
+        assert receipt.passed and receipt.unread_fields == {column: 2}
+    bare = LeakageGuard().audit_rows([{column: said[0]}])
+    assert not bare.passed and bare.unauditable_rows == 1
+
+
+PICTURE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo+/A=="}}
 
 
 @pytest.mark.parametrize(
     "turns",
-    [[REPLY], [{"role": "system", "content": TASK}, REPLY], [{"role": "tool", "content": SHORT}, REPLY]],
-    ids=["assistant", "system and assistant", "tool and assistant"],
+    [
+        [REPLY],
+        [{"role": "system", "content": TASK}, REPLY],
+        [{"role": "tool", "content": SHORT}, REPLY],
+        [_user([{"type": "tool_result", "content": SHORT}]), REPLY],
+        [_user([PICTURE]), REPLY],
+        [{"role": "user", "parts": [{"inlineData": {"mimeType": "audio/wav", "data": "UklGRg+/=="}}]}, REPLY],
+        [{**_user(""), "images": ["scans/page 1.png"]}, REPLY],
+    ],
+    ids=["assistant", "system", "tool", "tool result in a user turn", "picture", "clip", "Ollama picture"],
 )
 def test_a_chat_without_a_question_is_legal(tmp_path, turns):
     row = {"id": "t1", "messages": turns, "source": "Some Corpus"}
@@ -278,12 +338,21 @@ def test_a_chat_without_a_question_is_legal(tmp_path, turns):
         {"group_id": 0},
         {"group_id": "a", "speaker": "spk_01", "seconds": 3.5, "audio_filepath": "clips/spk_01/0001.wav"},
         {"group_id": "a", "license": "CC BY 4.0", "language": "Modern Standard Arabic", "text": ""},
+        {"group_id": "a", "audio_filepath": "clips/door 1.wav", "text": "", "source": "Household noise"},
+        {"group_id": "a", "is_nonspeech": True, "text": "", "source": "Household noise"},
     ],
-    ids=["group only", "labels", "empty text"],
+    ids=["group only", "labels", "empty text", "silent clip", "nonspeech"],
 )
 def test_rows_without_text_stay_legal(tmp_path, row):
     assert _audit(tmp_path, [row], [{"group_id": "b"}]).passed
     assert LeakageGuard().audit_rows([row]).passed
+
+
+def test_a_column_beside_machine_code_is_named(tmp_path):
+    """The code is what such a row is compared by, so the other column is no reason to fail."""
+    held = {"id": "e1", "raw_hex": "31 c0 c3", "problem": SHORT}
+    receipt = _audit(tmp_path, [{"id": "t1", "prompt": "Sort a list of numbers", "response": "ok"}], [held])
+    assert receipt.passed and receipt.unauditable_rows == 0 and receipt.unread_fields == {"problem": 1}
 
 
 # R2-5: text that many eval rows share

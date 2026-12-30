@@ -201,9 +201,12 @@ _WRITERS = {
     **dict.fromkeys(("system", "developer"), "system"),
     **dict.fromkeys(("tool", "function", "observation", "ipython", "environment"), "other"),
 }
+_AUDIO = ("audio", "audio_id", "audio_md5", "audio_filepath", "pcm_md5")
+_MEDIA = (*_AUDIO, "image", "images", "video")
 # Columns that place or describe a row, and media. They hold no text to compare.
 _LABELS = frozenset(
     {
+        *_MEDIA,
         "id",
         "group_id",
         "task_id",
@@ -219,15 +222,10 @@ _LABELS = frozenset(
         "drive_tag",
         "never_train",
         "held_out",
-        "audio",
-        "audio_id",
-        "audio_md5",
-        "pcm_md5",
-        "image",
-        "images",
-        "video",
     }
 )
+# Part types, or keys of a part without a type, that stand for media or for a tool result: image_url, inlineData.
+_PART_RE = re.compile(r"(?:^|_)(?:(image|audio|video|media|file|document|inline)|tool|function)", flags=re.IGNORECASE)
 # One ASCII token is a label, a number or a path. Any other text could be the task itself.
 _TOKEN_RE = re.compile(r"[\w.:/@-]+", flags=re.ASCII)
 
@@ -237,7 +235,8 @@ class RowText:
     """The text of one row by writer, without duplicates.
 
     `other` holds tool results and the text of columns and chat roles the guard does not know.
-    `unread` names the columns with such text when the row has no question the guard knows, because
+    `media` tells the pictures and clips of a question apart. It is no text to compare.
+    `unread` names the columns with unknown text when no question was read from the row, because
     then nothing says which text is the task.
     """
 
@@ -245,6 +244,7 @@ class RowText:
     outputs: list[str]
     system: list[str]
     other: list[str]
+    media: list[str]
     unread: tuple[str, ...]
 
 
@@ -272,9 +272,13 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     `messages`. Text inside a list or an object is read as text, never as the Python repr.
     """
     if row.keys() <= _LABELS:
-        return RowText([], [], [], [], ())
-    found: dict[str, list[str]] = {"inputs": [], "outputs": [], "system": [], "other": [], "unknown": []}
-    writers: set[str] = set()
+        return RowText([], [], [], [], [], ())
+    found: dict[str, list[str]] = {
+        **{writer: [] for writer in ("inputs", "outputs", "system", "other")},
+        "media": [text for column in _MEDIA for text in _strings(row.get(column))],
+        "unknown": [],
+    }
+    writers: set[str] = set()  # Of the turns of a chat.
 
     def add(value: Any, writer: str) -> None:
         if isinstance(value, str):
@@ -298,20 +302,36 @@ def read_row(row: Mapping[str, Any]) -> RowText:
 
     def add_message(msg: Mapping[str, Any]) -> None:
         writer = _WRITERS.get(str(msg.get("role") or msg.get("from")).lower(), "unknown")
-        writers.add(writer)
+        rest: list[Mapping[str, Any]] = []
         for key, value in msg.items():
             if key in ("content", "value", "text", "parts"):
-                # A turn is one text, however many parts it has. A part without text is a tool result or media.
-                said, rest = [], []
+                # A turn is one text, however many parts it has.
+                said = []
                 for part in value if isinstance(value, (list, tuple)) else [value]:
                     if isinstance(part, Mapping) and not isinstance(part.get("text"), str):
                         rest.append(part)
                     elif part is not None:
                         said.append(part["text"] if isinstance(part, Mapping) else str(part))
                 add("\n".join(said), writer)
-                add(rest, "other")
             elif key not in ("role", "from"):
-                add(value, "other" if writer == "inputs" else writer)
+                if writer == "inputs":
+                    rest.append({key: value})
+                else:
+                    add(value, writer)
+        if writer != "inputs":
+            add(rest, "other")
+        elif any([add_part(part) for part in rest]):
+            writer = "other"  # The user sent media or a tool result, so a turn without text hides none.
+        writers.add(writer)
+
+    def add_part(part: Mapping[str, Any]) -> bool:
+        """File a part of a user turn that has no text of its own. Tell if it is media or a tool result."""
+        names = [part["type"]] if part.get("type") else part
+        kinds = [kind for name in names if (kind := _PART_RE.search(str(name)))]
+        if any(kind[1] for kind in kinds):
+            found["media"] += _strings(part)
+        add(part, "other" if kinds else "unknown")
+        return bool(kinds)
 
     def add_turn(turn: Any, column: str) -> None:
         if column == "messages" and not isinstance(turn, Mapping):
@@ -336,9 +356,6 @@ def read_row(row: Mapping[str, Any]) -> RowText:
         if column in _COLUMNS:
             writer = _COLUMNS[column]
             add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer)
-            # Alpaca rows leave `input` empty when `instruction` says it all, so an empty one is no question.
-            if writer == "inputs" and (column != "input" or found["inputs"]):
-                writers.add("inputs")
             # Answers stored as messages are no chat. Their question is in another column.
             writers.discard("outputs")
         else:
@@ -351,8 +368,13 @@ def read_row(row: Mapping[str, Any]) -> RowText:
         unknown[column] = found["unknown"][before:]
 
     unread: tuple[str, ...] = ()
-    # A chat of known writers is complete without a question, for example when the assistant opens it.
-    if "inputs" not in writers and ("outputs" not in writers or "unknown" in writers):
+    # An empty column or user turn is no question, except for the transcript of a clip without speech.
+    silent = row.get("text") is not None and (
+        row.get("is_nonspeech") or any(row.get(column) is not None for column in _AUDIO)
+    )
+    # A chat of known writers is complete without a user turn, for example when the assistant opens it.
+    complete = "outputs" in writers and writers.isdisjoint(("inputs", "unknown"))
+    if not (found["inputs"] or silent or complete):
         unread = tuple(
             column
             for column, texts in unknown.items()
@@ -448,6 +470,9 @@ class LeakageGuard:
         A row trains unless its split or role is a held-out label. Groups and PCM digests are compared
         across the two sides. Text is compared with registered text only. A clip without a digest fails
         the audit when the other side has audio, and so does a row with nothing the guard can compare.
+
+        `unread_fields` names the columns with text that the guard does not know, in rows without a known
+        question. Such a row fails the audit when held-out text is registered. Pass its question as `text`.
         """
         never_train = dataset_dir is not None and training_blocked(dataset_dir)
 
@@ -525,8 +550,10 @@ class LeakageGuard:
             else:
                 (val_audio if is_eval else train_audio).update(hashes)
 
-            compared = grp or spoken or unspoken or hashes or self.allowed_licenses is not None
-            if text.unread or not (compared or "never_train" in row or "held_out" in row):
+            read = spoken or (unspoken and not text.unread)
+            compared = grp or read or hashes or self.allowed_licenses is not None
+            missed = text.unread and self._banned_exact
+            if missed or not (compared or "never_train" in row or "held_out" in row):
                 unauditable += 1
 
         for side in (False, True):

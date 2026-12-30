@@ -82,7 +82,7 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 raw_hex,
                 bool(row.get("is_nonspeech") and (text.inputs or text.outputs)),
                 row_is_held_out(row),
-                () if focused else text.unread,
+                () if spec else tuple(c for c in text.unread if c not in ("raw_hex", "gcc_ref_hex")),
             )
     if not read:
         raise ValueError(f"Empty audit input: no row of {path.name} has text, hex or a group")
@@ -144,7 +144,8 @@ def run_leak_audit(
 
     A row whose question sits in an unknown column is unauditable and fails the audit. Name that
     column with `audit_field`. When a row names its content, with `audit_field`, `spec_text`,
-    `audit_text` or `raw_hex`, partial comparisons use that content and the answers alone.
+    `audit_text` or `raw_hex`, partial comparisons use that content and the answers alone. Beside
+    `raw_hex`, an unknown column is named in `unread_fields` but does not fail the audit.
 
     A short run of words that many eval rows share is a prompt wrapper, not evidence. Rows whose
     only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer shared run is
@@ -168,7 +169,7 @@ def run_leak_audit(
 
     for ep in eval_paths:
         for item in _items(Path(ep), audit_field):
-            unauditable += bool(item.unread)
+            unauditable += bool(item.unread) and not item.raw_hex
             unread.update(item.unread)
             if item.group:
                 groups.add(item.group)
@@ -199,7 +200,7 @@ def run_leak_audit(
         blocked |= training_blocked(Path(tp))
         for item in _items(Path(tp), audit_field):
             total += 1
-            unauditable += bool(item.unread)
+            unauditable += bool(item.unread) and not item.raw_hex
             unread.update(item.unread)
             blocked |= item.protected
             nonspeech_hits += item.nonspeech
