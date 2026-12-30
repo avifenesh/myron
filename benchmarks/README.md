@@ -60,10 +60,10 @@ python3 benchmarks/bench_slice4_cuda.py --out benchmarks/receipts/slice4_cuda.js
 python3 benchmarks/bench_slice5_6_7_cuda.py --out-s5 benchmarks/receipts/slice5_cuda.json --out-s6 benchmarks/receipts/slice6_cuda.json --out-s7 benchmarks/receipts/slice7_cuda.json
 
 # Slice 9: Clean-room CLI, 0-myron PEFT round-trip (RsLoRA + DoRA), and 2-GPU torchrun NCCL scaling
-python3 benchmarks/bench_slice9_usability_ddp_cuda.py --out benchmarks/receipts/slice9_usability_ddp_cuda.json
+python3 benchmarks/bench_slice9_usability_ddp_cuda.py --out-json benchmarks/receipts/slice9_usability_ddp_cuda.json
 
 # Single-GPU L4 / A100 Hub NF4 + 3D-MoE QLoRA + packed_varlen 18-way stylistic classification
-python3 benchmarks/single_gpu_moe_qlora_check.py --out benchmarks/receipts/single_gpu_moe_qlora_cuda.json
+python3 benchmarks/single_gpu_moe_qlora_check.py --output benchmarks/receipts/single_gpu_moe_qlora_cuda.json
 ```
 
 Verify receipt checksums at any time with:

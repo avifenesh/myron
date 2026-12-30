@@ -23,7 +23,7 @@ The cached minus wide next-token NLL was +.012379 nats [−.006076, .036181]. Th
 
 ## How changes propagated
 
-I [split each layer at the first residual addition](../scripts/ablate_qwen4_phase.py). The first half includes its input mixer, the PLE lookup and convolution where present, then Gated DeltaNet (GDN) or full attention (QSA) and the first residual update. The second includes its own mixer, router, routed and shared experts and the second update. Each hybrid carries its own state. Here all IDs are live.
+I [split each layer at the first residual addition](../../tools/quant/ablate_qwen4_phase.py). The first half includes its input mixer, the PLE lookup and convolution where present, then Gated DeltaNet (GDN) or full attention (QSA) and the first residual update. The second includes its own mixer, router, routed and shared experts and the second update. Each hybrid carries its own state. Here all IDs are live.
 
 | Part switched from wide to cached | First layer with different top-eight sets | Different sets / 40,960 | KL from wide | Different argmaxes / 1,024 |
 |---|---:|---:|---:|---:|
@@ -39,7 +39,7 @@ I also reset the input to each half to its exact wide value at each layer. With 
 
 ## The first four route changes
 
-A [separate layer-zero trace](../scripts/trace_qwen4_first.py) changed one operation at a time while keeping the others wide. It reproduced the ordered route hashes and residual bytes of all four first/second-half combinations. The first four changed sets each replaced one expert. The gaps between the eighth and ninth wide logits ranged from .000136 to .001569.
+A [separate layer-zero trace](../../tools/quant/trace_qwen4_first.py) changed one operation at a time while keeping the others wide. It reproduced the ordered route hashes and residual bytes of all four first/second-half combinations. The first four changed sets each replaced one expert. The gaps between the eighth and ninth wide logits ranged from .000136 to .001569.
 
 | First-half operation run in chunks | Changed residual rows / 1,024 | Changed BF16 values | Changed expert sets with wide router |
 |---|---:|---:|---:|
@@ -64,20 +64,20 @@ I changed how MLX batches projections, dispatches experts and groups causal quer
 From the repository or unpacked source distribution, use Python 3.10+ with NumPy:
 
 ```bash
-python scripts/report_qwen4_phase.py results > phase-report.json
+python tools/quant/report_qwen4_phase.py benchmarks/receipts/quant > phase-report.json
 ```
 
-The [report](../scripts/report_qwen4_phase.py) checks the [eight trajectories](../results/qwen4-bf16-phase.json), [first-layer trace](../results/qwen4-bf16-first.json) and two prior receipts, including both parent route fingerprints at all 40 layers, final residual hashes and all 2,048 directed control scores. The receipt stores per-window observations, hashes and per-token metrics. The optional `--state-dir` rehashes the eight final tensors and their history from a local run.
+The [report](../../tools/quant/report_qwen4_phase.py) checks the [eight trajectories](../../benchmarks/receipts/quant/qwen4-bf16-phase.json), [first-layer trace](../../benchmarks/receipts/quant/qwen4-bf16-first.json) and two prior receipts, including both parent route fingerprints at all 40 layers, final residual hashes and all 2,048 directed control scores. The receipt stores per-window observations, hashes and per-token metrics. The optional `--state-dir` rehashes the eight final tensors and their history from a local run.
 
 To repeat on the original configuration, use the [pinned BF16, tokenizer and WikiText setup](w8.md#reproduce-the-analysis) and MLX 0.32.5. Set `MLX_LM` to the pinned checkout. The full experiment checks all 33 shards; the first-layer trace needs just shards 11, 12, 31, 32 and 33 plus the original manifest, index and config.
 
 ```bash
-export PYTHONPATH="$PWD/src:$MLX_LM"
+export PYTHONPATH="$PWD:$MLX_LM"
 R=$(mktemp -d)
-python scripts/ablate_qwen4_phase.py "$Q4" "$TOK" "$DATA" results "$R/phase"
-python scripts/trace_qwen4_first.py "$Q4" "$TOK" "$DATA" results "$R/first.json"
-python scripts/report_qwen4_phase.py results --state-dir "$R/phase"
-cmp results/qwen4-bf16-first.json "$R/first.json"
+python tools/quant/ablate_qwen4_phase.py "$Q4" "$TOK" "$DATA" benchmarks/receipts/quant "$R/phase"
+python tools/quant/trace_qwen4_first.py "$Q4" "$TOK" "$DATA" benchmarks/receipts/quant "$R/first.json"
+python tools/quant/report_qwen4_phase.py benchmarks/receipts/quant --state-dir "$R/phase"
+cmp benchmarks/receipts/quant/qwen4-bf16-first.json "$R/first.json"
 ```
 
 After interruption, add `--resume` to the first command with the same output directory. The checks intentionally bind the archived experiment to its device, data, program and reference results. A different implementation needs its own paired controls.

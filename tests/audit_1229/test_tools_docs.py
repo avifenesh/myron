@@ -7,10 +7,14 @@ downloads and the models.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -670,3 +674,120 @@ def test_receipt_checksum_lists_match_the_files_beside_them():
             if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:
                 wrong.append(f"{path.relative_to(RECEIPTS)}: {name}")
     assert wrong == []
+
+
+# ---------------------------------------------------------------------------
+# The commands and links in the benchmark README and the quantization pages.
+# ---------------------------------------------------------------------------
+
+COMMAND_PAGES = ["benchmarks/README.md", *(f"docs/quant/{p.name}" for p in sorted((ROOT / "docs/quant").glob("*.md")))]
+LINK_PAGES = ["benchmarks/README.md", *(str(p.relative_to(ROOT)) for p in sorted((ROOT / "docs/quant").rglob("*.md")))]
+
+
+def prose(page):
+    """A page without its code blocks."""
+    return re.sub(r"^```.*?^```", "", page.read_text(), flags=re.M | re.S)
+
+
+def commands(page):
+    """The Python and myron commands of a page as (directory, words), from its shell blocks and its inline code.
+
+    They run from the repository root, or from where a "cd myron/..." earlier in the block went. What follows a cd into
+    another checkout is left out.
+    """
+    lines = [(ROOT, code) for code in re.findall(r"`([^`\n]+)`", prose(page))]
+    for block in re.findall(r"^```(?:bash|sh)\n(.*?)^```", page.read_text(), re.M | re.S):
+        at = ROOT
+        for line in block.replace("\\\n", " ").splitlines():
+            if moved := re.match(r"cd (\S+)", line):
+                at = ROOT / moved[1].partition("/")[2] if re.match(r"myron(/|$)", moved[1]) else None
+            if at:
+                lines.append((at, line))
+    for at, line in lines:
+        if re.match(r"\s*(\w+=\S+ )*(python3?|myron|drinkme) ", line):
+            yield at, shlex.split(line, comments=True)
+
+
+def program(at, words):
+    """The file of this repository that a command runs, and its arguments. None when it runs something else."""
+    while re.match(r"\w+=", words[0]):
+        words = words[1:]
+    interpreter, *words = words
+    if not interpreter.startswith("python"):
+        return None
+    while words[0] in ("-u", "-I"):
+        words = words[1:]
+    if words[0] == "-m" and words[1].split(".")[0] in ("myron", "drinkme"):
+        return ROOT / (words[1].replace(".", "/") + ".py"), words[2:]
+    # A bare file name in the text belongs to the directory that the text is about.
+    if words[0].startswith("-") or (at == ROOT and "/" not in words[0]):
+        return None
+    return at / words[0], words[1:]
+
+
+def options(path):
+    """The options a script's parsers define, and those they require, read from its source."""
+    known, required = {"-h", "--help"}, []
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "add_argument":
+            names = {a.value for a in node.args if isinstance(a, ast.Constant) and str(a.value).startswith("-")}
+            known |= names
+            if names and any(k.arg == "required" and getattr(k.value, "value", None) is True for k in node.keywords):
+                required.append(names)
+    return known, required
+
+
+@pytest.mark.parametrize("page", COMMAND_PAGES)
+def test_documented_commands_name_files_and_options_that_exist(page):
+    wrong = []
+    for at, words in commands(ROOT / page):
+        paths = [w.rpartition("=")[2] for before, w in zip(["", *words], words) if not before.startswith("--out")]
+        missing = [p for p in paths if at == ROOT and not (ROOT / p).exists() and re.match(
+            r"(benchmarks|docs|experiments|myron|recipes|results|scripts|src|tests|tools)/", p + "/")]
+        file, given = program(at, words) or (None, [])
+        if file and file.is_file():
+            known, required = options(file)
+            given = {w.partition("=")[0] for w in given if re.match(r"--?[a-z]", w)}
+            missing += sorted(given - known) + [" or ".join(names) for names in required if not given & names]
+        elif file:
+            missing.append(str(file))
+        if missing:
+            wrong.append((" ".join(words), missing))
+    assert wrong == []
+
+
+def test_command_check_reads_the_pages():
+    found = Counter(page for page in COMMAND_PAGES for _ in commands(ROOT / page))
+    assert found["benchmarks/README.md"] >= 6 and found["docs/quant/README.md"] >= 4 and found["docs/quant/w8-refit.md"] >= 12
+
+
+@pytest.mark.parametrize("page", LINK_PAGES)
+def test_relative_links_resolve(page):
+    page, broken = ROOT / page, []
+    for target in re.findall(r"\]\(([^)\s]+)\)", prose(page)):
+        if re.match(r"[a-z]+:", target):
+            continue
+        name, _, anchor = target.partition("#")
+        file = page.parent / name if name else page
+        if not file.exists():
+            broken.append(target)
+        elif anchor and file.suffix == ".md":
+            titles = re.findall(r"^#+ (.+)$", prose(file), re.M)
+            if anchor not in {re.sub(r"[^\w\- ]", "", t.lower()).replace(" ", "-") for t in titles}:
+                broken.append(target)
+    assert broken == []
+
+
+@pytest.mark.parametrize("page, checker", [("execution.md", "check_expert_floors.py"),
+                                           ("layer-frontier.md", "check_layer_frontier.py"),
+                                           ("trellis-k4.md", "report_trellis_k4.py")])
+def test_documented_old_sources_are_the_ones_the_checkers_pin(page, checker):
+    def git(*words):
+        return subprocess.run(["git", *words], cwd=ROOT, capture_output=True)
+
+    if shutil.which("git") is None or git("rev-parse", "--is-shallow-repository").stdout != b"false\n":
+        pytest.skip("needs a checkout with its history")
+    [source] = re.findall(r"git show (\S+) >", (ROOT / "docs/quant" / page).read_text())
+    shown = git("show", source)
+    assert shown.returncode == 0, shown.stderr.decode()
+    assert hashlib.sha256(shown.stdout).hexdigest() in (TOOLS / checker).read_text()
