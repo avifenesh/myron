@@ -338,12 +338,13 @@ def retire(layer, kd, ev, window):
 
 
 def run(size):
-    from .inkling2_receipt import finish
+    from .inkling2_receipt import check_output, finish
 
     if size <= 0:
         raise ValueError("Batch size must be positive")
     bootstrap()
     kd, ev = batches()
+    check_output(kd)
     recipe = plan()
     p = ROOT / "plan.json"
     bind_plan(p, recipe, RAW, atomic)

@@ -1,14 +1,18 @@
 """Audit 2026-12-29, group `importers`: the Inkling-2 teacher exporter and the Glimmer importer.
 
-The exporter runs on the CPU here, with a stand-in for ExLlamaV3.
+The exporter runs on the CPU here. ExLlamaV3, the teacher's forward pass and the evidence of 48 encoded layers are
+stand-ins. Packing, verification, the audit, layer retirement, the offline reader, `myron data mark` and training are
+the real ones.
 """
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -20,9 +24,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from safetensors.numpy import save_file
+import torch.nn as nn
+from safetensors.numpy import load_file, save_file
 
 import myron.quant
+from myron.cli import train_causal_lm
+from myron.contracts import data_governance as dg
+from myron.data import load_offline_topk_batches
 from myron.quant import glimmer
 from myron.quant.artifacts import VerificationWindow, sha
 
@@ -90,6 +98,120 @@ def _inputs(kd: list, dev_rows: int) -> dict:
     )
 
 
+class _Export:
+    """An exporter that has encoded its 48 layers. finish() packs the shards and audit() re-reads them."""
+
+    experts = 2  # in each retained file, for the audit
+
+    def __init__(self, modules: SimpleNamespace, patch: pytest.MonkeyPatch) -> None:
+        self.stream, self.modules = modules.stream, modules
+        self.out, self.work, self.receipt = self.stream.OUT, self.stream.ROOT, self.stream.RECEIPT
+        self.marker = self.receipt.with_name("inkling2_small_DONE.json")
+        self.kl, self.stop_at, self.packed = 0.01, None, []
+        self.index = self.stream.RAW / "model.safetensors.index.json"
+        self.index.write_text('{"weight_map": {}}')
+        self.load(1252, 84)
+        self.layers = [self._retained(i) for i in range(48)]
+        patch.setattr(modules.verify, "SPEC", replace(self.stream.SPEC, num_routed_experts=self.experts))
+        patch.setattr(modules.receipt, "load_tail", lambda: None)
+        patch.setattr(modules.receipt, "evaluate", lambda model, ev: {})
+        patch.setattr(modules.receipt, "evidence", lambda metrics, window=None: self.evidence())
+        patch.setattr(modules.receipt, "hidden", lambda model, tag, batch: batch)
+        patch.setattr(modules.receipt, "logits", self._logits)
+
+    def load(self, rows: int, dev_rows: int) -> None:
+        self.kd = _batches(self.stream, rows)
+        self.inputs = _inputs(self.kd, dev_rows)
+        self.stream.atomic(self.work / "inputs.json", self.inputs)
+
+    def _retained(self, layer: int) -> dict:
+        path = self.stream.DRIVE / "packed" / f"exl-{layer}-0.safetensors"
+        experts = [f"model.llm.layers.{layer}.mlp.experts.{i}" for i in range(self.experts)]
+        save_file({f"{expert}.{proj}_proj.{key}": np.zeros(1, np.int16) for expert in experts
+                   for proj in ("gate", "up", "down") for key in ("trellis", "suh", "svh", "mul1")}, str(path))
+        batch = dict(first=0, end=self.experts, sha256=sha(path))
+        self.stream.atomic(self.work / f"quant-{layer}.json",
+                           dict(layer=layer, kd_teacher=self.stream.KD_TAG, batches=[batch]))
+        return dict(layer=layer, batches=[dict(batch, file=str(path))],
+                    ordered_batch_digest_sha256=hashlib.sha256(bytes.fromhex(batch["sha256"])).hexdigest())
+
+    def evidence(self) -> dict:
+        spec = self.stream.SPEC
+        return dict(
+            model=spec.hf_repo, revision=spec.revision, kd_teacher=self.stream.KD_TAG, inputs=self.inputs,
+            source_index_sha256=sha(self.index), layers=self.layers, expert_count=18432, kl_nats=self.kl,
+            top1_agreement=0.9, top128_overlap=0.9, assistant_nll_delta_nats=0.0, experts_per_second=1.0,
+            routed_bpw=4.01,
+        )
+
+    def _logits(self, model, batch) -> torch.Tensor:
+        if batch.batch_index == self.stop_at:
+            raise KeyboardInterrupt
+        self.packed.append(batch.batch_index)
+        rows, length = batch.labels.shape
+        noise = torch.randn(rows, length - 1, 128, generator=torch.Generator().manual_seed(batch.batch_index))
+        return 400 * self.kl * noise
+
+    def finish(self) -> None:
+        self.packed.clear()
+        self.modules.receipt.finish(self.kd, [])
+
+    def audit(self) -> None:
+        self.modules.verify.finalize_audit([self.modules.verify.verify_layer(i) for i in range(48)])
+
+    def mark(self) -> None:
+        dg.mark_asset(self.out, asset_id="teacher", kind="datasets", ephemeral_distill=True)
+
+    def readable(self) -> bool:
+        return len(load_offline_topk_batches(self.out)) == len(self.kd)
+
+    def files(self) -> dict[str, str]:
+        return {p.name: sha(p) for p in (*self.out.iterdir(), self.receipt) if p.is_file()}
+
+    def rewrite_as_before(self) -> None:
+        """Leave what exporters before this change left: no hash in the manifest, and the marker beside the shards."""
+        path = self.out / "shard_manifest.json"
+        manifest = json.loads(path.read_text())
+        for key in ("sidecar_files", "total_verified_bytes", "sha256_stamped"):
+            manifest.pop(key, None)
+        for record in manifest["batches"]:
+            for key in ("bytes", "sha256", "meta_bytes", "meta_sha256"):
+                record.pop(key, None)
+        path.write_text(json.dumps(manifest, indent=2) + "\n")
+        self.marker.unlink(missing_ok=True)
+        self.stream.atomic(self.out / "DONE.json", dict(
+            receipt=str(self.receipt), receipt_sha256=sha(self.receipt), manifest=str(path), manifest_sha256=sha(path),
+            examples=manifest["num_examples"], batches=manifest["num_batches"],
+            total_shard_bytes=manifest["total_shard_bytes"], verified_utc="2026-11-20T12:00:00Z",
+        ))
+
+
+@pytest.fixture
+def export(modules, monkeypatch) -> _Export:
+    return _Export(modules, monkeypatch)
+
+
+class _Trunk(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(128, 16)
+        self.proj = nn.Linear(16, 16, bias=False)
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False):
+        h = self.embed(input_ids)
+        return SimpleNamespace(last_hidden_state=h + self.proj(h))
+
+
+class _TinyLM(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = _Trunk()
+        self.lm_head = nn.Linear(16, 128, bias=False)
+
+    def forward(self, input_ids, attention_mask=None):
+        return SimpleNamespace(logits=self.lm_head(self.model(input_ids).last_hidden_state))
+
+
 class _CharTokenizer:
     pad_token_id = 0
     eos_token_id = 1
@@ -99,8 +221,251 @@ class _CharTokenizer:
 
 
 # ---------------------------------------------------------------------------
+# the completion marker, and `myron data mark` on a finished export
+# ---------------------------------------------------------------------------
+
+
+def test_a_student_trains_on_a_finished_export(export, tmp_path):
+    export.finish()
+    receipt, _ = train_causal_lm(
+        _TinyLM(), out_dir=tmp_path / "run", mode="topk_kd", shard_dir=export.out, tokenizer=_CharTokenizer(),
+        lora_r=2, total_steps=2, grad_accum=1, dtype=torch.float32, gradient_checkpointing=False,
+    )
+    assert receipt.completed_steps == 2
+    export.audit()
+
+
+def test_a_marked_export_stays_readable_and_passes_the_audit(export):
+    export.finish()
+    export.mark()
+    assert export.readable()
+    export.audit()
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_a_repeated_run_leaves_a_marked_export_alone(export, older):
+    export.finish()
+    if older:
+        export.rewrite_as_before()
+    export.mark()
+    before = export.files()
+    export.finish()
+    assert export.files() == before and not export.packed
+    assert dg.verify_asset(export.out).passed and export.readable()
+    export.audit()
+
+
+def test_a_marked_export_is_not_replaced_by_another_one(export):
+    export.finish()
+    export.mark()
+    before = export.files()
+    export.kl = 0.02  # a new run measured something else, so its receipt and its shards differ
+    with pytest.raises(RuntimeError, match="MANIFEST.json"):
+        export.finish()
+    assert export.files() == before and not export.packed
+    export.audit()
+    # The way out that the message names.
+    (export.out / "MANIFEST.json").unlink()
+    export.finish()
+    assert len(export.packed) == 313 and export.readable()
+    export.audit()
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_an_older_export_passes_the_audit(export, marked):
+    export.finish()
+    export.rewrite_as_before()
+    if marked:
+        export.mark()
+    export.audit()
+    # Its manifest has no hashes of its own. The pack records of its run have them.
+    _change(export.out / "batch_0007.safetensors")
+    with pytest.raises(ValueError, match="batch_0007.safetensors"):
+        export.audit()
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_an_older_export_without_pack_records_passes_with_a_warning(export, marked):
+    export.finish()
+    export.rewrite_as_before()
+    if marked:
+        export.mark()
+    for batch in export.kd:
+        (export.work / f"packed-{batch.batch_index}.json").unlink()
+    with pytest.warns(UserWarning, match="626 shard files"):
+        export.audit()
+
+
+def test_a_repeated_run_moves_an_older_export_to_the_new_layout(export):
+    export.finish()
+    export.rewrite_as_before()
+    export.finish()
+    assert not export.packed  # every shard is kept
+    assert not (export.out / "DONE.json").exists() and export.readable()
+    export.audit()
+
+
+# ---------------------------------------------------------------------------
+# hashes of the shards
+# ---------------------------------------------------------------------------
+
+
+def _change(path: Path) -> None:
+    """Other teacher values or labels in a file that still loads."""
+    if path.suffix == ".npz":
+        arrays = dict(np.load(path))
+        arrays["labels"][:, -1] = 5
+        np.savez_compressed(path, **arrays)
+    else:
+        tensors = load_file(str(path))
+        tensors["topk_qdelta"] = np.zeros_like(tensors["topk_qdelta"])
+        save_file(tensors, str(path))
+
+
+@pytest.mark.parametrize("name", ["batch_0000.safetensors", "batch_0312_meta.npz"])
+def test_a_shard_changed_after_the_export_is_refused(export, name):
+    export.finish()
+    _change(export.out / name)
+    with pytest.raises(ValueError, match=name):
+        export.audit()
+    with pytest.raises(ValueError, match=name):
+        export.readable()
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_a_mark_does_not_cover_for_a_changed_shard(export, older):
+    """`myron data mark` hashes what it finds. The audit compares it with what the export wrote."""
+    export.finish()
+    if older:
+        export.rewrite_as_before()
+    _change(export.out / "batch_0007.safetensors")
+    export.mark()
+    assert export.readable()
+    with pytest.raises(ValueError, match="mismatch"):
+        export.audit()
+
+
+@pytest.mark.parametrize("older", [False, True])
+@pytest.mark.parametrize("change", ["other logits", "a batch less"])
+def test_another_manifest_fails_the_audit(export, change, older):
+    export.finish()
+    if older:
+        export.rewrite_as_before()
+        export.mark()
+    path = export.out / "shard_manifest.json"
+    manifest = json.loads(path.read_text())
+    if change == "other logits":
+        manifest["logit_softcap"] = None
+    else:
+        manifest["batches"].pop()
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    with pytest.raises(ValueError, match="Handoff provenance mismatch"):
+        export.audit()
+
+
+def test_an_interrupted_second_export_is_refused_and_can_go_on(export):
+    export.finish()
+    export.kl, export.stop_at = 0.02, 100
+    with pytest.raises(KeyboardInterrupt):
+        export.finish()
+    with pytest.raises(FileNotFoundError, match="shard_manifest.json"):
+        export.readable()
+    export.stop_at = None
+    export.finish()
+    assert export.packed == list(range(100, 313)) and export.readable()
+    export.audit()
+
+
+def test_a_manifest_cut_short_by_a_crash_is_written_again(export):
+    export.finish()
+    manifest = export.out / "shard_manifest.json"
+    manifest.write_text(manifest.read_text()[:5000])
+    export.finish()
+    assert not export.packed and export.readable()
+    export.audit()
+
+
+class _Started(Exception):
+    """run() is past its checks and plans the first layer."""
+
+
+@pytest.fixture
+def run(export, monkeypatch):
+    def plan():
+        raise _Started
+
+    monkeypatch.setattr(export.modules.quant, "bootstrap", lambda: None)
+    monkeypatch.setattr(export.modules.quant, "batches", lambda: (export.kd, []))
+    monkeypatch.setattr(export.modules.quant, "plan", plan)
+    return lambda: export.modules.quant.run(32)
+
+
+@pytest.mark.parametrize("what", ["shard", "folder", "link", "sealed", "marked"])
+def test_a_shard_directory_that_cannot_be_finished_stops_the_run_at_its_start(export, run, what):
+    if what == "marked":  # by the export of another work directory
+        export.finish()
+        export.mark()
+        for batch in export.kd:
+            (export.work / f"packed-{batch.batch_index}.json").unlink()
+    else:
+        export.out.mkdir()
+        stray = export.out / {"shard": "batch_0313.safetensors", "sealed": "SEALED_ON_DRIVE.txt"}.get(what, "old")
+        if what == "folder":
+            stray.mkdir()
+        elif what == "link":
+            stray.symlink_to(export.receipt)
+        else:
+            stray.write_bytes(b"left by a longer export")
+    with pytest.raises(RuntimeError, match=re.escape(str(export.out))):
+        run()
+
+
+def test_ordinary_shard_directories_do_not_stop_a_run(export, run):
+    def starts() -> bool:
+        with pytest.raises(_Started):
+            run()
+        return True
+
+    assert starts()  # a first run has none
+    export.stop_at = 5
+    with pytest.raises(KeyboardInterrupt):
+        export.finish()
+    assert starts()  # interrupted while it packed
+    export.stop_at = None
+    export.finish()
+    assert starts()  # finished
+    (export.out / "notes.txt").write_text("which student used these")
+    (export.out / ".DS_Store").write_bytes(b"\0")
+    assert starts()
+    export.rewrite_as_before()
+    assert starts()  # finished by an older version
+    export.mark()
+    assert starts()  # and marked: finish() keeps it as it is
+    (export.out / "MANIFEST.json").unlink()
+    for batch in export.kd:
+        (export.work / f"packed-{batch.batch_index}.json").unlink()
+    assert starts()  # the export of another work directory, which this run replaces
+
+
+# ---------------------------------------------------------------------------
 # counts
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rows, dev_rows", [(1250, 84), (1252, 60), (1300, 84), (10, 7)])
+def test_an_export_of_any_size_is_published(export, rows, dev_rows):
+    export.load(rows, dev_rows)
+    export.finish()
+    assert json.loads(export.marker.read_text())["examples"] == rows
+    assert export.readable()
+    export.audit()
+
+
+def test_an_export_that_misses_rows_is_refused(export):
+    export.inputs["kd_rows"] += 4
+    with pytest.raises(ValueError, match="Incomplete training data"):
+        export.finish()
+    assert not export.marker.exists()
 
 
 class _TwoLayers:
@@ -151,6 +516,16 @@ class _TwoLayers:
             for layer in range(2):
                 self.modules.quant.retire(layer, self.kd, [], window)
             return self.modules.receipt.evidence(dict(tokens=7), window)
+
+
+@pytest.mark.parametrize("rows, dev_rows", [(1252, 84), (1300, 60), (10, 7)])
+def test_a_receipt_counts_the_batches_and_the_references_of_its_run(modules, monkeypatch, rows, dev_rows):
+    receipt = _TwoLayers(modules, monkeypatch, rows, dev_rows).retire()
+    assert receipt["layers"][1]["kd_batches"] == -(-rows // 4)
+    # The words of earlier receipts: the same run must give the same bytes, or its shards are packed again.
+    assert receipt["evaluation"] == (
+        f"{dev_rows} dev references; KL(natural || EXL3) over all nonpad next tokens; "
+        "assistant delta = EXL3 minus natural; top128 overlap fraction")
 
 
 def test_rows_are_split_at_line_ends_only(modules, monkeypatch):

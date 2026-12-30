@@ -1,4 +1,9 @@
-"""Full-vocabulary evaluation, EXL3 teacher packing and verified handoff."""
+"""Full-vocabulary evaluation, EXL3 teacher packing and verified handoff.
+
+The shards go to INKLING_DATA/teacher_shards_inkling2_small. The receipt and the completion marker,
+inkling2_small_DONE.json, go beside INKLING_DATA: a reader refuses a shard directory with a file that its manifest does
+not list.
+"""
 
 import hashlib
 import json
@@ -7,14 +12,19 @@ import time
 
 import numpy as np
 import torch
+from myron.contracts.data_governance import stamp_topk_shard_hashes, verify_topk_shard_dir
+from myron.contracts.library_bridge import training_blocked
 from myron.contracts.shard_format import load_topk_shard, unpack_topk_logits
 from myron.data import load_offline_topk_batches
 
 from .artifacts import FileIdentities, VerificationWindow, verify_files
+from .expert_shards import _sync
 from .inkling2 import Inkling2SmallConfig
 from .inkling2_records import check_source, packed_layer, publish_verified
 from .inkling2_stream import (
+    BATCH_ROWS,
     DEVICE,
+    DONE,
     DRIVE,
     KD_TAG,
     OUT,
@@ -25,12 +35,19 @@ from .inkling2_stream import (
     VOCAB,
     atomic,
     bridge,
+    dumps,
     files_for,
     log,
     read_state,
     sha,
+    sync_dir,
 )
-from .inkling2_verify import MIX_FALLBACK
+from .inkling2_verify import MIX_FALLBACK, shards_digest
+
+MARKED = (
+    f"{OUT} was marked by `myron data mark`, and this export would replace its shards. Move the directory away, or "
+    "delete its MANIFEST.json and mark it again after the export"
+)
 
 
 def check(condition, message):
@@ -113,8 +130,8 @@ def evidence(metrics, window: VerificationWindow | None = None):
         q = json.loads((ROOT / f"quant-{i}.json").read_text())
         packed.extend(
             packed_layer(
-                DRIVE / "packed", i, q, nat, experts=SPEC.num_routed_experts, batches=313,
-                tokens=inputs["kd_tokens"], teacher=KD_TAG,
+                DRIVE / "packed", i, q, nat, experts=SPEC.num_routed_experts,
+                batches=math.ceil(inputs["kd_rows"] / BATCH_ROWS), tokens=inputs["kd_tokens"], teacher=KD_TAG,
                 plan_sha=plan_sha, inputs_sha=plan["input_sha256"],
             )
         )
@@ -180,7 +197,7 @@ def evidence(metrics, window: VerificationWindow | None = None):
         kd_assistant_targets=inputs["kd_targets"],
         mix_fallback=MIX_FALLBACK,
         natural_use="dev reference only",
-        evaluation="84 dev references; KL(natural || EXL3) over all nonpad next tokens; "
+        evaluation=f"{inputs['dev_rows']} dev references; KL(natural || EXL3) over all nonpad next tokens; "
         "assistant delta = EXL3 minus natural; top128 overlap fraction",
         unpadded_vocab_size=VOCAB,
         logit_softcap=30.0,
@@ -188,20 +205,77 @@ def evidence(metrics, window: VerificationWindow | None = None):
     )
 
 
-def pack(model, kd):
-    start = time.monotonic()
-    teacher = sha(RECEIPT)
+def check_output(kd):
+    """Refuse at the start of a run a shard directory that could not be stamped or read at its end."""
+    if training_blocked(OUT):
+        raise RuntimeError(
+            f"{OUT} or a directory above it is sealed, held out or marked NEVER-TRAIN, so nothing could train on its "
+            "shards. Move it away, or set INKLING_DATA to another directory"
+        )
+    if not OUT.is_dir():
+        return
+    ours = {f"batch_{b.batch_index:04d}{end}" for b in kd for end in (".safetensors", "_meta.npz")}
+    stray = sorted(
+        p.name
+        for p in OUT.iterdir()
+        if not p.name.startswith(".")
+        and (p.is_symlink() or not p.is_file() or (p.suffix in (".safetensors", ".npz") and p.name not in ours))
+    )
+    if stray:
+        raise RuntimeError(f"Move these out of {OUT} first, they are not part of this export: {', '.join(stray[:5])}")
+    if (OUT / "MANIFEST.json").exists() and not all((ROOT / f"packed-{b.batch_index}.json").exists() for b in kd):
+        raise RuntimeError(MARKED)
+
+
+def teacher_metadata(receipt_sha256):
+    return dict(
+        model=SPEC.hf_repo,
+        revision=SPEC.revision,
+        source=KD_TAG,
+        inputs_sha256=sha(ROOT / "inputs.json"),
+        receipt_sha256=receipt_sha256,
+    )
+
+
+def packed_records(kd, receipt_sha256):
+    """The pack record of each batch, None where its files are missing, changed or from another receipt."""
     records = []
     for b in kd:
+        done = ROOT / f"packed-{b.batch_index}.json"
+        r = json.loads(done.read_text()) if done.exists() else {}
+        kept = r.get("receipt_sha256") == receipt_sha256 and all(
+            (OUT / f).is_file() and sha(OUT / f) == digest for f, digest in r["hashes"].items()
+        )
+        records.append(r if kept else None)
+    return records
+
+
+def published(records, teacher):
+    """Whether the directory can stay as it is: every hash in its manifest holds, and it names exactly these files."""
+    if None in records or not verify_topk_shard_dir(OUT)[0]:
+        return False
+    m = json.loads((OUT / "shard_manifest.json").read_text())
+    return m.get("teacher_metadata") == teacher and [r["hashes"] for r in records] == [
+        {r["file"]: r["sha256"], r["meta_file"]: r["meta_sha256"]} for r in m["batches"]
+    ]
+
+
+def pack(model, kd):
+    start = time.monotonic()
+    teacher = teacher_metadata(sha(RECEIPT))
+    records = packed_records(kd, teacher["receipt_sha256"])
+    manifest = OUT / "shard_manifest.json"
+    if published(records, teacher):
+        return manifest
+    # From here no manifest, and no marker of an older export, describes a mix of old and new shards.
+    OUT.mkdir(parents=True, exist_ok=True)
+    for path in (manifest, OUT / "DONE.json"):
+        path.unlink(missing_ok=True)
+    sync_dir(OUT)
+    for i, b in enumerate(kd):
+        if records[i] is not None:
+            continue
         idx = b.batch_index
-        done = ROOT / f"packed-{idx}.json"
-        if done.exists():
-            r = json.loads(done.read_text())
-            if r.get("receipt_sha256") == teacher and all(
-                (OUT / f).is_file() and sha(OUT / f) == digest for f, digest in r["hashes"].items()
-            ):
-                records.append(r)
-                continue
         x = hidden(model, KD_TAG, b)
         z = logits(model, x)
         check(torch.isfinite(z).all().item(), f"Nonfinite KD logits {idx}")
@@ -215,27 +289,23 @@ def pack(model, kd):
             top_k=128,
         )
         del z, x
-        r["receipt_sha256"] = teacher
+        r["receipt_sha256"] = teacher["receipt_sha256"]
         r["hashes"] = {f: sha(OUT / f) for f in (r["file"], r["meta_file"])}
-        atomic(done, r)
-        records.append(r)
+        atomic(ROOT / f"packed-{idx}.json", r)
+        records[i] = r
         if idx % 16 == 0:
             log("packed", idx + 1, "/", len(kd))
-    return bridge.finalize_myron_topk_manifest(
+    bridge.finalize_myron_topk_manifest(
         OUT,
         records,
         top_k=128,
         vocab_size=VOCAB,
         logit_softcap=30.0,
         elapsed_seconds=time.monotonic() - start,
-        teacher_metadata=dict(
-            model=SPEC.hf_repo,
-            revision=SPEC.revision,
-            source=KD_TAG,
-            inputs_sha256=sha(ROOT / "inputs.json"),
-            receipt_sha256=sha(RECEIPT),
-        ),
+        teacher_metadata=teacher,
     )
+    stamp_topk_shard_hashes(OUT)
+    return manifest
 
 
 def verify(kd, manifest, outputs):
@@ -252,14 +322,13 @@ def verify(kd, manifest, outputs):
         "Manifest contract",
     )
     check(
-        m["num_examples"] == receipt["inputs"]["kd_rows"] == 1252
-        and m["num_batches"] == len(m["batches"]) == len(kd) == 313,
+        m["num_examples"] == receipt["inputs"]["kd_rows"] == sum(len(b.labels) for b in kd)
+        and m["num_batches"] == len(m["batches"]) == len(kd),
         "Incomplete training data",
     )
     check(
-        len(receipt["layers"]) == 48
-        and receipt["expert_count"] == 18432
-        and receipt["inputs"]["dev_rows"] == 84
+        len(receipt["layers"]) == SPEC.num_layers
+        and receipt["expert_count"] == SPEC.total_routed_experts
         and 0 <= receipt["kl_nats"] < math.inf
         and 0 <= receipt["top1_agreement"] <= 1
         and 0 <= receipt["top128_overlap"] <= 1
@@ -311,11 +380,15 @@ def verify(kd, manifest, outputs):
         len(loaded) == len(kd) and all(torch.equal(a.labels, b.labels) for a, b in zip(kd, loaded)),
         "Myron offline reader",
     )
+    # The completion marker vouches for these files, so they are on disk before it.
+    for name in (manifest.name, *(r[k] for r in m["batches"] for k in ("file", "meta_file"))):
+        _sync(OUT / name)
+    sync_dir(OUT)
     return dict(
         receipt=str(RECEIPT),
         receipt_sha256=sha(RECEIPT),
         manifest=str(manifest),
-        manifest_sha256=sha(manifest),
+        shards_sha256=shards_digest(m),
         examples=m["num_examples"],
         batches=len(kd),
         total_shard_bytes=total,
@@ -328,8 +401,14 @@ def finish(kd, ev, window: VerificationWindow | None = None):
     model = load_tail()
     metrics = evaluate(model, ev)
     log("evaluation", metrics)
+    receipt = evidence(metrics, window)
+    if (OUT / "MANIFEST.json").exists():
+        digest = hashlib.sha256(dumps(receipt).encode()).hexdigest()
+        if not published(packed_records(kd, digest), teacher_metadata(digest)):
+            raise RuntimeError(MARKED)
+
     def build():
-        atomic(RECEIPT, evidence(metrics, window))
+        atomic(RECEIPT, receipt)
         outputs = FileIdentities()
         outputs.pin(RECEIPT)
         manifest = pack(model, kd)
@@ -339,5 +418,5 @@ def finish(kd, ev, window: VerificationWindow | None = None):
         outputs.check_unchanged()
         return verified
 
-    verified = publish_verified(OUT / "DONE.json", build, atomic)
+    verified = publish_verified(DONE, build, atomic)
     log("verified", verified)

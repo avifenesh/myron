@@ -39,9 +39,11 @@ DATA = Path(os.environ.get("INKLING_DATA", "inkling2_mc_data")).expanduser().res
 TRAIN = DATA / "teacher_kd_train.jsonl"
 OUT = DATA / "teacher_shards_inkling2_small"
 RECEIPT = DATA.parent / "inkling2_small_drinkme_receipt.json"
+DONE = RECEIPT.with_name("inkling2_small_DONE.json")
 DEVICE = torch.device("cuda:0")
 VOCAB = 200058
 CAL_BATCHES = 10
+BATCH_ROWS = 4
 
 
 def log(*args):
@@ -57,9 +59,13 @@ def sync_dir(path):
             raise
 
 
+def dumps(obj):
+    return json.dumps(obj, indent=2, allow_nan=False) + "\n"
+
+
 def atomic(path, obj):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
+    tmp.write_text(dumps(obj))
     _sync(tmp)
     tmp.replace(path)
     sync_dir(path.parent)
@@ -101,7 +107,7 @@ def batches():
         raise ValueError("Held-out prompt in KD/calibration")
     dev = [dict(prompt=r["prompt"], response=response(r), system="", is_replay=False) for r in rows]
     kd, ev = [
-        bridge.prepare_myron_kd_token_batches(tok, rs, batch_size=4, max_length=1024) for rs in (train, dev)
+        bridge.prepare_myron_kd_token_batches(tok, rs, batch_size=BATCH_ROWS, max_length=1024) for rs in (train, dev)
     ]
     for group, count in [(kd, len(train)), (ev, len(rows))]:
         if sum(len(b.labels) for b in group) != count or any(
