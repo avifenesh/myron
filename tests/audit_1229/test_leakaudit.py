@@ -382,6 +382,39 @@ def test_a_passage_behind_many_questions_stays_held_out(tmp_path, documents, que
     assert _audit(tmp_path, [{"id": "t1", "response": "It says " + excerpt}], held).shingle_hits == 1
 
 
+def _cloze(seed, words, rows, step):
+    """One document per row, each time with another word blanked."""
+    prompts = []
+    for row in range(rows):
+        text = _filler(seed, words).split()
+        text[(row * step + 5) % words] = "____ blank"
+        prompts.append("Fill in the blank. " + " ".join(text))
+    return prompts
+
+
+@pytest.mark.parametrize("documents,rows,words,step", [(4, 25, 400, 16), (1, 20, 400, 20), (2, 30, 400, 13)])
+def test_a_document_that_differs_between_eval_rows_stays_held_out(tmp_path, documents, rows, words, step):
+    prompts = [prompt for d in range(documents) for prompt in _cloze(d, words, rows, step)]
+    held = [{"id": f"e{i}", "prompt": prompt} for i, prompt in enumerate(prompts)]
+    texts = [_filler(d, words) for d in range(documents)]
+    asked = [{"id": f"t{i}", "prompt": "Study this text. " + text, "response": "ok"} for i, text in enumerate(texts)]
+    system = [{"id": f"s{i}", "system": text, "prompt": "Sum it up", "response": "ok"} for i, text in enumerate(texts)]
+    receipt = _audit(tmp_path, asked + system, held)
+    assert not receipt.passed and receipt.shingle_hits == 2 * documents
+    own = {"id": "t1", "prompt": "Fill in the blank. " + _filler(99, words), "response": "ok"}
+    assert _audit(tmp_path, [own], held).passed
+
+
+@pytest.mark.parametrize("start,length", [(0, 20), (10, 0)], ids=["prefixes", "sliding windows"])
+def test_overlapping_cuts_of_a_document_stay_held_out(tmp_path, start, length):
+    words = _filler(1, 400).split()
+    cuts = [words[start * i : start * i + (length * (i + 1) or 200)] for i in range(20)]
+    held = [{"id": f"e{i}", "prompt": " ".join(cut)} for i, cut in enumerate(cuts)]
+    copied = {"id": "t1", "prompt": "Study this text. " + " ".join(words[60:180]), "response": "ok"}
+    receipt = _audit(tmp_path, [copied], held)
+    assert not receipt.passed and receipt.shingle_hits == 1
+
+
 def test_a_prompt_wrapper_is_allowed_and_counted(tmp_path):
     held = [{"id": f"e{i}", "prompt": f"{WRAPPER} {_filler(i, 15)}"} for i in range(10)]
     train = [{"id": f"t{i}", "prompt": f"{WRAPPER} {_filler(100 + i, 15)}", "response": "ok"} for i in range(3)]
@@ -428,14 +461,44 @@ def test_repeated_samples_of_a_task_are_no_wrapper(tmp_path, answer_words):
     assert _audit(tmp_path, [copied], held).shingle_hits == (answer_words == 30)
 
 
-def test_one_question_about_many_documents_is_a_wrapper(tmp_path):
-    ask = "Which two people signed the agreement in the text below and in which year did they sign it?"
-    held = [{"id": f"e{i}", "question": ask, "context": _filler(i, 60)} for i in range(20)]
-    own = {"id": "t1", "prompt": f"{ask} {_filler(50, 60)}", "response": "ok"}
+SIGNED = "Which two people signed the agreement in the text below and in which year did they sign it?"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        lambda i: {"question": SIGNED, "context": _filler(i, 60)},
+        lambda i: {"question": SIGNED, "system": _filler(i, 60)},
+        lambda i: {"messages": [{"role": "system", "content": _filler(i, 60)}, _user(SIGNED)]},
+        lambda i: {"question": SIGNED, "image": f"scan{i}.png"},
+        lambda i: {"question": SIGNED, "audio": f"clip{i}.wav", "answer": "Two"},
+        lambda i: {"messages": [_user([{"type": "image", "image": f"{i}.png"}, {"type": "text", "text": SIGNED}])]},
+    ],
+    ids=["context", "system", "system turn", "picture", "clip", "picture in a turn"],
+)
+def test_one_question_about_many_documents_is_a_wrapper(tmp_path, source):
+    held = [{"id": f"e{i}", **source(i)} for i in range(20)]
+    own = {"id": "t1", "prompt": f"{SIGNED} {_filler(50, 60)}", "response": "ok"}
     receipt = _audit(tmp_path, [own], held)
     assert receipt.passed and receipt.boilerplate_only_rows == 1
-    copied = {"id": "t1", "prompt": f"{ask} {held[3]['context']}", "response": "ok"}
-    assert _audit(tmp_path, [copied], held).shingle_hits == 1
+    document = _filler(3, 60)
+    copied = {"id": "t1", "prompt": f"{SIGNED} {document}", "response": "ok"}
+    assert _audit(tmp_path, [copied], held).shingle_hits == (document in json.dumps(held))
+
+
+def test_answers_under_one_system_prompt_are_separate_rows(tmp_path):
+    system = _filler(1, 60)
+    held = [{"id": f"e{i}", "system": system, "response": f"{WRAPPER} {_filler(100 + i, 15)}"} for i in range(20)]
+    own = {"id": "t1", "prompt": f"{system} Go on", "response": f"{WRAPPER} {_filler(7, 15)}"}
+    receipt = _audit(tmp_path, [own], held)
+    assert receipt.passed and receipt.boilerplate_only_rows == 1
+    assert _audit(tmp_path, [{**own, "response": held[4]["response"]}], held).shingle_hits == 1
+
+
+def test_many_recordings_of_a_transcript_are_no_wrapper(tmp_path):
+    held = [{"id": f"{s}-{v}", "audio": f"{s}-{v}.wav", "text": _filler(s, 25)} for s in range(4) for v in range(8)]
+    leaked = {"id": "t1", "prompt": "Read this aloud. " + _filler(2, 25), "response": "ok"}
+    assert _audit(tmp_path, [leaked], held).shingle_hits == 1
 
 
 # R2-10: rows without a single word

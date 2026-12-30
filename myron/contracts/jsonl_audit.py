@@ -36,6 +36,7 @@ class _Item:
     outputs: list[str]
     other: list[str]
     system: list[str]
+    media: list[str]
     explicit: bool
     raw_hex: str
     nonspeech: bool
@@ -78,6 +79,8 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
                 text.outputs,
                 [] if focused else text.other,
                 [] if focused else text.system,
+                # The recordings of one transcript are one held-out text, not many questions.
+                [] if row.get("text") else text.media,
                 bool(spec),
                 raw_hex,
                 bool(row.get("is_nonspeech") and (text.inputs or text.outputs)),
@@ -95,13 +98,10 @@ class _HeldOutSpans:
         self.k = k
         self.rows: dict[tuple[str, ...], set[str]] = {}
 
-    def add_row(self, question: Sequence[str], texts: Sequence[str]) -> None:
-        """Index the texts of one eval row under its question.
-
-        Repeated samples of one question are one row, or the question would pass for a wrapper.
-        """
+    def add_row(self, question: tuple[str, ...], texts: Sequence[str]) -> None:
+        """Index the texts of one eval row under its question."""
         if texts:
-            self.rows.setdefault(tuple(question or texts), set()).update(texts)
+            self.rows.setdefault(question, set()).update(texts)
 
     def split(self, min_rows: int, longest: float) -> tuple[set[bytes], set[bytes]]:
         """Return the spans that are evidence of a leak, and the wrapper: runs that many eval rows share.
@@ -147,9 +147,10 @@ def run_leak_audit(
     `audit_text` or `raw_hex`, partial comparisons use that content and the answers alone. Beside
     `raw_hex`, an unknown column is named in `unread_fields` but does not fail the audit.
 
-    A short run of words that many eval rows share is a prompt wrapper, not evidence. Rows whose
-    only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer shared run is
-    held-out content. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
+    A run of up to 48 words that many eval rows share is a prompt wrapper, not evidence. Rows whose
+    only overlap is such a wrapper are counted in `boilerplate_only_rows`. A longer run is held-out
+    content, whether the eval rows share all of it or a training text repeats that much shared text
+    in a row. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
 
     Count each training row at most once per criterion. A row without a single word has nothing to
     compare and passes. Empty or unreadable inputs raise.
@@ -178,10 +179,12 @@ def run_leak_audit(
                 hex_guard.register_held_out_text(item.raw_hex)
             if item.explicit:
                 explicit.update(gram for s in item.semantic for gram in word_shingles(s, shingle_k))
-            other = long(item.other)
-            question = item.semantic + other
-            content.add_row(question, ([] if item.explicit else item.semantic) + long(item.outputs) + other)
-            settings.add_row(question, long(item.system))
+            other, answers, system = long(item.other), long(item.outputs), long(item.system)
+            # Repeated samples of one question are one row, or the question would pass for a wrapper. The same
+            # words about another document, picture or clip are another question.
+            question = tuple((item.semantic + other + item.media or answers) + system)
+            content.add_row(question, ([] if item.explicit else item.semantic) + answers + other)
+            settings.add_row(question, system)
 
     tasks, task_wrapper = content.split(boilerplate_min_eval_df, _WRAPPER_WORDS)
     # A system prompt that many eval rows share is a setting, however long it is.
@@ -189,10 +192,21 @@ def run_leak_audit(
     banned = explicit | tasks
     banned_anywhere = banned | banned_settings if banned_settings else banned
     wrapper = (task_wrapper | settings_wrapper) - banned_anywhere
+    shared_text = task_wrapper - settings_wrapper - banned_settings
+
+    def copies(spans: list[bytes], evidence: set[bytes]) -> bool:
+        """Tell if a text holds held-out evidence, or more shared text in a row than a wrapper has.
+
+        A document whose eval rows blank or cut it in different places has no long run of its own there.
+        """
+        return not evidence.isdisjoint(spans) or any(
+            is_shared and sum(1 for _ in run) + shingle_k - 1 > _WRAPPER_WORDS
+            for is_shared, run in groupby(spans, key=shared_text.__contains__)
+        )
 
     @lru_cache(maxsize=256)  # Training rows repeat their system prompt.
     def system_leaks(text: str) -> bool:
-        return not banned.isdisjoint(word_shingles(text, shingle_k))
+        return copies(word_spans(text, shingle_k), banned)
 
     total = groups_hit = shingle_hits = exact_hits = nonspeech_hits = boilerplate_only = 0
     blocked = False
@@ -208,10 +222,10 @@ def run_leak_audit(
             hex_exact, hex_sh = hex_guard.is_text_leaked(item.raw_hex)
             copied = bool(item.exact & exact) or any(normalize_text(s) in exact for s in item.outputs)
             exact_hits += copied or hex_exact
-            spans = [word_shingles(s, shingle_k) for s in item.semantic + item.outputs + item.other]
+            spans = [word_spans(s, shingle_k) for s in item.semantic + item.outputs + item.other]
             shared = (
                 hex_sh
-                or any(not banned_anywhere.isdisjoint(grams) for grams in spans)
+                or any(copies(grams, banned_anywhere) for grams in spans)
                 or any(map(system_leaks, item.system))
             )
             shingle_hits += shared
