@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import threading
 from pathlib import Path
 from typing import Mapping, Sequence
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -218,6 +220,39 @@ def test_cpu_ema_swapped_into_restores_bit_exact() -> None:
         assert not torch.equal(lin.weight.data, raw_w)
         assert torch.allclose(lin.weight.data, ema.shadow["weight"], atol=1e-6)
     assert torch.equal(lin.weight.data, raw_w)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="only weights on CUDA are queued")
+@pytest.mark.parametrize("resume_at", [None, 12])
+def test_cpu_ema_queued_on_cuda_equals_the_direct_average(monkeypatch, resume_at: int | None) -> None:
+    def train(queued_bytes: int) -> CpuEmaTracker:
+        monkeypatch.setattr(CpuEmaTracker, "MAX_QUEUED_BYTES", queued_bytes)
+        torch.manual_seed(5)
+        net = nn.Sequential(nn.Linear(300, 211), nn.Linear(211, 7, dtype=torch.bfloat16)).cuda()
+        net[0].bias.requires_grad_(False)
+        ema = CpuEmaTracker(net, decay=0.9)
+        gen = torch.Generator("cuda").manual_seed(6)
+        busy = torch.randn(4096, 4096, device="cuda")
+        for step in range(25):
+            busy = (busy @ busy).clamp_(-1, 1)  # the copy is still queued when the next step changes the weights
+            ema.update(net)
+            with torch.no_grad():
+                for p in net.parameters():
+                    p.add_(torch.randn(p.shape, generator=gen, device="cuda", dtype=p.dtype), alpha=0.1)
+            if step == resume_at:
+                saved = io.BytesIO()
+                torch.save(ema.state_dict(), saved)
+                saved.seek(0)
+                ema = CpuEmaTracker(net, decay=0.5)
+                ema.load_state_dict(torch.load(saved, weights_only=True))
+        return ema
+
+    direct, queued = train(0), train(2**30)
+    assert direct._queued is None and queued._queued is not None
+    assert direct.decay == queued.decay == 0.9 and direct.num_updates == queued.num_updates == 25
+    assert direct.shadow.keys() == queued.shadow.keys() == {"0.weight", "1.weight", "1.bias"}
+    for name, value in direct.shadow.items():
+        torch.testing.assert_close(queued.shadow[name], value, rtol=3e-7, atol=1e-9)
 
 
 def test_openai_client_sse_streaming_striping_and_quota_failover() -> None:
