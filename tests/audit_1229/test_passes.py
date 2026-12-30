@@ -1,14 +1,17 @@
-"""Audit 2026-12-29, group `passes`: what Pass 0 takes over from an earlier run.
+"""Audit 2026-12-29, group `passes`: what Pass 0 and Pass 1 take over from earlier runs.
 
-The tests call the real run_pass0 and load_real_pass0_stats. The modules that the pass imports from --scripts (dsv41q,
-p4_pass0) are small CPU stand-ins here.
+The tests call the real run_pass0, load_real_pass0_stats and pass1_sauce.main. The modules that the passes import from
+--scripts (dsv41q, p4_*) and ExLlamaV3 are small CPU stand-ins here, and tensor files hold shapes only, so a layer of
+384 experts takes kilobytes instead of gigabytes.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +20,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from myron.quant import gpu_lease, pass1_sauce, sauce_encoder
 from myron.quant.allocator import load_real_pass0_stats
 from myron.quant.cli import main as quant_cli
 from myron.quant.pass0_1214 import run_pass0
@@ -234,3 +238,394 @@ def test_l5_3_layers_with_and_without_a_digest_are_two_runs(pass0, tmp_path):
         pass0(out, FULL, stop_at=1)
     with pytest.raises(ValueError, match="no digest.*: layers 1"):
         load_real_pass0_stats(str(out), 2)
+
+
+# ------------------------------------------------------------------------------------------------
+# Pass 1: a build of two layers on stand-ins
+# ------------------------------------------------------------------------------------------------
+
+LAYERS = 2
+SEQS = [[5, 6, 7, 8 + i % 3] for i in range(300)]
+TOKENS = 1200
+
+
+class Shape:
+    """A tensor of which only the shape matters."""
+
+    def __init__(self, *shape):
+        self.shape = shape
+
+    def contiguous(self):
+        return self
+
+    cpu = contiguous
+
+
+def save_shapes(tensors, path):
+    Path(path).write_text(json.dumps({name: list(t.shape) for name, t in tensors.items()}))
+
+
+def load_shapes(path, device="cpu"):
+    return {name: Shape(*shape) for name, shape in json.loads(Path(path).read_text()).items()}
+
+
+def trellis(k_gu, k_d):
+    return {p: {"trellis": Shape(*((144, 320) if p == "w2" else (320, 144)), int(16 * k))}
+            for p, k in (("w1", k_gu), ("w3", k_gu), ("w2", k_d))}
+
+
+class Encoded:
+    """What the stand-in encoders were asked for."""
+
+    experts, dense, heads = [], [], []
+    stop_at_head = None
+
+    @classmethod
+    def expert(cls, *tensors, k_gu, k_d, seed, **settings):
+        cls.experts.append(seed)
+        return trellis(k_gu, k_d)
+
+    @classmethod
+    def dense_layer(cls, blk, l, *tensors, dense_out, **settings):
+        cls.dense.append(l)
+        Path(dense_out, f"dense_L{l:02d}.safetensors").write_text("{}")
+
+    @classmethod
+    def head(cls, w, H, settings, return_weight_q):
+        if settings["K"] == cls.stop_at_head:
+            raise KeyboardInterrupt
+        cls.heads.append(settings["K"])
+        return None, None, {"w": w.clone()}
+
+
+class Streamer:
+    """The calibration stream. `loaded` lists the checkpoints of the runs that got as far as loading the model."""
+
+    loaded = []
+
+    def __init__(self, ckpt, seqs):
+        self.loaded.append(ckpt)
+        self.loading()
+        self.device = torch.device("cpu")
+        self.args = SimpleNamespace(n_layers=LAYERS, swiglu_limit=10.0, norm_eps=1e-6)
+        self.tokens = sum(map(len, seqs))
+        self.states = [SimpleNamespace(h=torch.ones(self.tokens, WIDTH), pre_mix=None)]
+        self.ckpt = SimpleNamespace(get=lambda name, device: torch.ones(WIDTH) if "norm" in name else torch.eye(WIDTH))
+
+    def loading(self):
+        pass
+
+    def load(self, l):
+        weight = SimpleNamespace(weight=torch.zeros(1), scale=None)
+        return SimpleNamespace(
+            ffn=SimpleNamespace(
+                experts=[SimpleNamespace(w1=weight, w2=weight, w3=weight)] * 384,
+                gate=lambda x, _: (torch.ones(len(x), 1), torch.zeros(len(x), 1, dtype=torch.long)),
+            ),
+            attn=SimpleNamespace(wq_a=nn.Identity(), wq_b=nn.Identity(), wo_b=nn.Identity()),
+            hc_pre=lambda h, pre_mix: h,
+        )
+
+    def phase_a(self, blk, keep_pend):
+        return torch.ones(1, 1).expand(self.tokens, 5120), None
+
+    def run_layer(self, blk, moe, moe_chunk_tokens):
+        pass
+
+
+def write_index(directory):
+    files = sorted(p.name for p in Path(directory).glob("*.safetensors"))
+    Path(directory, "model.safetensors.index.json").write_text(json.dumps(files))
+
+
+@contextlib.contextmanager
+def any_gpu(index):
+    yield "GPU-0"
+
+
+def stand_ins():
+    return {m.__name__: m for m in (
+        module("dsv41q.exl3", mxfp4_dequant=lambda weight, scale: weight, expert_forward_dense=None,
+               h_data=lambda H, n, tag: H, reconstruct=lambda t, rows, cols: t["w"].t() if "w" in t else None),
+        module("dsv41q.refmodel", drop_page_cache=lambda path: None, _dequant_block_fp8=None),
+        module("dsv41q.stream", Streamer=Streamer),
+        module("p4_dense", write_index=write_index),
+        module("p4_pass0", coarse=lambda domain: domain),
+        module("p4_pass1", chunked_err=lambda *tensors: (0.0, 1.0), load_seqs=load_seqs),
+        module("exllamav3.modules.quant.exl3_lib.quantize", quantize_exl3=Encoded.head, quantize_exl3_batch=None),
+    )}
+
+
+def plan(k="3"):
+    return {"layers": {str(l): {"k": k * 384} for l in range(LAYERS)}}
+
+
+def domains(*names):
+    return [{"domain": names[i % len(names)], "length": len(s)} for i, s in enumerate(SEQS)]
+
+
+class Build:
+    """The input files, output directories and command line of one Pass-1 run."""
+
+    def __init__(self, root):
+        self.root, self.out, self.dense = root, root / "experts", root / "dense"
+        self.inputs = ["--plan", self.file("plan.json", plan()), "--cal", self.file("cal.json", SEQS),
+                       "--index", self.file("index.json", domains("chat", "code")),
+                       "--ckpt", write_checkpoint(root / "ckpt"), "--scripts", str(root)]
+
+    def file(self, name, value, **style):
+        path = self.root / name
+        path.write_text(json.dumps(value, **style))
+        return str(path)
+
+    def argv(self, *flags, part="0/1"):
+        return [*self.inputs, "--out", str(self.out), "--dense-out", str(self.dense), "--gpu", "0", "--part", part,
+                "--layers", f"0-{LAYERS - 1}", *flags]
+
+    def __call__(self, *flags, part="0/1"):
+        return pass1_sauce.main(self.argv(*flags, part=part))
+
+    def finish(self, nparts=1, parts=None, tokens=TOKENS, dense=True):
+        """Leave the layer files of finished parts, as a run before the settings records left them."""
+        self.out.mkdir(exist_ok=True)
+        self.dense.mkdir(exist_ok=True)
+        for l in range(LAYERS):
+            for p in range(nparts) if parts is None else parts:
+                name = f"layer_{l:02d}.part{p}"
+                save_shapes({f"layers.{l}.ffn.experts.{e}.{proj}.trellis": t["trellis"]
+                             for e in range(p, 384, nparts) for proj, t in trellis(3, 3).items()},
+                            self.out / f"{name}.safetensors")
+                (self.out / f"{name}.json").write_text(json.dumps(
+                    {"layer": l, "part": p, "experts": {}, "tokens": tokens, "files": [f"{name}.safetensors"]}))
+            if dense:
+                (self.dense / f"dense_L{l:02d}.safetensors").write_text("{}")
+                (self.dense / f"dense_L{l:02d}.json").write_text(json.dumps(
+                    {"attn.wq_a": {"k": 5}, "attn.wq_b": {"k": 5}, "attn.wo_a.slice.0": {"k": 6}}))
+
+    def heads(self):
+        return sorted(p.name for p in self.dense.glob("*head.safetensors"))
+
+
+def install_stand_ins(monkeypatch):
+    for name, m in stand_ins().items():
+        monkeypatch.setitem(sys.modules, name, m)
+    monkeypatch.setattr("safetensors.torch.save_file", save_shapes)
+    monkeypatch.setattr("safetensors.torch.load_file", load_shapes)
+    monkeypatch.setattr(gpu_lease, "lease_gpu", any_gpu)
+    monkeypatch.setattr(sauce_encoder, "encode_swiglu_expert_sauce", Encoded.expert)
+    monkeypatch.setattr(pass1_sauce, "encode_dense_layer_sauce", Encoded.dense_layer)
+
+
+@pytest.fixture
+def build(monkeypatch, tmp_path):
+    install_stand_ins(monkeypatch)
+    monkeypatch.setattr(Streamer, "loaded", [])
+    for name in ("experts", "dense", "heads"):
+        monkeypatch.setattr(Encoded, name, [])
+    return Build(tmp_path)
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-1: a restart took over files made with other settings
+# ------------------------------------------------------------------------------------------------
+
+
+def test_q3_1_a_fresh_build_encodes_everything_once_and_then_holds_its_settings(build):
+    assert build() == 0
+    assert (len(set(Encoded.experts)), Encoded.dense, Encoded.heads) == (LAYERS * 384, [0, 1], [6, 4])
+    # The assembler reads both directories: nothing else in them may look like one of its inputs.
+    assert sorted(p.name for p in build.out.glob("*.json")) == ["layer_00.part0.json", "layer_01.part0.json"]
+    assert sorted(p.name for p in build.dense.glob("*.json")) == [
+        "dense_head.json", "model.safetensors.index.json", "mtp_head.json"]
+    assert build() == 0
+    assert (len(Encoded.experts), Encoded.dense, Encoded.heads) == (LAYERS * 384, [0, 1], [6, 4])
+    with pytest.raises(ValueError, match="tau 512.0, now 64.0"):
+        build("--tau", "64")
+
+
+DIGEST = "[0-9a-f]{16}"
+CHANGES = [
+    ("plan", DIGEST, DIGEST, lambda b: ["--plan", b.file("plan2.json", plan("4"))]),
+    ("calibration", DIGEST, DIGEST, lambda b: ["--cal", b.file("cal2.json", SEQS[::-1])]),
+    ("index", DIGEST, DIGEST, lambda b: ["--index", b.file("index2.json", domains("code", "chat"))]),
+    ("tokens", "1200", "1196", lambda b: ["--max-seqs", "299"]),
+    ("checkpoint", DIGEST, DIGEST, lambda b: ["--ckpt", write_checkpoint(b.root / "ckpt2", b"other weights")]),
+    ("tau", "512.0", "64.0", lambda b: ["--tau", "64"]),
+    ("decision_boost", "2.0", "4.0", lambda b: ["--decision-boost", "4"]),
+    ("domain_weights", "{}", "{'chat': 1.0, 'code': 3.0}", lambda b: ["--domain-weights", "code=3,chat=1"]),
+    ("dense_k", "5", "4", lambda b: ["--dense-k", "4"]),
+    ("wqb_k", "5", "4", lambda b: ["--wqb-k", "4"]),
+    ("woa_k", "6", "4", lambda b: ["--woa-k", "4"]),
+    ("encode_engram", "False", "True", lambda b: ["--encode-engram"]),
+]
+
+
+@pytest.mark.parametrize("field, before, now, change", CHANGES, ids=[c[0] for c in CHANGES])
+def test_q3_1_a_changed_setting_is_refused_before_any_work(build, field, before, now, change):
+    build.finish()
+    assert build() == 0
+    before, now = (v if v == DIGEST else re.escape(v) for v in (before, now))
+    with pytest.raises(ValueError) as refused:
+        build(*change(build))
+    values = re.search(rf"\b{field} ({before}), now ({now})", str(refused.value))
+    assert values and values[1] != values[2]
+    assert len(Streamer.loaded) == 1
+
+
+def test_q3_1_another_number_of_parts_is_refused_as_long_as_the_record_is_there(build):
+    build.finish(nparts=4)
+    assert build(part="0/4") == 0
+    with pytest.raises(ValueError, match="parts 4, now 3"):
+        build(part="0/3")
+    assert len(Streamer.loaded) == 1
+    (build.out / ".pass1_experts").unlink()
+    assert build(part="0/3") == 0
+    assert not Encoded.experts
+
+
+@pytest.mark.parametrize("change", [
+    lambda b: [],
+    lambda b: ["--layers", "0-0"],
+    lambda b: ["--gpu", "3"],
+    lambda b: ["--max-seqs", "300"],
+    lambda b: ["--domain-weights", "chat=1.0,code=2.0"],
+    lambda b: ["--head-k", "0"],
+    lambda b: ["--mtp-head-k", "0"],
+    lambda b: ["--plan", b.file("copy.json", {"summary": {"bpw": 3}, **plan()}, indent=2)],
+    lambda b: ["--cal", b.file("copy.json", SEQS), "--index", b.file("copy2.json", domains("chat", "code")),
+               "--ckpt", write_checkpoint(b.root / "copy"), "--scripts", "/elsewhere"],
+], ids=["same", "layers", "gpu", "max_seqs", "domain_weights", "head_k", "mtp_head_k", "plan copy", "input copies"])
+def test_q3_1_a_restart_with_the_same_settings_is_accepted(build, change):
+    build.finish()
+    assert build("--domain-weights", "code=2,chat=1") == 0
+    assert build("--domain-weights", "code=2,chat=1", *change(build)) == 0
+    assert not Encoded.experts and not Encoded.dense
+
+
+def test_q3_1_a_directory_without_a_record_is_used_with_a_warning(build, capsys):
+    build.finish()
+    assert build() == 0
+    warnings = re.findall(r"WARNING: (\S+) has files but no record", capsys.readouterr().out)
+    assert warnings == [str(build.out), str(build.dense)]
+    assert build() == 0
+    assert "WARNING" not in capsys.readouterr().out
+
+
+def test_q3_1_an_older_file_that_names_another_setting_is_refused_before_any_work(build):
+    build.finish(tokens=256)
+    with pytest.raises(ValueError, match=r"layer_00\.part0\.json .*tokens 256, now 1200"):
+        build()
+    build.finish()
+    with pytest.raises(ValueError, match=r"dense_L00\.json .*dense_k 5, now 4; woa_k 6, now 4\."):
+        build("--dense-k", "4", "--woa-k", "4")
+    head = build.dense / "dense_head.json"
+    head.write_text(json.dumps({"k": 6, "rel_err": 0.1, "tokens": 256, "seconds": 1.0}))
+    with pytest.raises(ValueError, match=r"dense_head\.json .*tokens 256, now 1200"):
+        build()
+    assert not Streamer.loaded
+    head.unlink()
+    assert build() == 0  # the refused starts left nothing behind
+
+
+def test_q3_1_parts_started_together_share_one_set_of_settings(build, monkeypatch):
+    """Four parts start at once in a new directory, one of them with another --tau. The first one decides."""
+    tau, outcome, decided = ("512", "512", "64", "512"), {}, threading.Event()
+
+    def note(part, result):
+        outcome[part] = result
+        if len(outcome) == 4:
+            decided.set()
+
+    def loading(self):
+        note(int(threading.current_thread().name), "loaded")
+        decided.wait(60)
+        raise KeyboardInterrupt
+
+    def start(part):
+        with contextlib.suppress(KeyboardInterrupt):
+            try:
+                build("--tau", tau[part], part=f"{part}/4")
+            except ValueError as refused:
+                note(part, str(refused))
+
+    monkeypatch.setattr(Streamer, "loading", loading)
+    threads = [threading.Thread(target=start, args=(p,), name=str(p)) for p in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert len(outcome) == 4
+    accepted = {tau[p] for p, result in outcome.items() if result == "loaded"}
+    assert len(accepted) == 1
+    for p, result in outcome.items():
+        assert (result == "loaded") == (tau[p] in accepted)
+        assert result == "loaded" or re.search(r"tau (512|64)\.0, now (512|64)\.0", result)
+
+
+def test_q3_1_a_start_that_wrote_no_file_does_not_bind_the_next_one(build, monkeypatch):
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(Streamer, "loading", interrupted)
+        build("--tau", "5120", "--dense-k", "4")
+    assert build() == 0
+    with pytest.raises(ValueError, match="tau 512.0, now 5120.0"):
+        build("--tau", "5120")
+
+
+def test_q3_1_dense_tensors_can_follow_later_or_share_the_directory(build):
+    build.finish(dense=False)
+    assert build("--dense-out", "") == 0
+    assert build() == 0
+    assert Encoded.dense == [0, 1]
+    both = ["--dense-out", str(build.out)]
+    assert build(*both) == 0
+    assert build(*both) == 0
+    with pytest.raises(ValueError, match="woa_k 6, now 5"):
+        build(*both, "--woa-k", "5")
+
+
+def test_q3_1_a_head_of_another_rate_is_refused_before_the_first_layer(build, monkeypatch):
+    build.finish()
+    assert build("--mtp-head-k", "0") == 0
+    monkeypatch.setattr(Streamer, "load", lambda self, l: pytest.fail("a layer was loaded"))
+    with pytest.raises(ValueError, match=r"dense_head\.safetensors has K6 .* K5"):
+        build("--head-k", "5")
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-3: the head of the drafter was only encoded together with the target's head
+# ------------------------------------------------------------------------------------------------
+
+
+def test_q3_3_a_restart_encodes_the_head_that_is_missing(build, monkeypatch):
+    build.finish()
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(Encoded, "stop_at_head", 4)
+        build()
+    assert build.heads() == ["dense_head.safetensors"]
+    assert build() == 0
+    assert build.heads() == ["dense_head.safetensors", "mtp_head.safetensors"]
+    assert Encoded.heads == [6, 4]
+    assert set(build.heads()) < set(json.loads((build.dense / "model.safetensors.index.json").read_text()))
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["replayed", "encoded"])
+@pytest.mark.parametrize("head_k, mtp_head_k, files", [
+    (0, 4, ["mtp_head.safetensors"]),
+    (6, 0, ["dense_head.safetensors"]),
+    (0, 0, []),
+])
+def test_q3_3_each_head_follows_its_own_rate(build, finished, head_k, mtp_head_k, files):
+    if finished:
+        build.finish()
+    assert build("--head-k", str(head_k), "--mtp-head-k", str(mtp_head_k)) == 0
+    assert build.heads() == files
+
+
+def test_q3_3_a_head_can_be_added_to_a_finished_build(build):
+    build.finish()
+    assert build("--mtp-head-k", "0") == 0
+    assert build() == 0
+    assert Encoded.heads == [6, 4]

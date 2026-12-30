@@ -9,12 +9,20 @@ Runs `--part P/N` (e.g., 0/4 .. 3/4 across parallel leased GPUs):
      `ldlq_2hess_pair` + scaled_ldl + two-sided refit + quantized H_qq + prior-damped SwiGLU-GPTAQ +
      Cross-Hessian w2 suh/svh refit + domain-balanced & 2x RTAQ decision-token Hessians).
   4. In the same pass (when `--dense-out` is set), part `l % nparts` captures attention Hessians during `phase_a`
-     and encodes `dense_L{l:02d}.safetensors` (wq_a+wkv K5, wq_b K4, wo_a.0..7 K5, wo_b K5, plus shared_experts
-     K5/5 with full SwiGLU Secret Sauce, plus engram.wkv K5 at L1/L14), and at L39 part 0 encodes
-     `dense_head.safetensors` (K5) + `mtp_head.safetensors` (K4) and writes `model.safetensors.index.json`.
+     and encodes `dense_L{l:02d}.safetensors` (by default wq_a+wkv K5, wq_b K5, wo_a.0..7 K6, wo_b K5, plus
+     shared_experts K5/5 with full SwiGLU Secret Sauce, plus engram.wkv K5 at L1/L14 with `--encode-engram`), and at
+     L39 part 0 encodes `dense_head.safetensors` (K6) and `mtp_head.safetensors` (K4), each one that is missing and
+     has a rate above 0, and writes `model.safetensors.index.json`.
+
+A restarted part takes over the files that are on disk. The settings that decide what those files hold are recorded in
+`.pass1_experts` (in --out) and `.pass1_dense` (in --dense-out): a part with other settings stops before any work.
+Files without a record are used with a warning. So a build can go on with fewer parts after a GPU is lost: delete
+`.pass1_experts` and the part files of the unfinished layer.
 """
 
 import argparse
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -26,6 +34,7 @@ if TYPE_CHECKING:
     import torch
 
 from .allocator import KCHAR, MAX_K_GROUPS, k_to_char
+from .pass0_1214 import checkpoint_digest, file_digest, short_digest
 
 DECISION_IDS_1214 = {1, 128806, 128807, 128808, 128809, 128814, 128821, 128822, 128825, 128829, 128838}
 _RATES = {code: int(k) if k.is_integer() else k for k, code in KCHAR.items()}
@@ -56,6 +65,10 @@ def check_trellis(proj, shape, rates, layer, expert):
         raise ValueError(f"Layer {layer} expert {expert} {proj}: shape {tuple(shape)} disagrees with K={rate}")
 
 
+def parse_domain_weights(spec: str) -> Dict[str, float]:
+    return {k: float(v) for k, v in (x.split("=") for x in spec.split(",") if "=" in x)}
+
+
 def build_token_weights(
     seqs: List[List[int]],
     index_path: str,
@@ -79,7 +92,7 @@ def build_token_weights(
         n_by_dom[d_name] = n_by_dom.get(d_name, 0) + len(sq)
 
     if domain_spec:
-        w_dom = {k: float(v) for k, v in (x.split("=") for x in domain_spec.split(",") if "=" in x)}
+        w_dom = parse_domain_weights(domain_spec)
     else:
         # Equal weight across all real domains, mild 0.25x weight on random noise sequences
         w_dom = {d_name: (0.25 if d_name == "random" else 1.0) for d_name in n_by_dom}
@@ -353,12 +366,84 @@ def encode_heads_sauce(s, last_blk, dense_out: str, head_k: int = 5, mtp_head_k:
             save_file({f"{prefix}.{piece}": v.contiguous().cpu() for piece, v in td.items()}, p + ".tmp")
             os.chmod(p + ".tmp", 0o644)
             os.replace(p + ".tmp", p)
-            with open(p.replace(".safetensors", ".json"), "w") as fh:
+            jpath = p.replace(".safetensors", ".json")
+            with open(jpath + ".tmp", "w") as fh:
                 json.dump({"k": kb, "rel_err": rel, "tokens": n, "seconds": round(time.time() - t1, 1)}, fh, indent=1)
+            os.replace(jpath + ".tmp", jpath)
             log(f"[head] {prefix} K{kb} -> {fname}, rel_err={rel:.4f} in {time.time() - t1:.1f}s")
         log(f"[head] all heads done in {time.time() - t0:.1f}s")
     finally:
         torch.set_default_dtype(prev_dt)
+
+
+def missing_heads(dense_out: str, head_k: int, mtp_head_k: int) -> List[int]:
+    """Rates of the target and the MTP head that are still to be encoded: 0 for one that is there or not asked for."""
+    rates = []
+    for name, k in (("dense_head", head_k), ("mtp_head", mtp_head_k)):
+        path = os.path.join(dense_out, name)
+        if k > 0 and os.path.exists(path + ".safetensors"):
+            if os.path.exists(path + ".json") and (saved := json.load(open(path + ".json"))["k"]) != k:
+                raise ValueError(f"{path}.safetensors has K{saved} and this run asks for K{k}: ask for K{saved}, or "
+                                 "delete the file to encode it again")
+            k = 0
+        rates.append(max(k, 0))
+    return rates
+
+
+def try_lock(path: str, mode: int):
+    """Lock a file without waiting. Returns the open file, which holds the lock until it is closed or its process dies,
+    or None when another process has the lock."""
+    f = open(path, "a+")  # over NFS a shared lock needs a readable file, an exclusive one a writable file
+    try:
+        fcntl.flock(f, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+
+def stated_settings(path: str) -> dict:
+    """The settings that a file names: all of them in a record, else the token count or the rates in its metrics."""
+    found = json.load(open(path))
+    for name, tensor in (("dense_k", "attn.wq_a"), ("wqb_k", "attn.wq_b"), ("woa_k", "attn.wo_a.slice.0")):
+        if tensor in found:
+            found[name] = found[tensor]["k"]
+    return found
+
+
+def bind_settings(records, held: contextlib.ExitStack, log=print):
+    """Tie each output directory to the settings of this run, or refuse it.
+
+    `records` lists (record path, settings, names of the files made with them). The first part writes the record. It
+    counts while a part runs under it or one of the files exists, so a start that wrote nothing can be corrected.
+    """
+    with contextlib.ExitStack() as mutexes:
+        for path, _, _ in records:
+            fcntl.flock(mutexes.enter_context(open(path + ".lock", "a")), fcntl.LOCK_EX)
+        unrecorded = []
+        for path, settings, patterns in records:
+            files = [f for p in patterns for f in sorted(glob.glob(os.path.join(os.path.dirname(path), p + ".*")))
+                     if f.endswith((".json", ".safetensors"))]
+            recorded = os.path.exists(path)
+            if recorded and not files and (unused := try_lock(path, fcntl.LOCK_EX)):
+                unused.close()
+                recorded = False
+            for source in [path] if recorded else [f for f in files if f.endswith(".json")]:
+                saved = stated_settings(source)
+                if changed := [f"{k} {saved[k]}, now {v}" for k, v in settings.items() if saved.get(k, v) != v]:
+                    raise ValueError(f"{source} comes from a run with other settings: {'; '.join(changed)}. All parts "
+                                     "and restarts need the same ones: use those, or another output directory")
+            if not recorded:
+                unrecorded.append((path, settings, files))
+        for path, settings, files in unrecorded:
+            if files:
+                log(f"WARNING: {os.path.dirname(path)} has files but no record of their settings (older versions wrote "
+                    "none). This run uses them. It compared their token counts and dense rates, and nothing else")
+            with open(path + ".tmp", "w") as f:
+                json.dump(settings, f, indent=1)
+            os.replace(path + ".tmp", path)
+        for path, _, _ in records:
+            held.enter_context(try_lock(path, fcntl.LOCK_SH))
 
 
 def wait_parts(out_dir: str, l: int, part: int, nparts: int):
@@ -438,6 +523,11 @@ def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int
 
 
 def run_part(args) -> int:
+    with contextlib.ExitStack() as held:
+        return _run_part(args, held)
+
+
+def _run_part(args, held: contextlib.ExitStack) -> int:
     import torch
     from safetensors.torch import save_file
 
@@ -468,6 +558,25 @@ def run_part(args) -> int:
 
     torch.set_default_dtype(torch.bfloat16)
     seqs = load_seqs(args.cal, args.max_seqs)
+
+    # Only what must be equal in all parts and restarts. Part 0 alone encodes the heads, see missing_heads.
+    settings = {
+        "plan": short_digest({l: [entry["k"], entry.get("k_down", entry["k"])] for l, entry in plan["layers"].items()}),
+        "calibration": file_digest(args.cal),
+        "index": file_digest(args.index),
+        "tokens": sum(map(len, seqs)),
+        "checkpoint": checkpoint_digest(args.ckpt),
+        "tau": args.tau,
+        "decision_boost": args.decision_boost,
+        "domain_weights": dict(sorted(parse_domain_weights(args.domain_weights).items())),
+    }
+    records = [(os.path.join(args.out, ".pass1_experts"), {**settings, "parts": nparts}, ["layer_*.part*"])]
+    if args.dense_out:
+        rates = {name: getattr(args, name) for name in ("dense_k", "wqb_k", "woa_k", "encode_engram")}
+        records.append((os.path.join(args.dense_out, ".pass1_dense"), {**settings, **rates},
+                        ["dense_*", "mtp_head"]))
+    bind_settings(records, held, log)
+
     s = Streamer(args.ckpt, seqs)
     tok_w, shares, n_dec = build_token_weights(seqs, args.index, args.domain_weights, args.decision_boost, s.device, args.scripts)
     log(
@@ -476,6 +585,8 @@ def run_part(args) -> int:
     )
 
     limit = float(s.args.swiglu_limit)
+    writes_heads = bool(args.dense_out) and part == 0 and hi == s.args.n_layers - 1
+    head_k, mtp_head_k = missing_heads(args.dense_out, args.head_k, args.mtp_head_k) if writes_heads else (0, 0)
     for l in range(0, hi + 1):
         rates = expert_rates(plan["layers"][str(l)], 384)
         t0 = time.time()
@@ -516,7 +627,7 @@ def run_part(args) -> int:
                     time.sleep(1.0)
             fast_replay_layer(s, blk, l, args.out, limit, rates=rates)
             log(f"layer {l:2d}: replayed existing quantized tensors in {time.time() - t0:.1f}s")
-            if not (args.dense_out and args.head_k > 0 and part == 0 and l == hi == s.args.n_layers - 1):
+            if l != hi or not (head_k or mtp_head_k):
                 del blk
                 torch.cuda.empty_cache()
             continue
@@ -662,13 +773,13 @@ def run_part(args) -> int:
             f"layer {l:2d} DONE part {part}/{nparts}: rel_rmse={metrics['routed_out_rel_err']:.4f}, "
             f"sec={metrics['seconds']}, wait={t_s - t_w:.1f}s, replay={time.time() - t_s:.1f}s"
         )
-        if not (args.dense_out and args.head_k > 0 and part == 0 and l == hi == s.args.n_layers - 1):
+        if l != hi or not (head_k or mtp_head_k):
             del blk
             torch.cuda.empty_cache()
 
-    if args.dense_out and part == 0 and hi == s.args.n_layers - 1:
-        if args.head_k > 0 and not os.path.exists(os.path.join(args.dense_out, "dense_head.safetensors")):
-            encode_heads_sauce(s, blk, args.dense_out, head_k=args.head_k, mtp_head_k=args.mtp_head_k, log=log)
+    if writes_heads:
+        if head_k or mtp_head_k:
+            encode_heads_sauce(s, blk, args.dense_out, head_k=head_k, mtp_head_k=mtp_head_k, log=log)
         # Wait until all 40 dense_LXX.safetensors files are visible before writing index
         for dl in range(s.args.n_layers):
             dp = os.path.join(args.dense_out, f"dense_L{dl:02d}.safetensors")
