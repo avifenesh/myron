@@ -89,40 +89,41 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
 
 
 class _HeldOutSpans:
-    """Word spans of held-out text, with the number of eval rows that hold each."""
+    """Word spans of held-out text, with the number of eval questions that each comes with."""
 
     def __init__(self, k: int) -> None:
         self.k = k
-        self.rows: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
-        self.frequency: Counter[bytes] = Counter()
+        self.rows: dict[tuple[str, ...], set[str]] = {}
 
-    def add_row(self, texts: Sequence[str], beside: Sequence[str] = ()) -> None:
-        """Index the texts of one eval row. `beside` is the rest of that row."""
-        row = tuple(texts), tuple(beside)
-        # Repeated samples of one task are one row, or the task would pass for a wrapper.
-        if texts and row not in self.rows:
-            self.rows.add(row)
-            # Count each span only once per eval row even when several turns repeat it.
-            self.frequency.update({gram for s in texts for gram in word_shingles(s, self.k)})
+    def add_row(self, question: Sequence[str], texts: Sequence[str]) -> None:
+        """Index the texts of one eval row under its question.
+
+        Repeated samples of one question are one row, or the question would pass for a wrapper.
+        """
+        if texts:
+            self.rows.setdefault(tuple(question or texts), set()).update(texts)
 
     def split(self, min_rows: int, longest: float) -> tuple[set[bytes], set[bytes]]:
         """Return the spans that are evidence of a leak, and the wrapper: runs that many eval rows share.
 
         A shared run of more than `longest` words is evidence too.
         """
+        frequency: Counter[bytes] = Counter()
+        for texts in self.rows.values():
+            frequency.update({gram for s in texts for gram in word_shingles(s, self.k)})
         cap = max(min_rows, int(0.20 * len(self.rows)))
-        wrapper = {gram for gram, count in self.frequency.items() if count >= cap} if len(self.rows) >= 8 else set()
+        wrapper = {gram for gram, count in frequency.items() if count >= cap} if len(self.rows) >= 8 else set()
         if not wrapper:
-            return set(self.frequency), wrapper
-        for text in {s for texts, _ in self.rows for s in texts}:
+            return set(frequency), wrapper
+        for text in set().union(*self.rows.values()):
             # The spans of one block of text have the same count. The wrapper around a passage has a higher one.
-            for count, run in groupby(word_spans(text, self.k), key=self.frequency.__getitem__):
+            for count, run in groupby(word_spans(text, self.k), key=frequency.__getitem__):
                 block = list(run)
                 if count >= cap and len(block) + self.k - 1 > longest:
                     # The outer spans can be part wrapper, so only the inside of the passage is evidence.
                     edge = min(self.k - 1, (len(block) - 1) // 2)
                     wrapper.difference_update(block[edge : len(block) - edge])
-        return self.frequency.keys() - wrapper, wrapper
+        return frequency.keys() - wrapper, wrapper
 
 
 def run_leak_audit(
@@ -176,9 +177,10 @@ def run_leak_audit(
                 hex_guard.register_held_out_text(item.raw_hex)
             if item.explicit:
                 explicit.update(gram for s in item.semantic for gram in word_shingles(s, shingle_k))
-            texts = ([] if item.explicit else item.semantic) + long(item.outputs + item.other)
-            content.add_row(texts)
-            settings.add_row(long(item.system), beside=texts)
+            other = long(item.other)
+            question = item.semantic + other
+            content.add_row(question, ([] if item.explicit else item.semantic) + long(item.outputs) + other)
+            settings.add_row(question, long(item.system))
 
     tasks, task_wrapper = content.split(boilerplate_min_eval_df, _WRAPPER_WORDS)
     # A system prompt that many eval rows share is a setting, however long it is.

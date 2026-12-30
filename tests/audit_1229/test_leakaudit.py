@@ -344,12 +344,29 @@ def test_a_wrapper_around_a_shared_passage_is_still_a_wrapper(tmp_path, ask):
     assert not copied.passed and copied.shingle_hits == 1
 
 
-def test_repeated_samples_of_a_task_are_no_wrapper(tmp_path):
+@pytest.mark.parametrize("answer_words", [1, 30])
+def test_repeated_samples_of_a_task_are_no_wrapper(tmp_path, answer_words):
     tasks = [_filler(seed, 25) for seed in range(4)]
-    held = [{"id": f"{t}-{sample}", "prompt": task} for t, task in enumerate(tasks) for sample in range(8)]
+    held = [
+        {"id": f"{t}-{sample}", "prompt": task, "response": _filler(100 + 10 * t + sample, answer_words)}
+        for t, task in enumerate(tasks)
+        for sample in range(8)
+    ]
     leaked = {"id": "t1", "prompt": "Solve this. " + tasks[0], "response": "ok"}
     receipt = _audit(tmp_path, [leaked], held)
     assert not receipt.passed and receipt.shingle_hits == 1
+    copied = {"id": "t1", "prompt": "Solve this", "response": held[9]["response"]}
+    assert _audit(tmp_path, [copied], held).shingle_hits == (answer_words == 30)
+
+
+def test_one_question_about_many_documents_is_a_wrapper(tmp_path):
+    ask = "Which two people signed the agreement in the text below and in which year did they sign it?"
+    held = [{"id": f"e{i}", "question": ask, "context": _filler(i, 60)} for i in range(20)]
+    own = {"id": "t1", "prompt": f"{ask} {_filler(50, 60)}", "response": "ok"}
+    receipt = _audit(tmp_path, [own], held)
+    assert receipt.passed and receipt.boilerplate_only_rows == 1
+    copied = {"id": "t1", "prompt": f"{ask} {held[3]['context']}", "response": "ok"}
+    assert _audit(tmp_path, [copied], held).shingle_hits == 1
 
 
 # R2-10: rows without a single word
