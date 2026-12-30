@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from types import SimpleNamespace
 
@@ -134,6 +135,82 @@ def test_recipe_trains_when_the_longest_clip_is_silent(torchaudio_calls) -> None
     loss.backward()
     assert torchaudio_calls == [(1, 10, 3, 7)]
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+# ---------------------------------------------------------------------------
+# RC2-1: the encoder read the padding of a batch, so a clip's loss and transcript changed with it.
+# ---------------------------------------------------------------------------
+
+FILLS = [0.0, 1e4, float("nan")]
+
+
+@pytest.mark.parametrize("fill", FILLS)
+@pytest.mark.parametrize("lookahead", [0, 3, 6, 13])
+def test_a_clip_encodes_the_same_alone_and_in_a_padded_batch(lookahead, fill) -> None:
+    model, clips = _asr(), _clips()
+    batch = _batch(clips, [[]] * len(clips), fill=fill)
+    encoded = model.encode(batch.mel_features, lookahead, batch.mel_lengths)
+    assert torch.equal(model.encode(batch.mel_features, lookahead, mel_lengths=batch.mel_lengths), encoded)
+    for frames, clip, n in zip(encoded, clips, model.subsampled_lengths(batch.mel_lengths).tolist()):
+        alone = model.encode(clip[None], lookahead)[0]
+        assert len(alone) == n
+        torch.testing.assert_close(frames[:n], alone, rtol=0, atol=1e-10)
+        assert not frames[n:].any()
+
+
+def _attention_of_torch_2_4(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False):
+    """Plain softmax: a query without any key becomes NaN, also in the gradient. Newer versions return zeros."""
+    return (q @ k.mT / math.sqrt(q.shape[-1]) + attn_mask).softmax(-1) @ v
+
+
+@pytest.mark.parametrize("oldest_torch", [False, True])
+@pytest.mark.parametrize("fill", FILLS)
+def test_a_training_step_does_not_depend_on_the_padding(monkeypatch, fill, oldest_torch) -> None:
+    model, clips, texts = _asr(), _clips(), [[2, 3], [1], [4, 4, 5], [], [6]]
+    if oldest_torch:
+        monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", _attention_of_torch_2_4)
+
+    def step(batch: AudioRnntBatch) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
+        model.zero_grad()
+        batch.mel_features.requires_grad_()
+        loss, _ = _recipe(model).forward_and_loss(TorchTrainState(model=model), batch)
+        loss.backward()
+        return loss.detach(), [p.grad.clone() for p in model.parameters()], batch.mel_features.grad
+
+    losses, grads, mel_grads = zip(*(step(_batch([c], [t], frames=len(c))) for c, t in zip(clips, texts)))
+    loss, grad, mel_grad = step(_batch(clips, texts, fill=fill))
+    torch.testing.assert_close(loss, torch.stack(losses).mean(), rtol=1e-6, atol=0)
+    for together, alone in zip(grad, zip(*grads)):
+        torch.testing.assert_close(together, torch.stack(alone).mean(0), rtol=0, atol=1e-6)
+    for together, alone in zip(mel_grad, mel_grads):
+        n = alone.shape[1]
+        torch.testing.assert_close(together[:n], alone[0] / len(clips), rtol=0, atol=1e-6)
+        assert not together[n:].any()
+
+
+@pytest.mark.parametrize("fill", FILLS)
+def test_transcript_and_slice_score_do_not_depend_on_the_padding(fill) -> None:
+    model, clips = _asr(), _clips()
+    alone = [model.greedy_decode(clip[None], torch.tensor([len(clip)]))[0] for clip in clips]
+    assert all(alone)
+    # The references are the transcripts of the single clips, so any difference costs score.
+    batch = _batch(clips, alone, fill=fill)
+    assert model.greedy_decode(batch.mel_features, batch.mel_lengths) == alone
+    assert _recipe(model).evaluate_slice(TorchTrainState(model=model), "dev", [batch]).score == 1.0
+
+
+def test_a_clip_without_frames_does_not_depend_on_the_padding() -> None:
+    model, lengths = _asr(), torch.tensor([0, 40])
+    mel = torch.randn(2, 40, N_MELS, dtype=torch.float64)
+    encoded = model.encode(mel, 3, lengths)
+    mel[0] = float("nan")
+    assert torch.equal(model.encode(mel, 3, lengths), encoded)
+    assert not encoded[0, 1:].any()
+
+
+def test_lengths_of_a_batch_without_padding_change_nothing() -> None:
+    model, mel = _asr(), torch.randn(3, 60, N_MELS, dtype=torch.float64)
+    assert torch.equal(model.encode(mel, 3, torch.tensor([60, 60, 60])), model.encode(mel, 3))
 
 
 # ---------------------------------------------------------------------------

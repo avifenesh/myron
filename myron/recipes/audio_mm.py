@@ -65,6 +65,16 @@ def build_multichunk_streaming_mask(
     return ~allowed
 
 
+def _past_end(lengths: Tensor, num_frames: int) -> Tensor:
+    """[B, num_frames], True for the padding behind each clip."""
+    return torch.arange(num_frames, device=lengths.device) >= lengths.unsqueeze(1)
+
+
+def _strided_frames(num_frames: Tensor) -> Tensor:
+    """Output frames of one subsampling convolution (kernel 3, stride 2, padding 1)."""
+    return (num_frames + 2 * 1 - 3) // 2 + 1
+
+
 class StreamingFastConformerRNNT(nn.Module):
     """Lightweight pure-PyTorch multi-chunk streaming FastConformer-RNNT (zero NeMo dependency)."""
 
@@ -125,11 +135,11 @@ class StreamingFastConformerRNNT(nn.Module):
         self.joint_out = nn.Linear(d_joint, vocab_size, bias=True)
 
     def subsampled_lengths(self, mel_lengths: Tensor) -> Tensor:
-        l1 = (mel_lengths + 2 * 1 - 3) // 2 + 1
-        l2 = (l1 + 2 * 1 - 3) // 2 + 1
-        return l2.clamp(min=1).to(torch.int32)
+        return _strided_frames(_strided_frames(mel_lengths)).clamp(min=1).to(torch.int32)
 
-    def encode(self, mel_features: Tensor, lookahead_frames: int = 3) -> Tensor:
+    def encode(
+        self, mel_features: Tensor, lookahead_frames: int = 3, mel_lengths: Tensor | None = None
+    ) -> Tensor:
         """Encode mel frames [B, T_mel, F] to [B, T_enc, D], one encoder frame per 4 mel frames.
 
         A frame sees its own chunk of lookahead_frames + 1 frames, 64 frames to the left and nothing after the chunk,
@@ -137,33 +147,59 @@ class StreamingFastConformerRNNT(nn.Module):
         needs its own 4 * (lookahead_frames + 1) mel frames and no later one, which is 40 / 160 / 280 / 560 ms for a
         look-ahead of 0 / 3 / 6 / 13 at a 10 ms hop. The 3 mel frames that the two strided convolutions read past the
         centre of a frame are part of that.
+
+        With mel_lengths [B] a clip encodes as it does alone, whatever pads it, and frames past its end are zero.
         """
-        # mel_features: [B, T_mel, F] -> Conv1d expects [B, F, T_mel]
-        w_dt = self.enc_proj.weight.dtype
-        x = self.subsample(mel_features.to(w_dt).transpose(1, 2)).transpose(1, 2)  # [B, T_enc, D]
+        # Conv1d expects [B, F, T_mel]
+        x = mel_features.to(self.enc_proj.weight.dtype).transpose(1, 2)
+        if mel_lengths is not None and bool((mel_lengths >= x.shape[2]).all()):
+            mel_lengths = None  # Without padding one [T, T] mask serves every clip.
+        if mel_lengths is None:
+            x = self.subsample(x)
+        else:
+            lengths = mel_lengths.to(x.device)
+            for layer in self.subsample:
+                if isinstance(layer, nn.Conv1d):
+                    # The last frame of a clip reads one frame past it, in either convolution.
+                    x = x.masked_fill(_past_end(lengths, x.shape[2]).unsqueeze(1), 0.0)
+                    lengths = _strided_frames(lengths)
+                x = layer(x)
+        x = x.transpose(1, 2)  # [B, T_enc, D]
         mask = build_multichunk_streaming_mask(
             x.shape[1], chunk_frames=lookahead_frames + 1, lookahead_frames=0, device=x.device
         )
+        if mel_lengths is not None:
+            pad = _past_end(self.subsampled_lengths(mel_lengths).to(x.device), x.shape[1])  # [B, T_enc]
+            # A padded frame may have no other key than itself, and a row without any key can turn into NaN.
+            own = torch.eye(x.shape[1], dtype=torch.bool, device=x.device)
+            mask = (mask | pad.unsqueeze(1)) & ~own
+            # One float mask for all layers: each would convert a boolean one and keep its copy for the backward.
+            mask = x.new_zeros(mask.shape).masked_fill_(mask, -torch.inf)
+            mask = mask.repeat_interleave(self.enc_attns[0].num_heads, dim=0)  # [B * n_heads, T_enc, T_enc]
+            pad = pad.unsqueeze(2)
         for ln1, attn, conv, ln2, ffn in zip(
             self.enc_norms1, self.enc_attns, self.enc_convs, self.enc_norms2, self.enc_ffns
         ):
             h = ln1(x)
             ao, _ = attn(h, h, h, attn_mask=mask, need_weights=False)
             x = x + ao
+            if mel_lengths is not None:
+                x = x.masked_fill(pad, 0.0)
             # Causal depthwise conv inside encoder block so future frames never leak past mask
             c_in = F.pad(x.transpose(1, 2), (2, 0))
             c_out = F.conv1d(c_in, conv.weight, conv.bias, groups=conv.groups)
             x = x + c_out.transpose(1, 2)
             x = x + ffn(ln2(x))
-        return x
+        return x if mel_lengths is None else x.masked_fill(pad, 0.0)
 
     def forward_joint(
         self,
         mel_features: Tensor,
         targets: Tensor,
         lookahead_frames: int = 3,
+        mel_lengths: Tensor | None = None,
     ) -> Tensor:
-        enc = self.encode(mel_features, lookahead_frames=lookahead_frames)  # [B, T, D_enc]
+        enc = self.encode(mel_features, lookahead_frames, mel_lengths)  # [B, T, D_enc]
         bsz, max_u = targets.shape
         sos = torch.full((bsz, 1), self.blank_id, device=targets.device, dtype=torch.int64)
         pred_in = torch.cat([sos, targets.clamp(min=0).long()], dim=1)  # [B, U+1]
@@ -182,7 +218,7 @@ class StreamingFastConformerRNNT(nn.Module):
         lookahead_frames: int = 3,
         max_symbols_per_frame: int = 4,
     ) -> list[list[int]]:
-        enc = self.encode(mel_features, lookahead_frames=lookahead_frames)
+        enc = self.encode(mel_features, lookahead_frames, mel_lengths)
         enc_lens = self.subsampled_lengths(mel_lengths)
         enc_p = self.enc_proj(enc)
 
@@ -312,7 +348,7 @@ class StreamingRnntRecipe:
     ) -> tuple[Tensor, Mapping[str, float]]:
         model: StreamingFastConformerRNNT = state.model  # type: ignore[assignment]
         la = random.choice(self.lookahead_choices)
-        joint = model.forward_joint(batch.mel_features, batch.targets, lookahead_frames=la)
+        joint = model.forward_joint(batch.mel_features, batch.targets, la, batch.mel_lengths)
         enc_lens = model.subsampled_lengths(batch.mel_lengths)
         loss = int32_safe_rnnt_loss(
             logits=joint,
