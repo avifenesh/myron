@@ -539,10 +539,13 @@ def test_ranks_load_a_cache_from_before_the_change(ranks):
 
 def test_one_gpu_trains_without_a_writable_cache_directory(ranks):
     ranks.cache.chmod(0o555)
-    only = ranks.start(0, ranks=1)
-    assert ranks.until(lambda: only.proc.poll() is not None)
+    only, failing = ranks.start(0, ranks=1), ranks.start(0, ranks=1, build="broken")
+    try:
+        assert ranks.until(lambda: only.proc.poll() is not None and failing.proc.poll() is not None)
+    finally:
+        ranks.cache.chmod(0o755)
     assert "TEACHER" in only.said() and "could not write tok_cache" in only.said()
-    ranks.cache.chmod(0o755)
+    assert "No space left on device" in failing.said().splitlines()[-1]  # its own error, not one about the directory
 
 
 def test_two_runs_that_need_the_same_cache_build_it_once(ranks):
@@ -632,7 +635,8 @@ class _Tether:
             compute_dpace_tether_loss=lambda out, *a, **k: (out.sum(), collections.defaultdict(lambda: 1.0)),
         ).items():
             monkeypatch.setattr(mod, name, stand_in)
-        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=2**36))
+        if not torch.cuda.is_available():
+            monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=2**36))
         monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
         monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
         self.monkeypatch = monkeypatch

@@ -1794,7 +1794,9 @@ def main() -> None:
             n_workers = int(os.environ.get("TETHER_TOK_WORKERS", "0")) or min(32, max(1, (os.cpu_count() or 8) - 2))
             print(f"[train] Building tokenized cache with {n_workers} CPU workers (max_seq_len={args.max_seq_len})...", flush=True)
             ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
-            tok_fail_path.unlink(missing_ok=True)
+            others_wait = args.dp_world_size > 1
+            if others_wait:
+                tok_fail_path.unlink(missing_ok=True)
             try:
                 # Not a multiprocessing.Pool: that one waits forever for the rows of a worker that was killed.
                 pool = concurrent.futures.ProcessPoolExecutor(
@@ -1812,9 +1814,10 @@ def main() -> None:
                 finally:
                     pool.shutdown(cancel_futures=True)
             except BaseException as exc:
-                # Tell the waiting ranks instead of leaving them polling for a cache that never comes.
-                tok_fail_path.parent.mkdir(parents=True, exist_ok=True)
-                tok_fail_path.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                if others_wait:
+                    # Tell the waiting ranks instead of leaving them polling for a cache that never comes.
+                    tok_fail_path.parent.mkdir(parents=True, exist_ok=True)
+                    tok_fail_path.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
                 raise
             def dump(path: str) -> None:
                 with open(path, "wb") as cf:
@@ -1825,7 +1828,7 @@ def main() -> None:
                 _atomic_write(tok_cache_path, dump)
                 print(f"[train] Saved tokenized cache to {tok_cache_path} ({len(tokenized)} rows)", flush=True)
             except Exception as exc:
-                if args.dp_world_size == 1:
+                if not others_wait:
                     print(f"[train] Warning: could not write tok_cache ({exc})", flush=True)
                 else:
                     # The other ranks read the corpus from this file only.
