@@ -4,6 +4,7 @@
 usage: glimmer_panel.py OUT.jsonl [--exclude TEXTS.jsonl]
 --exclude drops every row that shares an exact text or a 12-word run with the given texts (the
 calibration data of the quantizer under test), so the gate never scores text a build was fitted on.
+Every row names its source, the language or else the dataset, so the gate can score all of them alike.
 Needs the datasets package; records each dataset revision.
 """
 import argparse
@@ -48,7 +49,7 @@ def main():
             if value.strip() in exact or shingles(value) & seen:
                 dropped[domain] = dropped.get(domain, 0) + 1
                 continue
-            rows.append({"domain": domain, "text": value})
+            rows.append({"domain": domain, "source": config or name, "text": value})
             kept += 1
             if kept >= limit:
                 break

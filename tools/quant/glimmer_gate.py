@@ -8,9 +8,14 @@ KIND is bf16 (the full-precision release), trained (the INT4 release decoded to 
 trained with), mlx (an import written by myron quant import-glimmer) or rtn4/rtn5/rtn6/rtn8 (the BF16
 release rounded to that many bits on the fly, the floor for a build of our own). Run it with the serving engine's
 Python so the layers are the ones oMLX serves. Logits are computed in float32 for both sides.
+
+hidden scores --windows windows from each domain of the panel. Every source in a domain, such as a language, gives the
+same number of tokens, taken at even offsets over all its rows. The run file and the report of compare name this
+selection and count the tokens per source.
 """
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -22,6 +27,10 @@ from myron.quant.glimmer import Checkpoint, _Module, mlx_name, modules, receipt_
 
 BOS = 200000
 LM = "model.language_model."
+# How panel_ids chose the text of a run. Older run files name no selection: they hold the first tokens of each domain,
+# which left out the languages late in the panel.
+SELECTION = "even-offsets-v2"
+FIRST_TOKENS = "first-tokens-v1"
 
 
 def engine():
@@ -149,35 +158,54 @@ def filled(source, module, prefix):
     return source.fill(module, prefix) or module
 
 
+def shares(sizes, need):
+    """Split need tokens evenly over the sources. One that is too short gives all it has, and the others the rest."""
+    out, left = [0] * len(sizes), need
+    for done, i in enumerate(sorted(range(len(sizes)), key=sizes.__getitem__)):
+        out[i] = min(sizes[i], left // (len(sizes) - done))
+        left -= out[i]
+    return out
+
+
 def panel_ids(path, tokenizer_file, per_domain, length):
+    """The windows to score, the domain of each, and the tokens every source gave: {domain: {source: tokens}}.
+
+    A source's share is cut where a window ends, and the pieces sit at even offsets over all its rows. Panels written
+    before the rows named their source count as one source per domain.
+    """
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(str(tokenizer_file))
-    texts = {}
+    panel, width = {}, length - 1
     with open(path, encoding="utf-8") as fh:
         next(fh)
         for line in fh:
             row = json.loads(line)
-            texts.setdefault(row["domain"], []).append(row["text"])
-    ids, domains = [], []
-    for domain, items in texts.items():
-        stream = []
-        for text in items:
-            stream += tok.encode(text, add_special_tokens=False).ids
-            if len(stream) >= per_domain * (length - 1):
-                break
-        if len(stream) < per_domain * (length - 1):
-            raise ValueError(f"{domain}: only {len(stream)} tokens")
-        for w in range(per_domain):
-            ids.append([BOS] + stream[w * (length - 1):(w + 1) * (length - 1)])
-            domains.append(domain)
-    return np.array(ids, dtype=np.int32), domains
+            stream = panel.setdefault(row["domain"], {}).setdefault(row.get("source", "unnamed"), [])
+            stream += tok.encode(row["text"], add_special_tokens=False).ids
+    ids, domains, sources = [], [], {}
+    for domain, streams in panel.items():
+        sizes, need = [len(s) for s in streams.values()], per_domain * width
+        if sum(sizes) < need:
+            raise ValueError(f"{domain}: only {sum(sizes)} tokens")
+        sources[domain] = dict(zip(streams, shares(sizes, need)))
+        text = []
+        for source, stream in streams.items():
+            at, share = len(text), sources[domain][source]
+            cuts = [at, *range(at - at % width + width, at + share, width), at + share]
+            pieces, spare = len(cuts) - 1, len(stream) - share
+            for j in range(pieces):
+                start = cuts[j] - at + spare * (2 * j + 1) // (2 * pieces)
+                text += stream[start:start + cuts[j + 1] - cuts[j]]
+        ids += [[BOS] + text[lo:lo + width] for lo in range(0, need, width)]
+        domains += [domain] * per_domain
+    return np.array(ids, dtype=np.int32), domains, sources
 
 
 def run_hidden(args):
     language, TextConfig = engine()
     cfg = TextConfig.from_dict(json.loads((Path(args.dir) / "config.json").read_text())["text_config"])
     source = KINDS[args.kind](args.dir)
-    ids, domains = panel_ids(args.panel, Path(args.dir) / "tokenizer.json", args.windows, args.length)
+    ids, domains, sources = panel_ids(args.panel, Path(args.dir) / "tokenizer.json", args.windows, args.length)
     started = time.time()
     emb = filled(source, nn.Embedding(cfg.vocab_size, cfg.hidden_size), LM + "embed_tokens.")
     norm = language.RMSNormNoScale(cfg.rms_norm_eps)
@@ -206,7 +234,8 @@ def run_hidden(args):
         raise SystemExit("non-finite hidden states")
     mx.save_safetensors(args.out, {"hidden": hidden, "ids": mx.array(ids)},
                         metadata={"domains": json.dumps(domains), "kind": args.kind, "dir": receipt_path(args.dir),
-                                  "batch": str(args.batch), "seconds": f"{time.time() - started:.1f}"})
+                                  "batch": str(args.batch), "seconds": f"{time.time() - started:.1f}",
+                                  "selection": SELECTION, "sources": json.dumps(sources)})
     print(json.dumps({"out": args.out, "windows": len(ids), "length": args.length,
                       "peak_gib": mx.get_peak_memory() / 2**30, "seconds": time.time() - started}))
 
@@ -223,7 +252,14 @@ def run_compare(args):
     _, TextConfig = engine()
     cfg = TextConfig.from_dict(json.loads((Path(args.ref_dir) / "config.json").read_text())["text_config"])
     ref, meta = mx.load(args.ref_run, return_metadata=True)
-    got = mx.load(args.run)
+    got, got_meta = mx.load(args.run, return_metadata=True)
+    selection, other = (m.get("selection", FIRST_TOKENS) for m in (meta, got_meta))
+    if selection != other:
+        raise SystemExit(f"{args.ref_run} scored {selection} windows and {args.run} scored {other} windows. "
+                         "Run hidden again for the older one, on the same panel")
+    if selection == FIRST_TOKENS:
+        print("warning: both runs scored only the first tokens of each domain, so languages late in the panel are "
+              "missing. Run hidden again on both sides to score every source", file=sys.stderr)
     if not mx.array_equal(ref["ids"], got["ids"]).item():
         raise SystemExit("the two runs scored different tokens")
     ids = ref["ids"]
@@ -260,7 +296,8 @@ def run_compare(args):
 
     every = np.arange(ids.shape[0])
     report = {"reference": {"kind": args.ref_kind, "dir": receipt_path(args.ref_dir)},
-              "candidate": {"kind": args.kind, "dir": receipt_path(args.dir)}, "all": stats(every),
+              "candidate": {"kind": args.kind, "dir": receipt_path(args.dir)}, "selection": selection,
+              "sources": json.loads(meta.get("sources", "null")), "all": stats(every),
               "domains": {d: stats(every[np.array(domains) == d]) for d in dict.fromkeys(domains)}}
     Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["all"]))
@@ -274,7 +311,7 @@ def main():
     h.add_argument("dir")
     h.add_argument("--panel", required=True)
     h.add_argument("--out", required=True)
-    h.add_argument("--windows", type=int, default=16, help="windows per domain")
+    h.add_argument("--windows", type=int, default=16, help="windows per domain, shared evenly by its sources")
     h.add_argument("--length", type=int, default=512)
     h.add_argument("--batch", type=int, default=8)
     h.set_defaults(func=run_hidden)

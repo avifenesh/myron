@@ -16,6 +16,7 @@ import threading
 import types
 import urllib.error
 import urllib.request
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from statistics import median
@@ -439,3 +440,214 @@ def test_choice_report_refuses_a_panel_from_an_unknown_script(name, refit):
     run["code"][name] = "3" * 64
     with pytest.raises(ValueError, match="choice identity"):
         refit.choices(run, *rest)
+
+
+# ---------------------------------------------------------------------------
+# glimmer_gate.py and glimmer_panel.py: a domain's windows cover every source in it, and a run says how they were cut.
+# ---------------------------------------------------------------------------
+
+LANGUAGES = ("he", "ru", "ar", "zh", "de", "ja", "fr", "es")
+
+
+def write_text_panel(folder, domains, named=True):
+    """A panel and its tokenizer. Every token is a word of its own, so an id tells the source and the place in it.
+
+    domains is {domain: {source: tokens}}, in rows of 40 tokens. named=False leaves out the source, as panels did.
+    Returns the paths and the (domain, source, place) of every id.
+    """
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    places = [(d, s, i) for d, sources in domains.items() for s, tokens in sources.items() for i in range(tokens)]
+    tokenizer = Tokenizer(models.WordLevel({"-".join(map(str, p)): n for n, p in enumerate(places)}, unk_token="?"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.save(str(folder / "tokenizer.json"))
+    lines = [json.dumps({"sources": {}})]
+    for d, sources in domains.items():
+        for s, tokens in sources.items():
+            for lo in range(0, tokens, 40):
+                words = " ".join(f"{d}-{s}-{i}" for i in range(lo, min(tokens, lo + 40)))
+                lines.append(json.dumps({"domain": d, "source": s, "text": words} if named else {"domain": d, "text": words}))
+    (folder / "panel.jsonl").write_text("\n".join(lines) + "\n")
+    return folder / "panel.jsonl", folder / "tokenizer.json", places
+
+
+def places_scored(gate, folder, domains, windows, length, named=True):
+    """What panel_ids picks: {(domain, source): the places it took, in order}, and the token counts it reports."""
+    panel, tokenizer, places = write_text_panel(folder, domains, named)
+    ids, labels, *counts = gate.panel_ids(panel, tokenizer, windows, length)
+    assert ids.shape == (windows * len(domains), length) and (ids[:, 0] == gate.BOS).all()
+    assert labels == [d for d in domains for _ in range(windows)]
+    taken = {(d, s): [] for d, sources in domains.items() for s in sources}
+    for row, label in zip(ids[:, 1:].tolist(), labels):
+        for d, s, place in map(places.__getitem__, row):
+            assert d == label
+            taken[d, s].append(place)
+    return taken, counts
+
+
+@pytest.mark.parametrize("windows, length", [(16, 512), (4, 4096), (3, 1000)])
+def test_gate_gives_every_source_the_same_share_at_even_offsets(windows, length, mlx, tmp_path):
+    domains = {"prose": {"wiki": 40000}, "multilingual": dict.fromkeys(LANGUAGES, 2400)}
+    taken, counts = places_scored(script("glimmer_gate"), tmp_path, domains, windows, length)
+    need = windows * (length - 1)
+    assert {s: len(p) for (_, s), p in taken.items()} == {"wiki": need, **{
+        s: pytest.approx(need / 8, abs=1) for s in LANGUAGES}}
+    for (domain, source), place in taken.items():
+        tokens = domains[domain][source]
+        assert place == sorted(set(place))  # nothing twice, and in reading order
+        # The text left out is spread around the pieces, half as much before the first and after the last.
+        gaps = [b - a - 1 for a, b in zip([-1, *place], [*place, tokens]) if b - a > 1]
+        assert gaps[0] == pytest.approx(gaps[-1], abs=1)
+        assert all(gap == pytest.approx(2 * gaps[0], abs=1) for gap in gaps[1:-1])
+    assert counts == [{d: {s: len(taken[d, s]) for s in sources} for d, sources in domains.items()}]
+
+
+def test_gate_fills_up_a_short_source_from_the_others(mlx, tmp_path):
+    domains = {"multilingual": {"he": 2400, "ru": 300, "ar": 2400, "zh": 1000}}
+    taken, _ = places_scored(script("glimmer_gate"), tmp_path, domains, 8, 512)
+    # 4,088 tokens: all 300 of ru, all 1,000 of zh, the rest in halves.
+    assert {s: len(p) for (_, s), p in taken.items()} == {"he": 1394, "ru": 300, "ar": 1394, "zh": 1000}
+
+
+def test_gate_reads_a_panel_whose_rows_name_no_source(mlx, tmp_path):
+    domains = {"multilingual": dict.fromkeys(LANGUAGES, 2400)}
+    taken, counts = places_scored(script("glimmer_gate"), tmp_path, domains, 16, 512, named=False)
+    assert sum(map(len, taken.values())) == 16 * 511 and min(map(len, taken.values())) > 511
+    assert counts == [{"multilingual": {"unnamed": 16 * 511}}]
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_gate_refuses_a_domain_with_too_few_tokens(named, mlx, tmp_path):
+    panel, tokenizer, _ = write_text_panel(tmp_path, {"multilingual": {"he": 300, "ru": 200}}, named)
+    with pytest.raises(ValueError, match="multilingual: only 500 tokens"):
+        script("glimmer_gate").panel_ids(panel, tokenizer, 1, 512)
+
+
+class NoLayers:
+    """A checkpoint with an embedding, a head and nothing between them, drawn from the name of its directory."""
+
+    def __init__(self, root):
+        rng = np.random.default_rng(sum(Path(root).name.encode()))
+        self.table = rng.standard_normal((97, 8)).astype(np.float32)
+        self.weight = rng.standard_normal((800, 8)).astype(np.float16)
+
+    def fill(self, module, prefix):
+        return {"model.language_model.embed_tokens.": lambda ids: self.table[ids % 97],
+                "model.language_model.norm.": lambda h: h, "lm_head.": self}[prefix]
+
+    def parameters(self):
+        return self.weight
+
+    def __call__(self, h):
+        return h @ self.weight.T
+
+
+@pytest.fixture
+def gate(mlx, monkeypatch, tmp_path):
+    """Two scored runs, ref.safetensors and build.safetensors, and a function that runs the gate's command line."""
+    gate = script("glimmer_gate")
+    config = SimpleNamespace(vocab_size=800, hidden_size=8, rms_norm_eps=1e-5, num_hidden_layers=0, output_multiplier=1.0,
+                             final_logit_softcapping=30.0)
+    language = SimpleNamespace(RMSNormNoScale=lambda eps: lambda h: h)
+    monkeypatch.setattr(gate, "engine", lambda: (language, SimpleNamespace(from_dict=lambda d: config)))
+    monkeypatch.setattr(gate, "nn", SimpleNamespace(**dict.fromkeys(("Embedding", "RMSNorm", "Linear"), lambda *a, **k: None)))
+    gate.KINDS.update(bf16=NoLayers, mlx=NoLayers)
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["glimmer_gate.py", *map(str, argv)])
+        gate.main()
+
+    panel, tokenizer, _ = write_text_panel(
+        tmp_path, {"prose": {"wiki": 400}, "multilingual": {"he": 100, "ru": 100, "ar": 100, "zh": 100}})
+    for name, kind in (("ref", "bf16"), ("build", "mlx")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.json").write_text('{"text_config": {}}')
+        (tmp_path / name / "tokenizer.json").write_bytes(tokenizer.read_bytes())
+        run("hidden", kind, tmp_path / name, "--panel", panel, "--windows", 2, "--length", 101, "--out",
+            tmp_path / f"{name}.safetensors")
+    monkeypatch.chdir(tmp_path)
+    return gate, run
+
+
+COMPARE = ("compare", "bf16", "ref", "ref.safetensors", "mlx", "build", "build.safetensors", "--out", "report.json")
+
+
+def as_older_run(name):
+    """Rewrite a run file as the gate wrote it before it recorded how the windows were chosen."""
+    from safetensors import safe_open
+    from safetensors.numpy import save_file
+
+    with safe_open(name, "np") as fh:
+        arrays, metadata = {k: fh.get_tensor(k) for k in fh.keys()}, fh.metadata()
+    save_file(arrays, name, metadata={k: metadata[k] for k in ("domains", "kind", "dir", "batch", "seconds")})
+
+
+def test_gate_report_names_the_selection_and_counts_every_source(gate, capsys):
+    gate, run = gate
+    run(*COMPARE)
+    report = json.loads(Path("report.json").read_text())
+    assert report["selection"] == gate.SELECTION != gate.FIRST_TOKENS
+    assert report["sources"] == {"prose": {"wiki": 200}, "multilingual": {"he": 50, "ru": 50, "ar": 50, "zh": 50}}
+    assert report["all"]["positions"] == 400 and report["all"]["kl_mean"] > 0
+    assert {d: s["positions"] for d, s in report["domains"].items()} == {"prose": 200, "multilingual": 200}
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_gate_compares_two_older_runs_with_a_warning(gate, capsys):
+    gate, run = gate
+    run(*COMPARE)
+    new = json.loads(Path("report.json").read_text())
+    as_older_run("ref.safetensors")
+    as_older_run("build.safetensors")
+    run(*COMPARE)
+    old = json.loads(Path("report.json").read_text())
+    assert old == {**new, "selection": gate.FIRST_TOKENS, "sources": None}
+    assert "only the first tokens of each domain" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("older", ["ref.safetensors", "build.safetensors"])
+def test_gate_refuses_runs_with_different_selections_before_loading_a_head(older, gate, monkeypatch):
+    gate, run = gate
+    as_older_run(older)
+    monkeypatch.setattr(gate, "head_of", lambda *args: pytest.fail("a head was loaded"))
+    with pytest.raises(SystemExit) as stop:
+        run(*COMPARE)
+    assert all(word in stop.value.code for word in ("ref.safetensors", "build.safetensors", gate.SELECTION,
+                                                    gate.FIRST_TOKENS, "Run hidden again"))
+    assert not Path("report.json").exists()
+
+
+def test_panel_rows_name_their_language_or_dataset(mlx, monkeypatch, tmp_path):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    class Rows:
+        def __init__(self, name, config, split, revision):
+            self.text = " ".join([config or name] * 40)
+
+        def __len__(self):
+            return 60200
+
+        def __getitem__(self, index):
+            return {"text": self.text, "prompt": self.text, "canonical_solution": "", "target": self.text,
+                    "system": "SYSTEM: You are helpful. -" + self.text, "chat": ""}
+
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=Rows))
+    module = script("glimmer_panel")
+    monkeypatch.setattr(module, "HfApi", lambda: SimpleNamespace(dataset_info=lambda name: SimpleNamespace(sha="0" * 40)))
+    monkeypatch.setattr(sys, "argv", ["glimmer_panel.py", str(tmp_path / "panel.jsonl")])
+    module.main()
+    header, *rows = map(json.loads, (tmp_path / "panel.jsonl").read_text().splitlines())
+    assert set(header) == {"sources", "excluded_rows", "exclude"}
+    assert all(set(r["text"].split()) == {r["source"]} for r in rows)
+    kept = {"prose": {"wikitext-2-raw-v1": 2000}, "code": {"evalplus/humanevalplus": 164},
+            "multilingual": dict.fromkeys(module.LANGS, 60), "tools": {"glaiveai/glaive-function-calling-v2": 120}}
+    assert Counter((r["domain"], r["source"]) for r in rows) == {(d, s): n for d, v in kept.items() for s, n in v.items()}
+
+    words = [s for v in kept.values() for s in v]
+    tokenizer = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="?"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    ids, labels, sources = script("glimmer_gate").panel_ids(tmp_path / "panel.jsonl", tmp_path / "tokenizer.json", 8, 512)
+    counts = Counter(words[i] for i in ids[:, 1:].reshape(-1).tolist())
+    assert {d: {s: counts[s] for s in v} for d, v in kept.items()} == sources
+    assert set(sources["multilingual"].values()) == {511}
