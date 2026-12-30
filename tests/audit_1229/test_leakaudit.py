@@ -363,6 +363,24 @@ def test_a_row_without_a_known_question_is_not_certified(tmp_path, held, columns
         assert receipt.unauditable_rows == 1 and receipt.unread_fields == columns
 
 
+@pytest.mark.parametrize("words", [7, 40])
+@pytest.mark.parametrize("roles", [("system",), ("developer",), ("system", "assistant")], ids="+".join)
+def test_a_question_column_without_a_user_turn_is_compared(tmp_path, roles, words):
+    def rows(side):
+        chats = ([{"role": role, "content": _filler(f"{role}{i}", words)} for role in roles] for i in range(20))
+        return [{"id": f"{side}{i}", "prompt": chat} for i, chat in enumerate(chats)]
+
+    for options in ({}, {"audit_field": "prompt"}):
+        receipt = _audit(tmp_path, rows("t"), rows("e"), **options)
+        assert not receipt.passed and receipt.exact_text_hits == 20
+
+
+def test_an_object_that_names_the_assistant_is_compared_in_a_question_column(tmp_path):
+    asked = {"role": "assistant", "goal": _filler(1, 7)}
+    receipt = _audit(tmp_path, [{"id": "t1", "input": asked}], [{"id": "e1", "input": asked}])
+    assert not receipt.passed and receipt.exact_text_hits == 1
+
+
 def test_naming_the_field_audits_the_row(tmp_path):
     leak = {"id": "t1", "prompt": TASK, "response": "x"}
     for held in ({"id": "e1", "problem": TASK, "solution": "x"}, {"problem": TASK, "solution": "x"}):

@@ -397,6 +397,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
             add(turn, "unknown")
 
     unknown: dict[str, list[str]] = {}
+    told: list[str] = []  # What the system and the model say in a question column.
     for column in (*_COLUMNS, *(c for c in row if c not in _COLUMNS and c not in _LABELS)):
         value = row.get(column)
         if value is None:
@@ -404,8 +405,11 @@ def read_row(row: Mapping[str, Any]) -> RowText:
         before = len(found["unknown"])
         if column in _COLUMNS:
             writer = _COLUMNS[column]
+            marks = {side: len(found[side]) for side in ("system", "outputs")}
             # The numbers of a system column are the limits and defaults of its tools.
             add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer, writer != "system")
+            if writer == "inputs":
+                told += [text for side, mark in marks.items() for text in found[side][mark:]]
             # Answers stored as messages are no chat. Their question is in another column.
             writers.discard("outputs")
         else:
@@ -426,6 +430,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     complete = "outputs" in writers and writers.isdisjoint(("inputs", "unknown"))
     if not (found["inputs"] or silent or complete):
         unread = tuple(column for column, texts in unknown.items() if any(map(_is_prose, texts)))
+    if not (found["inputs"] or silent or unread or found["media"]):
+        found["inputs"] += told  # A question column without a user turn: its text is the task.
     found["other"] += found.pop("unknown")
     return RowText(*(list(dict.fromkeys(texts)) for texts in found.values()), unread)
 
