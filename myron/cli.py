@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import torch
 
@@ -48,6 +50,106 @@ def _shares_eval_text(texts: Sequence[str], eval_jsonl: str | Path, shingle_k: i
     return any(len(p.split()) >= 4 and f" {p} " in held for p in prompts)
 
 
+# train_causal_lm options that do not change what is trained, so a resumed run may change them.
+_NOT_TRAINING = frozenset(
+    {
+        "out_dir", "total_steps", "chunk_size", "gradient_checkpointing", "ckpt_every", "export_peft_dir",
+        "wise_ft_attn_alpha", "wise_ft_mlp_alpha", "mark_shards_used", "clean_used_shards", "audit_shingle_k",
+        "audit_field",
+        # The runner compares the subspace guard itself.
+        "subspace_text", "subspace_energy",
+    }
+)
+# Inputs count by content, not by where they were read from.
+_INPUTS = frozenset({"model_or_id", "tokenizer", "train_jsonl", "shard_dir", "eval_jsonl"})
+
+
+def _batches_sha256(streams: Mapping[str, Iterable[Any]]) -> str:
+    """Digest of named batch streams with every field: token ids, labels, weights and teacher tensors."""
+    digest = hashlib.sha256()
+    for name, batches in streams.items():
+        digest.update(f"{name}\n".encode())
+        for batch in batches:
+            for field in dataclasses.fields(batch):
+                value = getattr(batch, field.name)
+                if isinstance(value, torch.Tensor):
+                    digest.update(f"{field.name} {value.dtype} {tuple(value.shape)}\n".encode())
+                    digest.update(value.cpu().contiguous().numpy().tobytes())
+                else:
+                    digest.update(f"{field.name} {value!r}\n".encode())
+    return digest.hexdigest()
+
+
+def _base_sha256(model: torch.nn.Module) -> str:
+    """Digest of the frozen weights under the names they had before LoRA wrapped them."""
+    from myron.adapters.lora import LoRALinear
+    from myron.backends.torch_cuda.partial_resume import _blocks, _hash_workers
+
+    adapted = {name for name, mod in model.named_modules() if isinstance(mod, LoRALinear)}
+
+    def record(item: tuple[str, torch.nn.Parameter]) -> list[Any]:
+        name, weight = item
+        owner, _, leaf = name.rpartition(".base.")
+        digest = hashlib.sha256()
+        for block in _blocks(weight):
+            digest.update(block.cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+        return [f"{owner}.{leaf}" if owner in adapted else name, str(weight.dtype), list(weight.shape), digest.hexdigest()]
+
+    frozen = [(name, p) for name, p in model.named_parameters() if not p.requires_grad]
+    with ThreadPoolExecutor(_hash_workers()) as pool:
+        records = sorted(pool.map(record, frozen))
+    return hashlib.sha256(json.dumps(records).encode()).hexdigest()
+
+
+def _write_json(path: Path, doc: Mapping[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _claim_run_dir(run_dir: Path, settings: Mapping[str, Any], total_steps: int) -> tuple[int, dict[str, Any]]:
+    """Bind a run directory to one run. Returns the step it continues from and what run_identity.json records.
+
+    The runner resumes any checkpoint in the directory. One that another run wrote would be trained on, or only
+    exported again, under this run's name.
+    """
+    checkpoint = run_dir / "ckpt" / "latest" / "trainer_state.pt"
+    path = run_dir / "run_identity.json"
+    settings = json.loads(json.dumps(settings, default=str))
+    step, changes = 0, []
+    if checkpoint.exists():
+        way_out = f"Use a new --out-dir, or delete {run_dir} to start over"
+        if not path.exists():
+            raise ValueError(
+                f"{checkpoint} has no {path.name}, so nothing says which data and settings it was trained with. {way_out}"
+            )
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        old = saved["settings"]
+        differs = [k for k in sorted(old.keys() | settings.keys()) if old.get(k) != settings.get(k)]
+        if differs:
+            width = {k: 12 if k.endswith("_sha256") else None for k in differs}
+            shown = ", ".join(f"{k} {str(old.get(k))[:width[k]]} -> {str(settings.get(k))[:width[k]]}" for k in differs)
+            raise ValueError(f"{run_dir} holds the checkpoint of a run with other inputs or settings: {shown}. {way_out}")
+        step = int(torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)["step"])
+        if step > total_steps:
+            raise ValueError(f"{checkpoint} is at step {step}, past total_steps={total_steps}. {way_out}")
+        # Steps up to here followed the earlier schedule. A second change at the same step replaces the first.
+        changes, before = saved["total_steps_changes"], saved["total_steps"]
+        if changes and changes[-1]["at_step"] == step:
+            before = changes.pop()["from"]
+        if before != total_steps:
+            changes.append({"at_step": step, "from": before, "to": total_steps})
+        done = " (nothing left to train, exporting again)" if step == total_steps else ""
+        print(f"[train] {run_dir}: resuming at step {step} of {total_steps}{done}", file=sys.stderr)
+    else:
+        # A receipt left here describes an earlier run.
+        (run_dir / "stage_receipt.json").unlink(missing_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    record = {"settings": settings, "total_steps": total_steps, "total_steps_changes": changes}
+    _write_json(path, record)
+    return step, record
+
+
 def _count_rows(rows: str | Path | Sequence[Any]) -> int:
     from myron.data import load_jsonl_rows
 
@@ -71,6 +173,29 @@ def _dropped_eval_rows(
             "remove these rows"
         )
     return {name: n - scored[name] for name, n in sorted(rows.items()) if n > scored[name]}
+
+
+def _finished_receipt(run_dir: Path, receipt: StageReceipt) -> tuple[StageReceipt, int]:
+    """The receipt of a run that was already complete, and the step its last session started from.
+
+    A call that had nothing left to train measured neither a loss nor a training time.
+    """
+    path = run_dir / "stage_receipt.json"
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["completed_steps"] == receipt.completed_steps:
+            fields = {f.name: saved[f.name] for f in dataclasses.fields(StageReceipt)}
+            return StageReceipt(**fields), saved["resumed_from_step"]
+    # That session ended before it could export. Its last loss is in the step log.
+    loss = float("nan")
+    for line in (run_dir / "log.jsonl").read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:  # cut off by a kill
+            continue
+        if row.get("event") == "step" and row["step"] == receipt.completed_steps:
+            loss = row["loss"]
+    return dataclasses.replace(receipt, final_loss=loss), receipt.completed_steps
 
 
 def train_causal_lm(
@@ -123,7 +248,13 @@ def train_causal_lm(
     subspace_energy: float | None = None,
     seed: int = 42,
 ) -> tuple[StageReceipt, Path | None]:
-    """One-call turnkey training & distillation pipeline for any HuggingFace CausalLM (1 GPU or `torchrun` multi-GPU)."""
+    """One-call turnkey training & distillation pipeline for any HuggingFace CausalLM (1 GPU or `torchrun` multi-GPU).
+
+    `out_dir` belongs to one run. The same call resumes its last checkpoint, also with more `total_steps`. Other data,
+    base weights or training settings raise ValueError when there is a checkpoint; `run_identity.json` records them.
+    `seed` fixes the initial adapter, the batch order and every draw during training.
+    """
+    options = dict(locals())
     from myron.adapters.subspace import (
         DEFAULT_ENERGY,
         attach_subspace_guard,
@@ -173,6 +304,8 @@ def train_causal_lm(
 
     dctx = DistContext.detect_and_init()
     try:
+        # The runner seeds after the adapters exist, too late for their initial weights.
+        torch.manual_seed(seed)
         wrapped = wrap_hf_causal_lm(
             model_or_id,
             lora_r=lora_r,
@@ -320,8 +453,29 @@ def train_causal_lm(
             large_slice_tol=large_slice_tol,
             small_slice_tol=small_slice_tol,
         )
+        claim: Any = None
+        if dctx.is_main:
+            settings = {
+                **{k: v for k, v in options.items() if k not in _NOT_TRAINING | _INPUTS},
+                "mode": mode_norm,
+                "world_size": dctx.world_size,
+                "base_sha256": _base_sha256(wrapped.model),
+                "train_sha256": _batches_sha256({"train": recipe.train_batches}),
+                "eval_sha256": _batches_sha256(eval_slices) if eval_slices else None,
+            }
+            try:
+                claim = _claim_run_dir(run_path, settings, total_steps)
+            except ValueError as exc:
+                claim = exc
+        # Every rank has to stop, or the others would wait for rank 0.
+        claim = dctx.broadcast_object(claim)
+        if isinstance(claim, ValueError):
+            raise claim
+        resumed_from, record = claim
         runner = CudaEngineRunner(cfg, gate=gate)
         receipt = runner.run(recipe)
+        if resumed_from == receipt.completed_steps > 0:
+            receipt, resumed_from = dctx.broadcast_object(_finished_receipt(run_path, receipt) if dctx.is_main else None)
 
         exported_peft: Path | None = None
         peft_dest = Path(export_peft_dir) if export_peft_dir is not None else (run_path / "peft_adapter")
@@ -348,25 +502,28 @@ def train_causal_lm(
                 exported_peft = merge_peft_wise_ft(
                     [raw_peft], peft_dest, attn_alpha=a_at, mlp_alpha=a_ml, base=wrapped.model
                 )
-            (run_path / "stage_receipt.json").write_text(
-                json.dumps(
-                    {
-                        **dataclasses.asdict(receipt),
-                        "mode": mode_norm,
-                        "world_size": dctx.world_size,
-                        "dropped_rows": dropped,
-                        "trainable_params": wrapped.trainable_params,
-                        "split_parity_max_err": wrapped.split_parity_max_err,
-                        "hub_kernels": wrapped.hub_kernels,
-                        "checkpointed_layers": wrapped.checkpointed_layers,
-                        "lora_subspace_guard": subspace,
-                        "exported_checkpoint_source": ckpt_source,
-                        "peft_adapter_dir": str(exported_peft),
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
+            _write_json(
+                run_path / "stage_receipt.json",
+                {
+                    **dataclasses.asdict(receipt),
+                    **record["settings"],
+                    "total_steps": total_steps,
+                    "total_steps_changes": record["total_steps_changes"],
+                    # elapsed_seconds covers the steps after this one.
+                    "resumed_from_step": resumed_from,
+                    "warmup_steps": cfg.warmup_steps,
+                    "eval_every": cfg.eval_every,
+                    "ckpt_every": cfg.ckpt_every,
+                    "dropped_rows": dropped,
+                    "base_model": wrapped.base_model_id,
+                    "trainable_params": wrapped.trainable_params,
+                    "split_parity_max_err": wrapped.split_parity_max_err,
+                    "hub_kernels": wrapped.hub_kernels,
+                    "checkpointed_layers": wrapped.checkpointed_layers,
+                    "lora_subspace_guard": subspace,
+                    "exported_checkpoint_source": ckpt_source,
+                    "peft_adapter_dir": str(exported_peft),
+                },
             )
             if shard_dir is not None and (mark_shards_used or clean_used_shards):
                 mark_distill_consumed(
@@ -767,7 +924,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 3. train
     p_tr = sub.add_parser("train", help="Train LoRA/RsLoRA/DoRA via SFT, SMPO/DPO, or 0-GiB-teacher Top-K KD (1 GPU or torchrun)")
     p_tr.add_argument("--model", required=True, help="HuggingFace student model ID or local path")
-    p_tr.add_argument("--out-dir", required=True, help="Run directory for logs, checkpoints, and exported PEFT adapter")
+    p_tr.add_argument(
+        "--out-dir", required=True,
+        help="Run directory for logs, checkpoints, and exported PEFT adapter. The same command resumes its last "
+        "checkpoint; other data, weights or training settings are refused",
+    )
     p_tr.add_argument("--mode", choices=("sft", "smpo", "dpo", "topk_kd"), default="sft")
     p_tr.add_argument(
         "--train-jsonl", default=None,
@@ -781,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--lora-targets", default="all-linear", help="'all-linear' or comma-separated projection suffixes")
     p_tr.add_argument("--use-rslora", action="store_true")
     p_tr.add_argument("--use-dora", action="store_true")
-    p_tr.add_argument("--steps", type=int, default=200)
+    p_tr.add_argument("--steps", type=int, default=200, help="Total optimizer steps; more than before continues a finished run")
     p_tr.add_argument("--lr", type=float, default=1.5e-4)
     p_tr.add_argument("--batch-size", type=int, default=4)
     p_tr.add_argument("--grad-accum", type=int, default=2)
@@ -835,7 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--subspace-energy", type=float, default=None,
         help="Share of the general text's input energy that --subspace-text protects, in (0, 1). Default 0.90",
     )
-    p_tr.add_argument("--seed", type=int, default=42)
+    p_tr.add_argument("--seed", type=int, default=42, help="Seeds the initial adapter, the batch order and training")
     p_tr.set_defaults(func=_cmd_train)
 
     # 4. wise-ft

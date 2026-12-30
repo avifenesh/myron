@@ -121,6 +121,164 @@ def _files(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+# R10-1: a run directory belongs to one run. The runner resumes any checkpoint it finds there.
+
+
+@pytest.mark.parametrize(
+    ("field", "change"),
+    [
+        ("train_sha256", {"train_jsonl": [{**r, "prompt": r["prompt"].replace("alpha", "gamma")} for r in TRAIN]}),
+        ("eval_sha256", {"eval_jsonl": EVAL[:1]}),
+        ("base_sha256", {"base_seed": 1}),
+        ("mode", {"mode": "smpo", "train_jsonl": PAIRS}),
+        ("lr", {"lr": 1e-4}),
+        ("seed", {"seed": 7}),
+        ("weight_decay", {"weight_decay": 0.1}),
+        ("lora_alpha", {"lora_alpha": 4.0}),
+        ("small_slice_tol", {"small_slice_tol": -1.0}),
+    ],
+)
+def test_r10_1_other_inputs_or_settings_do_not_resume(tmp_path, field, change):
+    run = tmp_path / "run"
+    _train(run)
+    before = _files(run)
+    with pytest.raises(ValueError, match=rf"\b{field}\b.* -> .*--out-dir"):
+        _train(run, **change)
+    assert _files(run) == before
+
+
+def _stop_after(monkeypatch, steps):
+    """Interrupt the run inside the step after this many."""
+    real, seen = SftPreferenceRecipe.forward_and_loss, []
+
+    def forward_and_loss(self, state, batch):
+        seen.append(batch)
+        if len(seen) > steps:
+            raise KeyboardInterrupt
+        return real(self, state, batch)
+
+    monkeypatch.setattr(SftPreferenceRecipe, "forward_and_loss", forward_and_loss)
+
+
+def test_r10_1_an_interrupted_run_resumes_to_the_same_result(tmp_path, monkeypatch, capsys):
+    straight, straight_peft = _train(tmp_path / "straight")
+    run = tmp_path / "run"
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        _stop_after(patch, 6)
+        _train(run, ckpt_every=4)
+    capsys.readouterr()
+    # Memory, checkpoint and export options do not change what is trained.
+    resumed, peft = _train(run, ckpt_every=3, chunk_size=256, export_peft_dir=tmp_path / "export")
+    assert re.search(r"resum.* step 4 of 12", capsys.readouterr().err)
+    assert _same(_adapter(peft), _adapter(straight_peft))
+    assert (resumed.completed_steps, resumed.best_step, resumed.best_primary, resumed.final_loss) == (
+        12, straight.best_step, straight.best_primary, straight.final_loss
+    )
+    assert _receipt(run)["resumed_from_step"] == 4 and _receipt(tmp_path / "straight")["resumed_from_step"] == 0
+
+
+def test_r10_1_a_finished_run_keeps_its_receipt_when_it_is_run_again(tmp_path):
+    run = tmp_path / "run"
+    first, peft = _train(run)
+    receipt, adapter = _receipt(run), _adapter(peft)
+    assert first.final_loss > 0 and first.elapsed_seconds > 0
+    again, peft = _train(run, export_peft_dir=tmp_path / "export")
+    assert again == first
+    assert _receipt(run) == {**receipt, "peft_adapter_dir": str(tmp_path / "export")}
+    assert _same(_adapter(peft), adapter)
+
+
+def test_r10_1_a_failed_export_can_be_finished(tmp_path, monkeypatch):
+    straight, straight_peft = _train(tmp_path / "straight")
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    run = tmp_path / "run"
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="disk full"):
+        patch.setattr(WrappedCausalLM, "save_peft_pretrained", full)
+        _train(run)
+    rec, peft = _train(run)
+    assert (rec.completed_steps, rec.final_loss) == (12, straight.final_loss)
+    assert _same(_adapter(peft), _adapter(straight_peft))
+
+
+def test_r10_1_a_receipt_of_an_earlier_run_is_not_taken_over(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    earlier, _ = _train(run)
+    shutil.rmtree(run / "ckpt")
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="disk full"):
+        patch.setattr(WrappedCausalLM, "save_peft_pretrained", full)
+        _train(run, seed=7)
+    rec, _ = _train(run, seed=7)
+    straight, _ = _train(tmp_path / "straight", seed=7)
+    assert rec.final_loss == straight.final_loss != earlier.final_loss
+
+
+def test_r10_1_total_steps_may_grow_but_not_fall_behind_the_checkpoint(tmp_path, capsys):
+    run = tmp_path / "run"
+    _train(run)
+    with pytest.raises(ValueError, match="step 12.*total_steps=6"):
+        _train(run, total_steps=6)
+    capsys.readouterr()
+    rec, _ = _train(run, total_steps=24)
+    assert "step 12 of 24" in capsys.readouterr().err
+    receipt = _receipt(run)
+    assert rec.completed_steps == receipt["total_steps"] == 24 and receipt["resumed_from_step"] == 12
+    # The learning rate of the first 12 steps followed a 12-step schedule.
+    assert receipt["total_steps_changes"] == [{"at_step": 12, "from": 12, "to": 24}]
+
+
+def test_r10_1_a_checkpoint_of_unknown_origin_is_refused(tmp_path):
+    run = tmp_path / "run"
+    _train(run)
+    (run / "run_identity.json").unlink(missing_ok=True)
+    with pytest.raises(ValueError, match="run_identity.json"):
+        _train(run)
+    shutil.rmtree(run / "ckpt")
+    assert _train(run)[0].completed_steps == 12
+
+
+def _two_rank_refusal(rank, root):
+    dist.init_process_group(
+        "gloo", init_method=(root / "rendezvous").as_uri(), world_size=2, rank=rank, timeout=timedelta(seconds=60)
+    )
+    try:
+        _train(root / "run", total_steps=2)
+        with pytest.raises(ValueError, match="lr 0.005 -> 0.0001"):
+            _train(root / "run", total_steps=2, lr=1e-4)
+        rec, _ = _train(root / "run", total_steps=2)
+        (root / f"rank{rank}.json").write_text(json.dumps([rec.completed_steps, rec.final_loss]))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.is_available(), reason="the gloo ranks run on CPU")
+def test_r10_1_every_rank_refuses(tmp_path):
+    mp.spawn(_two_rank_refusal, args=(tmp_path,), nprocs=2, join=True)
+    r0, r1 = (json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1))
+    assert r0 == r1 and r0[0] == 2 and r0[1] > 0
+
+
+# L4-2: --seed covers the adapter's own start, which is drawn before the runner seeds.
+
+
+def test_l4_2_the_seed_fixes_the_adapter_and_is_recorded(tmp_path):
+    def run(name, ambient, seed):
+        torch.manual_seed(ambient)
+        return _adapter(_train(tmp_path / name, seed=seed, total_steps=2)[1])
+
+    a, b, c = run("a", 1, 42), run("b", 2, 42), run("c", 1, 7)
+    assert _same(a, b) and not _same(a, c)
+    assert (_receipt(tmp_path / "a")["seed"], _receipt(tmp_path / "c")["seed"]) == (42, 7)
+    settings = {"lr": 5e-3, "warmup_steps": 1, "weight_decay": 0.01, "batch_size": 2, "ema_decay": 0.9, "total_steps": 2}
+    assert settings.items() <= _receipt(tmp_path / "a").items()
+
+
 # R10-3 and R10-4: the exported adapter is the one the receipt describes.
 
 
