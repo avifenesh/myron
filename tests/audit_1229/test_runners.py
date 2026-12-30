@@ -142,6 +142,24 @@ def test_mlx_resume_keeps_the_gate_and_the_best_checkpoint(mx, tmp_path):
     _assert_same(_best(tmp_path / "split"), _best(tmp_path / "whole"))
 
 
+def test_mlx_checkpoint_holds_the_scores_a_recipe_reports(mx, tmp_path):
+    """R4-2: a score may be a NumPy or MLX scalar, and an aux value that is no number stopped the first checkpoint."""
+
+    class Recipe(_StepCounter):
+        def evaluate_slice(self, state, name, batches):
+            metric = super().evaluate_slice(state, name, batches)
+            aux = {"np": np.float32(0.5), "mx": mx.array(0.25), "note": "greedy", "none": None, "rows": [1, 2]}
+            return SliceMetric(np.float32(metric.score), np.int64(metric.count), aux)
+
+    whole, second = _RecordingGate(), _RecordingGate()
+    MlxEngineRunner(_counter_cfg(tmp_path / "whole"), gate=whole).run(Recipe())
+    MlxEngineRunner(_counter_cfg(tmp_path / "split", stop_at_step=1)).run(Recipe())
+    MlxEngineRunner(_counter_cfg(tmp_path / "split"), gate=second).run(Recipe())
+    aux = {"np": 0.5, "mx": 0.25, "note": "greedy", "none": None, "rows": [1, 2]}
+    assert second.step0.slices["a"] == SliceMetric(float(np.float32(0.60)), 200, aux)
+    assert second.decisions == whole.decisions[-2:]
+
+
 def test_mlx_gate_state_survives_the_checkpoint_json():
     """R4-2, without MLX: the gate comes back from the JSON in the checkpoint with every decision field intact."""
     from myron.backends.mlx_metal.runner import _gate_state, _restore_gate
@@ -293,8 +311,8 @@ def test_mlx_write_error_keeps_the_previous_file(mx, tmp_path, monkeypatch, fold
 
 
 class _Lora(_MlxRecipe):
-    def __init__(self, rank: int = 4, gate: bool = False) -> None:
-        self.rank, self.gate = rank, gate
+    def __init__(self, rank: int = 4, gate: bool = False, optimizer=None) -> None:
+        self.rank, self.gate, self.optimizer = rank, gate, optimizer
 
     def build_state(self, cfg):
         import mlx.core as mx
@@ -317,7 +335,7 @@ class _Lora(_MlxRecipe):
                 return y * self.gate if "gate" in self else y
 
         self.model = Net()
-        return MlxTrainState(model=self.model)
+        return MlxTrainState(model=self.model, optimizer=_optimizer(self.optimizer))
 
     def build_data(self, cfg):
         import mlx.core as mx
@@ -328,6 +346,24 @@ class _Lora(_MlxRecipe):
         return (state.model(batch) - 1.0).square().mean(), {}
 
 
+def _optimizer(name: str | None):
+    import mlx.optimizers as optim
+
+    def lora_b(path, _):
+        return "lora_b" in path
+
+    return {
+        None: lambda: None,
+        "adamw": lambda: optim.AdamW(0.05),
+        "momentum": lambda: optim.SGD(0.05, momentum=0.9),
+        "rmsprop": lambda: optim.RMSprop(0.05),
+        "adafactor": lambda: optim.Adafactor(),
+        "adafactor_beta_1": lambda: optim.Adafactor(beta_1=0.9),
+        "sgd_and_lion": lambda: optim.MultiOptimizer([optim.SGD(0.05), optim.Lion(0.05)], [lora_b]),
+        "sgd_and_muon": lambda: optim.MultiOptimizer([optim.SGD(0.05), optim.Muon(0.05)], [lora_b]),
+    }[name]()
+
+
 @pytest.mark.parametrize(
     ("first", "second", "name"),
     [
@@ -335,15 +371,22 @@ class _Lora(_MlxRecipe):
         ({}, {"gate": True}, "gate"),
         ({"gate": True}, {}, "gate"),
         ({}, {"grad_accum": 2}, "grad_accum"),
-        ({"weight_decay": 0.01}, {}, "optimizer"),
+        ({"weight_decay": 0.01}, {}, r"MultiOptimizer\(AdamW.* this run has AdamW"),
+        ({"optimizer": "adamw"}, {"optimizer": "momentum"}, r"AdamW\(.* this run has SGD\("),
+        ({"optimizer": "momentum"}, {"optimizer": "rmsprop"}, r"SGD\(.* this run has RMSprop\("),
+        ({"optimizer": "sgd_and_lion"}, {"optimizer": "sgd_and_muon"}, r"Lion\(.* this run has .*Muon\("),
+        ({"optimizer": "adafactor_beta_1"}, {"optimizer": "adafactor"}, r"\bexp_avg\b.* this run has Adafactor\("),
     ],
-    ids=["shape", "missing", "extra", "grad_accum", "optimizer"],
+    ids=[
+        "shape", "missing", "extra", "grad_accum", "weight_decay",
+        "adamw_to_sgd", "sgd_to_rmsprop", "multi_member", "adafactor_beta_1",
+    ],
 )
 def test_mlx_resume_refuses_another_configuration(mx, tmp_path, first, second, name):
     """R4-5: load_weights(strict=False) took any shape, skipped unknown keys and kept missing ones at their start."""
 
     def launch(change: dict, **kw):
-        model = {k: v for k, v in change.items() if k in ("rank", "gate")}
+        model = {k: v for k, v in change.items() if k in ("rank", "gate", "optimizer")}
         cfg = {k: v for k, v in change.items() if k not in model}
         return MlxEngineRunner(_mlx_cfg(tmp_path, total_steps=6, **cfg, **kw)).run(_Lora(**model))
 
@@ -471,6 +514,43 @@ def test_mlx_resume_and_best_keep_batchnorm_statistics(mx, tmp_path):
     model.eval()
     fresh_score = fresh.evaluate_slice(MlxTrainState(model=model), "val", fresh.build_data(None)[1]["val"]).score
     assert fresh_score == b.best_primary
+
+
+@pytest.mark.parametrize("stop", [{"deadline_minutes": 1e-9}, {"stop_at_step": 3}], ids=["step0", "step3"])
+@pytest.mark.parametrize(
+    ("optimizer", "weight_decay"),
+    [(None, 0.0), (None, 0.01), ("adafactor", 0.0)],
+    ids=["adamw", "adamw_decay", "adafactor"],
+)
+def test_mlx_resume_with_random_evals_and_any_optimizer_state(mx, tmp_path, optimizer, weight_decay, stop):
+    """R4-5, R4-2: a checkpoint from before the first update had no optimizer moments, so its resume was refused.
+
+    The step-0 eval must not run again either: it draws from the generator that training goes on with. Adafactor has no
+    learning_rate until the runner sets one, so its later checkpoints hold more state than a new optimizer.
+    """
+
+    class Recipe(_Modes):
+        def build_state(self, cfg):
+            state = super().build_state(cfg)
+            state.optimizer = _optimizer(optimizer)
+            return state
+
+        def evaluate_slice(self, state, name, batches):
+            super().evaluate_slice(state, name, batches)
+            self.scores[-1] += mx.random.uniform().item()
+            return SliceMetric(self.scores[-1], 8)
+
+    whole, first, second = Recipe(), Recipe(), Recipe()
+    cfg = dict(total_steps=6, eval_every=2, weight_decay=weight_decay)
+    a = MlxEngineRunner(_mlx_cfg(tmp_path / "whole", **cfg)).run(whole)
+    cut = MlxEngineRunner(_mlx_cfg(tmp_path / "split", **cfg, **stop)).run(first)
+    assert (cut.completed_steps, cut.stopped_by_deadline) == ((0, True) if "deadline_minutes" in stop else (3, False))
+    b = MlxEngineRunner(_mlx_cfg(tmp_path / "split", **cfg)).run(second)
+    assert first.scores + second.scores == whole.scores and len(whole.scores) == 4
+    assert (a.best_step, a.best_primary, a.best_raw_primary) == (b.best_step, b.best_primary, b.best_raw_primary)
+    assert a.final_loss == b.final_loss
+    _assert_same(_arrays(whole.model.parameters()), _arrays(second.model.parameters()))
+    _assert_same(_best(tmp_path / "whole"), _best(tmp_path / "split"))
 
 
 # ---------------------------------------------------------------------------------------------

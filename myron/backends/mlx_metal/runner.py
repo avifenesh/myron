@@ -123,10 +123,29 @@ def _checkpoint_arrays(model: Any, opt: Any) -> dict[str, Any]:
     return arrays
 
 
-def _check_same_arrays(saved: Mapping[str, Any], live: Mapping[str, Any]) -> None:
+def _optimizer_identity(opt: Any) -> str:
+    """The class of an optimizer and the names of its state, such as AdamW(learning_rate, m, step, v).
+
+    Neither is enough alone: SGD and RMSprop both keep one "v", and Adafactor keeps exp_avg only with beta_1.
+    """
+    from mlx.optimizers import MultiOptimizer
+    from mlx.utils import tree_flatten
+
+    if isinstance(opt, MultiOptimizer):
+        parts = [_optimizer_identity(member) for member in opt.optimizers]
+    else:
+        parts = sorted({name.rsplit(".", 1)[-1] for name, _ in tree_flatten(opt.state)})
+    return f"{type(opt).__name__}({', '.join(parts)})"
+
+
+def _check_same_run(saved_optimizer: str, optimizer: str, saved: Mapping[str, Any], live: Mapping[str, Any]) -> None:
     """Module.load_weights(strict=False) takes any shape and skips unknown names, so compare first."""
-    problems = [f"{k} is not in the checkpoint" for k in sorted(live.keys() - saved.keys())]
-    # An optimizer may add state in its first update, so only a model array can be one too many.
+    problems = []
+    if saved_optimizer != optimizer:
+        problems.append(f"it was written with {saved_optimizer} and this run has {optimizer}")
+    problems += [f"{k} is not in the checkpoint" for k in sorted(live.keys() - saved.keys())]
+    # Optimizer state may grow after init: Adafactor() has no learning_rate until the runner sets one. So only a model
+    # array can be one too many; the identity above tells another optimizer.
     problems += [f"{k} is only in the checkpoint" for k in sorted(saved.keys() - live.keys()) if k.startswith("model.")]
     problems += [
         f"{k} has shape {saved[k].shape} in the checkpoint and {live[k].shape} in this run"
@@ -136,23 +155,16 @@ def _check_same_arrays(saved: Mapping[str, Any], live: Mapping[str, Any]) -> Non
     if problems:
         more = f"; and {len(problems) - 8} more" if len(problems) > 8 else ""
         raise ValueError(
-            f"Cannot resume: the checkpoint is from another model or optimizer. {'; '.join(problems[:8])}{more}"
+            f"Cannot resume: the checkpoint is from another model or optimizer: {'; '.join(problems[:8])}{more}"
         )
 
 
 def _gate_state(gate: ValDeltaGate) -> dict[str, Any]:
-    """The gate in JSON types. A recipe may score with NumPy or MLX scalars."""
-    state: dict[str, Any] = {"step0": None, "best_step": gate.best_step}
-    for name in ("best_primary", "best_raw_primary"):
-        value = getattr(gate, name)
-        state[name] = None if value is None else float(value)
+    state = {name: getattr(gate, name) for name in ("best_step", "best_primary", "best_raw_primary")}
     if (step0 := gate.step0) is not None:
-        slices = {
-            k: {"score": float(m.score), "count": int(m.count), "aux": {a: float(v) for a, v in m.aux.items()}}
-            for k, m in step0.slices.items()
-        }
-        state["step0"] = {"step": step0.step, "primary": float(step0.primary), "slices": slices}
-    return state
+        slices = {k: {"score": m.score, "count": m.count, "aux": dict(m.aux)} for k, m in step0.slices.items()}
+        step0 = {"step": step0.step, "primary": step0.primary, "slices": slices}
+    return {**state, "step0": step0}
 
 
 def _restore_gate(gate: ValDeltaGate, saved: Mapping[str, Any]) -> None:
@@ -163,6 +175,13 @@ def _restore_gate(gate: ValDeltaGate, saved: Mapping[str, Any]) -> None:
         slices = {k: SliceMetric(**m) for k, m in step0["slices"].items()}
         step0 = SliceScores(step=step0["step"], primary=step0["primary"], slices=slices)
     gate.step0 = step0
+
+
+def _json_value(value: Any) -> Any:
+    """json.dumps asks here for a type it does not know: a recipe may score with NumPy or MLX scalars."""
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    raise TypeError(f"Cannot checkpoint {value!r}, a {type(value).__name__}, in the trainer state")
 
 
 def _rng_state() -> dict[str, Any]:
@@ -188,8 +207,9 @@ class MlxEngineRunner:
 
     ckpt/latest/trainer_state.safetensors is one file, published atomically: trainable weights, BatchNorm statistics,
     optimizer state, step, data cursor, gate, and the global Python, NumPy and MLX generators. A resume continues that
-    run, or refuses when the model, the optimizer or grad_accum differs. Other frozen arrays are not saved: a recipe
-    that changes one while training has to restore it itself.
+    run, or refuses when the model, the optimizer or grad_accum differs. New settings of the same optimizer, such as its
+    learning rate, apply from there on. Other frozen arrays are not saved: a recipe that changes one while training has
+    to restore it itself.
     """
 
     def __init__(
@@ -201,6 +221,7 @@ class MlxEngineRunner:
         self.cfg = cfg
         self.gate = gate or ValDeltaGate(higher_is_better=cfg.higher_is_better)
         self.lock_path = lock_path
+        self._optimizer_key: str | None = None
 
     def _lr_at(self, step: int) -> float:
         if self.cfg.warmup_steps > 0 and step < self.cfg.warmup_steps:
@@ -216,10 +237,12 @@ class MlxEngineRunner:
             "step": step,
             "batches_consumed": batches_consumed,
             "grad_accum": self.cfg.grad_accum,
+            "optimizer": self._optimizer_key,
             "gate": _gate_state(self.gate),
             "rng": _rng_state(),
         }
-        _atomic_save_safetensors(path, _checkpoint_arrays(model, opt), {"trainer_state": json.dumps(trainer_state)})
+        metadata = {"trainer_state": json.dumps(trainer_state, default=_json_value)}
+        _atomic_save_safetensors(path, _checkpoint_arrays(model, opt), metadata)
 
     def _try_resume(self, path: Path, model: Any, opt: Any, will_eval: bool) -> dict[str, Any] | None:
         """Load the checkpoint into model, optimizer and gate, and return its trainer state."""
@@ -247,8 +270,7 @@ class MlxEngineRunner:
                 f"Cannot resume: the checkpoint at step {saved['step']} has no step-0 scores to compare an eval with. "
                 "Resume without eval slices or start a new run_dir."
             )
-        opt.init(model.trainable_parameters())
-        _check_same_arrays(arrays, _checkpoint_arrays(model, opt))
+        _check_same_run(saved["optimizer"], self._optimizer_key, arrays, _checkpoint_arrays(model, opt))
 
         def part(prefix: str) -> list[tuple[str, Any]]:
             return [(k[len(prefix) :], v) for k, v in arrays.items() if k.startswith(prefix)]
@@ -286,6 +308,9 @@ class MlxEngineRunner:
             train_stream, eval_streams = recipe.build_data(self.cfg)
             if eval_streams:
                 check_primary_metric(self.cfg.primary_metric, eval_streams.keys())
+            # MLX would create the moments in the first update, and a deadline can write a checkpoint before that.
+            opt.init(state.model.trainable_parameters())
+            self._optimizer_key = _optimizer_identity(opt)
             latest = self.cfg.run_dir / "ckpt" / "latest" / "trainer_state.safetensors"
             will_eval = bool(eval_streams) and self.cfg.eval_every > 0
             saved = self._try_resume(latest, state.model, opt, will_eval)
@@ -329,7 +354,8 @@ class MlxEngineRunner:
                 if was_training:
                     state.model.train()
 
-            if step == 0 and eval_streams:
+            has_step0_scores = saved is not None and saved["gate"]["step0"] is not None
+            if step == 0 and eval_streams and not has_step0_scores:
                 run_eval()
             state.model.train()
 
