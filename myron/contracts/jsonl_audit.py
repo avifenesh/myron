@@ -140,7 +140,8 @@ def run_leak_audit(
     Responses, reasoning, system prompts and tool turns can copy a held-out task. Shared short
     answer labels alone are insufficient evidence. Held-out answers, system prompts, tool turns and
     columns the guard does not know are compared by complete k-word spans. The same system prompt
-    on both sides is a setting, not a leak.
+    on both sides is a setting, not a leak. A question or an answer made of numbers, such as a grid
+    or token ids, is compared as text.
 
     A row whose question sits in an unknown column is unauditable and fails the audit. Name that
     column with `audit_field`. When a row names its content, with `audit_field`, `spec_text`,

@@ -23,6 +23,8 @@ SHORT = "What is the capital city of France and why"
 USER = {"role": "user", "content": "Sort a list of numbers"}
 REPLY = {"role": "assistant", "content": "ok"}
 COHERE = [{"role": "USER", "message": SHORT}, {"role": "CHATBOT", "message": "Paris"}]
+GRID = [[3, 1, 4, 1, 5], [9, 2, 6, 5, 3], [5, 8, 9, 7, 9]]
+PICTURE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo+/A=="}}
 
 
 def _tool_call(arguments):
@@ -155,9 +157,12 @@ def test_a_shared_system_prompt_folded_into_the_question_is_counted_not_blocked(
     assert not receipt.passed and receipt.shingle_hits == 1
 
 
+@pytest.mark.parametrize("parameter", ["word", "from", "role"])
 @pytest.mark.parametrize("stored", [lambda value: value, json.dumps], ids=["objects", "JSON strings"])
-def test_the_same_tools_on_both_sides_are_no_leak(tmp_path, stored):
-    lookup = {"name": "lookup", "description": "Look a word up in the shared dictionary. " + _filler(1, 40)}
+def test_the_same_tools_on_both_sides_are_no_leak(tmp_path, stored, parameter):
+    """A parameter named from or role does not make a schema a chat message."""
+    schema = {name: {"type": "string", "description": _filler(i, 20)} for i, name in enumerate((parameter, "to"))}
+    lookup = {"name": "lookup", "description": _filler(9, 40), "parameters": {"properties": schema}}
     chat = [{"role": "system", "content": _filler(2, 40)}, USER, REPLY]
     held = {"id": "e1", "tools": stored([lookup]), "messages": stored([*chat[:1], {"role": "user", "content": TASK}])}
     assert _audit(tmp_path, [{"id": "t1", "tools": stored([lookup]), "messages": stored(chat)}], [held]).passed
@@ -172,6 +177,110 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
     }
     row = {"id": "t1", "prompt": "Name a team from Colorado", "response": "Denver Broncos"}
     assert _audit(tmp_path, [row], [held]).passed
+
+
+@pytest.mark.parametrize(
+    "train,held,options",
+    [
+        ({"input": GRID, "output": [[1]]}, {"input": GRID, "output": [[2]]}, {}),
+        ({"instruction": "Solve", "input": GRID}, {"instruction": "Transform the grid", "input": GRID}, {}),
+        ({"prompt": [101, 2023, 2003, 1037, 3231, 102]}, {"prompt": [101, 2023, 2003, 1037, 3231, 102]}, {}),
+        ({"question": {"a": 12, "b": 7, "op": "+"}}, {"question": {"a": 12, "b": 7, "op": "+"}}, {}),
+        ({"prompt": ["Turn the grid", GRID]}, {"prompt": ["Turn the grid", GRID]}, {}),
+        ({"prompt": f"{GRID}"}, {"prompt": GRID}, {}),
+        ({"messages": [_user(GRID), REPLY]}, {"prompt": GRID}, {}),
+        ({"turns": [{"user": GRID, "assistant_content": "ok"}]}, {"prompt": GRID}, {}),
+        ({"prompt": "Do it", "grid": GRID}, {"prompt": "Go on", "grid": GRID}, {"audit_field": "grid"}),
+    ],
+    ids=["grid", "Alpaca", "token ids", "object", "text and grid", "as text", "user turn", "Tether", "named field"],
+)
+def test_a_question_made_of_numbers_is_compared(tmp_path, train, held, options):
+    for ids in ({}, {"id": "t1"}):  # An id must not hide that nothing else was read.
+        receipt = _audit(tmp_path, [{**train, **ids}], [held], **options)
+        assert not receipt.passed and receipt.exact_text_hits == 1
+
+
+def test_numbers_in_an_answer_are_compared_by_spans(tmp_path):
+    held = {"id": "e1", "prompt": GRID}
+    for answer in (
+        {"response": {"grid": GRID, "steps": 3}},
+        {"messages": [USER, {"role": "assistant", "content": [{"type": "grid", "grid": GRID}]}]},
+    ):
+        receipt = _audit(tmp_path, [{"id": "t1", "prompt": "Draw one", **answer}], [held])
+        assert not receipt.passed and receipt.shingle_hits == 1
+
+
+def test_the_mixed_audit_compares_numbers():
+    guard = LeakageGuard()
+    guard.register_held_out_text(str(GRID))
+    receipt = guard.audit_rows([{"id": "t1", "input": GRID}])
+    assert not receipt.passed and receipt.exact_text_hits == receipt.shingle_hits == 1
+
+
+@pytest.mark.parametrize(
+    "train,held",
+    [
+        ({"question": {"op": "add", "a": 12, "b": 7}}, {"question": {"op": "add", "a": 31, "b": 5}}),
+        ({"prompt": ["Turn the grid", GRID]}, {"prompt": ["Turn the grid", GRID[::-1]]}),
+        ({"input": GRID, "instruction": "Solve"}, {"input": GRID[1], "instruction": "Sort"}),
+        ({"prompt": "Count the legs", "answer": {"legs": 4, "sure": True}}, {"instruction": "Square it", "input": 4}),
+    ],
+    ids=["operands", "grids", "row of a grid", "number in an answer"],
+)
+def test_other_numbers_are_another_question(tmp_path, train, held):
+    assert _audit(tmp_path, [{"id": "t1", **train}], [{"id": "e1", **held}]).exact_text_hits == 0
+
+
+def test_numbers_beside_the_text_are_no_evidence(tmp_path):
+    """Masks, samples and frame counts repeat in every row."""
+    silence = {"type": "audio", "audio": {"array": [0.0] * 40, "sampling_rate": 16000}}
+
+    def row(name, question):
+        answer = {"role": "assistant", "content": "ok", "loss_mask": [1] * 40}
+        asked = {"role": "user", "content": [silence, {"type": "text", "text": question}], "token_ids": [7] * 40}
+        return {"id": name, "messages": [asked, answer], "attention_mask": [1] * 40}
+
+    receipt = _audit(tmp_path, [row("t1", "Sort a list of numbers")], [row("e1", SHORT)])
+    assert receipt.passed and receipt.unread_fields == {}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        lambda text: {"from": "en", "to": "fr", "text": text},
+        lambda text: {"from": "dana@example.com", "to": "office@example.com", "content": text},
+        lambda text: {"role": "nurse", "shift": "night", "note": text},
+    ],
+    ids=["translation", "e-mail", "record"],
+)
+def test_an_object_with_a_sender_is_a_question(tmp_path, fields):
+    """Only a chat message names its writer in role or from."""
+    held = {"id": "e1", "input": fields(SHORT)}
+    receipt = _audit(tmp_path, [{"id": "t1", "input": fields(SHORT)}], [held])
+    assert receipt.exact_text_hits == 1 and receipt.unauditable_rows == 0
+    assert _audit(tmp_path, [{"id": "t1", "input": fields("Sort a list of numbers")}], [held]).passed
+
+
+def test_other_keys_of_a_text_part_are_compared(tmp_path):
+    part = {"type": "text", "text": "Sum it up", "document": TASK}
+    for turns in ([_user([part]), REPLY], [USER, {"role": "assistant", "content": [part]}]):
+        receipt = _audit(tmp_path, [{"id": "t1", "messages": turns}], [{"id": "e1", "prompt": TASK}])
+        assert not receipt.passed and receipt.shingle_hits == 1
+
+
+def test_the_same_browser_on_both_sides_is_no_leak(tmp_path):
+    """WildChat stores the HTTP headers of the user beside the chat and in every user turn."""
+    system = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    agent = system + " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
+    header = {"accept-language": "en-US,en;q=0.9", "user-agent": agent}
+
+    def row(name, question):
+        chat = [{**_user(question), "header": header, "state": "Texas", "timestamp": None}, REPLY]
+        return {"conversation_hash": name, "conversation": chat, "header": header, "timestamp": "2023-04-09 00:02:53"}
+
+    held = [row("a", SHORT)]
+    assert _audit(tmp_path, [row("b", "Sort a list of numbers")], held).passed
+    assert _audit(tmp_path, [row("b", SHORT)], held).exact_text_hits == 1
 
 
 # R2-6: rows whose text the guard does not read
@@ -199,6 +308,18 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
         ({"id": "e1", "messages": [{"role": "user", "message": SHORT}, REPLY]}, {"messages": 1}),
         ({"id": "e1", "messages": [_user({"content_type": "text", "parts": [SHORT]})]}, {"messages": 1}),
         ({"id": "e1", "messages": [_user([{"type": "text", "content": SHORT}]), REPLY]}, {"messages": 1}),
+        ({"messages": [_user([PICTURE, {"type": "text", "text": {"value": SHORT}}]), REPLY]}, {"messages": 1}),
+        ({"id": "e1", "messages": [{"role": "user", "message": SHORT, "images": ["a.png"]}, REPLY]}, {"messages": 1}),
+        ({"id": "e1", "messages": [_user({"image": "a.png", "question": SHORT}), REPLY]}, {"messages": 1}),
+        ({"messages": [{"role": "customer", "content": [{"type": "text", "content": SHORT}]}]}, {"messages": 1}),
+        ({"messages": [{"role": "customer", "content": SHORT, "images": ["a.png"]}, REPLY]}, {"messages": 1}),
+        ({"id": "e1", "messages": [{"role": None, "content": SHORT}, REPLY]}, {"messages": 1}),
+        ({"id": "e1", "dialog": [{"role": "customer", "said": SHORT}, REPLY]}, {"dialog": 1}),
+        ({"id": "e1", "dialog": [{"from": "customer", "said": SHORT}, REPLY]}, {"dialog": 1}),
+        ({"id": "e1", "chosen": [{"from": "customer", "text": SHORT}, REPLY], "rejected": "no"}, {"chosen": 1}),
+        ({"id": "e1", "prompt": [{"role": "customer", "text": SHORT}]}, {"prompt": 1}),
+        ({"id": "e1", "messages": [_user({"a": 12, "b": 7, "op": "+"}), REPLY]}, {"messages": 1}),
+        ({"id": "e1", "messages": [_user([PICTURE, {"type": "grid", "grid": GRID}]), REPLY]}, {"messages": 1}),
     ],
     ids=[
         "long",
@@ -220,6 +341,18 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
         "user turn under another key",
         "ChatGPT export",
         "text part under another key",
+        "picture and a text part under another key",
+        "picture and a turn under another key",
+        "picture and question in one object",
+        "unknown role and text part under another key",
+        "unknown role and a picture",
+        "no role",
+        "unknown role in an unknown column",
+        "unknown sender in an unknown column",
+        "unknown sender in an answer",
+        "unknown role in a prompt",
+        "numbers in a turn",
+        "picture and a grid",
     ],
 )
 def test_a_row_without_a_known_question_is_not_certified(tmp_path, held, columns):
@@ -310,9 +443,6 @@ def test_the_mixed_audit_needs_no_text_when_none_is_held_out(column):
     assert not bare.passed and bare.unauditable_rows == 1
 
 
-PICTURE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo+/A=="}}
-
-
 @pytest.mark.parametrize(
     "turns",
     [
@@ -323,8 +453,22 @@ PICTURE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBO
         [_user([PICTURE]), REPLY],
         [{"role": "user", "parts": [{"inlineData": {"mimeType": "audio/wav", "data": "UklGRg+/=="}}]}, REPLY],
         [{**_user(""), "images": ["scans/page 1.png"]}, REPLY],
+        [{**_user([PICTURE]), "name": "Dana Levi", "timestamp": "2023-04-09 00:02:53"}, REPLY],
+        [{"role": "customer", "content": [PICTURE]}, REPLY],
+        [{"role": "tool", "content": json.dumps({"from": "dana@example.com", "subject": SHORT})}, REPLY],
     ],
-    ids=["assistant", "system", "tool", "tool result in a user turn", "picture", "clip", "Ollama picture"],
+    ids=[
+        "assistant",
+        "system",
+        "tool",
+        "tool result in a user turn",
+        "picture",
+        "clip",
+        "Ollama picture",
+        "picture from a named user",
+        "picture from an unknown role",
+        "e-mail in a tool result",
+    ],
 )
 def test_a_chat_without_a_question_is_legal(tmp_path, turns):
     row = {"id": "t1", "messages": turns, "source": "Some Corpus"}
@@ -340,8 +484,9 @@ def test_a_chat_without_a_question_is_legal(tmp_path, turns):
         {"group_id": "a", "license": "CC BY 4.0", "language": "Modern Standard Arabic", "text": ""},
         {"group_id": "a", "audio_filepath": "clips/door 1.wav", "text": "", "source": "Household noise"},
         {"group_id": "a", "is_nonspeech": True, "text": "", "source": "Household noise"},
+        {"group_id": "a", "timestamp": "2023-04-09 00:02:53"},
     ],
-    ids=["group only", "labels", "empty text", "silent clip", "nonspeech"],
+    ids=["group only", "labels", "empty text", "silent clip", "nonspeech", "timestamp"],
 )
 def test_rows_without_text_stay_legal(tmp_path, row):
     assert _audit(tmp_path, [row], [{"group_id": "b"}]).passed

@@ -201,6 +201,8 @@ _WRITERS = {
     **dict.fromkeys(("system", "developer"), "system"),
     **dict.fromkeys(("tool", "function", "observation", "ipython", "environment"), "other"),
 }
+# The keys of a chat message that hold its text.
+_SAID = ("content", "value", "text", "parts")
 _AUDIO = ("audio", "audio_id", "audio_md5", "audio_filepath", "pcm_md5")
 _MEDIA = (*_AUDIO, "image", "images", "video")
 # Columns that place or describe a row, and media. They hold no text to compare.
@@ -219,11 +221,16 @@ _LABELS = frozenset(
         "licence",
         "provenance",
         "url",
+        "timestamp",
         "drive_tag",
         "never_train",
         "held_out",
     }
 )
+# Keys that place or describe a chat turn.
+_TURN_LABELS = _LABELS.difference(_MEDIA) | {"from", "type", "name"}
+# WildChat keeps the HTTP headers of a user. Two people with the same browser share no text.
+_BROWSER = ("user-agent", "accept-language")
 # Part types, or keys of a part without a type, that stand for media or for a tool result: image_url, inlineData.
 _PART_RE = re.compile(r"(?:^|_)(?:(image|audio|video|media|file|document|inline)|tool|function)", flags=re.IGNORECASE)
 # One ASCII token is a label, a number or a path. Any other text could be the task itself.
@@ -248,14 +255,40 @@ class RowText:
     unread: tuple[str, ...]
 
 
-def _strings(value: Any) -> Iterator[str]:
+def _strings(value: Any, numbers: bool = False) -> Iterator[str]:
     if isinstance(value, str):
         yield value
     elif isinstance(value, Mapping):
-        yield from _strings(list(value.values()))
+        yield from _strings(list(value.values()), numbers)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            yield from _strings(item)
+            yield from _strings(item, numbers)
+    elif numbers and value is not None:
+        yield str(value)
+
+
+def _has_number(values: Iterable[Any]) -> bool:
+    """Tell if a list holds a number, in a nested list too but not in an object."""
+    return any(
+        _has_number(item) if isinstance(item, (list, tuple)) else not (item is None or isinstance(item, (str, Mapping)))
+        for item in values
+    )
+
+
+def _is_prose(text: str) -> bool:
+    return bool(_WORD_RE.search(text)) and not _TOKEN_RE.fullmatch(text)
+
+
+def _is_message(value: Mapping[str, Any], writer: str) -> bool:
+    """Tell if an object is a chat message. A route, an e-mail or a tool parameter can name a role or a sender too."""
+    sender = value.get("role") or value.get("from")
+    if isinstance(sender, Mapping):
+        return False
+    if writer in ("outputs", "unknown"):
+        return "role" in value or "from" in value  # Any sender could be the one who asks.
+    return isinstance(sender, str) and (
+        sender.lower() in _WRITERS or (any(key in value for key in _SAID) and ("to" not in value or "role" in value))
+    )
 
 
 def _decoded(text: str) -> Any:
@@ -269,7 +302,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     """Sort the text of a row by writer, without crossing turns.
 
     A chat message names its writer wherever it sits, so a `chosen` message list is read like
-    `messages`. Text inside a list or an object is read as text, never as the Python repr.
+    `messages`. Text inside a list or an object is read as text, never as the Python repr. Numbers
+    count as text only in a question or an answer: masks and sample arrays repeat in every row.
     """
     if row.keys() <= _LABELS:
         return RowText([], [], [], [], [], ())
@@ -280,7 +314,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     }
     writers: set[str] = set()  # Of the turns of a chat.
 
-    def add(value: Any, writer: str) -> None:
+    def add(value: Any, writer: str, numbers: bool = False) -> None:
         if isinstance(value, str):
             if text := value.strip():
                 found[writer].append(text)
@@ -288,59 +322,74 @@ def read_row(row: Mapping[str, Any]) -> RowText:
                     # Tool arguments and results are often JSON in a string, with every line break escaped.
                     with suppress(RecursionError):  # The string itself is already filed, however deep it nests.
                         add(_decoded(text), "system" if writer == "system" else "other")
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                add(item, writer)
-        elif isinstance(value, Mapping):
-            if "role" in value or "from" in value:
-                add_message(value)
-            elif writer == "inputs":
-                # The values are one question. Alone, an answer option would match any row that names it.
-                add("\n".join(_strings(value)), writer)
-            else:
-                add(list(value.values()), writer)
+        elif isinstance(value, Mapping) and _is_message(value, writer):
+            add_message(value)
+        elif isinstance(value, (list, tuple, Mapping)):
+            is_object = isinstance(value, Mapping)
+            items = [value[key] for key in value if key not in _BROWSER] if is_object else value
+            whole = numbers and _has_number(items)
+            if whole or (is_object and writer == "inputs"):
+                # A grid or an object is one question. Alone, one of its rows, operands or answer options
+                # would match any question that has it.
+                add("\n".join(_strings(items, numbers=True)), writer)
+            if writer != "inputs" or not (whole or is_object):
+                for item in items:
+                    add(item, writer, numbers and not whole)
 
     def add_message(msg: Mapping[str, Any]) -> None:
         writer = _WRITERS.get(str(msg.get("role") or msg.get("from")).lower(), "unknown")
-        rest: list[Mapping[str, Any]] = []
+        asks = writer in ("inputs", "unknown")
+        before = len(found["unknown"])
+        sent = False
         for key, value in msg.items():
-            if key in ("content", "value", "text", "parts"):
+            if key in _SAID:
                 # A turn is one text, however many parts it has.
-                said = []
+                said: list[str] = []
                 for part in value if isinstance(value, (list, tuple)) else [value]:
-                    if isinstance(part, Mapping) and not isinstance(part.get("text"), str):
-                        rest.append(part)
-                    elif part is not None:
-                        said.append(part["text"] if isinstance(part, Mapping) else str(part))
+                    if not isinstance(part, Mapping):
+                        said += _strings(part, numbers=True)
+                    elif isinstance(part.get("text"), str):
+                        said.append(part["text"])
+                        sent |= add_part({k: v for k, v in part.items() if k not in ("type", "text")}, asks)
+                    else:
+                        sent |= add_part(part, asks, numbers=True)
                 add("\n".join(said), writer)
-            elif key not in ("role", "from"):
-                if writer == "inputs":
-                    rest.append({key: value})
+            elif key not in _TURN_LABELS:
+                if asks:
+                    sent |= add_part({key: value}, asks)
                 else:
                     add(value, writer)
-        if writer != "inputs":
-            add(rest, "other")
-        elif any([add_part(part) for part in rest]):
-            writer = "other"  # The user sent media or a tool result, so a turn without text hides none.
+        if asks and sent and not any(map(_is_prose, found["unknown"][before:])):
+            writer = "other"  # The user sent media or a tool result alone, so the turn hides no question.
         writers.add(writer)
 
-    def add_part(part: Mapping[str, Any]) -> bool:
-        """File a part of a user turn that has no text of its own. Tell if it is media or a tool result."""
-        names = [part["type"]] if part.get("type") else part
-        kinds = [kind for name in names if (kind := _PART_RE.search(str(name)))]
-        if any(kind[1] for kind in kinds):
-            found["media"] += _strings(part)
-        add(part, "other" if kinds else "unknown")
-        return bool(kinds)
+    def add_part(part: Mapping[str, Any], asks: bool, numbers: bool = False) -> bool:
+        """File what a turn holds beside its text. Tell if that is media or a tool result."""
+        rest = {}
+        sent = False
+        # The type of a part covers all of it. Without a type, each key speaks for itself.
+        for name, piece in [(part["type"], part)] if part.get("type") else [(key, {key: part[key]}) for key in part]:
+            kind = _PART_RE.search(str(name))
+            if not kind:
+                rest.update(piece)
+                continue
+            sent = True
+            if kind[1] and asks:
+                found["media"] += _strings(piece)
+            add(piece, "other", numbers and not kind[1])
+        add(rest, "unknown" if asks else "other", numbers)
+        return sent
 
     def add_turn(turn: Any, column: str) -> None:
         if column == "messages" and not isinstance(turn, Mapping):
             raise ValueError("Expected a JSON object for each chat message")
-        if isinstance(turn, Mapping) and not ("role" in turn or "from" in turn):
+        if isinstance(turn, Mapping) and ("role" in turn or "from" in turn):
+            add_message(turn)
+        elif isinstance(turn, Mapping):
             for key, value in turn.items():
                 writer = _WRITERS.get(key, "unknown")
                 writers.add(writer)
-                add(value, writer)
+                add(value, writer, writer != "unknown")
         elif isinstance(turn, str) and column == "turns":
             writers.add("inputs")
             add(turn, "inputs")
@@ -355,7 +404,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
         before = len(found["unknown"])
         if column in _COLUMNS:
             writer = _COLUMNS[column]
-            add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer)
+            # The numbers of a system column are the limits and defaults of its tools.
+            add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer, writer != "system")
             # Answers stored as messages are no chat. Their question is in another column.
             writers.discard("outputs")
         else:
@@ -375,11 +425,7 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     # A chat of known writers is complete without a user turn, for example when the assistant opens it.
     complete = "outputs" in writers and writers.isdisjoint(("inputs", "unknown"))
     if not (found["inputs"] or silent or complete):
-        unread = tuple(
-            column
-            for column, texts in unknown.items()
-            if any(_WORD_RE.search(s) and not _TOKEN_RE.fullmatch(s) for s in texts)
-        )
+        unread = tuple(column for column, texts in unknown.items() if any(map(_is_prose, texts)))
     found["other"] += found.pop("unknown")
     return RowText(*(list(dict.fromkeys(texts)) for texts in found.values()), unread)
 
