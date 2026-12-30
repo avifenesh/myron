@@ -33,7 +33,7 @@ from myron.contracts.data_governance import (
     verify_asset,
     why_not_ephemeral,
 )
-from myron.contracts.jsonl_audit import _items, run_leak_audit
+from myron.contracts.jsonl_audit import _items, run_leak_audit, whole_texts
 from myron.contracts.leak_guard import normalize_text
 from myron.contracts.library_bridge import sha256_file, training_blocked
 from myron.contracts.val_delta import ValDeltaGate
@@ -53,10 +53,10 @@ def _eval_prompts(eval_jsonl: str | Path, audit_field: str | None) -> tuple[set[
     """
     long: set[str] = set()
     short: set[str] = set()
-    for item in _items(Path(eval_jsonl), audit_field):
-        for prompt in item.exact:
-            words = sum(len(_UNSPACED_RE.findall(word)) / 2 or 1 for word in prompt.split())
-            (long if words >= 4 else short).add(prompt)
+    evidence, prompts, _ = whole_texts(list(_items(Path(eval_jsonl), audit_field)), audit_field)
+    for prompt in evidence | prompts:
+        words = sum(len(_UNSPACED_RE.findall(word)) / 2 or 1 for word in prompt.split())
+        (long if words >= 4 else short).add(prompt)
     return long, short
 
 
@@ -470,8 +470,8 @@ def train_causal_lm(
                 f"Pre-flight LeakageGuard blocked training: exact_hits={audit.exact_text_hits}, "
                 f"shingle_hits={audit.shingle_hits}, group_overlap={audit.train_val_group_overlap}, "
                 f"unauditable_rows={audit.unauditable_rows} (unread fields: {', '.join(audit.unread_fields) or 'none'}). "
-                "If the rows only share the text around their questions, name the question's own column with audit_field "
-                "(--audit-field)"
+                "If the rows only share the text around their questions, name the column that tells the questions apart "
+                "with audit_field (--audit-field)"
             )
 
     if subspace_text is None:
@@ -1121,12 +1121,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("coserve", add_help=False,
                    help="Serve a quantized model with vLLM and train QLoRA on the same base; 'myron coserve --help'")
 
+    audit_field_help = (
+        "Column that holds the content of a row, such as input, context, image or spec_text. "
+        "Rows are compared by it, not by the prompt beside it"
+    )
+
     # 1. audit-leak
     p_leak = sub.add_parser("audit-leak", help="Run LeakageGuard shingle/exact/group check against held-out evals")
     p_leak.add_argument("--train-jsonl", nargs="+", required=True)
     p_leak.add_argument("--eval-jsonl", nargs="+", required=True)
     p_leak.add_argument("--shingle-k", type=int, default=12)
-    p_leak.add_argument("--audit-field", default="", help="Optional semantic content field (e.g. spec_text / audit_text)")
+    p_leak.add_argument("--audit-field", default="", help=audit_field_help)
     p_leak.set_defaults(func=_cmd_audit_leak)
 
     # 2. capture-topk
@@ -1199,7 +1204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--keep-shards-unmarked", action="store_true", help="Do not mark EPHEMERAL-DISTILL shards consumed on completion")
     p_tr.add_argument("--clean-used-shards", action="store_true", help="Purge consumed EPHEMERAL-DISTILL shard binaries immediately after training")
     p_tr.add_argument("--audit-shingle-k", type=int, default=12, help="Word-shingle length for pre-flight eval leakage audit")
-    p_tr.add_argument("--audit-field", default="", help="Optional semantic content field for pre-flight eval leakage audit")
+    p_tr.add_argument("--audit-field", default="", help=audit_field_help)
     p_tr.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     p_tr.add_argument("--no-grad-ckpt", action="store_true")
 

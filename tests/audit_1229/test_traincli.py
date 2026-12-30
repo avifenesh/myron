@@ -733,6 +733,24 @@ def test_what_comes_with_a_question_is_no_leak_in_shards(tmp_path, held_rows):
         _train(tmp_path / "leaky", eval_jsonl=leaked, **run)
 
 
+def test_the_instruction_of_a_task_set_is_no_leak(tmp_path):
+    """Rows of one task set share their instruction, in the JSONL and in its Top-K shards."""
+    ask = "Which opcode does this comment describe?"
+    rows = [{"instruction": ask, "input": f"put {i} in eax", "output": f"B80{i}0000"} for i in range(6)]
+    held = [{"instruction": ask, "input": f"add {i} to the counter", "output": f"83C{i}"} for i in range(9)]
+    train = _jsonl(tmp_path / "train.jsonl", rows)
+    capture_topk_shards(
+        _ToyLM(), _CharTokenizer(), rows, tmp_path / "shards", top_k=16, batch_size=2, dtype=torch.float32, device="cpu"
+    )
+    shards = {"mode": "topk_kd", "train_jsonl": None, "shard_dir": tmp_path / "shards"}
+    clean = _jsonl(tmp_path / "clean.jsonl", held)
+    leaked = _jsonl(tmp_path / "leaked.jsonl", [{**held[0], "input": rows[3]["input"]}, *held[1:]])
+    for name, source in (("rows", {"train_jsonl": train}), ("shards", shards)):
+        assert _train(tmp_path / name, eval_jsonl=clean, total_steps=2, **source)[0].completed_steps == 2
+        with pytest.raises(RuntimeError, match="LeakageGuard blocked training"):
+            _train(tmp_path / f"leaky_{name}", eval_jsonl=leaked, total_steps=2, **source)
+
+
 def test_the_preflight_audit_names_the_way_to_compare_one_column(tmp_path):
     rule = "You write machine code. Think step by step, then give nothing but the final bytes in hexadecimal digits."
     sides = {

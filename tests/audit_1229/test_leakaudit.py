@@ -732,6 +732,84 @@ def test_a_column_of_an_eval_row_is_held_out_from_questions_and_answers(tmp_path
     assert receipt.passed and receipt.boilerplate_only_rows == 1
 
 
+# A turn or a column that most eval questions have alike is no question, so other rows of the same task set can train.
+
+ONE_TASK = "Sum up the message and keep every number in it."
+SAME_TURN = {
+    "instruction": lambda i: {"instruction": ONE_TASK, "input": _filler(i, 9), "output": "ok"},
+    "later turn": lambda i: {"messages": [_user(_filler(i, 9)), REPLY, _user("Thanks, now shorten it"), REPLY]},
+    "picture": lambda i: {"question": ONE_TASK, "image": f"scan{i}.png", "answer": "ok"},
+    "machine code": lambda i: {"prompt": ONE_TASK, "raw_hex": f"{i:08x}" * 8, "response": "ok"},
+    "named content": lambda i: {"prompt": ONE_TASK, "spec_text": _filler(i, 9), "response": "ok"},
+}
+
+
+@pytest.mark.parametrize("name", SAME_TURN)
+def test_a_turn_that_most_eval_questions_share_is_their_wrapper(tmp_path, name):
+    row = SAME_TURN[name]
+    held = [{"id": f"e{i}", **row(i)} for i in range(20)]
+    train = [{"id": f"t{i}", **row(100 + i)} for i in range(5)]
+    receipt = _audit(tmp_path, train, held)
+    assert receipt.passed and receipt.boilerplate_only_rows == 5
+    copied = _audit(tmp_path, [*train, {"id": "t9", **row(3)}], held)
+    assert not copied.passed and copied.exact_text_hits == 1
+    # Half of the questions is not most of them, and a handful of questions says nothing.
+    others = [{"id": f"o{i}", "prompt": _filler(500 + i, 9), "response": "ok"} for i in range(20)]
+    assert _audit(tmp_path, train, held + others).exact_text_hits == 5
+    assert _audit(tmp_path, train, held[:7]).exact_text_hits == 5
+
+
+def test_a_question_with_nothing_beside_it_stays_held_out(tmp_path):
+    held = [{"id": f"e{i}", "instruction": ONE_TASK, "input": _filler(i, 9) if i else "", "output": "ok"} for i in range(20)]
+    own = {"id": "t1", "instruction": ONE_TASK, "input": _filler(100, 9), "output": "ok"}
+    assert _audit(tmp_path, [own], held).passed
+    assert _audit(tmp_path, [{**own, "input": ""}], held).exact_text_hits == 1
+
+
+def test_rows_without_a_question_are_not_the_same_question(tmp_path):
+    held = [{"id": f"e{i}", "messages": [_said(_filler(i, 9))]} for i in range(9)]
+    own = {"id": "t1", "messages": [_said(_filler(100, 9))]}
+    assert _audit(tmp_path, [own], held).passed
+
+
+def test_many_samples_of_one_question_are_no_wrapper(tmp_path):
+    held = [{"id": f"e{i}", "prompt": SHORT, "response": _filler(i, 9), "judge_notes": _filler(-i, 30)} for i in range(20)]
+    assert _audit(tmp_path, [{"id": "t1", "prompt": SHORT, "response": "Paris"}], held).exact_text_hits == 1
+
+
+ASKS = [_filler(900 + i, 8) for i in range(12)]
+NAMED = {
+    "input": lambda i: {"instruction": ASKS[i % 12], "input": _filler(i, 9), "output": "ok"},
+    "context": lambda i: {"question": ASKS[i % 12], "context": _filler(i, 9), "answer": "ok"},
+    "image": lambda i: {"question": ASKS[i % 12], "image": f"scan{i}.png", "answer": "ok"},
+}
+
+
+@pytest.mark.parametrize("field", NAMED)
+def test_naming_the_field_compares_that_column_and_the_whole_question(tmp_path, field):
+    row = NAMED[field]
+    held = [{"id": f"e{i}", **row(i)} for i in range(18)]  # Six of the twelve texts come with one row alone.
+    train = [{"id": f"t{i}", **row(100 + i)} for i in range(12)]
+    refused = _audit(tmp_path, train, held)
+    assert not refused.passed and refused.exact_text_hits == 12
+    receipt = _audit(tmp_path, train, held, audit_field=field)
+    assert receipt.passed and receipt.boilerplate_only_rows == 12
+    copied = _audit(tmp_path, [*train, {"id": "t9", **row(3)}], held, audit_field=field)
+    assert not copied.passed and copied.exact_text_hits == 1
+
+
+def test_naming_the_field_still_compares_the_prompt_of_a_row_without_it(tmp_path):
+    held = [{"id": f"e{i}", "prompt": f"{ONE_TASK} {_filler(i, 5)}", "task": _filler(i, 5)} for i in range(10)]
+    copied = {"id": "t1", "prompt": held[4]["prompt"], "response": "ok"}
+    assert _audit(tmp_path, [copied], held, audit_field="task").exact_text_hits == 1
+    split = {"id": "t2", "instruction": ONE_TASK, "input": held[4]["task"], "output": "ok"}
+    assert _audit(tmp_path, [split], held, audit_field="task").exact_text_hits == 1
+    # An eval row without the column is compared as ever, also with rows that have it.
+    bare = [*held, {"id": "e99", "prompt": SHORT}]
+    asked = {"id": "t3", "prompt": SHORT, "task": _filler(77, 5), "response": "ok"}
+    assert _audit(tmp_path, [asked], bare, audit_field="task").exact_text_hits == 1
+
+
 @pytest.mark.parametrize("key", ["audio", "audio_id", "audio_filepath"])
 def test_a_clip_without_a_digest_is_not_certified_under_any_name(key):
     rows = [{"id": i, key: "clip.wav", "text": f"words {i}", "split": split} for i, split in enumerate(("train", "test"))]

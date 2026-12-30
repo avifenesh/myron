@@ -32,6 +32,9 @@ _WRAPPER_WORDS = 48
 class _Item:
     group: str
     exact: set[str]
+    named: set[str]
+    asked: str
+    whole: str
     semantic: list[str]
     outputs: list[str]
     nested: list[str]
@@ -61,11 +64,12 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
             named = row.get(audit_field) if audit_field else row.get("audit_text") or row.get("spec_text")
             spec = read_row({"prompt": named}).inputs if named else []
             raw_hex = str(row.get("raw_hex") or row.get("gcc_ref_hex") or "").strip()
-            exact = {normalize_text(v) for v in text.inputs + spec} - {""}
-            if len(text.inputs) > 1:
-                # Preserve the former concatenated exact comparison without crossing turns for n-grams.
-                exact.add(normalize_text(" ".join(text.inputs)))
-                exact.discard("")
+            named_texts = {normalize_text(v) for v in spec} - {""}
+            # The turns together are compared as a whole too. Word spans never cross from one turn to the next.
+            asked = normalize_text(" ".join(text.inputs))
+            exact = ({normalize_text(v) for v in text.inputs} | named_texts | {asked}) - {""}
+            # The recordings of one transcript are one held-out text, not many questions.
+            media = [] if row.get("text") else text.media
             group = group_key(row)
             said = text.inputs + text.outputs + text.nested + text.other + text.tools + text.system
             if not (said or spec or raw_hex or group):
@@ -77,14 +81,16 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
             yield _Item(
                 group,
                 exact,
+                named_texts,
+                asked,
+                "\n".join([asked, *sorted(named_texts), *media, raw_hex]),
                 spec if focused else text.inputs,
                 text.outputs,
                 [] if focused else text.nested,
                 [] if focused else text.other,
                 [] if focused else text.tools,
                 [] if focused else text.system,
-                # The recordings of one transcript are one held-out text, not many questions.
-                [] if row.get("text") else text.media,
+                media,
                 bool(spec),
                 raw_hex,
                 bool(row.get("is_nonspeech") and (text.inputs or text.outputs)),
@@ -93,6 +99,35 @@ def _items(path: Path, audit_field: str | None) -> Iterator[_Item]:
             )
     if not read:
         raise ValueError(f"Empty audit input: no row of {path.name} has text, hex or a group")
+
+
+def whole_texts(held: Sequence[_Item], audit_field: str | None) -> tuple[set[str], set[str], set[str]]:
+    """Return the whole texts of the eval rows in three sets: evidence of a leak, prompts, and wrappers.
+
+    A turn that more than half of the eval questions have alike is a wrapper, such as the one instruction of a task set.
+    Those questions differ in their other turns, or in the picture, clip, hex or named content beside the same words.
+    An unknown column does not tell questions apart here: it can hold another sample or a note on the same question.
+
+    Where `audit_field` names the content of a row, that content is evidence. The prompt beside it is evidence too, but
+    not in a training row that names its own content: the same prompt with other content is another question. A prompt
+    that comes with several contents is a wrapper.
+    """
+    questions: dict[str, set[str]] = {}
+    for item in held:
+        for text in item.exact:
+            questions.setdefault(text, set()).add(item.whole)
+    total = len({item.whole for item in held})
+    most = total / 2 if total >= 8 else total
+    evidence: set[str] = set()
+    prompts: set[str] = set()
+    for item in held:
+        evidence |= item.named
+        if not (audit_field and item.named):
+            evidence.update(text for text in item.exact if len(questions[text]) <= most)
+        elif item.asked and len(questions[item.asked]) == 1:
+            prompts.add(item.asked)
+    prompts -= evidence
+    return evidence, prompts, questions.keys() - evidence - prompts
 
 
 class _HeldOutSpans:
@@ -159,10 +194,16 @@ def run_leak_audit(
     `audit_text` or `raw_hex`, partial comparisons use that content and the answers alone. Beside
     `raw_hex`, an unknown column is named in `unread_fields` but does not fail the audit.
 
-    A run of up to 48 words that many eval rows share is a prompt wrapper, not evidence. Rows whose
-    only overlap is a wrapper, or text that came with a held-out question, are counted in
-    `boilerplate_only_rows`. A longer run is held-out content, whether the eval rows share all of it or a training text repeats that much shared text
-    in a row. For a longer wrapper, put the task itself in `spec_text` or `audit_text`.
+    A run of up to 48 words that many eval rows share is a prompt wrapper, not evidence. So is a whole
+    turn that more than half of the eval questions share, such as the one instruction of a task set.
+    Rows whose only overlap is a wrapper, or text that came with a held-out question, are counted in
+    `boilerplate_only_rows`. A longer run is held-out content, whether the eval rows share all of it or
+    a training text repeats that much shared text in a row. For a longer wrapper, put the task itself in
+    `spec_text` or `audit_text`.
+
+    Where both sides have the column `audit_field`, the prompt beside it is no evidence: the same
+    instruction with another input, or the same question about another document or picture, is another
+    question. Pictures and clips are told apart by name, not by what they show.
 
     Count each training row at most once per criterion. A row without a single word has nothing to
     compare and passes. Empty or unreadable inputs raise.
@@ -170,7 +211,6 @@ def run_leak_audit(
     if not train_paths or not eval_paths:
         raise ValueError("Provide both training and evaluation inputs")
     groups: set[str] = set()
-    exact: set[str] = set()
     held: list[_Item] = []
     explicit: set[bytes] = set()
     unread: Counter[str] = Counter()
@@ -186,12 +226,14 @@ def run_leak_audit(
             unread.update(item.unread)
             if item.group:
                 groups.add(item.group)
-            exact.update(item.exact)
             if item.raw_hex:
                 hex_guard.register_held_out_text(item.raw_hex)
             if item.explicit:
                 explicit.update(gram for s in item.semantic for gram in word_shingles(s, shingle_k))
             held.append(item)
+    exact, prompts, wrappers = whole_texts(held, audit_field)
+    exact_or_prompt, wrappers_or_prompts = exact | prompts, wrappers | prompts
+    whole_questions = {item.whole for item in held if item.asked}
 
     # The columns that every eval row with the same question has alike, which is all of them for a question asked once.
     alike: dict[tuple[str, ...], set[str]] = {}
@@ -245,7 +287,10 @@ def run_leak_audit(
             nonspeech_hits += item.nonspeech
             groups_hit += item.group in groups
             hex_exact, hex_sh = hex_guard.is_text_leaked(item.raw_hex)
-            copied = bool(item.exact & exact) or any(normalize_text(s) in exact for s in item.outputs)
+            evidence = exact if audit_field and item.named else exact_or_prompt
+            copied = item.whole in whole_questions or not evidence.isdisjoint(
+                item.exact.union(map(normalize_text, item.outputs))
+            )
             exact_hits += copied or hex_exact
             speech = [word_spans(s, shingle_k) for s in item.semantic + item.outputs + item.nested]
             beside = [word_spans(s, shingle_k) for s in item.other + item.tools]
@@ -256,8 +301,9 @@ def run_leak_audit(
                 or any(map(system_leaks, item.system))
             )
             shingle_hits += shared
-            boilerplate_only += not (shared or copied or hex_exact) and any(
-                not harmless.isdisjoint(grams) for grams in speech + beside
+            boilerplate_only += not (shared or copied or hex_exact) and (
+                not item.exact.isdisjoint(wrappers_or_prompts)
+                or any(not harmless.isdisjoint(grams) for grams in speech + beside)
             )
     return AuditReceipt(
         passed=not any((blocked, groups_hit, shingle_hits, exact_hits, nonspeech_hits, unauditable)),
