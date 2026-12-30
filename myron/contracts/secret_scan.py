@@ -41,13 +41,30 @@ SCRUMP_CAPTURE_SUFFIXES: frozenset[str] = frozenset(
     }
 )
 
+
+def _key(literal: str, rest: str) -> re.Pattern[str]:
+    r"""A key that starts with `literal`, where a word starts or right after one of these:
+
+    - the length of a string in binary data, which can be a letter or a digit. It follows a protobuf tag, or the
+      string mark of a pickle (`\x8c`) or MessagePack (`\xd9`).
+    - an escape in a JSON row or a `repr`, such as `\n`, `\x1b` or `\u00a0`.
+
+    The literal comes first and the look behind it second: the regex engine then searches for the literal alone,
+    which is ten times faster on a large shard than a leading `\b`.
+    """
+    starts = [rf"(?<!\w{literal})", rf"(?<=[\x00-\x08\x0e-\x1f\x8c\xd9]\w{literal})"]
+    escapes = [r"\\[bfnrt]", r"\\x[0-9a-fA-F]{2}", r"\\u[0-9a-fA-F]{4}"]
+    starts += [f"(?<={escape}{literal})" for escape in escapes]
+    return re.compile(rf"{literal}(?:{'|'.join(starts)}){rest}\b", re.ASCII)
+
+
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("openai_or_sk_token", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{24,}\b")),
-    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{24,}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
-    ("private_key_pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PRIVATE )?KEY-----")),
+    ("openai_or_sk_token", _key("sk-", r"(?:proj-|ant-)?[A-Za-z0-9\-_]{24,}")),
+    ("huggingface_token", _key("hf_", r"[A-Za-z0-9]{24,}")),
+    ("github_token", _key("gh", r"[pousr]_[A-Za-z0-9]{24,}")),
+    ("aws_access_key", _key("AKIA", r"[0-9A-Z]{16}")),
+    ("google_api_key", _key("AIza", r"[0-9A-Za-z\-_]{35}")),
+    ("private_key_pem", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
 )
 
 _SCRUMP_RULE_RE = re.compile(r"\brule=([A-Za-z0-9_.\-]+)")
