@@ -179,8 +179,21 @@ def test_short_values_in_nested_columns_are_no_evidence(tmp_path):
         ({"id": "e1", "problem": SHORT, "solution": "x", "answer": "42"}, {"problem": 1}),
         ({"task_id": "e1", "level": 5, "expression": "12 + 7 = ?"}, {"expression": 1}),
         ({"id": "e1", "messages": [{"speaker": "A", "said": SHORT}]}, {"messages": 1}),
+        ({"id": "e1", "messages": [{"role": "customer", "content": SHORT}, REPLY]}, {"messages": 1}),
+        ({"id": "e1", "chosen": [{"role": "customer", "content": SHORT}, REPLY], "rejected": "no"}, {"chosen": 1}),
+        ({"id": "e1", "problem": SHORT, "chosen": [REPLY], "rejected": [REPLY]}, {"problem": 1}),
+        ({"id": "e1", "problem": SHORT, "input": "", "output": "x"}, {"problem": 1}),
     ],
-    ids=["long", "beside an answer", "arithmetic", "chat without roles"],
+    ids=[
+        "long",
+        "beside an answer",
+        "arithmetic",
+        "chat without roles",
+        "chat with an unknown role",
+        "unknown role in an answer",
+        "beside answers stored as chats",
+        "beside an empty Alpaca input",
+    ],
 )
 def test_a_row_without_a_known_question_is_not_certified(tmp_path, held, columns):
     clean = {"id": "t1", "prompt": "Sort a list of numbers", "response": "ok"}
@@ -225,8 +238,10 @@ def test_a_column_beside_a_known_question_is_compared(tmp_path):
         {"conversations": [{"from": "human", "value": TASK}, {"from": "gpt", "value": "Sure."}]},
         {"conversation": [{"role": "user", "content": TASK}, {"role": "assistant", "content": "Sure."}]},
         {"messages": json.dumps([{"role": "user", "content": TASK}])},
+        {"contents": [{"role": "user", "parts": [{"text": TASK}]}, {"role": "model", "parts": [{"text": "Sure."}]}]},
+        {"thread": [{"role": "prompter", "text": TASK}, {"role": "assistant", "text": "Sure."}]},
     ],
-    ids=["Tether", "MT-Bench", "ShareGPT", "WildChat", "messages as a JSON string"],
+    ids=["Tether", "MT-Bench", "ShareGPT", "WildChat", "messages as a JSON string", "Gemini", "OpenAssistant"],
 )
 def test_other_chat_layouts_are_read(tmp_path, chat):
     row = {"id": "c1", **chat}
@@ -244,6 +259,17 @@ def test_a_message_must_be_an_object(tmp_path, message):
 def test_the_mixed_audit_reports_unread_rows_too():
     receipt = LeakageGuard().audit_rows([{"id": "t1", "problem": SHORT}, {"id": "t2", "prompt": SHORT, "topic": "map work"}])
     assert not receipt.passed and receipt.unauditable_rows == 1 and receipt.unread_fields == {"problem": 1}
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [[REPLY], [{"role": "system", "content": TASK}, REPLY], [{"role": "tool", "content": SHORT}, REPLY]],
+    ids=["assistant", "system and assistant", "tool and assistant"],
+)
+def test_a_chat_without_a_question_is_legal(tmp_path, turns):
+    row = {"id": "t1", "messages": turns, "source": "Some Corpus"}
+    receipt = _audit(tmp_path, [row], [{"id": "e1", "prompt": "Another question"}])
+    assert receipt.passed and receipt.unread_fields == {}
 
 
 @pytest.mark.parametrize(

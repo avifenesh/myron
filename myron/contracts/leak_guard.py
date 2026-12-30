@@ -194,11 +194,12 @@ _COLUMNS = {
 _CHATS = ("messages", "conversations", "conversation", "turns")
 # Chat roles, and the keys of a Tether turn.
 _WRITERS = {
-    **dict.fromkeys(("user", "human"), "inputs"),
+    **dict.fromkeys(("user", "human", "prompter"), "inputs"),
     **dict.fromkeys(
         ("assistant", "gpt", "model", "assistant_content", "assistant_reasoning", "assistant_raw"), "outputs"
     ),
     **dict.fromkeys(("system", "developer"), "system"),
+    **dict.fromkeys(("tool", "function", "observation", "ipython", "environment"), "other"),
 }
 # Columns that place or describe a row, and media. They hold no text to compare.
 _LABELS = frozenset(
@@ -235,8 +236,9 @@ _TOKEN_RE = re.compile(r"[\w.:/@-]+", flags=re.ASCII)
 class RowText:
     """The text of one row by writer, without duplicates.
 
-    `other` holds tool results and columns the guard does not know. `unread` names those columns
-    when the row has no question the guard knows, because then nothing says which one is the task.
+    `other` holds tool results and the text of columns and chat roles the guard does not know.
+    `unread` names the columns with such text when the row has no question the guard knows, because
+    then nothing says which text is the task.
     """
 
     inputs: list[str]
@@ -271,8 +273,8 @@ def read_row(row: Mapping[str, Any]) -> RowText:
     """
     if row.keys() <= _LABELS:
         return RowText([], [], [], [], ())
-    found: dict[str, list[str]] = {"inputs": [], "outputs": [], "system": [], "other": []}
-    speakers: set[str] = set()
+    found: dict[str, list[str]] = {"inputs": [], "outputs": [], "system": [], "other": [], "unknown": []}
+    writers: set[str] = set()
 
     def add(value: Any, writer: str) -> None:
         if isinstance(value, str):
@@ -295,10 +297,10 @@ def read_row(row: Mapping[str, Any]) -> RowText:
                 add(list(value.values()), writer)
 
     def add_message(msg: Mapping[str, Any]) -> None:
-        writer = _WRITERS.get(str(msg.get("role", msg.get("from"))).lower(), "other")
-        speakers.add(writer)
+        writer = _WRITERS.get(str(msg.get("role") or msg.get("from")).lower(), "unknown")
+        writers.add(writer)
         for key, value in msg.items():
-            if key in ("content", "value"):
+            if key in ("content", "value", "text", "parts"):
                 # A turn is one text, however many parts it has. A part without text is a tool result or media.
                 said, rest = [], []
                 for part in value if isinstance(value, (list, tuple)) else [value]:
@@ -316,42 +318,47 @@ def read_row(row: Mapping[str, Any]) -> RowText:
             raise ValueError("Expected a JSON object for each chat message")
         if isinstance(turn, Mapping) and not ("role" in turn or "from" in turn):
             for key, value in turn.items():
-                writer = _WRITERS.get(key, "other")
-                speakers.add(writer)
+                writer = _WRITERS.get(key, "unknown")
+                writers.add(writer)
                 add(value, writer)
         elif isinstance(turn, str) and column == "turns":
-            speakers.add("inputs")
+            writers.add("inputs")
             add(turn, "inputs")
         else:
-            add(turn, "other")
+            add(turn, "unknown")
 
-    for column, writer in _COLUMNS.items():
-        value = row.get(column)
-        if value is not None:
-            if writer == "inputs":
-                speakers.add(writer)
-            add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer)
     unknown: dict[str, list[str]] = {}
-    for column, value in row.items():
-        if column in _COLUMNS or column in _LABELS:
+    for column in (*_COLUMNS, *(c for c in row if c not in _COLUMNS and c not in _LABELS)):
+        value = row.get(column)
+        if value is None:
             continue
-        before = len(found["other"])
-        chat = None
-        if column in _CHATS:
-            chat = _decoded(value) if isinstance(value, str) else value
-        if isinstance(chat, (list, tuple)):
-            for turn in chat:
-                add_turn(turn, column)
+        before = len(found["unknown"])
+        if column in _COLUMNS:
+            writer = _COLUMNS[column]
+            add(value if isinstance(value, (str, list, tuple, Mapping)) else str(value), writer)
+            # Alpaca rows leave `input` empty when `instruction` says it all, so an empty one is no question.
+            if writer == "inputs" and (column != "input" or found["inputs"]):
+                writers.add("inputs")
+            # Answers stored as messages are no chat. Their question is in another column.
+            writers.discard("outputs")
         else:
-            add(value, "other")
-        unknown[column] = found["other"][before:]
+            chat = _decoded(value) if column in _CHATS and isinstance(value, str) else value
+            if column in _CHATS and isinstance(chat, (list, tuple)):
+                for turn in chat:
+                    add_turn(turn, column)
+            else:
+                add(value, "unknown")
+        unknown[column] = found["unknown"][before:]
+
     unread: tuple[str, ...] = ()
-    if speakers.isdisjoint(("inputs", "outputs")):
+    # A chat of known writers is complete without a question, for example when the assistant opens it.
+    if "inputs" not in writers and ("outputs" not in writers or "unknown" in writers):
         unread = tuple(
             column
             for column, texts in unknown.items()
             if any(_WORD_RE.search(s) and not _TOKEN_RE.fullmatch(s) for s in texts)
         )
+    found["other"] += found.pop("unknown")
     return RowText(*(list(dict.fromkeys(texts)) for texts in found.values()), unread)
 
 
