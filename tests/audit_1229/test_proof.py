@@ -1,12 +1,15 @@
 """Audit 2026-12-29, group `proof`: the Qwen4 EXL3 build and its score.
 
-ExLlamaV3 needs CUDA, so a stand-in package takes its place. The measuring, the caches and the scoring are the real code.
+ExLlamaV3 needs CUDA, so a stand-in package takes its place. The encoded shards are small files written here. Resume,
+assembly, manifest and scoring are the real code.
 """
 
 from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
+import hashlib
 import io
 import json
 import os
@@ -366,3 +369,335 @@ def test_a_work_directory_from_before_the_input_record_runs_to_its_report(old_pa
     assert report["inputs"]["cal_chat_jsonl"]["sha256"] is None
     assert report["eval_panel"]["conversations"] == 2
     assert report["eval_panel"]["sha256"] == torch.load(work / "bf16_zero_leak_eval_ref_qwen4.pt")["inputs"]["panel"]
+
+
+# ---------------------------------------------------------------------------
+# Q7-3, L6-9, L5-4, Q7-2: an interrupted assembly lost the encoded shards and sealed files that were cut short
+# ---------------------------------------------------------------------------
+
+SHARDS = [f"model-exl3-L{l:02d}.safetensors" for l in range(40)] + ["model-exl3-head.safetensors"]
+EXPERT = "model.language_model.layers.{}.mlp.experts.0.gate_proj.trellis"
+
+
+class Encoding(Exception):
+    """The build went to the GPU to encode a shard."""
+
+
+class Build:
+    """The real build on small files. Encoding a shard raises Encoding, so only finished shards let it get past."""
+
+    def __init__(self, root):
+        self.root, self.base, self.out = root, root / "base", root / "out"
+
+    def __call__(self, base=None):
+        from myron.quant.qwen4_4090_proof import build_drinkme_qwen4_4090
+
+        return build_drinkme_qwen4_4090(str(self.root / "bf16"), str(base or self.base), str(self.out),
+                                        torch.zeros((2, 16), dtype=torch.long), [1], {l: 1.0 for l in range(40)},
+                                        worker_gpus=[0])
+
+    def copy(self, root):
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.copytree(self.root, root)
+        return Build(root)
+
+    def lost(self):
+        """Encoded shards that are neither in the work directory nor in the checkpoint."""
+        places = [self.out / "_layers_tmp", self.out]
+        return [name for name in SHARDS if not any((d / name).is_file() and (d / name).read_bytes() == self.shards[name]
+                                                   for d in places)]
+
+
+@pytest.fixture
+def build(exl3, monkeypatch, tmp_path):
+    """All 41 shards are encoded and wait in the work directory. Assembly has not begun."""
+    from myron.quant import exl3_stream
+    from myron.quant.qwen4_4090_proof import write_sha256_manifest
+
+    loaded = []
+
+    class Module:
+        caps = {}
+
+        def __init__(self, key):
+            self.key, self.modules = key, [None, None, None, SimpleNamespace(forward=None)]
+
+        def load(self, device):
+            loaded.append(self.key)
+            if self.key == "lm_head":
+                raise Encoding("lm_head")
+
+        def unload(self):
+            pass
+
+    class Model:
+        def __init__(self):
+            self.modules = [Module(f"model.language_model.layers.{l}") for l in range(40)] + [Module("lm_head")]
+
+        @classmethod
+        def from_config(cls, cfg):
+            return cls()
+
+        def prepare_inputs(self, ids, params):  # the first step of a layer's calibration
+            raise Encoding(loaded[-1])
+
+    def create_quantization_config_json(directory):  # in place, like the real one
+        quant = json.loads(Path(directory, "config.json").read_text())["quantization_config"]
+        with open(os.path.join(directory, "quantization_config.json"), "w") as f:
+            f.write(json.dumps({**quant, "tensor_storage": {}}))
+
+    exl3.Model = Model
+    quant_config = types.ModuleType("exllamav3.conversion.quant_config")
+    quant_config.create_quantization_config_json = create_quantization_config_json
+    monkeypatch.setitem(sys.modules, quant_config.__name__, quant_config)
+    monkeypatch.setattr(exl3_stream, "overlay_exl3_moe_layer", lambda **kwargs: None)
+    monkeypatch.setattr(exl3_stream, "advance_exl3_module_states", lambda model, module, states, ids: states)
+    real_open = safetensors.safe_open
+    monkeypatch.setattr(safetensors, "safe_open", lambda path, framework="pt", device="cpu": real_open(path, framework=framework))
+
+    run = Build(tmp_path / "run")
+    save = safetensors.torch.save_file
+    base, bf16 = run.base, run.root / "bf16"
+    base.mkdir(parents=True)
+    bf16.mkdir()
+    (bf16 / "config.json").write_text("{}")
+    kept = "model.language_model.layers.{}.self_attn.q_proj.trellis"
+    weights = {f"model-0000{i}.safetensors": {EXPERT.format(i): torch.zeros(8), kept.format(i): torch.arange(64.0) + i}
+               for i in (1, 2)}
+    weights["model-00003.safetensors"] = {"model.language_model.norm.weight": torch.arange(32.0)}
+    for name, tensors in weights.items():
+        save(tensors, str(base / name))
+    index = {key: name for name, tensors in weights.items() for key in tensors}
+    (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    save({"table": torch.arange(256.0)}, str(base / "ngram_embedding.safetensors"))
+    save({"stale": torch.ones(1)}, str(base / SHARDS[5]))  # of an earlier build, not in the index
+    (base / "config.json").write_text(json.dumps({"quantization_config": {"bits": 4}}))
+    (base / "tokenizer.json").write_text(json.dumps({"vocab": {f"tok{i}": i for i in range(100)}}))
+    (base / "generation_config.json").write_text(json.dumps({"eos_token_id": [1, 2]}))
+    (base / "README.md").write_text("the card of the base")
+    write_sha256_manifest(str(base))
+
+    with pytest.raises(Encoding, match="layers.0"):  # nothing is encoded yet: this run binds the inputs
+        run()
+    loaded.clear()
+    for l, name in enumerate(SHARDS):
+        key = "lm_head.trellis" if l == 40 else EXPERT.format(l)
+        save({key: torch.full((8,), float(l))}, str(run.out / "_layers_tmp" / name))
+    Build.shards = {name: (run.out / "_layers_tmp" / name).read_bytes() for name in SHARDS}
+    Build.loaded = loaded
+    return run
+
+
+@pytest.fixture
+def two_file_systems(monkeypatch):
+    def link(src, dst, **kwargs):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(src))
+
+    monkeypatch.setattr(os, "link", link)
+
+
+def manifest(out):
+    return dict(reversed(line.split("  ", 1)) for line in (out / "MANIFEST.sha256").read_text().splitlines())
+
+
+def check_sealed(out):
+    files = {name: data for name, data in files_in(out).items() if name not in ("MANIFEST.sha256", "DONE_MARKER.json")
+             and not name.startswith(".")}
+    assert manifest(out) == {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+
+@pytest.mark.parametrize("links", [True, False], ids=["one file system", "two file systems"])
+def test_a_rerun_completes_an_assembly_that_was_killed_anywhere(build, monkeypatch, request, links):
+    if not links:
+        request.getfixturevalue("two_file_systems")
+    whole = build.copy(build.root.with_name("whole"))
+    with killed(monkeypatch) as seen:
+        info = whole()
+    check_sealed(whole.out)
+    expected, base = files_in(whole.out), files_in(build.base)
+    assert {*SHARDS, "base-model-00001.safetensors", "model-00003.safetensors", "tokenizer.json", "quantization_config.json"} \
+        <= set(expected)
+
+    wrong = []
+    for at, half in stops(seen):
+        run = build.copy(build.root.with_name("again"))
+        with pytest.raises(Killed), killed(monkeypatch, at, half):
+            run()
+        stop = f"write {at} {seen[at - 1]}{' half way' if half else ''}"
+        if run.lost():
+            wrong.append(f"{stop}: lost {run.lost()}")
+        try:
+            if run() != info or files_in(run.out) != expected:
+                wrong.append(f"{stop}: the rerun differs in "
+                             f"{sorted(set(files_in(run.out).items()) ^ set(expected.items()))}"[:300])
+        except Exception as e:
+            wrong.append(f"{stop}: the rerun stopped with {type(e).__name__}: {e}")
+        if files_in(run.base) != base:
+            wrong.append(f"{stop}: the base checkpoint changed")
+    assert not wrong, "\n".join(wrong)
+
+
+def test_finished_shards_go_straight_to_the_assembly(build):
+    build()
+    assert build.loaded == []
+    check_sealed(build.out)
+
+
+def test_an_assembly_that_an_older_version_left_behind_is_completed(build):
+    # It had moved the shards and removed the work directory before it was stopped.
+    for name in SHARDS:
+        os.replace(build.out / "_layers_tmp" / name, build.out / name)
+    (build.out / "_layers_tmp").rmdir()
+    build()
+    assert not build.lost() and (build.out / "DONE_MARKER.json").exists()
+    check_sealed(build.out)
+
+
+def test_only_missing_and_cut_shards_are_encoded_again(build):
+    work = build.out / "_layers_tmp"
+    # A whole copy in the checkpoint beats a cut one in the work directory.
+    shutil.copy(work / SHARDS[3], build.out / SHARDS[3])
+    (work / SHARDS[3]).write_bytes(build.shards[SHARDS[3]][:-7])
+    build.copy(build.root.with_name("other"))()
+    other = build.root.with_name("other") / "out"
+    assert (other / SHARDS[3]).read_bytes() == build.shards[SHARDS[3]]
+
+    (work / SHARDS[7]).write_bytes(build.shards[SHARDS[7]][:-7])
+    with pytest.raises(Encoding, match=r"layers\.7$"):
+        build()
+    (work / SHARDS[7]).write_bytes(build.shards[SHARDS[7]])
+    (work / SHARDS[40]).unlink()
+    with pytest.raises(Encoding, match="lm_head"):
+        build()
+    assert build.lost() == [SHARDS[40]]
+
+
+@pytest.mark.parametrize("name", ["ngram_embedding.safetensors", "model-00003.safetensors", "tokenizer.json"])
+def test_a_copy_that_an_older_version_left_cut_short_is_made_again(build, name):
+    data = (build.base / name).read_bytes()
+    (build.out / name).write_bytes(data[: len(data) // 2])
+    info = build()
+    assert (build.out / name).read_bytes() == data
+    assert info["ple_file_bytes"] == (build.base / "ngram_embedding.safetensors").stat().st_size
+    check_sealed(build.out)
+
+
+@pytest.mark.parametrize("damage", [lambda data: data[:-1] + b"?", lambda data: b"\0" * (len(data) - 9)], ids=["hash", "size"])
+@pytest.mark.parametrize("name", ["ngram_embedding.safetensors", "model-00003.safetensors"])
+def test_weights_that_are_not_those_of_the_base_are_copied_again(build, name, damage):
+    data = (build.base / name).read_bytes()
+    (build.out / name).write_bytes(damage(data))
+    build()
+    assert (build.out / name).read_bytes() == data
+    check_sealed(build.out)
+
+
+@pytest.mark.parametrize("name", ["ngram_embedding.safetensors", "model-00003.safetensors", "tokenizer.json"])
+def test_a_checkpoint_that_an_older_version_sealed_over_a_cut_copy_is_repaired(build, name, capsys):
+    from myron.quant.qwen4_4090_proof import write_sha256_manifest
+
+    info, expected = build(), files_in(build.out)
+    cut = expected[name][: len(expected[name]) // 2]
+    (build.out / name).unlink()
+    (build.out / name).write_bytes(cut)
+    write_sha256_manifest(str(build.out))
+    (build.out / "DONE_MARKER.json").write_text(json.dumps(info))
+    capsys.readouterr()
+    assert build() == info and files_in(build.out) == expected
+    assert name in capsys.readouterr().out
+
+
+def test_a_quantization_config_that_was_cut_short_is_not_sealed(build, monkeypatch, capsys):
+    def full_disk(directory):
+        Path(directory, "quantization_config.json").write_text('{"tensor_storage": {"model.la')
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(sys.modules["exllamav3.conversion.quant_config"], "create_quantization_config_json", full_disk)
+    build()
+    assert "No space left on device" in capsys.readouterr().out
+    assert not (build.out / "quantization_config.json").exists()
+    check_sealed(build.out)
+
+
+def test_a_done_marker_that_a_full_disk_left_empty_does_not_count(build):
+    info, expected = build(), files_in(build.out)
+    (build.out / "DONE_MARKER.json").write_text("")
+    assert build() == info and files_in(build.out) == expected
+
+
+def test_a_finished_checkpoint_is_returned_as_it_is(build):
+    info = build()
+    build.loaded.clear()
+    # Changed after the build. The files belong to the user now.
+    (build.out / "generation_config.json").write_text('{"eos_token_id": 7}')
+    (build.out / "tokenizer.json").write_text("{}")
+    (build.out / "README.md").write_text("my card")
+    (build.out / "ngram_embedding.safetensors").unlink()
+    safetensors.torch.save_file({"table": torch.ones(8)}, str(build.out / "ngram_embedding.safetensors"))
+    before = {p: p.stat().st_mtime_ns for p in build.out.iterdir()}, files_in(build.out)
+    assert build() == info
+    for path in build.base.glob("*.safetensors"):  # the weights of the base are not needed any more
+        path.unlink()
+    assert build() == info and build.loaded == []
+    assert ({p: p.stat().st_mtime_ns for p in build.out.iterdir()}, files_in(build.out)) == before
+
+
+def test_a_side_file_put_there_by_hand_is_kept(build):
+    (build.out / "generation_config.json").write_text('{"eos_token_id": 7}')
+    build()
+    assert (build.out / "generation_config.json").read_text() == '{"eos_token_id": 7}'
+    check_sealed(build.out)
+
+
+def test_a_quantization_config_put_there_by_hand_is_kept_without_the_function_that_writes_it(build, monkeypatch):
+    monkeypatch.setitem(sys.modules, "exllamav3.conversion.quant_config", None)  # ImportError, as in older releases
+    (build.out / "quantization_config.json").write_text('{"bits": 4}')
+    build()
+    assert (build.out / "quantization_config.json").read_text() == '{"bits": 4}'
+    check_sealed(build.out)
+
+
+def test_a_base_with_its_ngram_table_in_another_file_can_be_built(build):
+    (build.base / "ngram_embedding.safetensors").rename(build.base / "ple.safetensors")
+    assert build()["ple_file_bytes"] is None
+    assert build()["ple_file_bytes"] is None  # from the marker
+    check_sealed(build.out)
+
+
+def test_weights_behind_symbolic_links_are_taken_over_as_files(build, monkeypatch):
+    """The layout of the Hugging Face cache: a snapshot of links that point to blobs relative to their directory."""
+    link = os.link  # link(2) on Linux makes a second name of a symbolic link itself. On macOS that has to be asked for.
+    monkeypatch.setattr(os, "link", lambda src, dst: link(src, dst, follow_symlinks=False))
+    blobs = build.root / "blobs"
+    blobs.mkdir()
+    for path in list(build.base.glob("*.safetensors")):
+        path.rename(blobs / path.name)
+        path.symlink_to(Path("..") / "blobs" / path.name)
+    build()
+    assert not any(p.is_symlink() for p in build.out.iterdir())
+    assert (build.out / "model-00003.safetensors").samefile(blobs / "model-00003.safetensors")
+    check_sealed(build.out)
+
+
+def test_a_binding_that_was_cut_short_is_written_again(monkeypatch, tmp_path):
+    from myron.quant.qwen4_4090_proof import bind_build_inputs
+
+    inputs = {"plan": {0: (3.5, 4.0)}, "head_k": 6}
+    with killed(monkeypatch) as seen:
+        bind_build_inputs(tmp_path / "whole", inputs)
+    for at, half in stops(seen):
+        out = tmp_path / f"{at}{half}"
+        with pytest.raises(Killed), killed(monkeypatch, at, half):
+            bind_build_inputs(out, inputs)
+        bind_build_inputs(out, inputs)
+        assert files_in(out) == files_in(tmp_path / "whole")
+        with pytest.raises(ValueError, match="inputs changed"):
+            bind_build_inputs(out, {**inputs, "head_k": 8})
+    # An older version wrote it in place, so a full disk could leave it empty.
+    (out / ".drinkme-build.json").write_text("")
+    bind_build_inputs(out, inputs)
+    assert files_in(out) == files_in(tmp_path / "whole")
+    (out / ".drinkme-build.json").write_text("")
+    (out / "_layers_tmp").mkdir()
+    with pytest.raises(ValueError, match="Cannot verify"):
+        bind_build_inputs(out, inputs)

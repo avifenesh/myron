@@ -14,7 +14,9 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Dict, Iterator, List, Sequence, TYPE_CHECKING
+from typing import Dict, Iterator, List, Optional, Sequence, TYPE_CHECKING
+
+from .artifacts import sha
 
 if TYPE_CHECKING:
     import torch
@@ -34,6 +36,29 @@ def _replacing(path) -> Iterator[str]:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
+
+
+def _whole(path: str) -> bool:
+    """Whether a safetensors file exists and is as long as its header says."""
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(path, framework="pt"):
+            return True
+    except (FileNotFoundError, SafetensorError):
+        return False
+
+
+def _cut_short(copy: str, src: str) -> bool:
+    """Whether `copy` is only the beginning of `src`. Older versions copied under the final name, so a stop or a full
+    disk could leave that."""
+    if os.path.getsize(copy) >= os.path.getsize(src):
+        return False
+    with open(copy, "rb") as c, open(src, "rb") as s:
+        while blk := c.read(8 * 1024 * 1024):
+            if blk != s.read(len(blk)):
+                return False
+    return True
 
 
 def source_signature(root) -> Dict[str, str]:
@@ -243,9 +268,16 @@ def write_sha256_manifest(ckpt_dir: str) -> int:
                     break
                 h.update(blk)
         entries.append(f"{h.hexdigest()}  {fn}\n")
-    with open(os.path.join(ckpt_dir, "MANIFEST.sha256"), "w") as mf:
+    with _replacing(os.path.join(ckpt_dir, "MANIFEST.sha256")) as tmp, open(tmp, "w") as mf:
         mf.writelines(entries)
     return len(entries)
+
+
+def _manifest_sha256(ckpt_dir: str) -> Dict[str, str]:
+    """File hashes by name from the MANIFEST.sha256 of a checkpoint, if it has one."""
+    path = Path(ckpt_dir, "MANIFEST.sha256")
+    lines = path.read_text().splitlines() if path.is_file() else []
+    return {name: digest for digest, _, name in (line.partition("  ") for line in lines)}
 
 
 def bind_build_inputs(directory: Path, inputs: dict) -> None:
@@ -253,13 +285,13 @@ def bind_build_inputs(directory: Path, inputs: dict) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ".drinkme-build.json"
     blob = json.dumps(inputs, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    if path.exists():
+    if path.exists() and path.stat().st_size:  # an older version could leave it empty on a full disk
         if path.read_text() != blob:
             raise ValueError("Build inputs changed; choose a fresh output directory")
         return
     if any(directory.glob("*.safetensors")) or (directory / "_layers_tmp").exists() or (directory / "DONE_MARKER.json").exists():
         raise ValueError("Cannot verify prior build inputs; choose a fresh output directory")
-    with path.open("x") as f:
+    with _replacing(path) as tmp, open(tmp, "w") as f:
         f.write(blob)
 
 
@@ -275,6 +307,10 @@ def build_drinkme_qwen4_4090(
     head_k: float = 6.0,
     worker_gpus: List[int] = [0, 1, 2, 3],
 ) -> dict:
+    """Encode the 40 MoE layers and the head one after the other, then assemble them with the base into a checkpoint.
+
+    A stopped build continues when it is called again. Every shard that is whole counts as finished, in the work directory
+    or already in the checkpoint, and only the others are encoded. `DONE_MARKER.json` is written last."""
     import multiprocessing as mp
     import torch
     from safetensors import safe_open
@@ -330,13 +366,34 @@ def build_drinkme_qwen4_4090(
         "calibration_shape": list(cal_ids.shape), "decision_ids": sorted(set(dec_ids)),
         "calibration_sha256": hashlib.sha256(cal_ids.cpu().long().contiguous().numpy().tobytes()).hexdigest(),
     })
-    if os.path.exists(os.path.join(out_ckpt_dir, "DONE_MARKER.json")):
-        print(f"[qwen4_4090] Checkpoint {out_ckpt_dir} already complete!", flush=True)
-        return json.load(open(os.path.join(out_ckpt_dir, "DONE_MARKER.json")))
+    shard_names = [f"model-exl3-L{l:02d}.safetensors" for l in range(40)] + ["model-exl3-head.safetensors"]
+    base_idx = json.load(open(os.path.join(non_moe_base_dir, "model.safetensors.index.json")))["weight_map"]
+    base_files = [
+        fn for fn in sorted(os.listdir(non_moe_base_dir))
+        if os.path.isfile(os.path.join(non_moe_base_dir, fn)) and fn not in shard_names
+        and fn not in ("README.md", "DONE_MARKER.json", "MANIFEST.sha256", "model.safetensors.index.json", "config.json",
+                       "quantization_config.json")
+        and not fn.startswith(("cal_trace.", "qbench_prompts.", "."))
+    ]
+
+    marker = os.path.join(out_ckpt_dir, "DONE_MARKER.json")
+    if os.path.exists(marker):
+        # Older versions sealed files that an interrupted copy had cut, and could leave the marker empty on a full disk.
+        cut = [fn for fn in base_files if os.path.exists(os.path.join(out_ckpt_dir, fn))
+               and _cut_short(os.path.join(out_ckpt_dir, fn), os.path.join(non_moe_base_dir, fn))]
+        if os.path.getsize(marker) and not cut:
+            print(f"[qwen4_4090] Checkpoint {out_ckpt_dir} already complete!", flush=True)
+            return json.load(open(marker))
+        print(f"[qwen4_4090] Assembling {out_ckpt_dir} again, cut short: {', '.join(cut) or 'DONE_MARKER.json'}", flush=True)
+        os.unlink(marker)
 
     os.makedirs(out_ckpt_dir, exist_ok=True)
     layer_shards_dir = os.path.join(out_ckpt_dir, "_layers_tmp")
     os.makedirs(layer_shards_dir, exist_ok=True)
+
+    def finished(name: str) -> Optional[str]:
+        """Path of an encoded shard that is whole. An interrupted assembly has moved some into the checkpoint already."""
+        return next((p for p in (os.path.join(d, name) for d in (layer_shards_dir, out_ckpt_dir)) if _whole(p)), None)
 
     dec_set = set(dec_ids)
     n_rows, seq_len = cal_ids.shape
@@ -366,7 +423,8 @@ def build_drinkme_qwen4_4090(
     pool = concurrent.futures.ProcessPoolExecutor(max_workers=len(worker_gpus), mp_context=ctx_mp)
 
     try:
-        for mod_idx, mod_q in enumerate(model_q.modules):
+        # Hidden states are only needed to encode, so a run that finds every shard goes straight to the assembly.
+        for mod_idx, mod_q in enumerate([] if all(map(finished, shard_names)) else model_q.modules):
             if mod_idx == len(model_q.modules) - 1:  # lm_head handled sequentially right below
                 break
             t_m0 = time.time()
@@ -387,11 +445,12 @@ def build_drinkme_qwen4_4090(
 
             l = int(mkey.split(".")[-1])
             k_gu, k_d = layer_plan[l]
-            layer_file = os.path.join(layer_shards_dir, f"model-exl3-L{l:02d}.safetensors")
+            layer_file = finished(shard_names[l])
 
             mlp_q = mod_q.modules[-1]
             mlp_inputs_cpu = []
-            if not os.path.exists(layer_file):
+            if not layer_file:
+                layer_file = os.path.join(layer_shards_dir, shard_names[l])
                 orig_mlp_fwd = mlp_q.forward
 
                 def _cap_mlp_in(x, params, out_dtype=None):
@@ -537,8 +596,8 @@ def build_drinkme_qwen4_4090(
             print(f"[qwen4_4090] Layer {l:02d}/39 DONE (K={k_gu}/{k_d}, SE=K{shared_expert_k}) in {time.time() - t_m0:.1f}s", flush=True)
 
         # Sequentially quantize Native BF16 lm_head at K=head_k against exact post-mixer final quantized hidden states!
-        head_file = os.path.join(layer_shards_dir, "model-exl3-head.safetensors")
-        if not os.path.exists(head_file):
+        head_file = os.path.join(layer_shards_dir, shard_names[-1])
+        if not finished(shard_names[-1]):
             t_h0 = time.time()
             X_final = torch.cat([s.reshape(-1, s.size(-1)).to(torch.float16) for s in states], dim=0)
             hd_bf16 = model_bf16.modules[-1]
@@ -565,28 +624,43 @@ def build_drinkme_qwen4_4090(
         pool.shutdown(wait=True)
 
     print("[qwen4] Assembling ExLlamaV3 checkpoint...", flush=True)
-    base_idx_files = set(json.load(open(os.path.join(non_moe_base_dir, "model.safetensors.index.json")))["weight_map"].values())
-    for fn in os.listdir(non_moe_base_dir):
-        if fn.startswith(("cal_trace.", "qbench_prompts.")) or fn in ("README.md", "DONE_MARKER.json", "MANIFEST.sha256"):
-            continue
-        if fn in base_idx_files or fn in ("model.safetensors.index.json", "config.json", "quantization_config.json") or fn.startswith("."):
-            continue
-        s_p = os.path.join(non_moe_base_dir, fn)
-        d_p = os.path.join(out_ckpt_dir, fn)
-        if os.path.isfile(s_p) and not os.path.exists(d_p):
-            if fn.endswith(".safetensors"):
-                try:
-                    os.link(s_p, d_p)
-                except OSError:
-                    shutil.copy2(s_p, d_p)
+    by_base_shard: Dict[str, List[str]] = {}
+    for k, sh in base_idx.items():
+        by_base_shard.setdefault(sh, []).append(k)
+    base_sha256 = _manifest_sha256(non_moe_base_dir)
+
+    def take_from_base(fn: str) -> None:
+        """Put a file of the base into the checkpoint, weights as a second link to the same data where that is possible.
+
+        A file from an earlier attempt stays if it is whole. For weights that means the size of the base's file and the
+        hash in its manifest. Of the other files only a cut copy is replaced, because they may have been edited."""
+        src, dst = os.path.join(non_moe_base_dir, fn), os.path.join(out_ckpt_dir, fn)
+        weights = fn.endswith(".safetensors")
+        if os.path.exists(dst):
+            if weights:
+                whole = os.path.samefile(dst, src) or (
+                    os.path.getsize(dst) == os.path.getsize(src)
+                    and (fn not in base_sha256 or sha(Path(dst)) == base_sha256[fn]))
             else:
-                shutil.copy2(s_p, d_p)
+                whole = not _cut_short(dst, src)
+            if whole:
+                return
+            print(f"  [note] {dst} is not a whole copy of the file in the base: copying it again", flush=True)
+        with _replacing(dst) as tmp:
+            if weights:
+                with contextlib.suppress(OSError):
+                    os.link(os.path.realpath(src), tmp)  # Linux would link a symbolic link itself, as in the Hub cache
+            if not os.path.exists(tmp):
+                shutil.copy2(src, tmp)
+
+    for fn in base_files:
+        if fn not in by_base_shard:
+            take_from_base(fn)
 
     replaced_keys = set()
     new_wmap = {}
-    shard_names = [f"model-exl3-L{l:02d}.safetensors" for l in range(40)] + ["model-exl3-head.safetensors"]
     for sname in shard_names:
-        src_l = os.path.join(layer_shards_dir, sname)
+        src_l = finished(sname) or os.path.join(layer_shards_dir, sname)
         dst_l = os.path.join(out_ckpt_dir, sname)
         os.replace(src_l, dst_l)
         with safe_open(dst_l, framework="pt", device="cpu") as sf:
@@ -594,35 +668,25 @@ def build_drinkme_qwen4_4090(
                 replaced_keys.add(k)
                 new_wmap[k] = sname
 
-    base_idx = json.load(open(os.path.join(non_moe_base_dir, "model.safetensors.index.json")))["weight_map"]
-    by_base_shard: Dict[str, List[str]] = {}
-    for k, sh in base_idx.items():
-        by_base_shard.setdefault(sh, []).append(k)
-
     for sh, ks in sorted(by_base_shard.items()):
         keep_ks = [k for k in ks if k not in replaced_keys]
-        if len(keep_ks) == len(ks):
-            dst_sh = os.path.join(out_ckpt_dir, sh)
-            if not os.path.exists(dst_sh):
-                try:
-                    os.link(os.path.join(non_moe_base_dir, sh), dst_sh)
-                except OSError:
-                    shutil.copy2(os.path.join(non_moe_base_dir, sh), dst_sh)
+        if len(keep_ks) == len(ks) and sh not in shard_names:
+            take_from_base(sh)
             for k in keep_ks:
                 new_wmap[k] = sh
         elif keep_ks:
             out_sh_name = f"base-{sh}"
-            dst_sh = os.path.join(out_ckpt_dir, out_sh_name)
-            if not os.path.exists(dst_sh):
-                kept_t = {}
-                with safe_open(os.path.join(non_moe_base_dir, sh), framework="pt", device="cpu") as sf:
-                    for k in keep_ks:
-                        kept_t[k] = sf.get_tensor(k)
-                save_file(kept_t, dst_sh)
+            kept_t = {}
+            with safe_open(os.path.join(non_moe_base_dir, sh), framework="pt", device="cpu") as sf:
+                for k in keep_ks:
+                    kept_t[k] = sf.get_tensor(k)
+            # Written in the work directory, which is removed below with anything that a stopped write leaves there.
+            save_file(kept_t, os.path.join(layer_shards_dir, out_sh_name))
+            os.replace(os.path.join(layer_shards_dir, out_sh_name), os.path.join(out_ckpt_dir, out_sh_name))
             for k in keep_ks:
                 new_wmap[k] = out_sh_name
 
-    with open(os.path.join(out_ckpt_dir, "model.safetensors.index.json"), "w") as f:
+    with _replacing(os.path.join(out_ckpt_dir, "model.safetensors.index.json")) as tmp, open(tmp, "w") as f:
         json.dump({"metadata": {"format": "pt"}, "weight_map": dict(sorted(new_wmap.items()))}, f, indent=2)
 
     cfg_out = json.load(open(os.path.join(non_moe_base_dir, "config.json")))
@@ -633,13 +697,15 @@ def build_drinkme_qwen4_4090(
     quant.pop("bits", None)
     quant.update(routed_bpw=round(actual_routed_bpw, 4), head_bits=head_k, drinkme_calibration_tokens=cal_ids.numel())
     cfg_out["quantization_config"]["drinkme_2d_staircase_plan"] = {str(l): list(layer_plan[l]) for l in range(40)}
-    with open(os.path.join(out_ckpt_dir, "config.json"), "w") as f:
+    with _replacing(os.path.join(out_ckpt_dir, "config.json")) as tmp, open(tmp, "w") as f:
         json.dump(cfg_out, f, indent=2)
     try:
         from exllamav3.conversion.quant_config import create_quantization_config_json
         create_quantization_config_json(out_ckpt_dir)
     except Exception as e:
         print(f"  [note] create_quantization_config_json: {e}", flush=True)
+        if not isinstance(e, ImportError):  # it writes in place, so a failed call can leave the file cut short
+            Path(out_ckpt_dir, "quantization_config.json").unlink(missing_ok=True)
 
     shutil.rmtree(layer_shards_dir, ignore_errors=True)
     for wd in os.listdir(out_ckpt_dir):
@@ -649,15 +715,16 @@ def build_drinkme_qwen4_4090(
     n_man = write_sha256_manifest(out_ckpt_dir)
     print(f"[qwen4_4090] Wrote MANIFEST.sha256 ({n_man} files) in {out_ckpt_dir}", flush=True)
 
+    ple_file = os.path.join(out_ckpt_dir, "ngram_embedding.safetensors")
     done_info = {
         "avg_routed_bpw": round(actual_routed_bpw, 4),
         "dense_k": 8.0,
         "shared_expert_k": shared_expert_k,
         "head_k": head_k,
-        "ple_file_bytes": os.path.getsize(os.path.join(out_ckpt_dir, "ngram_embedding.safetensors")),
+        "ple_file_bytes": os.path.getsize(ple_file) if os.path.exists(ple_file) else None,
         "layer_plan": {str(l): list(layer_plan[l]) for l in range(40)},
     }
-    with open(os.path.join(out_ckpt_dir, "DONE_MARKER.json"), "w") as f:
+    with _replacing(marker) as tmp, open(tmp, "w") as f:
         json.dump(done_info, f, indent=2)
     return done_info
 
@@ -971,7 +1038,7 @@ def main(argv=None) -> int:
             "results": results,
         }
         rep_path = os.path.join(args.work_dir, args.report_name)
-        with open(rep_path, "w") as f:
+        with _replacing(rep_path) as tmp, open(tmp, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
         print(f"\nSaved fidelity report to {rep_path}", flush=True)
     return 0
