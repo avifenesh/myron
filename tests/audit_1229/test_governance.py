@@ -921,7 +921,8 @@ def test_R1_5_failed_listing_stops_before_anything_is_copied(tmp_path, rclone, c
 
 # ---------------------------------------------------------------------------
 # R1-7: thinking_policy='required' let replay rows with reasoning stand in for target rows without it, and passed
-# unchecked when there was no row to read.
+# unchecked when there was no row to read. Top-K shards were held to whatever profile or .jsonl file was already with
+# them, also when the call named their source.
 # ---------------------------------------------------------------------------
 
 _PLAIN = {"prompt": "q", "response": "a"}
@@ -993,6 +994,105 @@ def test_R1_7_shards_are_held_to_the_rows_they_were_captured_from(tmp_path):
     dg.mark_asset(shards, source_dataset_path=source, **mark)
     dg.mark_asset(shards, **mark)  # the profile is now recorded with the shards
     assert dg.verify_asset(shards).errors == []
+
+
+def _shards_with_a_recorded_source(shards: Path, source: Path, recorded_by: str) -> None:
+    if recorded_by == "capture":
+        capture_topk_shards(
+            _TinyLM(), _CharTokenizer(), source, shards,
+            top_k=8, batch_size=1, max_length=64, dtype=torch.float32, device="cpu",
+        )
+    else:
+        _packed_shards(shards)
+        dg.mark_asset(shards, asset_id="s", kind="datasets", ephemeral_distill=True, source_dataset_path=source)
+
+
+@pytest.mark.parametrize("recorded_by", ["capture", "data_mark"])
+@pytest.mark.parametrize(("policy", "good", "bad"), [("required", _THINKS, _PLAIN), ("forbidden", _PLAIN, _THINKS)])
+def test_R1_7_a_recorded_profile_does_not_certify_another_source(tmp_path, recorded_by, policy, good, bad):
+    shards = tmp_path / "shards"
+    _jsonl(tmp_path / "good.jsonl", [good] * 3)
+    _jsonl(tmp_path / "bad.jsonl", [bad] * 2)
+    _shards_with_a_recorded_source(shards, tmp_path / "good.jsonl", recorded_by)
+    mark = dict(asset_id="s", kind="datasets", ephemeral_distill=True, thinking_policy=policy)
+    before = _hashes(shards)
+    with pytest.raises(ValueError, match=f"'{policy}' violated.*bad.jsonl"):
+        dg.mark_asset(shards, source_dataset_path=tmp_path / "bad.jsonl", **mark)
+    assert _hashes(shards) == before
+
+
+@pytest.mark.parametrize("recorded_by", ["capture", "data_mark"])
+@pytest.mark.parametrize(("policy", "good", "bad"), [("required", _THINKS, _PLAIN), ("forbidden", _PLAIN, _THINKS)])
+def test_R1_7_a_recorded_profile_does_not_condemn_another_source(tmp_path, recorded_by, policy, good, bad):
+    shards = tmp_path / "shards"
+    _jsonl(tmp_path / "good.jsonl", [good] * 3)
+    _jsonl(tmp_path / "bad.jsonl", [bad] * 2)
+    _shards_with_a_recorded_source(shards, tmp_path / "bad.jsonl", recorded_by)
+    mark = dict(asset_id="s", kind="datasets", ephemeral_distill=True, thinking_policy=policy)
+    dg.mark_asset(shards, source_dataset_path=tmp_path / "good.jsonl", **mark)
+    metadata = dg.mark_asset(shards, **mark)["metadata"]  # that source is the recorded one now
+    assert metadata["distillation"]["source_dataset_sha256"] == sha256_file(tmp_path / "good.jsonl")
+    thinking = metadata["thinking"]
+    assert thinking["thinking_rows"] == (3 if policy == "required" else 0)
+    assert (thinking["target_rows"], thinking["target_thinking_rows"]) == (3, thinking["thinking_rows"])
+    assert dg.verify_asset(shards).errors == []
+    # With no source named the recorded rows decide, and the error says so.
+    dg.mark_asset(shards, **{**mark, "thinking_policy": "auto"}, source_dataset_path=tmp_path / "bad.jsonl")
+    with pytest.raises(ValueError, match=f"'{policy}' violated.*profile recorded with the shards.*--source-dataset"):
+        dg.mark_asset(shards, **mark)
+
+
+def test_R1_7_a_log_beside_the_shards_is_not_the_data_they_hold(tmp_path):
+    shards, source = tmp_path / "shards", tmp_path / "source.jsonl"
+    _packed_shards(shards)
+    _jsonl(shards / "capture_log.jsonl", [{"step": 1}, {"step": 2}])
+    _jsonl(source, [_THINKS] * 3)
+    mark = dict(asset_id="s", kind="datasets", ephemeral_distill=True)
+    for _ in range(2):  # the second time after a mark that could have recorded the log
+        for policy in ("required", "forbidden"):
+            with pytest.raises(ValueError, match=f"'{policy}' cannot be certified: no rows were inspected"):
+                dg.mark_asset(shards, thinking_policy=policy, **mark)
+        thinking = dg.mark_asset(shards, **mark)["metadata"]["thinking"]
+        assert (thinking["thinking_rows"], thinking["non_thinking_rows"], thinking["formats"]) == (0, 0, {})
+    with pytest.raises(ValueError, match="'forbidden' violated: 3 row"):
+        dg.mark_asset(shards, thinking_policy="forbidden", source_dataset_path=source, **mark)
+    thinking = dg.mark_asset(shards, thinking_policy="required", source_dataset_path=source, **mark)["metadata"]["thinking"]
+    assert (thinking["target_rows"], thinking["target_thinking_rows"]) == (3, 3)
+    assert "`has_thinking=true` (`3/3`" in (shards / "README.md").read_text(encoding="utf-8")
+    assert dg.inspect_asset_content(shards).thinking == thinking
+
+
+def test_R1_7_forbidden_covers_the_row_files_that_ship_with_the_shards(tmp_path):
+    shards, source = tmp_path / "shards", tmp_path / "source.jsonl"
+    _packed_shards(shards)
+    _jsonl(source, [_PLAIN] * 3)
+    mark = dict(asset_id="s", kind="datasets", thinking_policy="forbidden", source_dataset_path=source)
+    dg.mark_asset(shards, **mark)
+    _jsonl(shards / "samples.jsonl", [_PLAIN, _THINKS])
+    with pytest.raises(ValueError, match="'forbidden' violated: 1 row.*beside the shards contain"):
+        dg.mark_asset(shards, **mark)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"), [("ds", "part/more.parquet"), ("pool.parquet", "no rows were inspected")], ids=["in_part", "at_all"]
+)
+def test_R1_7_a_source_that_was_not_read_is_not_certified_by_a_later_mark(tmp_path, name, reason):
+    shards, readable, source = tmp_path / "shards", tmp_path / "readable.jsonl", tmp_path / name
+    _packed_shards(shards)
+    _jsonl(readable, [_THINKS])
+    if name == "ds":
+        _jsonl(source / "train.jsonl", [_THINKS])
+        (source / "part").mkdir()
+        (source / "part" / "more.parquet").write_bytes(b"PAR1")
+        dg.mark_asset(source, asset_id="ds", kind="datasets")
+    else:
+        source.write_bytes(b"PAR1")
+    mark = dict(asset_id="s", kind="datasets", ephemeral_distill=True)
+    dg.mark_asset(shards, source_dataset_path=readable, **mark)
+    dg.mark_asset(shards, source_dataset_path=source, **mark)
+    with pytest.raises(ValueError, match=f"'required' cannot be certified.*{reason}"):
+        dg.mark_asset(shards, thinking_policy="required", **mark)
+    dg.mark_asset(shards, thinking_policy="required", source_dataset_path=readable, **mark)
 
 
 # ---------------------------------------------------------------------------

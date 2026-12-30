@@ -72,6 +72,14 @@ _TEXT_SCAN_SUFFIXES: frozenset[str] = _ROW_SUFFIXES | frozenset(
     {".json", ".md", ".txt", ".yaml", ".yml", ".toml", ".env", ".csv"}
 )
 
+_NO_ROWS_THINKING: Mapping[str, Any] = {
+    "has_thinking": False,
+    "thinking_rows": 0,
+    "non_thinking_rows": 0,
+    "thinking_ratio": 0.0,
+    "formats": {},
+    "payload_boundary_tokens": [],
+}
 _INLINE_THINK_RE = re.compile(r"<think>.*?</think>|<\|thought\|>.*?<\|thought\|>", re.DOTALL)
 _STRUCTURED_THINK_RE = re.compile(r"<\|content_thinking\|>|<\|content_text\|>")
 _README_TAG_RE = re.compile(r"^\|\s*\*\*([^*]+)\*\*\s*\|\s*`([^`]*)`\s*\|", re.MULTILINE)
@@ -405,14 +413,7 @@ def _inspect_asset_content(root: Path, *, trainable: bool) -> AssetInspection:
         replay_rows=0,
         synthetic_rows=0,
         row_level_blocked_rows=0,
-        thinking={
-            "has_thinking": False,
-            "thinking_rows": 0,
-            "non_thinking_rows": 0,
-            "thinking_ratio": 0.0,
-            "formats": {},
-            "payload_boundary_tokens": [],
-        },
+        thinking=dict(_NO_ROWS_THINKING),
         distillation={
             "has_teacher_traces": False,
             "teacher_models": [],
@@ -440,13 +441,12 @@ def _inspect_asset_content(root: Path, *, trainable: bool) -> AssetInspection:
         )
         if sm.get("teacher_model") and sm["teacher_model"] not in dist["teacher_models"]:
             dist["teacher_models"] = sorted([*dist["teacher_models"], str(sm["teacher_model"])])
-        th = dict(base_insp.thinking)
-        if isinstance(sm.get("thinking"), Mapping):
-            th.update(dict(sm["thinking"]))
+        # The profile of the rows the shards came from. A row file beside them, like a capture log, is not their source.
+        recorded = sm.get("thinking")
         return dataclasses.replace(
             base_insp,
             total_rows=base_insp.total_rows or int(sm.get("num_examples", 0)),
-            thinking=th,
+            thinking={**_NO_ROWS_THINKING, **(recorded if isinstance(recorded, Mapping) else {})},
             distillation=dist,
         )
     return base_insp
@@ -628,7 +628,7 @@ def _render_asset_readme(
         f"| **Never Train** | `{str(never_train).lower()}` |",
         f"| **Ephemeral Distillation** | `{str(ephemeral_distill).lower()}` |",
         f"| **Rows / Examples** | `{inspection.total_rows}` (`target={inspection.target_rows}`, `replay={inspection.replay_rows}`) |",
-        f"| **Thinking / CoT** | `has_thinking={str(th['has_thinking']).lower()}` (`{th['thinking_rows']}/{inspection.total_rows}`, formats=`{json.dumps(th['formats'])}`) |",
+        f"| **Thinking / CoT** | `has_thinking={str(th['has_thinking']).lower()}` (`{th['thinking_rows']}/{th['thinking_rows'] + th['non_thinking_rows']}`, formats=`{json.dumps(th['formats'])}`) |",
         f"| **Languages** | `{langs}` |",
         f"| **Tasks / Slices** | `{tasks}` |",
         f"| **Licences** | `{licences}` |",
@@ -645,7 +645,7 @@ def _render_asset_readme(
     return "\n".join(lines)
 
 
-def _enforce_thinking_policy(policy: str, thinking: Mapping[str, Any], unread: Sequence[str]) -> None:
+def _enforce_thinking_policy(policy: str, thinking: Mapping[str, Any], unread: Sequence[str], counted_in: str) -> None:
     """The manifest records the policy as met, so refuse one the rows break and one that not every row was inspected for."""
     missing = ""
     if unread:
@@ -661,11 +661,11 @@ def _enforce_thinking_policy(policy: str, thinking: Mapping[str, Any], unread: S
         )
     if policy == "required" and thinking["target_thinking_rows"] < thinking["target_rows"]:
         raise ValueError(
-            f"thinking_policy='required' violated: only {thinking['target_thinking_rows']}/{thinking['target_rows']} target rows carry thinking traces"
+            f"thinking_policy='required' violated: only {thinking['target_thinking_rows']}/{thinking['target_rows']} target rows carry thinking traces (counted in {counted_in})"
         )
     if policy == "forbidden" and thinking["thinking_rows"] > 0:
         raise ValueError(
-            f"thinking_policy='forbidden' violated: {thinking['thinking_rows']} row(s) contain thinking traces"
+            f"thinking_policy='forbidden' violated: {thinking['thinking_rows']} row(s) contain thinking traces (counted in {counted_in})"
         )
 
 
@@ -739,7 +739,11 @@ def mark_asset(
     extra_metadata: Mapping[str, Any] | None = None,
     write_readme: bool = True,
 ) -> dict[str, Any]:
-    """Mark an asset directory with held-out/ephemeral markers, thinking & distillation metadata, README.md, and SHA-256 MANIFEST.json."""
+    """Mark an asset directory with held-out/ephemeral markers, thinking & distillation metadata, README.md, and SHA-256 MANIFEST.json.
+
+    `thinking_policy` holds an asset to its own rows, and Top-K shards to the rows they came from: those of
+    `source_dataset_path`, or without one the profile recorded by the capture or by the last mark that named a source.
+    """
     root = Path(asset_dir)
     if not root.is_dir() or root.is_symlink():
         raise ValueError(f"Asset directory must be an existing non-symlink directory: {root}")
@@ -772,9 +776,8 @@ def mark_asset(
     if source_dataset_path is not None:
         sp = Path(source_dataset_path)
         src_sha = sha256_file(sp) if sp.is_file() else sha256_file(sp / "MANIFEST.json")
-        src_insp = inspect_asset_content(sp)
-        if src_insp.total_rows > 0:
-            src_thinking = src_insp.thinking
+        # Recorded with the shards, so a later mark that names no source still knows which rows nobody has read.
+        src_thinking = {**inspect_asset_content(sp).thinking, "unread_row_files": _unread_row_files(sp)}
 
     insp = _inspect_asset_content(root, trainable=not never_train)
     if not never_train and insp.row_level_blocked_rows > 0:
@@ -783,13 +786,20 @@ def mark_asset(
         )
 
     is_shard_dir = (root / "shard_manifest.json").is_file()
-    thinking = insp.thinking
-    if is_shard_dir and src_thinking is not None and "target_rows" not in thinking:
-        thinking = src_thinking  # the shards carry no profile, or one from before target rows were counted
     if thinking_policy != "auto":
-        rows_in = Path(source_dataset_path) if source_dataset_path and thinking is src_thinking else root
-        unread = [] if is_shard_dir and rows_in == root else _unread_row_files(rows_in)
-        _enforce_thinking_policy(thinking_policy, thinking, unread)
+        if not is_shard_dir:
+            _enforce_thinking_policy(thinking_policy, insp.thinking, _unread_row_files(root), f"'{root}'")
+        else:
+            thinking, counted_in = insp.thinking, "the profile recorded with the shards; --source-dataset replaces it"
+            if src_thinking is not None:
+                thinking, counted_in = src_thinking, f"'{source_dataset_path}'"
+            _enforce_thinking_policy(thinking_policy, thinking, thinking.get("unread_row_files", ()), counted_in)
+            if thinking_policy == "forbidden":  # which goes for every row in the asset, their source or not
+                beside = inspect_jsonl_thinking_and_metadata(list(_row_files(root))).thinking["thinking_rows"]
+                if beside:
+                    raise ValueError(
+                        f"thinking_policy='forbidden' violated: {beside} row(s) in the row files beside the shards contain thinking traces"
+                    )
 
     if is_shard_dir:
         stamp_topk_shard_hashes(
@@ -799,7 +809,7 @@ def mark_asset(
             teacher_quantization=teacher_quantization,
             logit_softcap=logit_softcap,
             source_dataset_sha256=src_sha,
-            thinking=thinking if thinking["formats"] else None,
+            thinking=src_thinking,
         )
         insp = _inspect_asset_content(root, trainable=not never_train)
 
