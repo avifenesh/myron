@@ -18,6 +18,12 @@ from torch import nn
 
 from myron.backends.torch_cuda.runner import CudaEngineRunner, TorchTrainState
 from myron.protocol import RunConfig
+from myron.recipes.healed_drafter import HealedDrafterRecipe, HealedRealOpenMTP
+from myron.recipes.orthogonal_signature import (
+    OrthogonalSignatureClassifier,
+    OrthogonalSignatureRecipe,
+    SignatureBatch,
+)
 from myron.recipes.routed_likelihood import (
     RoutedAuthorCausalLM,
     RoutedLikelihoodBatch,
@@ -193,6 +199,26 @@ def test_empty_likelihood_slice_breaches_the_gate(tmp_path, held_out) -> None:
         assert math.isnan(event["slices"]["held_out"]["score"]) and event["slices"]["held_out"]["count"] == 0
         assert "non_regression=HOLD" in event["log"] and not event["promote_best"]
     assert receipt.best_primary is None and not (tmp_path / "best").exists()
+
+
+def test_empty_signature_and_drafter_slices_have_no_score() -> None:
+    """Review of 30 December: these two recipes still scored such a slice 0.0."""
+    clf, drafter = MagicMock(spec=OrthogonalSignatureClassifier), MagicMock(spec=HealedRealOpenMTP)
+    for model in (clf, drafter):
+        model.parameters.side_effect = lambda: iter([torch.zeros(1)])
+        model.training = False
+    clf.head = SimpleNamespace(scale=lambda: torch.tensor(1.0), n_target_classes=3)
+    clf.return_value = (torch.zeros(2, 3), None, torch.zeros(2, 4))
+    ids = torch.ones(2, 4, dtype=torch.long)
+    unlabelled = SignatureBatch(ids, torch.ones_like(ids), torch.tensor([-100, 7]), torch.zeros(2), torch.arange(2))
+    signature = OrthogonalSignatureRecipe(MagicMock(), MagicMock())
+    for recipe, model, batches in (
+        (signature, clf, []),
+        (signature, clf, [unlabelled]),
+        (HealedDrafterRecipe(MagicMock(), MagicMock()), drafter, []),
+    ):
+        metric = recipe.evaluate_slice(TorchTrainState(model=model), "held_out", batches)
+        assert math.isnan(metric.score) and metric.count == 0
 
 
 # ---------------------------------------------------------------------------

@@ -674,11 +674,12 @@ def test_experts_that_cannot_be_wrapped_stay_dense_and_frozen(tmp_path: Path, mo
 # =====================================================================================
 
 PACKED_TRUNKS = [
-    "apertus", "arcee", "bitnet", "cohere", "ernie4_5", "ernie4_5_moe", "flex_olmo", "gemma", "glm", "glm4",
-    "glm4_moe", "granite", "granitemoe", "granitemoeshared", "helium", "hunyuan_v1_dense", "hunyuan_v1_moe",
-    "hy_v3", "hyperclovax", "jais2", "llama", "minicpm5_moe", "minimax_m2", "ministral3", "mistral", "mixtral",
-    "nanochat", "olmo", "olmo2", "olmoe", "persimmon", "phi", "phi3", "phimoe", "qwen2", "qwen3", "qwen3_moe",
-    "seed_oss", "smollm3", "solar_open", "starcoder2",
+    "apertus", "apertus1p5_text", "arcee", "aria_text", "bitnet", "cohere", "ernie4_5", "ernie4_5_moe", "flex_olmo",
+    "gemma", "glm", "glm4", "glm4_moe", "granite", "granite_docling_text", "granitemoe", "granitemoeshared", "helium",
+    "hunyuan_v1_dense", "hunyuan_v1_moe", "hy_v3", "hyperclovax", "jais2", "llama", "mellum", "minicpm5_moe",
+    "minimax_m2", "minimax_m3_vl_text", "ministral3", "mistral", "mixtral", "molmo2_text", "molmo3_text", "nanochat",
+    "olmo", "olmo2", "olmoe", "persimmon", "phi", "phi3", "phimoe", "qwen2", "qwen3", "qwen3_moe", "qwen3_vl_moe_text",
+    "qwen3_vl_text", "seed_oss", "smollm3", "solar_open", "starcoder2",
 ]  # fmt: skip
 # Attention sinks and top-k indices, top-k indices alone, a state-space mixer, a convolution before attention.
 UNPACKED_TRUNKS = {"hy_v4": {}, "glm_moe_dsa": {"index_topk": 4}, "falcon_h1": {}, "zaya": {"num_experts_per_tok": 1}}

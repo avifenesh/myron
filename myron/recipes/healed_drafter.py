@@ -952,7 +952,7 @@ class HealedDrafterRecipe:
 
         n_tot = len(pos_scores) + len(neg_scores)
         if n_tot == 0:
-            return SliceMetric(score=0.0, count=0)
+            return SliceMetric(score=float("nan"), count=0)  # nothing was measured, and NaN breaches the gate
         if pos_scores and neg_scores:
             ps = np.asarray(pos_scores)[:, None]
             ns = np.asarray(neg_scores)[None, :]

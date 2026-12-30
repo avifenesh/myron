@@ -989,7 +989,7 @@ class OrthogonalSignatureRecipe:
                 m.train()
 
         if not all_logits18:
-            return SliceMetric(score=0.0, count=0)
+            return SliceMetric(score=float("nan"), count=0)  # nothing was measured, and NaN breaches the gate
 
         Z = np.concatenate(all_logits18, axis=0)
         Up = np.concatenate(all_uprompt, axis=0)
@@ -998,7 +998,7 @@ class OrthogonalSignatureRecipe:
         valid = (Y >= 0) & (Y < n_tgt)
         Z, Up, Y = Z[valid], Up[valid], Y[valid]
         if len(Y) == 0:
-            return SliceMetric(score=0.0, count=0)
+            return SliceMetric(score=float("nan"), count=0)
 
         z_shift = Z - Z.max(axis=1, keepdims=True)
         lp_raw = z_shift - np.log(np.exp(z_shift).sum(axis=1, keepdims=True))
