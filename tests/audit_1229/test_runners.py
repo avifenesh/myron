@@ -945,7 +945,10 @@ def test_wise_ft_refuses_lora_tensors_it_cannot_merge():
     def group(key):
         return "g"
 
-    for name in ("q.foo_lora_Bx", "q.lora_up.weight", "q.lora_E.default", "loraB.weight"):
+    for name in (
+        "q.foo_lora_Bx", "q.lora_up.weight", "q.lora_E.default", "loraB.weight", "q.to_q_lora.up.weight",
+        "q.lora.0.weight", "lora_head.lora_mid.default.weight",
+    ):
         for call in (
             lambda sd: lora_wise_ft(sd, {"g": 0.5}, group),
             lambda sd: layerwise_wise_ft(sd, sd, {"g": 0.5}, group),
@@ -960,7 +963,25 @@ def test_wise_ft_refuses_lora_tensors_it_cannot_merge():
         uniform_swa_soup([dora, dora])
     assert uniform_swa_soup([dora]).keys() == dora.keys()
 
-    plain = {"exploration_head.weight": t, "flora.weight": t}
+    # A module on the path may be named like LoRA: only the tensor's own name counts.
+    plain = {"exploration_head.weight": t, "flora.weight": t, "lora_head.base.weight": t, "lora_net.0.fc.bias": t}
     assert all(torch.equal(v, t) for v in lora_wise_ft(plain, {}, group).values())
+    assert all(torch.equal(v, t) for v in uniform_swa_soup([plain, plain]).values())
     with pytest.raises(ValueError, match="shape"):
         layerwise_wise_ft({"w": torch.ones(1, 2)}, {"w": t}, {"g": 0.5}, group)
+
+
+@needs_torch
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+@pytest.mark.parametrize("key", ["q.lora_a", "q.lora_b"])
+def test_lora_merge_names_the_tensor_that_is_not_finite(key, bad):
+    """R4-4: a NaN factor gave a NaN soup or a bare torch.linalg.svd error, with no word about the tensor."""
+    from myron.weight_ops.ema_swa import uniform_swa_soup
+    from myron.weight_ops.wise_ft import layerwise_wise_ft
+
+    pair = {"q.lora_a": torch.ones(2, 2), "q.lora_b": torch.ones(2, 2)}
+    broken = {**pair, "q.lora_a": torch.eye(2), key: torch.full((2, 2), bad)}
+    with pytest.raises(ValueError, match=f"{key}.*NaN"):
+        uniform_swa_soup([pair, broken])
+    with pytest.raises(ValueError, match=f"{key}.*NaN"):
+        layerwise_wise_ft(pair, broken, {"g": 0.5}, lambda k: "g")

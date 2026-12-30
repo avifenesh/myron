@@ -19,7 +19,11 @@ from myron.protocol import GateDecision, SliceScores
 #   lora_B.weight, lora_B.<adapter>.weight     PEFT, saved and in memory, with a .bias under lora_bias
 #   lora_embedding_B, lora_embedding_B.<adapter>
 _LORA_KEY = re.compile(r"(?:^|\.)(?:\w+_)?lora_(?:embedding_)?(?P<factor>[abAB])(?:\.[^.]+)?(?:\.(?:weight|bias))?$")
-_LORA_NAME = re.compile(r"(?:^|[._])lora", re.IGNORECASE)
+# A tensor that is itself named like LoRA: lora_up.weight, lora.up.weight, lora.0.weight, lora_E.<adapter>,
+# lora_x.default.weight. In lora_head.base.weight only a module on the path is.
+_LORA_NAME = re.compile(
+    r"(?:^|[._])lora[^.]*(?:\.[^.]+|\.(?:default|up|down|\d+)\.(?:weight|bias))?$", re.IGNORECASE
+)
 _DORA_MAGNITUDE_KEY = re.compile(r"(^|\.)(dora_m|lora_magnitude_vector)(\.|$)")
 
 
@@ -93,9 +97,12 @@ def merge_lora_pairs(
     merged: dict[str, Tensor] = {}
     kept, worst = 1.0, ""
     for key_b, key_a in _lora_pairs(state_dicts[0]).items():
-        factors = [
-            tuple(sd[k].detach().to(device="cpu", dtype=torch.float32) for k in (key_b, key_a)) for sd in state_dicts
-        ]
+        keys = (key_b, key_a)
+        factors = [tuple(sd[k].detach().to(device="cpu", dtype=torch.float32) for k in keys) for sd in state_dicts]
+        for idx, pair in enumerate(factors):
+            for k, factor in zip(keys, pair):
+                if not factor.isfinite().all():
+                    raise ValueError(f"Cannot merge {k!r}: it has NaN or infinite values in state dict {idx}")
         merged[key_b], merged[key_a], share = _sum_lora([(c, *f) for c, f in zip(coefs(key_b), factors, strict=True)])
         if share < kept:
             kept, worst = share, key_b
