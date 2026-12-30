@@ -7,6 +7,7 @@ downloads and the models.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -651,3 +652,21 @@ def test_panel_rows_name_their_language_or_dataset(mlx, monkeypatch, tmp_path):
     counts = Counter(words[i] for i in ids[:, 1:].reshape(-1).tolist())
     assert {d: {s: counts[s] for s in v} for d, v in kept.items()} == sources
     assert set(sources["multilingual"].values()) == {511}
+
+
+# ---------------------------------------------------------------------------
+# The checksum lists beside the receipts.
+# ---------------------------------------------------------------------------
+
+
+def test_receipt_checksum_lists_match_the_files_beside_them():
+    lists = [p for p in sorted(RECEIPTS.rglob("*")) if p.name in ("SHA256SUMS", "files.sha256")]
+    assert lists
+    wrong = []
+    for path in lists:
+        for line in path.read_text().splitlines():
+            digest, name = line.split(maxsplit=1)
+            file = path.parent / name
+            if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+                wrong.append(f"{path.relative_to(RECEIPTS)}: {name}")
+    assert wrong == []
