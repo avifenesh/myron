@@ -533,11 +533,11 @@ def run_slice6_benchmark(device: torch.device, work_dir: Path) -> dict[str, Any]
     s6_runner = CudaEngineRunner(
         RunConfig(
             run_dir=s6_dir,
-            total_steps=40,
+            total_steps=150,  # after 40 steps the model is silent on speech too
             lr=5e-3,
             warmup_steps=3,
             eval_every=10,
-            ckpt_every=40,
+            ckpt_every=150,
             higher_is_better=True,
         )
     )
