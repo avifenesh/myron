@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import struct
@@ -24,6 +25,8 @@ FORMAT = "myron-glimmer-affine-v1"
 GROUPS = (32, 64, 128)
 STORE = {"bf16": "BF16", "fp16": "F16", "fp32": "F32"}
 _NP = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32}
+_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2, "U32": 4, "I32": 4, "F32": 4,
+          "U64": 8, "I64": 8, "F64": 8}
 _COPY = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
          "processor_config.json", "preprocessor_config.json", "special_tokens_map.json", "LICENSE",
          "USAGE_POLICY.md")
@@ -67,6 +70,26 @@ def _adjacent(stored, dtype):
         yield other.astype(np.uint16).view(np.asarray(stored).dtype)
 
 
+def _read_header(path):
+    """The tensor rows of a safetensors file and the byte where its data starts. Every tensor must lie in the file."""
+    total = path.stat().st_size
+    with open(path, "rb") as fh:
+        start = 8 + int.from_bytes(fh.read(8), "little")
+        if start > total:
+            raise ValueError(f"{path}: {total} bytes, too few for its header. Is the download complete?")
+        header = json.loads(fh.read(start - 8))
+    header.pop("__metadata__", None)
+    for name, row in header.items():
+        (begin, end), dtype, shape = row["data_offsets"], row["dtype"], row["shape"]
+        if not 0 <= begin <= end or start + end > total:
+            raise ValueError(f"{path}: {name} is at bytes {start + begin} to {start + end} of {total}. "
+                             "Is the download complete?")
+        # A type that is not in the table is only ever copied.
+        if dtype in _BYTES and end - begin != math.prod(shape) * _BYTES[dtype]:
+            raise ValueError(f"{path}: {name} has {end - begin} bytes, which is not {dtype} {shape}")
+    return header, start
+
+
 class Checkpoint:
     """Tensor table of a safetensors directory. Arrays are views of one memory map per file."""
 
@@ -75,15 +98,12 @@ class Checkpoint:
         self.tensors = {}
         self._maps = {}
         for path in sorted(self.root.glob("*.safetensors")):
-            with open(path, "rb") as fh:
-                size = struct.unpack("<Q", fh.read(8))[0]
-                header = json.loads(fh.read(size))
-            header.pop("__metadata__", None)
+            header, start = _read_header(path)
             for name, row in header.items():
                 if name in self.tensors:
                     raise ValueError(f"{name} appears in two files")
                 begin, end = row["data_offsets"]
-                self.tensors[name] = (path, row["dtype"], tuple(row["shape"]), 8 + size + begin, end - begin)
+                self.tensors[name] = (path, row["dtype"], tuple(row["shape"]), start + begin, end - begin)
         if not self.tensors:
             raise ValueError(f"no safetensors tensors under {self.root}")
 
