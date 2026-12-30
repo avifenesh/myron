@@ -148,6 +148,79 @@ def test_r10_3_the_exported_adapter_has_the_reported_score(tmp_path, ema_decay, 
     assert _score(peft) == pytest.approx(getattr(rec, field), abs=1e-6)
 
 
+# R10-5: an export replaces its own files and nothing else.
+
+
+def _lora_net():
+    net = nn.Sequential(OrderedDict(q_proj=nn.Linear(8, 8)))
+    inject_lora(net, ("q_proj",), rank=2)
+    net.side = DeltaSidecar(8, 4)
+    return net
+
+
+@pytest.mark.parametrize("wise_ft", [{}, {"wise_ft_attn_alpha": 0.9, "wise_ft_mlp_alpha": 0.8}])
+@pytest.mark.parametrize("inside_the_run", [True, False])
+def test_r10_5_train_keeps_what_the_export_directory_holds(tmp_path, wise_ft, inside_the_run):
+    run = tmp_path / "run"
+    dest = run if inside_the_run else tmp_path / "adapters"
+    other = dest / "other_adapter" / "adapter_model.safetensors"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"another adapter")
+    for _ in range(2):
+        rec, peft = _train(run, export_peft_dir=dest, **wise_ft)
+        assert rec.completed_steps == 12 and peft == dest
+        assert other.read_bytes() == b"another adapter"
+        assert {"log.jsonl", "ckpt/latest/trainer_state.pt", "best_raw/weights.pt", "stage_receipt.json"} <= _files(run).keys()
+        assert {"adapter_model.safetensors", "adapter_config.json"} <= _files(dest).keys()
+
+
+def test_r10_5_a_new_export_removes_only_stale_export_files(tmp_path):
+    net = _lora_net()
+    out = save_peft_pretrained(net, tmp_path / "ad", extra_meta={"version": 1})
+    assert _files(out).keys() == {
+        "adapter_model.safetensors", "adapter_config.json", "myron_sidecars.safetensors", "myron_meta.json"
+    }
+    (out / "notes.txt").write_text("keep")
+    del net.side
+    with torch.no_grad():
+        net.q_proj.lora_b.fill_(0.5)
+    save_peft_pretrained(net, out)
+    # The loader reads myron_sidecars.safetensors whenever it is there.
+    assert _files(out).keys() == {"adapter_model.safetensors", "adapter_config.json", "notes.txt"}
+    assert _adapter(out)["base_model.model.q_proj.lora_B.weight"].eq(0.5).all()
+
+
+def test_r10_5_a_failed_export_leaves_the_last_one(tmp_path, monkeypatch):
+    net = _lora_net()
+    out = save_peft_pretrained(net, tmp_path / "ad")
+    before = _files(tmp_path)
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("myron.hf.save_file", full)
+    with pytest.raises(OSError, match="disk full"):
+        save_peft_pretrained(net, out)
+    assert _files(tmp_path) == before and [p.name for p in tmp_path.iterdir()] == ["ad"]
+    with pytest.raises(ValueError, match="found 0 LoRALinear"):
+        save_peft_pretrained(nn.Linear(2, 2), tmp_path / "none")
+    assert not (tmp_path / "none").exists()
+
+
+def test_r10_5_a_merge_into_an_old_export_drops_its_sidecars(tmp_path):
+    net = _lora_net()
+    old = save_peft_pretrained(net, tmp_path / "old")
+    del net.side
+    new = save_peft_pretrained(net, tmp_path / "new")
+    (old / "notes.txt").write_text("keep")
+    merge_peft_wise_ft([new], old, attn_alpha=0.5, mlp_alpha=0.5)
+    assert _files(old).keys() == {"adapter_model.safetensors", "adapter_config.json", "myron_meta.json", "notes.txt"}
+    # A merge in place keeps them: they are part of its input.
+    with_side = save_peft_pretrained(_lora_net(), tmp_path / "with_side")
+    merge_peft_wise_ft([with_side], with_side, attn_alpha=0.5, mlp_alpha=0.5)
+    assert "myron_sidecars.safetensors" in _files(with_side)
+
+
 # R10-7: a model carries one set of Myron adapters.
 
 

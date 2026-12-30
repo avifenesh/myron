@@ -293,16 +293,12 @@ def train_causal_lm(
                 raw_sd = torch.load(raw_pt, map_location=dctx.device, weights_only=True)
                 wrapped.model.load_state_dict(raw_sd, strict=False)
                 ckpt_source = "best_raw_val_delta_held"
-            exported_peft = wrapped.save_peft_pretrained(peft_dest)
-            if wise_ft_attn_alpha is not None or wise_ft_mlp_alpha is not None:
+            if wise_ft_attn_alpha is None and wise_ft_mlp_alpha is None:
+                exported_peft = wrapped.save_peft_pretrained(peft_dest)
+            else:
                 a_at = 1.0 if wise_ft_attn_alpha is None else float(wise_ft_attn_alpha)
                 a_ml = 1.0 if wise_ft_mlp_alpha is None else float(wise_ft_mlp_alpha)
-                raw_peft = run_path / "peft_adapter_raw"
-                if raw_peft.exists():
-                    import shutil
-
-                    shutil.rmtree(raw_peft)
-                exported_peft.rename(raw_peft)
+                raw_peft = wrapped.save_peft_pretrained(run_path / "peft_adapter_raw")
                 exported_peft = merge_peft_wise_ft(
                     [raw_peft], peft_dest, attn_alpha=a_at, mlp_alpha=a_ml, base=wrapped.model
                 )
@@ -756,7 +752,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--large-slice-tol", type=float, default=-0.015, help="ValDeltaGate regression tolerance for slices with N>=75")
     p_tr.add_argument("--small-slice-tol", type=float, default=-0.025, help="ValDeltaGate regression tolerance for slices with N<75")
     p_tr.add_argument("--eval-cot-stub", action="store_true", help="Condition answer-only CoT eval rows on masked <think>\\n</think>\\n prefix")
-    p_tr.add_argument("--export-peft", default=None, help="Optional output path for HuggingFace PEFT adapter directory")
+    p_tr.add_argument(
+        "--export-peft", default=None,
+        help="Optional output path for HuggingFace PEFT adapter directory; other files in it are kept",
+    )
     p_tr.add_argument("--wise-ft-attn", type=float, default=None, help="Optional post-train exact linear lora_wise_ft attention alpha")
     p_tr.add_argument("--wise-ft-mlp", type=float, default=None, help="Optional post-train exact linear lora_wise_ft MLP alpha")
     p_tr.add_argument("--keep-shards-unmarked", action="store_true", help="Do not mark EPHEMERAL-DISTILL shards consumed on completion")

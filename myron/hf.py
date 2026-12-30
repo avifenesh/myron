@@ -7,7 +7,7 @@ import json
 import math
 import os
 import re
-import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -444,6 +444,15 @@ def _apply_checkpoint_fraction(model: nn.Module, setting: bool | float) -> int:
     return sum(1 for m in layers if m.gradient_checkpointing)
 
 
+# Every file save_peft_pretrained can write, in the order a reader may see them change.
+_PEFT_EXPORT_FILES = (
+    "adapter_model.safetensors",
+    "myron_sidecars.safetensors",
+    "myron_meta.json",
+    "adapter_config.json",
+)
+
+
 def save_peft_pretrained(
     model: nn.Module,
     out_dir: str | Path,
@@ -452,14 +461,11 @@ def save_peft_pretrained(
     save_dtype: torch.dtype = torch.float32,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Atomically export `LoRALinear` (LoRA / RsLoRA / DoRA) weights in canonical HuggingFace PEFT format (`adapter_config.json` + `adapter_model.safetensors`)."""
-    final_dir = Path(out_dir)
-    final_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = final_dir.parent / f".tmp_peft_{final_dir.name}_{os.getpid()}"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    """Export `LoRALinear` (LoRA / RsLoRA / DoRA) weights in canonical HuggingFace PEFT format (`adapter_config.json` + `adapter_model.safetensors`).
 
+    The export is complete before it touches `out_dir`, and then replaces each of its files atomically. Like PEFT's own
+    `save_pretrained` it leaves every other file in `out_dir` alone.
+    """
     if not base_model_name_or_path:
         cfg = getattr(model, "config", None)
         base_model_name_or_path = str(getattr(cfg, "_name_or_path", "") or "")
@@ -511,16 +517,7 @@ def save_peft_pretrained(
                     )
 
     if not peft_tensors and not sidecar_tensors:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise ValueError("save_peft_pretrained found 0 LoRALinear or DeltaSidecar modules on model.")
-
-    if peft_tensors:
-        save_file(peft_tensors, str(tmp_dir / "adapter_model.safetensors"))
-    else:
-        save_file(sidecar_tensors, str(tmp_dir / "adapter_model.safetensors"))
-
-    if peft_tensors and sidecar_tensors:
-        save_file(sidecar_tensors, str(tmp_dir / "myron_sidecars.safetensors"))
 
     # Most common (rank, alpha) becomes `r` / `lora_alpha`; other modules go to PEFT `rank_pattern` /
     # `alpha_pattern` keyed by their full module path (an adapter loaded with patterns round-trips exactly).
@@ -569,17 +566,22 @@ def save_peft_pretrained(
         adapter_cfg["alpha_pattern"] = alpha_pattern
     if modules_to_save:
         adapter_cfg["modules_to_save"] = sorted(set(modules_to_save))
-    (tmp_dir / "adapter_config.json").write_text(
-        json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8"
-    )
-    if extra_meta:
-        (tmp_dir / "myron_meta.json").write_text(
-            json.dumps(dict(extra_meta), indent=2) + "\n", encoding="utf-8"
-        )
-
-    if final_dir.exists():
-        shutil.rmtree(final_dir)
-    tmp_dir.rename(final_dir)
+    final_dir = Path(out_dir)
+    final_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".tmp_peft_", dir=final_dir) as tmp:
+        tmp_dir = Path(tmp)
+        save_file(peft_tensors or sidecar_tensors, str(tmp_dir / "adapter_model.safetensors"))
+        if peft_tensors and sidecar_tensors:
+            save_file(sidecar_tensors, str(tmp_dir / "myron_sidecars.safetensors"))
+        if extra_meta:
+            (tmp_dir / "myron_meta.json").write_text(json.dumps(dict(extra_meta), indent=2) + "\n", encoding="utf-8")
+        (tmp_dir / "adapter_config.json").write_text(json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8")
+        for name in _PEFT_EXPORT_FILES:
+            if (tmp_dir / name).exists():
+                os.replace(tmp_dir / name, final_dir / name)
+            else:
+                # Left by an earlier export; load_peft_pretrained would read it as part of this one.
+                (final_dir / name).unlink(missing_ok=True)
     return final_dir
 
 
@@ -1257,6 +1259,9 @@ def merge_peft_wise_ft(
 
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
+    if dest.resolve() not in {d.resolve() for d in dirs}:
+        # Left by an earlier export; load_peft_pretrained would read it as part of the merge.
+        (dest / "myron_sidecars.safetensors").unlink(missing_ok=True)
     save_file(merged, str(dest / "adapter_model.safetensors"))
     (dest / "adapter_config.json").write_text(
         json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8"
