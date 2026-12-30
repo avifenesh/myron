@@ -408,3 +408,98 @@ def test_r10_2_a_broken_verifier_stops_before_any_paid_call(tmp_path):
     with pytest.raises(RuntimeError, match="sandbox is down"):
         harvest(broken)
     assert Teacher.calls == 1
+
+
+# L3-2: weights loaded from modules_to_save train in fp32 on a bf16 base.
+
+
+def _llama():
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(0)
+    config = transformers.LlamaConfig(
+        vocab_size=VOCAB, hidden_size=48, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=256, tie_word_embeddings=False, attn_implementation="eager",
+    )
+    return transformers.LlamaForCausalLM(config).eval()
+
+
+def _peft_adapter(base, directory, modules_to_save):
+    """An adapter whose saved modules differ from the base. Returns PEFT's fp32 model."""
+    peft = pytest.importorskip("peft")
+    config = peft.LoraConfig(
+        r=4, lora_alpha=8, target_modules=["q_proj"], modules_to_save=modules_to_save, init_lora_weights=False
+    )
+    model = peft.get_peft_model(copy.deepcopy(base), config).eval()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "modules_to_save" in name:
+                p.add_(0.01 * torch.randn_like(p))
+    model.save_pretrained(str(directory))
+    return model
+
+
+def _wrap_bf16(base):
+    return wrap_hf_causal_lm(
+        copy.deepcopy(base).to(torch.bfloat16), lora_r=0, dtype=torch.bfloat16, device="cpu",
+        gradient_checkpointing=False, load_tokenizer=False,
+    )
+
+
+def test_l3_2_a_loaded_head_trains_on_a_bf16_base(tmp_path):
+    base = _llama()
+    _peft_adapter(base, tmp_path / "ad", ["lm_head"])
+    wrapped = _wrap_bf16(base)
+    wrapped.load_peft_pretrained(tmp_path / "ad")
+    assert {p.dtype for p in wrapped.model.parameters() if p.requires_grad} == {torch.float32}
+    assert wrapped.lm_head_weight is wrapped.model.lm_head.weight
+    start = wrapped.lm_head_weight.detach().clone()
+    batches = build_sft_batches(_CharTokenizer(), TRAIN, batch_size=2)
+    config = RunConfig(tmp_path / "run", total_steps=20, lr=1e-5, warmup_steps=1, eval_every=0, ckpt_every=0)
+    CudaEngineRunner(config).run(SftPreferenceRecipe(wrapped.as_builder(), batches, {}))
+    # Every vocabulary row gets a gradient from the softmax. In bf16 one entry in nine moved.
+    assert (wrapped.lm_head_weight != start).float().mean() > 0.99
+
+
+@pytest.mark.parametrize("name", ["lm_head", "embed_tokens", "norm"])
+def test_l3_2_the_saved_module_runs_inside_the_bf16_model(tmp_path, name):
+    base = _llama()
+    reference = _peft_adapter(base, tmp_path / "ad", [name])
+    wrapped = _wrap_bf16(base)
+    ids = torch.randint(0, 128, (2, 12), generator=torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        plain = wrapped.model(ids).logits
+        wrapped.load_peft_pretrained(tmp_path / "ad")
+        logits = wrapped.model(ids).logits
+        split = F.linear(wrapped.backbone_fn(ids).to(wrapped.lm_head_weight.dtype), wrapped.lm_head_weight)
+        expected = reference(input_ids=ids).logits
+        assert logits.dtype == torch.bfloat16 and not torch.equal(logits, plain)
+        assert torch.equal(copy.deepcopy(wrapped.model)(ids).logits, logits)
+        # The split check allows for a model whose logits are bf16, whatever the head's dtype.
+        wrap_hf_causal_lm(
+            copy.deepcopy(wrapped.model), lora_r=0, device="cpu", gradient_checkpointing=False, load_tokenizer=False
+        )
+        for got in (logits, split):
+            assert (got.float() - expected).abs().max() < 0.02
+        assert wrapped.model.generate(ids, max_new_tokens=3, do_sample=False, pad_token_id=0).shape == (2, 15)
+
+    # The export carries the loaded weights, not their bf16 rounding.
+    saved, again = _adapter(tmp_path / "ad"), _adapter(wrapped.save_peft_pretrained(tmp_path / "again"))
+    assert saved.keys() == again.keys()
+    for key in saved:
+        assert torch.equal(again[key], saved[key]), key
+
+    # A merged checkpoint keeps the dtype of its base.
+    merged = wrapped.merge_and_save_pretrained(tmp_path / "merged")
+    assert {t.dtype for f in merged.glob("*.safetensors") for t in load_file(str(f)).values()} == {torch.bfloat16}
+    with torch.no_grad():
+        assert torch.equal(wrapped.model(ids).logits, logits)
+    assert {p.dtype for p in wrapped.model.parameters() if p.requires_grad} == {torch.float32}
+
+    # The next adapter finds the original module again.
+    _peft_adapter(base, tmp_path / "lora_only", None)
+    fresh = _wrap_bf16(base)
+    for model in (wrapped, fresh):
+        model.load_peft_pretrained(tmp_path / "lora_only")
+    with torch.no_grad():
+        assert torch.equal(wrapped.model(ids).logits, fresh.model(ids).logits)
+    assert {p.dtype for p in wrapped.model.model.parameters() if not p.requires_grad} == {torch.bfloat16}

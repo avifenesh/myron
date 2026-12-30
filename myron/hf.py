@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -360,9 +361,9 @@ def wrap_hf_causal_lm(
             if softcap is not None:
                 z_split = torch.tanh(z_split / softcap) * softcap
             full_out = model(probe)
-            z_full = (full_out.logits if hasattr(full_out, "logits") else full_out).float()
-            split_err = float(torch.max(torch.abs(z_split - z_full)).item())
-            tol = 5e-2 if head_linear.weight.dtype in (torch.bfloat16, torch.float16) else 1e-4
+            z_full = full_out.logits if hasattr(full_out, "logits") else full_out
+            split_err = float(torch.max(torch.abs(z_split - z_full.float())).item())
+            tol = 5e-2 if {head_linear.weight.dtype, z_full.dtype} & {torch.bfloat16, torch.float16} else 1e-4
             if split_err > tol:
                 raise RuntimeError(
                     f"wrap_hf_causal_lm split parity check failed (max_logit_err={split_err:.5f} > {tol}): "
@@ -639,7 +640,25 @@ def _restore_modules_to_save(model: nn.Module) -> None:
             continue
         for pname, p_orig in orig.items():
             setattr(mod, pname, p_orig)
-        del mod._myron_mts_orig
+        for handle in mod._myron_mts_hooks:
+            handle.remove()
+        del mod._myron_mts_orig, mod._myron_mts_hooks
+
+
+def _cast_floats(value: Any, dtype: torch.dtype) -> Any:
+    if isinstance(value, Tensor):
+        return value.to(dtype) if value.is_floating_point() else value
+    if type(value) in (tuple, list):
+        return type(value)(_cast_floats(v, dtype) for v in value)
+    return value
+
+
+def _cast_inputs(dtype: torch.dtype, _mod: nn.Module, args: tuple, kwargs: dict[str, Any]) -> tuple[tuple, dict[str, Any]]:
+    return _cast_floats(args, dtype), {k: _cast_floats(v, dtype) for k, v in kwargs.items()}
+
+
+def _cast_output(dtype: torch.dtype, _mod: nn.Module, _args: tuple, output: Any) -> Any:
+    return _cast_floats(output, dtype)
 
 
 def _reconcile_lora_modules(model: nn.Module, text_root: nn.Module, cfg: Mapping[str, Any]) -> dict[str, LoRALinear]:
@@ -712,7 +731,10 @@ def _reconcile_lora_modules(model: nn.Module, text_root: nn.Module, cfg: Mapping
 def _load_modules_to_save(model: nn.Module, tensors: Mapping[str, Tensor], names: Sequence[str]) -> set[str]:
     """Load PEFT `modules_to_save` tensors (saved as `<module>.<param>`) into private trainable copies of the
     matching modules, like PEFT's ModulesToSaveWrapper: the original parameters stay untouched (a tied embedding
-    keeps its weight) and are restored by the next adapter load. Returns the consumed keys."""
+    keeps its weight) and are restored by the next adapter load. Returns the consumed keys.
+
+    The copies are fp32 on a bf16 or fp16 base too, where most optimizer steps would round away. Such a module
+    computes in fp32 and hands its result back in the base's dtype."""
     modules = dict(model.named_modules())
     consumed: set[str] = set()
     targets: dict[str, nn.Module] = {
@@ -735,15 +757,20 @@ def _load_modules_to_save(model: nn.Module, tensors: Mapping[str, Tensor], names
                 raise KeyError(f"modules_to_save module {mname!r}: adapter has no tensor for parameter {pname!r}")
             new_vals[pname] = tensors[hits[0]]
             consumed.add(hits[0])
-        mod._myron_mts_orig = dict(own)
+        mod._myron_mts_orig, mod._myron_mts_hooks = dict(own), ()
         for pname, p_old in own.items():
             src = new_vals[pname]
             if tuple(src.shape) != tuple(p_old.shape):
                 raise ValueError(f"modules_to_save {mname}.{pname}: shape {tuple(src.shape)} != {tuple(p_old.shape)}")
-            setattr(
-                mod,
-                pname,
-                nn.Parameter(src.detach().to(device=p_old.device, dtype=p_old.dtype).clone(), requires_grad=True),
+            if not p_old.is_floating_point():
+                raise ValueError(f"modules_to_save {mname}.{pname}: the base weight is quantized ({p_old.dtype})")
+            dtype = torch.promote_types(p_old.dtype, torch.float32)
+            setattr(mod, pname, nn.Parameter(src.detach().to(device=p_old.device, dtype=dtype).clone(), requires_grad=True))
+        half = [p.dtype for p in own.values() if p.dtype in (torch.bfloat16, torch.float16)]
+        if half:
+            mod._myron_mts_hooks = (
+                mod.register_forward_pre_hook(partial(_cast_inputs, torch.float32), with_kwargs=True),
+                mod.register_forward_hook(partial(_cast_output, half[0])),
             )
     return consumed
 
@@ -759,7 +786,7 @@ def load_peft_pretrained(
     The model ends up carrying exactly this adapter, whether or not it already had LoRA modules: targeted linears
     get `LoRALinear` with the adapter's per-module rank and alpha (`rank_pattern` / `alpha_pattern`), dropout and
     DoRA setting; LoRA modules the adapter does not target are unwrapped; `modules_to_save` tensors are loaded into
-    trainable copies of their modules. Every adapter tensor must be consumed and every targeted module must receive
+    trainable fp32 copies of their modules. Every adapter tensor must be consumed and every targeted module must receive
     its A, B (and DoRA magnitude) tensors, otherwise this raises.
     """
     adir = Path(adapter_dir)
@@ -869,19 +896,24 @@ def merge_and_save_pretrained(
         raise ValueError(f"{type(model).__name__} does not implement HuggingFace save_pretrained()")
 
     with merged_lora(model):
-        # Temporarily unwrap LoRALinear modules to plain nn.Linear so HF save_pretrained writes standard base keys
-        swapped: list[tuple[nn.Module, str, LoRALinear]] = []
+        # Temporarily unwrap LoRALinear modules to plain nn.Linear so HF save_pretrained writes standard base keys,
+        # and give trained `modules_to_save` weights the dtype of the checkpoint around them.
+        swapped: list[tuple[nn.Module, str, nn.Module | nn.Parameter]] = []
         for name, mod in list(model.named_modules()):
             if isinstance(mod, LoRALinear):
                 parent_path, _, attr = name.rpartition(".")
                 parent = model.get_submodule(parent_path) if parent_path else model
                 swapped.append((parent, attr, mod))
                 setattr(parent, attr, mod.base)
+            for pname, p_orig in getattr(mod, "_myron_mts_orig", {}).items():
+                live = getattr(mod, pname)
+                swapped.append((mod, pname, live))
+                setattr(mod, pname, nn.Parameter(live.detach().to(p_orig.dtype), requires_grad=False))
         try:
             model.save_pretrained(str(dest))
         finally:
-            for parent, attr, lora_mod in swapped:
-                setattr(parent, attr, lora_mod)
+            for owner, attr, original in swapped:
+                setattr(owner, attr, original)
 
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(str(dest))
