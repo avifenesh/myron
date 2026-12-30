@@ -1548,6 +1548,7 @@ def _move_committed_export(dest: Path) -> None:
             shutil.copyfile(committed / name, link)
             _fsync(link)
         os.replace(link, dest / name)
+        link.unlink(missing_ok=True)  # replace does nothing when a stopped run has already linked this very file
     for name in _EXPORT_FILES:
         if name not in written:
             (dest / name).unlink(missing_ok=True)

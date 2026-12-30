@@ -939,16 +939,19 @@ def _kill_after(monkeypatch, steps: float) -> list[str]:
     return done
 
 
+@pytest.mark.parametrize("killed_has_expert_lora", [False, True])
 @pytest.mark.parametrize("hard_links", [True, False])
 def test_killed_export_leaves_the_old_or_the_new_one_complete(
-    tmp_path: Path, monkeypatch, olmoe_dir: Path, hard_links: bool
+    tmp_path: Path, monkeypatch, olmoe_dir: Path, hard_links: bool, killed_has_expert_lora: bool
 ) -> None:
     def no_links(*_args, **_kw):
         raise OSError(errno.ENOTSUP, "no hard links on this filesystem")
 
     if not hard_links:
         monkeypatch.setattr(os, "link", no_links)
-    old, new = _trained(olmoe_dir, 3), _trained(olmoe_dir, 4, lora_moe_experts=False)
+    old = _trained(olmoe_dir, 3, lora_moe_experts=not killed_has_expert_lora)
+    new = _trained(olmoe_dir, 4, lora_moe_experts=killed_has_expert_lora)
+    no_experts = "old" if killed_has_expert_lora else "new"
     start = tmp_path / "start"
     save_signature_pretrained(old, start)
     (start / "labels.json").write_text("{}")
@@ -976,8 +979,8 @@ def test_killed_export_leaves_the_old_or_the_new_one_complete(
         outcomes.append(outcome(out))
         assert (out / "labels.json").read_text() == "{}"
         # The next export into the same directory succeeds and leaves nothing of the interrupted one behind.
-        save_signature_pretrained(new, out)
-        assert outcome(out) == "new"
+        save_signature_pretrained({"old": old, "new": new}[no_experts], out)
+        assert outcome(out) == no_experts
         assert {p.name for p in out.iterdir()} == {
             "labels.json", "adapter_config.json", "adapter_model.safetensors", "signature_head.safetensors",
         }  # fmt: skip
