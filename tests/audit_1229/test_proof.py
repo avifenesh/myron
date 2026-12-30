@@ -913,3 +913,79 @@ def test_a_hot_failing_or_used_card_is_refused(smi, session, row, error):
     smi(row)
     with pytest.raises((RuntimeError, ValueError), match=error):
         leased()
+
+
+# ---------------------------------------------------------------------------
+# Q7-6: a start that stopped between the marker of the replay directory and its binding blocked every later start
+# ---------------------------------------------------------------------------
+
+
+def replay_case(root, kind):
+    """The arguments of a first start, and the directory it must choose."""
+    work, drive = root / "work", root / "drive"
+    slots = {"default": work / "states", "override": root / "scratch", "legacy": drive / "states"}[kind]
+    work.mkdir(parents=True)
+    drive.mkdir()
+    if kind == "legacy":  # an older run left its slots on the retained drive
+        slots.mkdir()
+        (slots / "kd-exl3-0000-s41.safetensors").write_bytes(b"batch")
+        (work / "inputs.json").write_text("{}")
+    return (work, drive, str(slots) if kind == "override" else None), slots
+
+
+@pytest.mark.parametrize("kind", ["default", "override", "legacy"])
+def test_a_first_start_that_was_stopped_anywhere_can_be_repeated(tmp_path, monkeypatch, kind):
+    from myron.quant.replay_storage import replay_directory
+
+    args, _ = replay_case(tmp_path / "whole", kind)
+    with killed(monkeypatch) as seen:
+        replay_directory(*args)
+    assert ("open", ".replay-id") in seen and seen[-1] == ("replace", "replay.json")
+    for at, half in stops(seen):
+        args, slots = replay_case(tmp_path / f"{at}{half}", kind)
+        with pytest.raises(Killed), killed(monkeypatch, at, half):
+            replay_directory(*args)
+        assert replay_directory(*args) == slots, (seen[at - 1], half)
+        assert replay_directory(*args) == slots
+        binding = json.loads((args[0] / "replay.json").read_text())
+        assert binding == {"directory": str(slots), "id": (slots / ".replay-id").read_text()} and len(binding["id"]) == 32
+        assert sorted(p.name for p in args[0].iterdir() if p != slots) == \
+            (["inputs.json", "replay.json"] if kind == "legacy" else ["replay.json"])
+        assert kind != "legacy" or (slots / "kd-exl3-0000-s41.safetensors").read_bytes() == b"batch"
+
+
+@pytest.mark.parametrize("kind", ["default", "override", "legacy"])
+def test_a_marker_that_is_not_from_this_start_is_refused_with_the_way_out(tmp_path, kind):
+    from myron.quant.replay_storage import replay_directory
+
+    args, slots = replay_case(tmp_path, kind)
+    slots.mkdir(exist_ok=True)
+    (slots / ".replay-id").write_text("0" * 32)  # another run, or what an interrupted start of an older version left
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=r"\.replay-id.*[Dd]elete"):
+            replay_directory(*args)
+    assert (slots / ".replay-id").read_text() == "0" * 32
+    (slots / ".replay-id").unlink()
+    assert replay_directory(*args) == slots
+
+
+def test_a_stopped_start_does_not_tie_the_run_to_its_replay_directory(tmp_path, monkeypatch):
+    from myron.quant.replay_storage import replay_directory
+
+    (work, drive, first), _ = replay_case(tmp_path, "override")
+    with pytest.raises(Killed), killed(monkeypatch, at=("replace", "replay.json")):
+        replay_directory(work, drive, first)
+    assert Path(first, ".replay-id").exists() and not (work / "replay.json").exists()
+    assert replay_directory(work, drive, str(tmp_path / "other")) == tmp_path / "other"
+    assert replay_directory(work, drive) == tmp_path / "other"
+
+
+def test_files_that_appear_after_a_stopped_start_are_not_taken_over(tmp_path, monkeypatch):
+    from myron.quant.replay_storage import replay_directory
+
+    args, slots = replay_case(tmp_path, "override")
+    with pytest.raises(Killed), killed(monkeypatch, at=("replace", "replay.json")):
+        replay_directory(*args)
+    (slots / "kd-exl3-0000-s41.safetensors").write_bytes(b"of another run")
+    with pytest.raises(RuntimeError, match="must be empty"):
+        replay_directory(*args)
