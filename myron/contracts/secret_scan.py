@@ -1,11 +1,11 @@
 """Secret scanning: every file of an asset is read by built-in key patterns and, when it is installed, by `scrump`.
 
 A scan is clean only when it has read everything. Files of any size and name are read, large ones in parts, and
-gzip, bzip2, xz, zstd, tar, zip, SQLite and Parquet files are opened, also one inside another. A file that cannot be
-read (damaged, encrypted, or packed in a format with no decoder here) is a finding,
-`<file>:0:not_scanned:<reason>`, so the check fails instead of passing. One limit remains: text that is encoded (base64,
-or UTF-16 and UTF-32 without a byte order mark), or that a format not named here compresses inside itself, such as a
-PDF, is not seen.
+gzip, bzip2, xz, zstd, tar, zip, SQLite and Parquet files are opened, also one inside another. What stands next to the
+packed data, such as names, comments and metadata, is read too. A file that cannot be read (damaged, encrypted, or
+packed in a format with no decoder here) is a finding, `<file>:0:not_scanned:<reason>`, so the check fails instead of
+passing. One limit remains: text that is encoded (base64, or UTF-16 and UTF-32 without a byte order mark), or that a
+format not named here holds packed inside itself, such as a PDF or a self-extracting program, is not seen.
 
 `scrump` (https://github.com/avifenesh/scrump), from `PATH` or `~/.local/bin/scrump`, gets the same text in batches
 (`scrump --records scan --fail-on-hit -`) and parses pcap, hprof, JFR and perf captures itself
@@ -36,9 +36,12 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import pyarrow.parquet as pq
 
 ROW_SUFFIXES: frozenset[str] = frozenset({".jsonl", ".rows", ".ndjson"})
 # Known text, scanned whole even when it holds a NUL byte. Any other data with NUL bytes counts as binary.
@@ -78,6 +81,8 @@ _SCRUMP_SPAN_RE = re.compile(r":0x([0-9a-fA-F]+)\+(\d+)\s+rule=([A-Za-z0-9_.\-]+
 _SCRUMP_RECORD_RE = re.compile(r'origin=Section\("record (\d+)"\)')
 _HEX64_BYTES_RE = re.compile(rb"[0-9a-fA-F]{64}")
 _TEXT_RUN_RE = re.compile(rb"[ -~]{15,}")
+# For binary data: a batch that starts with bytes that are not UTF-8 takes scrump four times longer.
+_ASCII_ONLY = bytes(range(128)) + bytes(128)
 _BASE64 = (string.ascii_letters + string.digits + "+/=").encode()
 # A key stands alone. No scrump rule describes a value of more than 1000 characters.
 _PAYLOAD_CHARS = 1024
@@ -101,6 +106,7 @@ _NO_DECODER: dict[bytes, str] = {
     b"7z\xbc\xaf\x27\x1c": "7z archive",
     b"Rar!\x1a\x07": "RAR archive",
     b"\x04\x22\x4d\x18": "LZ4 data",
+    b"\x02\x21\x4c\x18": "LZ4 data",  # the older frame
     b"\xff\x06\x00\x00sNaPpY": "Snappy data",
     b"PACK\x00\x00\x00": "git pack",
     # Changes that are not in the database file yet. A checkpoint moves them there and the log goes away.
@@ -280,9 +286,10 @@ class _Unreadable(Exception):
     """Data that this scan has no way to read."""
 
 
-# What missing decoders and damaged data raise.
+# What missing decoders, damaged data and values that do not fit a Python object raise.
 _READ_ERRORS: tuple[type[Exception], ...] = (
     _Unreadable,
+    ArithmeticError,
     OSError,
     EOFError,
     zlib.error,
@@ -317,6 +324,41 @@ class _Replay(io.RawIOBase):
         return len(data)
 
 
+class _Streams(io.RawIOBase):
+    """The unpacked data of a .bz2, .xz or .lzma file, which can hold many streams, one after the other.
+
+    bz2.BZ2File and lzma.LZMAFile take padding or damage at the start of a later stream for the end of the file, and
+    leave the rest unread without an error.
+    """
+
+    def __init__(
+        self, new_decoder: type[bz2.BZ2Decompressor] | type[lzma.LZMADecompressor], packed: BinaryIO
+    ) -> None:
+        self._new_decoder = new_decoder
+        self._decoder = new_decoder()
+        self._packed = packed
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: memoryview) -> int:
+        data = b""
+        while not data:
+            piece = b""
+            if self._decoder.eof:
+                piece = self._decoder.unused_data.lstrip(b"\x00")  # zeros between two streams are padding
+                while not piece:
+                    if not (piece := self._packed.read(io.DEFAULT_BUFFER_SIZE)):
+                        return 0
+                    piece = piece.lstrip(b"\x00")
+                self._decoder = self._new_decoder()
+            elif self._decoder.needs_input and not (piece := self._packed.read(io.DEFAULT_BUFFER_SIZE)):
+                raise EOFError("the file ends inside a compressed stream")
+            data = self._decoder.decompress(piece, len(buffer))
+        buffer[: len(data)] = data
+        return len(data)
+
+
 @contextlib.contextmanager
 def _on_disk(stream: BinaryIO) -> Iterator[BinaryIO]:
     """The stream as a file with a name that can seek, copied to a temporary file when it comes out of an archive."""
@@ -331,30 +373,44 @@ def _on_disk(stream: BinaryIO) -> Iterator[BinaryIO]:
 
 
 @contextlib.contextmanager
-def _unzstd(stream: BinaryIO) -> Iterator[BinaryIO]:
+def _unzstd(file: BinaryIO) -> Iterator[BinaryIO]:
     """Decompress with the `zstd` command: the standard library has no zstd before Python 3.14."""
     exe = shutil.which("zstd")
     if exe is None:
         raise _Unreadable("zstd data, and the zstd command is not installed")
-    with _on_disk(stream) as file:
-        # The command skips symbolic links.
-        cmd = [exe, "-dcq", "--long=31", os.path.realpath(file.name)]
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            yield proc.stdout
-            proc.stdout.close()
-            error = proc.stderr.read().decode("utf-8", "replace")
-            if proc.wait() != 0:
-                raise _Unreadable(error or f"zstd exit {proc.returncode}")
+    # The command skips symbolic links.
+    cmd = [exe, "-dcq", "--long=31", os.path.realpath(file.name)]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        yield proc.stdout
+        proc.stdout.close()
+        error = proc.stderr.read().decode("utf-8", "replace")
+        if proc.wait() != 0:
+            raise _Unreadable(error or f"zstd exit {proc.returncode}")
 
 
+# An .lzma file starts with its properties, a dictionary size and the length of the data, or -1. The size is 2**n or
+# 2**n + 2**(n - 1) bytes. Without that check, token ids that start with 93 look the same.
+_LZMA_ALONE = rb"\x5d(?:%s)(?:\xff{8}|[\x00-\xff]{5}\x00{3})\x00" % b"|".join(
+    re.escape(size.to_bytes(4, "little")) for n in range(12, 31) for size in (1 << n, 3 << (n - 1))
+)
 _DECODERS: tuple[tuple[re.Pattern[bytes], Callable[[BinaryIO], contextlib.AbstractContextManager]], ...] = (
-    (re.compile(rb"\x1f\x8b\x08"), lambda stream: gzip.GzipFile(fileobj=stream)),
-    (re.compile(rb"BZh[1-9](?:1AY&SY|\x17rE8P\x90)"), bz2.BZ2File),
-    # The second form is the older .lzma file: its properties, a dictionary size and the length of the data.
-    (re.compile(rb"\xfd7zXZ\x00|\x5d\x00\x00[\x00-\xff][\x00-\x08](?:\xff{8}|[\x00-\xff]{5}\x00{3})"), lzma.LZMAFile),
+    (re.compile(rb"\x1f\x8b\x08"), lambda file: gzip.GzipFile(fileobj=file)),
+    (
+        re.compile(rb"BZh[1-9](?:1AY&SY|\x17rE8P\x90)"),
+        lambda file: io.BufferedReader(_Streams(bz2.BZ2Decompressor, file)),
+    ),
+    (
+        re.compile(rb"\xfd7zXZ\x00|" + _LZMA_ALONE),
+        lambda file: io.BufferedReader(_Streams(lzma.LZMADecompressor, file)),
+    ),
     # The second form is the skippable frame that pzstd writes first.
     (re.compile(rb"\x28\xb5\x2f\xfd|[\x50-\x5f]\x2a\x4d\x18"), _unzstd),
 )
+# A file with one of these names that no decoder knows is damaged or packed in another way, unless it is plain text.
+_PACKED_SUFFIXES: frozenset[str] = frozenset(
+    ".7z .br .bz2 .gz .lz4 .lzma .parquet .rar .snappy .tar .tbz2 .tgz .txz .tzst .xz .z .zip .zst".split()
+)
+_NOT_TEXT_RE = re.compile(rb"[\x00-\x08\x0e-\x1f\xf5-\xff]")  # control bytes, and bytes that UTF-8 never has
 
 
 class _TarInfo(tarfile.TarInfo):
@@ -396,18 +452,38 @@ def _joined(pieces: Iterable[bytes], size: int) -> Iterator[bytes]:
         yield b"".join(part)
 
 
-def _parquet_rows(file: BinaryIO) -> Iterator[bytes]:
-    """The rows of a Parquet file as text, one on each line: the file itself holds them compressed."""
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except ImportError:
-        raise _Unreadable("Parquet data, and pyarrow is not installed") from None
-    try:
-        for batch in pq.ParquetFile(file).iter_batches(batch_size=1024):
-            yield "".join(f"{row!r}\n" for row in batch.to_pylist()).encode("utf-8", "replace")
-    except pa.ArrowException as exc:
-        raise _Unreadable(f"Parquet: {exc}") from exc
+def _inside(outer: str, name: str) -> str:
+    return f"{outer}!{name}" if outer else name
+
+
+def _as_text(value: object) -> bytes:
+    """Names and values on one line, like a JSON row, but with binary values as they are."""
+    if isinstance(value, dict):
+        return b"{" + b", ".join(_as_text(name) + b": " + _as_text(item) for name, item in value.items()) + b"}"
+    if isinstance(value, (list, tuple)):
+        return b"[" + b", ".join(map(_as_text, value)) + b"]"
+    data = value if isinstance(value, bytes) else str(value).encode("utf-8", "replace")
+    return b'"' + data.replace(b"\n", b"\\n") + b'"'
+
+
+def _parquet_rows(parquet: pq.ParquetFile) -> Iterator[bytes]:
+    """The text and binary columns of a Parquet file, one line for each row.
+
+    Numbers and times cannot hold a key and are not decoded: some, such as a date after the year 9999, do not fit a
+    Python object.
+    """
+    leaves = [parquet.schema.column(i) for i in range(len(parquet.schema))]
+    names = [
+        leaf.path
+        for leaf in leaves
+        if leaf.physical_type.endswith("BYTE_ARRAY") and leaf.logical_type.type not in ("DECIMAL", "FLOAT16")
+    ]
+    for batch in parquet.iter_batches(batch_size=1024, columns=names):
+        # By position: a dict of the row would drop all but one of the columns with the same name.
+        labels = [_as_text(name) + b": " for name in batch.schema.names]
+        for row in zip(*batch.columns, strict=True):
+            cells = (label + _as_text(value.as_py()) for label, value in zip(labels, row, strict=True))
+            yield b", ".join(cells) + b"\n"
 
 
 def _text_spans(data: bytes) -> list[tuple[int, int]]:
@@ -462,7 +538,7 @@ class _Scan:
             if not stat.S_ISREG(path.stat().st_mode):
                 raise _Unreadable("not a regular file")
             with path.open("rb") as stream:
-                self._scan_stream(stream, rel, "", 0)
+                self._scan_stream(stream, rel, rel, "", 0)
         except _READ_ERRORS as exc:
             # Only an error of the system has a number.
             kind = "read_error" if getattr(exc, "errno", None) else "not_scanned"
@@ -473,8 +549,8 @@ class _Scan:
         findings = list(dict.fromkeys(self.scrump_hits + self.hits))
         return not findings, findings
 
-    def _scan_stream(self, stream: BinaryIO, rel: str, member: str, depth: int) -> None:
-        """Scan a file or a member of an archive, after opening it when it is packed."""
+    def _scan_stream(self, stream: BinaryIO, name: str, rel: str, member: str, depth: int) -> None:
+        """Scan a file or a member of an archive called `name`, after opening it when it is packed."""
         if depth > _MAX_NESTING:
             raise _Unreadable(f"packed more than {_MAX_NESTING} times over")
         head = stream.read(tarfile.BLOCKSIZE)
@@ -482,40 +558,52 @@ class _Scan:
             stream.seek(0)
         else:
             stream = io.BufferedReader(_Replay(head, stream))
+        suffix = PurePosixPath(name).suffix.lower()
 
         for magic, kind in _NO_DECODER.items():
             if head.startswith(magic):
                 raise _Unreadable(f"{kind}, no decoder")
         for magic, decoder in _DECODERS:
             if magic.match(head):
-                with decoder(stream) as unpacked:
-                    self._scan_stream(unpacked, rel, member, depth + 1)
+                with self._scan_as_it_is(stream, rel, member) as file, decoder(file) as unpacked:
+                    self._scan_stream(unpacked, PurePosixPath(name).stem, rel, member, depth + 1)
                 return
-        if _is_tar(head):
+        # An empty tar file is all zeros.
+        if _is_tar(head) or (suffix == ".tar" and head == bytes(tarfile.BLOCKSIZE)):
             self._scan_tar(stream, rel, member, depth)
-        elif head.startswith(b"PK\x03\x04"):
-            self._scan_zip(stream, rel, member, depth)
+        elif b"PK\x03\x04" in head:  # a .pyz file starts with the name of its interpreter
+            with self._scan_as_it_is(stream, rel, member) as file:
+                self._scan_zip(file, rel, member, depth)
         elif head.startswith(b"PAR1"):
-            with _on_disk(stream) as file:
-                self._scan_text(_joined(_parquet_rows(file), self.part_bytes), rel, member)
+            # snappy and LZ4 cut long values, such as images, into pieces that scrump takes for keys.
+            with self._scan_as_it_is(stream, rel, member, scrump=False) as file:
+                self._scan_parquet(file, rel, member)
         elif head.startswith(b"SQLite format 3\x00"):
-            with _on_disk(stream) as file:
+            with self._scan_as_it_is(stream, rel, member) as file:  # deleted rows
                 self._scan_sqlite(file, rel, member)
-                self._scan_text(self._parts(file), rel, member)  # deleted rows
         elif encoding := next((name for mark, name in _BYTE_ORDER_MARKS if head.startswith(mark)), None):
-            # Binary data can start with these bytes too, so it is also read as it is.
-            with _on_disk(stream) as file:
+            # Binary data can start with these bytes too.
+            with self._scan_as_it_is(stream, rel, member) as file:
                 decoded = codecs.iterdecode(self._parts(file), encoding, "replace")
                 self._scan_text((text.encode("utf-8", "replace") for text in decoded), rel, member)
-                file.seek(0)
-                self._scan_text(self._parts(file), rel, member)
         elif self.scrump_exe is not None and _SCRUMP_CAPTURE_RE.match(head):
-            with _on_disk(stream) as file:
+            with self._scan_as_it_is(stream, rel, member) as file:
                 where = f" ({member})" if member else ""
                 self.scrump_hits += _run_scrump_file(self.scrump_exe, file.name, rel, where)
-                self._scan_text(self._parts(file), rel, member)
+        elif suffix in _PACKED_SUFFIXES and not head.startswith(b"PK\x05\x06") and _NOT_TEXT_RE.search(head):
+            raise _Unreadable(f"named {suffix}, but damaged or packed in a format with no decoder")
         else:
             self._scan_text(self._parts(stream), rel, member)
+
+    @contextlib.contextmanager
+    def _scan_as_it_is(
+        self, stream: BinaryIO, rel: str, member: str, *, scrump: bool = True
+    ) -> Iterator[BinaryIO]:
+        """Scan the bytes of a packed file, with its names, comments and metadata, and give the file to open it."""
+        with _on_disk(stream) as file:
+            self._scan_text(self._parts(file), rel, member, scrump=scrump)
+            file.seek(0)
+            yield file
 
     def _parts(self, stream: BinaryIO) -> Iterator[bytes]:
         return iter(lambda: stream.read(self.part_bytes), b"")
@@ -525,18 +613,40 @@ class _Scan:
         with tarfile.open(
             fileobj=stream, mode="r|", tarinfo=_TarInfo, ignore_zeros=True, errors="replace"
         ) as archive:
+            headers: dict[str, str] = {}
             while (info := archive.next()) is not None:
                 archive.members.clear()  # tarfile keeps the header of every member it has read
+                if info.pax_headers != headers:
+                    headers = info.pax_headers
+                    self._scan_text([_as_text(headers)], rel, _inside(member, f"{info.name}!pax headers"))
                 # A link has no data of its own, and neither has a directory or a device.
                 if not (info.islnk() or info.issym() or info.isdir() or info.isdev()):
                     self._scan_member(functools.partial(archive.extractfile, info), rel, member, info.name, depth)
 
-    def _scan_zip(self, stream: BinaryIO, rel: str, member: str, depth: int) -> None:
-        with _on_disk(stream) as file, zipfile.ZipFile(file) as archive:
+    def _scan_zip(self, file: BinaryIO, rel: str, member: str, depth: int) -> None:
+        start = file.read(tarfile.BLOCKSIZE).index(b"PK\x03\x04")
+        with zipfile.ZipFile(file) as archive:
+            if start not in (info.header_offset for info in archive.infolist()):
+                raise _Unreadable("zip archive that starts with a member that its directory does not list")
             for info in archive.infolist():
                 if not info.is_dir():
                     opener = functools.partial(_open_zip_member, archive, info)
                     self._scan_member(opener, rel, member, info.filename, depth)
+
+    def _scan_parquet(self, file: BinaryIO, rel: str, member: str) -> None:
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            raise _Unreadable("Parquet data, and pyarrow is not installed") from None
+        try:
+            parquet = pq.ParquetFile(file)
+            schema = parquet.schema_arrow.to_string(truncate_metadata=False)
+            self._scan_text([schema.encode("utf-8", "replace")], rel, _inside(member, "schema"))
+            rows = _joined(_parquet_rows(parquet), self.part_bytes)
+            self._scan_text(rows, rel, _inside(member, "rows"))
+        except pa.ArrowException as exc:
+            raise _Unreadable(f"Parquet: {exc}") from exc
 
     def _scan_sqlite(self, file: BinaryIO, rel: str, member: str) -> None:
         """Scan the cells of every table: in the file they touch each other, and long ones are cut into pages."""
@@ -554,18 +664,18 @@ class _Scan:
                 quoted = table.replace('"', '""')
                 rows = db.execute(f'SELECT * FROM "{quoted}"')
                 cells = (cell + b"\n" for row in rows for cell in row if isinstance(cell, bytes))
-                self._scan_text(_joined(cells, self.part_bytes), rel, f"{member}!{table}" if member else table)
+                self._scan_text(_joined(cells, self.part_bytes), rel, _inside(member, table))
 
     def _scan_member(self, opener: Callable[[], BinaryIO], rel: str, outer: str, name: str, depth: int) -> None:
-        member = f"{outer}!{name}" if outer else name
+        member = _inside(outer, name)
         try:
             with opener() as stream:
-                self._scan_stream(stream, rel, member, depth + 1)
+                self._scan_stream(stream, name, rel, member, depth + 1)
         except _READ_ERRORS as exc:
             self.hits.append(f"{rel}:0:not_scanned:{_reason(exc)} ({member})")
 
-    def _scan_text(self, parts: Iterable[bytes], rel: str, member: str) -> None:
-        """Scan unpacked data part by part. Each part starts with the end of the one before it."""
+    def _scan_text(self, parts: Iterable[bytes], rel: str, member: str, *, scrump: bool = True) -> None:
+        """Scan data part by part. Each part starts with the end of the one before it."""
         is_text = PurePosixPath(member or rel).suffix.lower() in TEXT_SCAN_SUFFIXES
         where = f" ({member})" if member else ""
         parts = iter(parts)
@@ -573,18 +683,20 @@ class _Scan:
         while data:
             following = next(parts, b"")
             if not following:
-                self._scan_part(data, first, len(data), line, is_text, rel, where)
+                self._scan_part(data, first, len(data), line, is_text, rel, where, scrump)
                 return
             # The next part starts at a line, unless the line is longer than the overlap.
             cut = max(len(data) - _OVERLAP_BYTES, 0)
             cut = data.rfind(b"\n", max(cut - _OVERLAP_BYTES, 0), cut) + 1 or cut
             # A key that starts at the cut is looked for here, where the bytes before it are known.
-            self._scan_part(data, first, cut + _LOOK_BEHIND_BYTES, line, is_text, rel, where)
+            self._scan_part(data, first, cut + _LOOK_BEHIND_BYTES, line, is_text, rel, where, scrump)
             first = _LOOK_BEHIND_BYTES
             line += data.count(b"\n", 0, cut)
             data = data[cut:] + following
 
-    def _scan_part(self, data: bytes, first: int, stop: int, line: int, is_text: bool, rel: str, where: str) -> None:
+    def _scan_part(
+        self, data: bytes, first: int, stop: int, line: int, is_text: bool, rel: str, where: str, scrump: bool
+    ) -> None:
         """Find the keys that start in `data[first:stop]` and queue the text for scrump. `data` starts at `line`."""
         whole = is_text or b"\x00" not in data
         spans = [(0, len(data))] if whole else _text_spans(data)
@@ -601,8 +713,8 @@ class _Scan:
         found.sort(key=lambda hit: hit[0])
         self.hits += [f"{rel}:{at_line}:{name}{where}" for at_line, name in found]
 
-        if self.scrump_exe is not None and spans:
-            text = data if whole else b"\n".join(data[start:end] for start, end in spans)
+        if scrump and self.scrump_exe is not None and spans:
+            text = data if whole else b"\n".join(data[start:end] for start, end in spans).translate(_ASCII_ONLY)
             self.batch.append((rel, where, text))
             self.batch_bytes += len(text)
             if self.batch_bytes >= _RECORD_BATCH_MAX_BYTES:

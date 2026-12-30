@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import bz2
 import contextlib
+import datetime
 import gzip
 import hashlib
 import io
@@ -259,6 +261,94 @@ def test_compressed_shards_are_opened(tmp_path: Path, ext: str, use_scrump: bool
     assert verify_asset(ds).passed
 
 
+PADDED = {ext: PACKERS[ext] for ext in ("gz", "bz2", "xz")}
+
+
+@pytest.mark.parametrize("ext", [*PADDED, pytest.param("zst", marks=needs_zstd)])
+def test_every_stream_of_a_compressed_file_is_read(tmp_path: Path, ext: str, use_scrump: bool) -> None:
+    pack, name = PACKERS[ext], f"rows.jsonl.{ext}"
+    damaged = bytearray(pack(CLEAN))
+    damaged[30] ^= 0xFF
+
+    def scan(data: bytes) -> tuple[bool, list[str]]:
+        return scan_for_secrets(_dir(tmp_path, {name: data}), use_scrump=use_scrump)
+
+    # Short streams start at every place of a read buffer.
+    streams = b"".join(pack(ROW * (1 + i % 3)) for i in range(150))
+    assert scan(streams) == (True, [])
+    assert f"{name}:301:github_token" in scan(streams + pack(LEAK))[1]
+
+    for rest in (bytes(damaged) + pack(LEAK), pack(LEAK)[:-9], b"\n" + LEAK):
+        clean, hits = scan(pack(CLEAN) + rest)
+        assert not clean
+        assert any(h.startswith(f"{name}:0:not_scanned:") for h in hits)
+        with pytest.raises(ValueError, match="Refusing to mark"):
+            mark_asset(tmp_path, asset_id="unread", kind="datasets")
+    # The last one is plain text, so its key is found too.
+    assert any(h.endswith(":github_token") for h in hits)
+
+
+@pytest.mark.parametrize("ext", PADDED)
+def test_padding_between_streams_is_not_the_end_of_the_file(tmp_path: Path, ext: str) -> None:
+    pack, name = PADDED[ext], f"rows.jsonl.{ext}"
+    for zeros in (4, 512, 100_000):
+        path = _dir(tmp_path, {name: pack(CLEAN) + bytes(zeros)}) / name
+        assert scan_for_secrets(path, use_scrump=False) == (True, [])
+        path.write_bytes(pack(CLEAN) + bytes(zeros) + pack(LEAK))
+        expected = [f"{name}:201:huggingface_token", f"{name}:201:github_token"]
+        assert scan_for_secrets(path, use_scrump=False) == (False, expected)
+
+
+def _gzip_with_comment(data: bytes, comment: bytes) -> bytes:
+    packed = gzip.compress(data)
+    return packed[:3] + b"\x10" + packed[4:10] + comment + b"\x00" + packed[10:]
+
+
+def _zip_with_comments(archive_comment: bytes, member_comment: bytes) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        info = zipfile.ZipInfo("rows.jsonl")
+        info.comment = member_comment
+        archive.writestr(info, CLEAN)
+        archive.comment = archive_comment
+    return out.getvalue()
+
+
+def _tar_with_comment(comment: str) -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name in ("a.txt", "b.txt"):
+            info = tarfile.TarInfo(name)
+            info.pax_headers = {"comment": comment}
+            tar.addfile(info, io.BytesIO())
+    return out.getvalue()
+
+
+# Each one holds a text that is not a part of the packed data.
+WITH_TEXT = {
+    "archive_comment.zip": lambda text: _zip_with_comments(text, b""),
+    "member_comment.zip": lambda text: _zip_with_comments(b"", text),
+    "comment.jsonl.gz": lambda text: _gzip_with_comment(CLEAN, text),
+    "comment.tar": lambda text: _tar_with_comment(text.decode()),
+    "skipped_frame.jsonl.zst": lambda text: struct.pack("<II", 0x184D2A50, len(text)) + text + _zst(CLEAN),
+    "app.pyz": lambda text: b"#!/usr/bin/env python3\n" + _zip({"__main__.py": text}),
+}
+
+
+@pytest.mark.parametrize(
+    "name", [pytest.param(name, marks=needs_zstd if name.endswith("zst") else ()) for name in WITH_TEXT]
+)
+def test_text_beside_the_packed_data_is_read(tmp_path: Path, name: str, use_scrump: bool) -> None:
+    make = WITH_TEXT[name]
+    assert scan_for_secrets(_dir(tmp_path, {name: make(b"made on a build host")}), use_scrump=use_scrump) == (True, [])
+    leaky = make(f"HF_TOKEN={HF} GH_TOKEN={GH}".encode())
+    for files in ({name: leaky}, {name: gzip.compress(leaky)}, {name: _tar({name: leaky})}):
+        clean, hits = scan_for_secrets(_dir(tmp_path, files), use_scrump=use_scrump)
+        assert not clean
+        assert {h.split(":")[2].split(" ")[0] for h in hits} >= {"huggingface_token", "github_token"}
+        assert any(":scrump:github" in h for h in hits) == use_scrump
+
+
 def test_archives_inside_archives_are_opened(tmp_path: Path, use_scrump: bool) -> None:
     rows = {"n/rows.jsonl": LEAK}
     ds = _dir(
@@ -357,6 +447,7 @@ UNREADABLE = {
     "cut.jsonl.gz": lambda: gzip.compress(CLEAN)[:-20],
     "cut.jsonl.xz": lambda: lzma.compress(CLEAN)[:-20],
     "cut.zip": lambda: _zip({"rows.jsonl": LEAK})[:-30],
+    "joined.zip": lambda: _zip({"rows.jsonl": LEAK}) + _zip({"ok.txt": b"ok"}),
     "cut.tar": lambda: _tar({"rows.jsonl": CLEAN})[:2000],
     "damaged.tar": _damaged_tar,
     "damaged.db": lambda: b"SQLite format 3\x00" + b"\xff" * 5000,
@@ -364,6 +455,13 @@ UNREADABLE = {
     "deep.gz": _packed_again_and_again,
     "rows.7z": lambda: SEVEN_ZIP,
     "rows.lz4": lambda: b"\x04\x22\x4d\x18" + bytes(100),
+    "legacy.bin": lambda: b"\x02\x21\x4c\x18" + bytes(100),
+    "text_after.jsonl.lzma": lambda: lzma.compress(CLEAN, format=lzma.FORMAT_ALONE) + ROW,
+    # The first bytes no longer say what the file is, but its name does.
+    "damaged_start.jsonl.gz": lambda: b"\x00" + gzip.compress(LEAK)[1:],
+    "damaged_start.zip": lambda: bytes(4) + _zip({"rows.jsonl": LEAK})[4:],
+    "damaged_start.tar.gz": lambda: gzip.compress(b"\xff" * 512 + _tar({"rows.jsonl.gz": gzip.compress(LEAK)})[512:]),
+    "damaged_start.tar": lambda: _tar({"rows.7z": b"\xff" + SEVEN_ZIP}).replace(b"rows.7z", b"\xff" * 7, 1),
     "inner.tar": lambda: _tar({"ok.txt": b"ok", "rows.7z": SEVEN_ZIP}),
 }
 
@@ -377,6 +475,22 @@ def test_file_that_cannot_be_read_fails_the_scan(tmp_path: Path, name: str, use_
     assert scan_for_secrets(ds / name, use_scrump=use_scrump) == (clean, hits)
     with pytest.raises(ValueError, match="Refusing to mark"):
         mark_asset(ds, asset_id="unread", kind="datasets")
+
+
+def test_names_and_first_bytes_that_only_look_packed(tmp_path: Path, use_scrump: bool) -> None:
+    noise = np.random.default_rng(0).integers(0, 256, 5000, dtype=np.uint8).tobytes()
+    tokens = [93, 500, 7, 9, 11, 300, 2, 1] * 50
+    files = {
+        "unpacked_by_the_download.jsonl.gz": CLEAN,
+        "weights.bin.gz": gzip.compress(b"\x00" + noise),
+        "empty.gz": b"",
+        "empty.zip": _zip({}),
+        "empty.tar": _tar({}),
+        # Token 93 is also the first byte of an .lzma file.
+        "tokens_i64.bin": np.array(tokens, dtype=np.int64).tobytes(),
+        "tokens_u32.bin": np.array([93, 7, 7, 0, *tokens], dtype=np.uint32).tobytes(),
+    }
+    assert scan_for_secrets(_dir(tmp_path, files), use_scrump=use_scrump) == (True, [])
 
 
 @needs_zstd
@@ -399,9 +513,12 @@ def test_zstd_frames_damage_and_a_missing_decoder(tmp_path: Path, monkeypatch: p
 
 def test_parquet_without_pyarrow_fails_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "pyarrow", None)
-    ds = _dir(tmp_path, {"train.parquet": b"PAR1" + bytes(100) + b"PAR1"})
+    metadata = f"\x00cmd\x00HF_TOKEN={HF}\x00".encode()
+    ds = _dir(tmp_path, {"train.parquet": b"PAR1" + bytes(100) + metadata + b"PAR1"})
     clean, hits = scan_for_secrets(ds, use_scrump=False)
-    assert not clean and hits[0].startswith("train.parquet:0:not_scanned:")
+    assert not clean
+    assert hits[0] == "train.parquet:1:huggingface_token"
+    assert hits[1].startswith("train.parquet:0:not_scanned:Parquet data, and pyarrow is not installed")
 
 
 def test_parquet_rows_are_read(tmp_path: Path) -> None:
@@ -412,10 +529,80 @@ def test_parquet_rows_are_read(tmp_path: Path) -> None:
     assert scan_for_secrets(tmp_path, use_scrump=False) == (True, [])
     rows[2500]["meta"]["tags"] = ["ok", HF]
     pq.write_table(pa.Table.from_pylist(rows), tmp_path / "train.parquet", compression="zstd")
-    assert scan_for_secrets(tmp_path, use_scrump=False) == (False, ["train.parquet:2501:huggingface_token"])
+    clean, hits = scan_for_secrets(tmp_path, use_scrump=False)
+    assert not clean and "train.parquet:2501:huggingface_token (rows)" in hits
     (tmp_path / "train.parquet").write_bytes(b"PAR1" + bytes(100) + b"PAR1")
     clean, hits = scan_for_secrets(tmp_path, use_scrump=False)
     assert not clean and hits[0].startswith("train.parquet:0:not_scanned:")
+
+
+def test_parquet_names_metadata_and_columns_of_one_name_are_read(tmp_path: Path, use_scrump: bool) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    key = f"GH_TOKEN={GH}"
+    ok = pa.array(["ok"])
+    two = pa.schema([pa.field("text", pa.string()), pa.field("text", pa.string())])
+    tables = {
+        "first_of_two": (pa.Table.from_arrays([pa.array([key]), ok], schema=two), "rows"),
+        "second_of_two": (pa.Table.from_arrays([ok, pa.array([key])], schema=two), "rows"),
+        "map_key": (pa.table({"m": pa.array([[(key, 1)]], pa.map_(pa.string(), pa.int64()))}), "rows"),
+        "categories": (pa.table({"c": pa.array(["ok", key]).dictionary_encode()}), "rows"),
+        "bytes": (pa.table({"b": pa.array([b"\x00\xff" + key.encode() + b"\x00"])}), "rows"),
+        "column": (pa.table({key: [1]}), "schema"),
+        "file_metadata": (pa.table({"a": [1]}).replace_schema_metadata({"cmd": key}), "schema"),
+        "field_metadata": (
+            pa.table([pa.array([1])], schema=pa.schema([pa.field("a", pa.int64(), metadata={"cmd": key})])),
+            "schema",
+        ),
+    }
+    for name, (table, where) in tables.items():
+        path = tmp_path / f"{name}.parquet"
+        pq.write_table(table, path, compression="zstd", write_statistics=False)
+        clean, hits = scan_for_secrets(path, use_scrump=use_scrump)
+        assert not clean, name
+        found = [h for h in hits if h.endswith(f" ({where})")]
+        assert any(":github_token " in h for h in found), (name, hits)
+        assert any(":scrump:github" in h for h in found) == use_scrump, (name, hits)
+
+
+def test_parquet_values_that_do_not_fit_a_python_object(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    far = {
+        "date": pa.array([5_000_000], pa.date32()),
+        "time": pa.array([2**60], pa.timestamp("us")),
+        "length": pa.array([2**62], pa.duration("s")),
+        "nanoseconds": pa.array([1766999999123456789], pa.timestamp("ns")),
+        "days": pa.array([[5_000_000]], pa.list_(pa.date32())),
+        "by_day": pa.array([[("k", 5_000_000)]], pa.map_(pa.string(), pa.date32())),
+        "row": pa.array([{"at": 5_000_000, "text": "ok"}], pa.struct([("at", pa.date32()), ("text", pa.string())])),
+    }
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    pq.write_table(pa.table({**far, "day": [datetime.date(2026, 12, 29)], "text": ["ok"]}), ds / "train.parquet")
+    assert scan_for_secrets(ds, use_scrump=False) == (True, [])
+    mark_asset(ds, asset_id="dates", kind="datasets")
+
+    # A value that cannot be converted names its file. pyarrow selects both columns when they have one name.
+    two = pa.Table.from_arrays([pa.array(["ok"]), far["date"]], names=["a", "a"])
+    pq.write_table(two, tmp_path / "two.parquet")
+    clean, hits = scan_for_secrets(tmp_path / "two.parquet", use_scrump=False)
+    assert not clean and hits[0].startswith("two.parquet:0:not_scanned:")
+
+
+@needs_scrump
+def test_piece_of_an_image_in_a_parquet_file_is_not_a_key(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    noise = np.random.default_rng(0).integers(0, 256, 6000, dtype=np.uint8).tobytes()
+    image = base64.b64encode(noise).decode()
+    # Text that comes back is a reference in snappy, so the last 88 characters stand alone in the file. They have the
+    # shape of a database key.
+    end = image.replace("+", "").replace("/", "")[86:0:-1] + "=="
+    path = tmp_path / "images.parquet"
+    pq.write_table(pa.table({"image": [image + image[:3000] + end]}), path, compression="snappy", use_dictionary=False)
+    assert end.encode() in path.read_bytes()
+    assert scan_for_secrets(path) == (True, [])
 
 
 # Found while reading files above 64 MiB: scrump takes pieces of an image for keys
