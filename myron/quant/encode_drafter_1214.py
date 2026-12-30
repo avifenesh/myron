@@ -5,7 +5,8 @@ from __future__ import annotations
 Uses captured HCAP Hessians when both rank0 & rank1 exist, or mirrors the captured rank block-diagonally when only one TP
 rank's HCAP file is present (EXL3 Hadamard blocks are 128-wide, so each TP=2 rank's 1152/4096-wide slice has identical
 marginal channel statistics across symmetric head/intermediate splits), plus scaled_hessian=True on all dense & expert
-matrices. Encoded parts are tied to the captures they came from: a rerun keeps them only while --hcap holds the same files.
+matrices. Encoded parts are tied to the captures and the checkpoint they came from: a rerun keeps them only while --hcap
+holds the same files and --ckpt the same weights.
 """
 
 import argparse
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Dict
 
 from .artifacts import sha
+from .pass0_1214 import checkpoint_digest
 
 
 def _captures(hcap_in: str) -> Dict[str, Path]:
@@ -61,19 +63,24 @@ def ensure_full_hcap(hcap_in: str, hcap_out: str) -> str:
     return hcap_out
 
 
-def _bind_captures(out_dir: str, hcap_in: str) -> None:
-    """Refuse an output directory whose finished parts were not encoded from exactly the captures now in `hcap_in`."""
-    captures = {name: sha(path) for name, path in _captures(hcap_in).items()}
+def _bind_inputs(out_dir: str, hcap_in: str, ckpt_dir: str) -> None:
+    """Refuse an output directory whose finished parts were not encoded from exactly these captures and this checkpoint."""
+    inputs = {name: sha(path) for name, path in _captures(hcap_in).items()}
+    inputs["checkpoint"] = checkpoint_digest(ckpt_dir)
     record = Path(out_dir, "hcap_sha256.json")
-    if record.exists() and json.loads(record.read_text()) == captures:
+    saved = json.loads(record.read_text()) if record.exists() else {}
+    changed = {name for name in {*saved, *inputs} if saved.get(name) != inputs.get(name)}
+    if not changed:
         return
     if finished := sorted(Path(out_dir).glob("mtp_*.safetensors")):
-        raise ValueError(
-            f"{finished[0]} was not encoded from the captures now in {hcap_in}, or has no record of them. "
-            "Choose a fresh --out-dir"
-        )
+        if changed == {"checkpoint"} and "checkpoint" not in saved:
+            print(f"[encode_drafter_1214] WARNING: {record} does not name the checkpoint (older versions left it out). "
+                  "The finished parts are used", flush=True)
+            return
+        source = f"the checkpoint {ckpt_dir}" if changed == {"checkpoint"} else f"the captures now in {hcap_in}"
+        raise ValueError(f"{finished[0]} was not encoded from {source}, or has no record of that. Choose a fresh --out-dir")
     tmp = record.with_suffix(".tmp")
-    tmp.write_text(json.dumps(captures, indent=2) + "\n")
+    tmp.write_text(json.dumps(inputs, indent=2) + "\n")
     tmp.replace(record)
 
 
@@ -92,7 +99,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     os.makedirs(args.out_dir, exist_ok=True)
-    _bind_captures(args.out_dir, args.hcap)
+    _bind_inputs(args.out_dir, args.hcap, args.ckpt)
     hcap_full = ensure_full_hcap(args.hcap, os.path.join(args.out_dir, "hcap_complete"))
 
     dense_out = os.path.join(args.out_dir, "mtp_dense_k5.safetensors")

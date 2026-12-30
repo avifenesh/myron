@@ -573,10 +573,10 @@ def drafter(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", list(sys.argv))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
 
-    def run(fail_in=""):
+    def run(fail_in="", ckpt="ckpt"):
         monkeypatch.setenv("FAIL_IN", fail_in)
         encode_drafter_1214.main(["--hcap", str(tmp_path / "hcap"), "--scripts", str(tmp_path / "scripts"),
-                                  "--out-dir", str(tmp_path / "out")])
+                                  "--ckpt", str(tmp_path / ckpt), "--out-dir", str(tmp_path / "out")])
         return [(tmp_path / "out" / f"mtp_{part}.safetensors").read_text() for part in ("dense_k5", "experts_k3")]
     return run
 
@@ -600,6 +600,26 @@ def test_finished_drafter_weights_are_tied_to_their_captures(drafter, tmp_path):
     for _ in range(2):
         with pytest.raises(ValueError, match="mtp_dense_k5.safetensors .* fresh --out-dir"):
             drafter()
+
+
+def test_finished_drafter_weights_are_tied_to_their_checkpoint(drafter, tmp_path, capsys):
+    for name, weights in (("ckpt", b"one"), ("other", b"two")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "model.safetensors").write_bytes(weights)
+    capture(tmp_path / "hcap", RANK1, 1)
+    assert drafter() == drafter(fail_in="p4_drafter.py") == ["1.0", "1.0"]
+    with pytest.raises(ValueError, match="mtp_dense_k5.safetensors was not encoded from the checkpoint .*other"):
+        drafter(ckpt="other")
+
+    # A record from before the checkpoint was in it still counts for the captures.
+    record = tmp_path / "out" / "hcap_sha256.json"
+    record.write_text(json.dumps({k: v for k, v in json.loads(record.read_text()).items() if k != "checkpoint"}))
+    capsys.readouterr()
+    assert drafter(fail_in="p4_drafter.py") == ["1.0", "1.0"]
+    assert "WARNING" in capsys.readouterr().out
+    capture(tmp_path / "hcap", RANK0, 5)
+    with pytest.raises(ValueError, match="captures now in"):
+        drafter()
 
 
 # ---------------------------------------------------------------------------

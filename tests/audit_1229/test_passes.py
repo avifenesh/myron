@@ -479,6 +479,20 @@ def test_q3_1_a_changed_setting_is_refused_before_any_work(build, field, before,
     assert len(Streamer.loaded) == 1
 
 
+def test_domain_weights_may_have_spaces_and_a_malformed_one_is_refused_before_any_work(build):
+    assert pass1_sauce.parse_domain_weights("code=3, chat = 1,") == {"code": 3.0, "chat": 1.0}
+    with pytest.raises(ValueError, match="'chat' is not name=weight"):
+        build("--domain-weights", "code=3,chat")
+    assert not Streamer.loaded
+
+
+@pytest.mark.parametrize("part", ["4/4", "-1/4"])
+def test_a_part_number_outside_the_run_is_refused(build, part):
+    with pytest.raises(ValueError, match="0/4 to 3/4"):
+        pass1_sauce.main([*build.argv(), f"--part={part}"])
+    assert not Streamer.loaded and not build.out.exists()
+
+
 def test_q3_1_another_number_of_parts_is_refused_as_long_as_the_record_is_there(build):
     build.finish(nparts=4)
     assert build(part="0/4") == 0

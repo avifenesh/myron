@@ -73,7 +73,13 @@ def check_trellis(proj, shape, rates, layer, expert):
 
 
 def parse_domain_weights(spec: str) -> Dict[str, float]:
-    return {k: float(v) for k, v in (x.split("=") for x in spec.split(",") if "=" in x)}
+    weights = {}
+    for item in filter(None, map(str.strip, spec.split(","))):
+        name, given, value = item.partition("=")
+        if not given:
+            raise ValueError(f"--domain-weights: {item!r} is not name=weight")
+        weights[name.strip()] = float(value)
+    return weights
 
 
 def build_token_weights(
@@ -577,6 +583,8 @@ def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int
 
 def run_part(args) -> int:
     part, nparts = (int(x) for x in args.part.split("/"))
+    if not 0 <= part < nparts:
+        raise ValueError(f"--part {args.part}: the parts of {nparts} are 0/{nparts} to {nparts - 1}/{nparts}")
     with contextlib.ExitStack() as held:
         held.enter_context(hold_part(args.out, part))
         return _run_part(args, part, nparts, held)
