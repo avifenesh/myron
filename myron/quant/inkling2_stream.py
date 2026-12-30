@@ -69,16 +69,22 @@ def response(r):
     return "\\boxed{" + str(r["answer"]) + "}"
 
 
+def read_rows(path):
+    # Not str.splitlines(): it also cuts a row at a U+2028 or U+0085 inside a string.
+    with path.open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
 def batches():
     tok = AutoTokenizer.from_pretrained(SPEC.hf_repo, revision=SPEC.revision)
     files = sorted((DATA / "evals/dev_heldout").glob("*.jsonl"))
-    rows = [json.loads(l) for p in files for l in p.read_text().splitlines() if l.strip()]
-    train = [json.loads(l) for l in TRAIN.read_text().splitlines() if l.strip()]
+    rows = [r for p in files for r in read_rows(p)]
+    train = read_rows(TRAIN)
     if {r["prompt"].strip() for r in train} & {r["prompt"].strip() for r in rows}:
         raise ValueError("Held-out prompt in KD/calibration")
     dev = [dict(prompt=r["prompt"], response=response(r), system="", is_replay=False) for r in rows]
     kd, ev = [
-        bridge.prepare_myron_kd_token_batches(tok, rs, batch_size=4, max_length=1024) for rs in (TRAIN, dev)
+        bridge.prepare_myron_kd_token_batches(tok, rs, batch_size=4, max_length=1024) for rs in (train, dev)
     ]
     for group, count in [(kd, len(train)), (ev, len(rows))]:
         if sum(len(b.labels) for b in group) != count or any(

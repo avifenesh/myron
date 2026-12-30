@@ -1,16 +1,94 @@
-"""Audit 2026-12-29, group `importers`: the Inkling-2 teacher exporter and the Glimmer importer."""
+"""Audit 2026-12-29, group `importers`: the Inkling-2 teacher exporter and the Glimmer importer.
+
+The exporter runs on the CPU here, with a stand-in for ExLlamaV3.
+"""
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import sys
+import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+import myron.quant
 from myron.quant import glimmer
+
+# ---------------------------------------------------------------------------
+# the exporter in directories of its own
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def modules(tmp_path, monkeypatch):
+    """The exporter's modules. They read their directories from the environment when they are imported."""
+    for name in ("INKLING_MOUNT", "INKLING_STATES"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("INKLING_WORK", str(tmp_path / "work"))
+    monkeypatch.setenv("INKLING_DRIVE", str(tmp_path / "drive"))
+    monkeypatch.setenv("INKLING_DATA", str(tmp_path / "data" / "inkling2_mc_data"))
+
+    class Loop:
+        def __init__(self, *args):
+            pass
+
+    for name in ("exllamav3", "exllamav3.architecture", "exllamav3.architecture.inkling2_loop"):
+        stub = types.ModuleType(name)
+        stub.__path__ = []
+        stub.Inkling2LoopConfig = stub.Inkling2LoopModel = Loop
+        monkeypatch.setitem(sys.modules, name, stub)
+
+    def loaded() -> list[str]:
+        return [name for name in sys.modules if name.startswith(("myron.quant.inkling2", "drinkme.inkling2"))]
+
+    for name in loaded():
+        monkeypatch.delitem(sys.modules, name)
+        monkeypatch.delattr(myron.quant, name.rpartition(".")[2], raising=False)
+    found = {name: importlib.import_module(f"myron.quant.inkling2_{name}")
+             for name in ("stream", "records", "receipt", "verify", "quant")}
+    stream = found["stream"]
+    for folder in (stream.RAW, stream.DRIVE / "packed", stream.DATA):
+        folder.mkdir(parents=True)
+    (stream.RAW / "config.json").write_text("{}")
+    yield SimpleNamespace(**found)
+    # Other test files must import these modules anew, with the real ExLlamaV3 or not at all.
+    for name in loaded():
+        del sys.modules[name]
+        vars(myron.quant).pop(name.rpartition(".")[2], None)
+
+
+class _CharTokenizer:
+    pad_token_id = 0
+    eos_token_id = 1
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [4 + ord(c) % 120 for c in text]
+
+
+# ---------------------------------------------------------------------------
+# counts
+# ---------------------------------------------------------------------------
+
+
+def test_rows_are_split_at_line_ends_only(modules, monkeypatch):
+    """JSON allows U+2028, U+2029 and U+0085 inside a string. str.splitlines() cuts the row there."""
+    stream = modules.stream
+    monkeypatch.setattr(stream, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda *args, **kw: _CharTokenizer()))
+    train = [{"prompt": "two\u2028lines", "response": "one\u0085two"}, {"prompt": "plain", "response": "three"}]
+    dev = [{"prompt": "held\u2029out", "answer": "4"}]
+    evals = stream.DATA / "evals" / "dev_heldout" / "dev.jsonl"
+    evals.parent.mkdir(parents=True)
+    for path, rows in ((stream.TRAIN, train), (evals, dev)):
+        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    kd, ev = stream.batches()
+    assert [sum(len(b.labels) for b in group) for group in (kd, ev)] == [2, 1]
+
 
 # ---------------------------------------------------------------------------
 # Glimmer: a source file that does not hold its tensors
