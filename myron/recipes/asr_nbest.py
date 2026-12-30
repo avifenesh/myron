@@ -424,17 +424,21 @@ class AsrNBestRecipe:
         valid = inputs.valid.cpu()
         prior = inputs.scores.double().cpu()
         wanted = (prior.masked_fill(~valid, -torch.inf) / self.temperature).log_softmax(1)
-        error = float((actual[valid] - wanted[valid]).abs().max())
+        gap = (actual[valid] - wanted[valid]).abs()
+        # The serving path rounds the distance to the best score, the temperature, the quotient and the normalization
+        # in float32, less than 3 eps of the value together. The floor is for values near zero.
+        allowed = (4 * torch.finfo(torch.float32).eps * wanted[valid].abs()).clamp_min(1e-5)
+        error, used = float(gap.max()), float((gap / allowed).max())
         match = float((indices == 0).float().mean())
         margin = float((prior[:, 0] - prior.gather(1, indices[:, None]).squeeze(1)).max())
         drift = max(float(p.abs().max()) for p in state.model.parameters())
         return ParityReport(
-            passed=drift == 0 and error <= 1e-5 and match == 1.0,
+            passed=drift == 0 and used <= 1 and match == 1.0,
             max_state_abs_err=drift,
             max_top5_logprob_err=error,
             greedy_match_rate=match,
             max_mismatch_tie_margin=margin,
-            detail=f"residual={drift:g} logprob={error:g} baseline_match={match:g}",
+            detail=f"residual={drift:g} logprob={error:g} of_tolerance={used:g} baseline_match={match:g}",
         )
 
     def forward_and_loss(

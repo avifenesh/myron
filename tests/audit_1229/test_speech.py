@@ -1,4 +1,4 @@
-"""Audit 2026-12-29, group `speech`: RNN-T loss, streaming encoder, ASR reward and empty slices."""
+"""Audit 2026-12-29, group `speech`: RNN-T loss, streaming encoder, ASR reward, empty slices and the N-best gate."""
 
 from __future__ import annotations
 
@@ -14,6 +14,12 @@ from myron.backends.torch_cuda.kernels import rnnt_loss as kernel
 from myron.backends.torch_cuda.runner import CudaEngineRunner, TorchTrainState
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, SliceMetric, SliceScores
+from myron.recipes.asr_nbest import (
+    AsrNBestRecipe,
+    NBestHypothesis,
+    NBestRescorer,
+    prepare_nbest_batch,
+)
 from myron.recipes.audio_mm import (
     AudioRnntBatch,
     StreamingFastConformerRNNT,
@@ -374,3 +380,67 @@ def test_a_run_with_an_empty_slice_finishes_without_a_best(tmp_path) -> None:
     assert not list(tmp_path.glob("best*/weights.pt"))
     rows = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
     assert [row["slices"]["dev"]["count"] for row in rows if row["event"] == "eval"] == [0, 0, 0]
+
+
+# ---------------------------------------------------------------------------
+# RC2-6: the N-best gate refused an untouched model when score spread / temperature was large.
+# ---------------------------------------------------------------------------
+
+
+class _Changed(NBestRescorer):
+    """No residual, and scores that differ from the baseline by a function of them."""
+
+    def __init__(self, change) -> None:
+        super().__init__(1)
+        self.change = change
+
+    def forward(self, inputs):
+        return self.change(super().forward(inputs))
+
+
+def _nbest(scores: list[list[float]], temperature: float) -> AsrNBestRecipe:
+    rows = [[NBestHypothesis("א" * (i + 1), score, (float(i),)) for i, score in enumerate(row)] for row in scores]
+    batch = prepare_nbest_batch(rows, [row[-1].text for row in rows])
+    assert batch.inputs.valid.all()
+    return AsrNBestRecipe([batch], {"primary": [batch]}, temperature=temperature)
+
+
+LOW_TEMPERATURE = ([[-17.31, -24.83, -31.07, -45.5]], 0.1)
+
+
+@pytest.mark.parametrize("spread", [30.0, 300.0, 3000.0])
+@pytest.mark.parametrize("temperature", [1.3, 0.3, 0.05, 0.001])
+def test_gate_accepts_the_untouched_model_at_any_spread(tmp_path, spread, temperature) -> None:
+    generator = torch.Generator().manual_seed(3)
+    scores = (-spread * torch.rand(64, 5, generator=generator) - 7.3).sort(1, descending=True).values
+    recipe = _nbest(scores.tolist(), temperature)
+    report = recipe.parity_gate(recipe.build_state(RunConfig(tmp_path)))
+    assert report.passed, report.detail
+
+
+def test_a_run_at_a_low_temperature_starts(tmp_path) -> None:
+    cfg = RunConfig(tmp_path, total_steps=2, warmup_steps=0, lr=0.05, eval_every=1, ckpt_every=2)
+    assert CudaEngineRunner(cfg).run(_nbest(*LOW_TEMPERATURE)).completed_steps == 2
+
+
+def _second_choice_off(scores: torch.Tensor) -> torch.Tensor:
+    return scores - torch.tensor([[0.0, 1e-5, 0.0]])
+
+
+@pytest.mark.parametrize(
+    ("scores", "temperature", "change"),
+    [
+        pytest.param(*LOW_TEMPERATURE, lambda x: x.half().float(), id="half precision"),
+        pytest.param(*LOW_TEMPERATURE, lambda x: x * (1 + 1e-5), id="scaled"),
+        pytest.param(*LOW_TEMPERATURE, lambda x: x * float("nan"), id="NaN"),
+        # The third choice alone may be off by 0.05 nats here. That allowance is not for the second one.
+        pytest.param([[-1.0, -2.0, -1000.0]], 0.01, _second_choice_off, id="one likely choice"),
+    ],
+)
+def test_gate_still_refuses_scores_that_are_off_by_more_than_rounding(tmp_path, scores, temperature, change) -> None:
+    recipe = _nbest(scores, temperature)
+    assert not recipe.parity_gate(TorchTrainState(model=_Changed(change))).passed
+    state = recipe.build_state(RunConfig(tmp_path))
+    assert recipe.parity_gate(state).passed
+    torch.nn.init.constant_(state.model.residual.weight, 1e-6)
+    assert not recipe.parity_gate(state).passed
