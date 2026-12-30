@@ -1,15 +1,17 @@
-"""Audit 2026-12-29, group `passes`: what Pass 0 and Pass 1 take over from earlier runs.
+"""Audit 2026-12-29, group `passes`: what Pass 0 and Pass 1 take over from earlier runs, and how parallel parts wait.
 
-The tests call the real run_pass0, load_real_pass0_stats and pass1_sauce.main. The modules that the passes import from
---scripts (dsv41q, p4_*) and ExLlamaV3 are small CPU stand-ins here, and tensor files hold shapes only, so a layer of
-384 experts takes kilobytes instead of gigabytes.
+The tests call the real run_pass0, load_real_pass0_stats, pass1_sauce.main and wait_parts. The modules that the passes
+import from --scripts (dsv41q, p4_*) and ExLlamaV3 are small CPU stand-ins here, and tensor files hold shapes only, so
+a layer of 384 experts takes kilobytes instead of gigabytes.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import re
+import subprocess
 import sys
 import threading
 import types
@@ -629,3 +631,172 @@ def test_q3_3_a_head_can_be_added_to_a_finished_build(build):
     assert build("--mtp-head-k", "0") == 0
     assert build() == 0
     assert Encoded.heads == [6, 4]
+
+
+# ------------------------------------------------------------------------------------------------
+# Q3-4 and L6-10: parts waited in silence and for ever for the files of a part that had died
+# ------------------------------------------------------------------------------------------------
+
+
+class StillWaiting(Exception):
+    pass
+
+
+class Clock:
+    """Stands in for the time module: sleep() returns at once, moves the time on and runs what is due."""
+
+    def __init__(self):
+        self.now, self.due = 0.0, []
+
+    def time(self):
+        return self.now
+
+    monotonic = time
+
+    def at(self, when, action):
+        self.due.append((when, action))
+
+    def sleep(self, seconds):
+        self.now += seconds
+        for item in [d for d in self.due if d[0] <= self.now]:
+            self.due.remove(item)
+            item[1]()
+        if self.now > 4 * 3600:
+            raise StillWaiting(f"after {self.now:.0f} seconds")
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(pass1_sauce, "time", c)
+    return c
+
+
+def running(build, part):
+    """Hold the lock that a part holds as long as it runs. close() is the end of that part."""
+    path = build.out / f"work_p{part}" / "alive"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = path.open("a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+@pytest.mark.parametrize("state", ["has not started", "is running"])
+def test_q3_4_a_part_that_can_still_write_is_waited_for_without_limit(build, clock, capsys, state):
+    lock = running(build, 1) if state == "is running" else None
+    clock.at(7200, lambda: build.finish(nparts=2, parts=[1]))
+    pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert clock.now == 7200
+    log = capsys.readouterr().out.splitlines()
+    assert len(log) == 120  # at once, then every minute
+    assert all("layer_00.part1.json" in line and f"part 1 {state}" in line for line in log)
+    if lock:
+        lock.close()
+
+
+@pytest.mark.parametrize("missing", ["layer_00.part1.json", "layer_00.part1.safetensors"])
+def test_q3_4_ten_minutes_after_a_part_is_gone_the_others_stop(build, clock, capsys, missing):
+    build.finish(nparts=2)
+    (build.out / missing).unlink()
+    running(build, 1).close()
+    with pytest.raises(RuntimeError, match=f"[Pp]art 1 .*{re.escape(missing)}"):
+        pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert 600 <= clock.now <= 602
+    assert "part 1 is not running" in capsys.readouterr().out
+
+
+def test_q3_4_the_ten_minutes_start_again_when_the_part_comes_back(build, clock):
+    running(build, 1).close()
+    lock = []
+    clock.at(500, lambda: lock.append(running(build, 1)))
+    clock.at(3000, lambda: lock.pop().close())
+    with pytest.raises(RuntimeError, match="[Pp]art 1 "):
+        pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert 3600 <= clock.now <= 3602
+
+
+def test_q3_4_a_part_restarted_in_time_is_used(build, clock):
+    running(build, 1).close()
+    clock.at(590, lambda: build.finish(nparts=2, parts=[1]))
+    pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert clock.now == 590
+
+
+PART = """
+import importlib.util, json, sys, time
+import pytest
+spec = importlib.util.spec_from_file_location("test_passes", sys.argv[1])
+tests = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tests)
+
+def loading(self):
+    print("loading", flush=True)
+    time.sleep(float(sys.argv[2]))
+
+tests.install_stand_ins(pytest.MonkeyPatch())
+tests.Streamer.loading = loading
+sys.exit(tests.pass1_sauce.main(json.loads(sys.argv[3])))
+"""
+
+
+def start_part(build, part, load_s):
+    """Run a part in a process of its own."""
+    return subprocess.Popen([sys.executable, "-c", PART, __file__, str(load_s), json.dumps(build.argv(part=part))],
+                            stdout=subprocess.PIPE, text=True)
+
+
+def test_q3_4_two_parts_side_by_side_finish_a_build(build):
+    parts = [start_part(build, f"{p}/2", load_s=p) for p in range(2)]
+    logs = [p.communicate(timeout=120)[0] for p in parts]
+    assert [p.returncode for p in parts] == [0, 0]
+    assert "WARNING" not in "".join(logs)
+    assert build.heads() == ["dense_head.safetensors", "mtp_head.safetensors"]
+    assert build(part="0/2") == 0
+    assert not (Encoded.experts or Encoded.dense or Encoded.heads)  # nothing was left to encode
+
+
+def test_q3_4_a_killed_part_is_noticed(build, clock):
+    """Part 1 is a real process: it is waited for as long as it lives, and for ten minutes after SIGKILL."""
+    part = start_part(build, "1/2", load_s=600)
+    try:
+        assert part.stdout.readline() == "loading\n"
+
+        def kill():
+            part.kill()
+            part.wait()
+
+        clock.at(7200, kill)
+        with pytest.raises(RuntimeError, match="[Pp]art 1 "):
+            pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+        assert 7800 <= clock.now <= 7802
+    finally:
+        part.kill()
+        part.communicate()
+
+
+@pytest.mark.parametrize("finished, dense_head", [([0, 1], False), ([1], True)], ids=["replay", "index"])
+def test_l6_10_dense_tensors_of_a_gone_part_are_not_awaited_for_ever(build, clock, finished, dense_head):
+    """dense_L01 belongs to part 1. Part 0 needs it to replay a finished layer, and at the end for the index."""
+    build.finish(nparts=2, parts=finished)
+    (build.dense / "dense_L01.safetensors").unlink()
+    running(build, 1).close()
+    with pytest.raises(RuntimeError, match=r"[Pp]art 1 .*dense_L01\.safetensors"):
+        build(part="0/2")
+    assert 600 <= clock.now <= 602
+    assert bool(build.heads()) == dense_head
+
+
+def test_q3_4_a_part_does_not_wait_for_its_own_dense_file(build, clock):
+    with pytest.raises(RuntimeError, match="layer 0: found 0/384 experts"):
+        build("--layers", "1-1")
+
+
+def test_q3_4_a_part_number_runs_once_in_a_directory(build, clock):
+    build.finish()
+    lock = running(build, 0)
+    with pytest.raises(RuntimeError, match="[Pp]art 0 .*already runs"):
+        build()
+    assert not Streamer.loaded
+    lock.close()
+    assert build() == 0
+    assert build() == 0

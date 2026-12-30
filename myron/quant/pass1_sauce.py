@@ -18,6 +18,9 @@ A restarted part takes over the files that are on disk. The settings that decide
 `.pass1_experts` (in --out) and `.pass1_dense` (in --dense-out): a part with other settings stops before any work.
 Files without a record are used with a warning. So a build can go on with fewer parts after a GPU is lost: delete
 `.pass1_experts` and the part files of the unfinished layer.
+
+While a part runs it holds an flock on `work_pP/alive` in --out, so that the others can tell a slow part from a dead
+one. Parts on several hosts need a file system that shares these locks.
 """
 
 import argparse
@@ -38,6 +41,10 @@ from .pass0_1214 import checkpoint_digest, file_digest, short_digest
 
 DECISION_IDS_1214 = {1, 128806, 128807, 128808, 128809, 128814, 128821, 128822, 128825, 128829, 128838}
 _RATES = {code: int(k) if k.is_integer() else k for k, code in KCHAR.items()}
+
+# Seconds: how long to go on waiting for a part that ran here and is gone, and how often a waiting part says so.
+GONE_LIMIT = 600
+LOG_EVERY = 60
 
 
 def kval(c) -> int | float:
@@ -446,16 +453,62 @@ def bind_settings(records, held: contextlib.ExitStack, log=print):
             held.enter_context(try_lock(path, fcntl.LOCK_SH))
 
 
-def wait_parts(out_dir: str, l: int, part: int, nparts: int):
+def alive_file(out_dir: str, part: int) -> str:
+    return os.path.join(out_dir, f"work_p{part}", "alive")
+
+
+def hold_part(out_dir: str, part: int):
+    """Show that `part` runs in this directory, for as long as the returned file is open."""
+    path = alive_file(out_dir, part)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for _ in range(50):  # a waiting part holds the lock for a moment when it looks
+        if lock := try_lock(path, fcntl.LOCK_EX):
+            return lock
+        time.sleep(0.1)
+    raise RuntimeError(f"Part {part} already runs in {out_dir}. A second one would write the same files")
+
+
+def part_state(out_dir: str, part: int) -> str:
+    path = alive_file(out_dir, part)
+    if not os.path.exists(path):
+        return "has not started"
+    if lock := try_lock(path, fcntl.LOCK_SH):
+        lock.close()
+        return "is not running"
+    return "is running"
+
+
+def wait_for(path: str, out_dir: str, part: int, log=print):
+    """Wait for a file that another part writes.
+
+    There is no limit while that part runs, or if it never started here: parts may be started by hand, one by one. A
+    part that ran here and is gone has GONE_LIMIT seconds to come back.
+    """
+    gone = logged = None
+    while not os.path.exists(path):
+        now, state = time.monotonic(), part_state(out_dir, part)
+        if state != "is not running":
+            gone = None
+        elif gone is None:
+            gone = now
+        elif now - gone >= GONE_LIMIT:
+            raise RuntimeError(f"Part {part} ended without writing {path} and did not come back in {GONE_LIMIT} s. "
+                               "Its log says why. Start it again, then this part")
+        if logged is None or now - logged >= LOG_EVERY:
+            left = "" if gone is None else f", giving up in {GONE_LIMIT - (now - gone):.0f} s unless it comes back"
+            log(f"  waiting for {path}: part {part} {state}{left}")
+            logged = now
+        time.sleep(1.0)
+
+
+def wait_parts(out_dir: str, l: int, part: int, nparts: int, log=print):
     for p in range(nparts):
         if p == part:
             continue
         mpath = os.path.join(out_dir, f"layer_{l:02d}.part{p}.json")
-        while not os.path.exists(mpath):
-            time.sleep(1.0)
+        wait_for(mpath, out_dir, p, log)
         for name in json.load(open(mpath)).get("files", []):
-            while not os.path.exists(os.path.join(out_dir, name)):
-                time.sleep(1.0)
+            wait_for(os.path.join(out_dir, name), out_dir, p, log)
 
 
 def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int = 262144, *, rates):
@@ -523,11 +576,13 @@ def fast_replay_layer(s, blk, l: int, out_dir: str, limit: float, moe_chunk: int
 
 
 def run_part(args) -> int:
+    part, nparts = (int(x) for x in args.part.split("/"))
     with contextlib.ExitStack() as held:
-        return _run_part(args, held)
+        held.enter_context(hold_part(args.out, part))
+        return _run_part(args, part, nparts, held)
 
 
-def _run_part(args, held: contextlib.ExitStack) -> int:
+def _run_part(args, part: int, nparts: int, held: contextlib.ExitStack) -> int:
     import torch
     from safetensors.torch import save_file
 
@@ -540,13 +595,10 @@ def _run_part(args, held: contextlib.ExitStack) -> int:
     from p4_pass1 import chunked_err, load_seqs  # noqa: E402
     from .sauce_encoder import encode_swiglu_expert_sauce
 
-    part, nparts = (int(x) for x in args.part.split("/"))
     lo, hi = (int(x) for x in args.layers.split("-"))
-    os.makedirs(args.out, exist_ok=True)
     if args.dense_out:
         os.makedirs(args.dense_out, exist_ok=True)
     work_dir = os.path.join(args.out, f"work_p{part}")
-    os.makedirs(work_dir, exist_ok=True)
 
     plan = json.load(open(args.plan))
     logf = open(os.path.join(args.out, f"pass1_sauce.part{part}.log"), "a")
@@ -622,9 +674,8 @@ def _run_part(args, held: contextlib.ExitStack) -> int:
             dense_done = True
             log(f"  layer {l:2d}: encoded missing dense_L{l:02d}.safetensors on top of existing experts")
         if l < lo or (all_parts_done and (dense_done or (l % nparts != part))):
-            if args.dense_out and not dense_done:
-                while not os.path.exists(os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors")):
-                    time.sleep(1.0)
+            if all_parts_done and not dense_done:
+                wait_for(os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors"), args.out, l % nparts, log)
             fast_replay_layer(s, blk, l, args.out, limit, rates=rates)
             log(f"layer {l:2d}: replayed existing quantized tensors in {time.time() - t0:.1f}s")
             if l != hi or not (head_k or mtp_head_k):
@@ -765,7 +816,7 @@ def _run_part(args, held: contextlib.ExitStack) -> int:
 
         t_w = time.time()
         if nparts > 1:
-            wait_parts(args.out, l, part, nparts)
+            wait_parts(args.out, l, part, nparts, log)
         t_s = time.time()
         torch.set_default_dtype(torch.bfloat16)
         fast_replay_layer(s, blk, l, args.out, limit, rates=rates)
@@ -782,9 +833,7 @@ def _run_part(args, held: contextlib.ExitStack) -> int:
             encode_heads_sauce(s, blk, args.dense_out, head_k=head_k, mtp_head_k=mtp_head_k, log=log)
         # Wait until all 40 dense_LXX.safetensors files are visible before writing index
         for dl in range(s.args.n_layers):
-            dp = os.path.join(args.dense_out, f"dense_L{dl:02d}.safetensors")
-            while not os.path.exists(dp):
-                time.sleep(1.0)
+            wait_for(os.path.join(args.dense_out, f"dense_L{dl:02d}.safetensors"), args.out, dl % nparts, log)
         write_index(args.dense_out)
         log(f"[dense] wrote {args.dense_out}/model.safetensors.index.json")
 
