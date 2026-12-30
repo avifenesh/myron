@@ -241,6 +241,340 @@ def test_merged_lora_on_a_tied_head_leaves_the_embedding_alone() -> None:
 
 
 # =====================================================================================
+# R7-1: buffers a checkpoint does not carry
+# =====================================================================================
+
+TRUNKS = {
+    "bert": ENCODER,
+    "roberta": ENCODER,
+    "deberta-v2": ENCODER,
+    "electra": {**ENCODER, "embedding_size": 32},
+    "mpnet": ENCODER,
+    "gemma3_text": DECODER,
+    "diffllama": DECODER,
+    "qwen3": DECODER,
+}
+
+
+@pytest.mark.parametrize("lora_r", [0, 4])
+@pytest.mark.parametrize("model_type", TRUNKS)
+def test_stream_loader_gives_the_from_pretrained_model(tmp_path: Path, model_type: str, lora_r: int) -> None:
+    _model(model_type, seed=3, **TRUNKS[model_type]).save_pretrained(tmp_path)
+    ref = hf.AutoModel.from_pretrained(tmp_path, dtype=torch.float32).eval()
+
+    trunk = _classifier(tmp_path, lora_r=lora_r).backbone
+    params = {n.replace(".base.", "."): p for n, p in trunk.named_parameters() if "lora_" not in n}
+    assert params.keys() == dict(ref.named_parameters()).keys()
+    for name, p in ref.named_parameters():
+        assert torch.equal(params[name], p), name
+        assert not params[name].requires_grad, name
+    assert torch.equal(_hidden(trunk), _hidden(ref))
+
+
+@pytest.mark.parametrize("model_type", [*TRUNKS, "glm4_moe", "deepseek_v4", "hy_v4"])
+def test_stream_loader_keeps_from_pretrained_dtypes_and_buffers_in_bf16(tmp_path: Path, model_type: str) -> None:
+    """Computed buffers, what is checkpoint state, and the tensors transformers keeps in FP32 (routing bias, sinks)."""
+    _model(model_type, seed=3, **TRUNKS.get(model_type, {**DECODER, **MOE})).save_pretrained(tmp_path)
+    ref = hf.AutoModel.from_pretrained(tmp_path, dtype=torch.bfloat16)
+
+    trunk = _classifier(tmp_path, compute_dtype=torch.bfloat16).backbone
+    got = {**dict(trunk.named_buffers()), **trunk.state_dict()}
+    want = {**dict(ref.named_buffers()), **ref.state_dict()}
+    assert got.keys() == want.keys()
+    for name, t in want.items():
+        assert got[name].dtype == t.dtype and torch.equal(got[name], t), name
+    assert trunk.state_dict().keys() == ref.state_dict().keys()
+
+
+def test_stream_loader_reads_the_original_bert_file(tmp_path: Path) -> None:
+    """bert-base-uncased still has LayerNorm.gamma/beta names, a `bert.` prefix and a stored position_ids."""
+    model = _model("bert", seed=3, **ENCODER)
+    model.config.save_pretrained(tmp_path)
+    old_names = {"LayerNorm.weight": "LayerNorm.gamma", "LayerNorm.bias": "LayerNorm.beta"}
+    state = {}
+    for k, v in model.state_dict().items():
+        for new, old in old_names.items():
+            k = k.replace(new, old)
+        state[f"bert.{k}"] = v.clone()
+    state["bert.embeddings.position_ids"] = torch.arange(66)[None]
+    save_file(state, tmp_path / "model.safetensors")
+    trunk = _classifier(tmp_path).backbone
+    assert torch.equal(_hidden(trunk), _hidden(model))
+    assert trunk.state_dict().keys() == model.state_dict().keys()
+
+
+@pytest.mark.parametrize("prefix", ["", "model.", "language_model.", "language_model.model."])
+def test_stream_loader_finds_a_text_trunk_under_a_prefix(tmp_path: Path, prefix: str) -> None:
+    model = _model("qwen3_moe", seed=3, **DECODER, **MOE)
+    model.save_pretrained(tmp_path)
+    path = tmp_path / "model.safetensors"
+    save_file({prefix + k: v for k, v in load_file(path).items()}, path)
+    assert "layers.0.mlp.experts.0.up_proj.weight" in {k.removeprefix(prefix) for k in load_file(path)}
+    torch.testing.assert_close(_hidden(_classifier(tmp_path).backbone), _hidden(model), atol=1e-6, rtol=1e-6)
+
+
+def test_stream_loader_works_without_a_conversion_table(tmp_path: Path, monkeypatch) -> None:
+    """transformers 4 has no `conversion_mapping`: its module trees carry the names of the checkpoint."""
+    model = _model("qwen3", seed=3, **DECODER)
+    model.config.save_pretrained(tmp_path)
+    save_file({f"model.{k}": v.clone() for k, v in model.state_dict().items()}, tmp_path / "model.safetensors")
+    monkeypatch.setitem(sys.modules, "transformers.conversion_mapping", None)
+    assert torch.equal(_hidden(_classifier(tmp_path).backbone), _hidden(model))
+
+
+@pytest.mark.parametrize("model_type", ["bert", "gemma3_text"])
+def test_wrapping_a_model_does_not_turn_computed_buffers_into_checkpoint_state(model_type: str) -> None:
+    model = _model(model_type, **TRUNKS[model_type])
+    keys = set(model.state_dict())
+    wrap_hf_signature_backbone(model, lora_r=0, compute_dtype=torch.float32, gradient_checkpointing=False)
+    assert set(model.state_dict()) == keys
+
+
+@pytest.mark.parametrize("name", ["GPTBigCodeForCausalLM", "Gemma3ForCausalLM", "Qwen3ForCausalLM"])
+def test_meta_buffer_helper_keeps_the_weights_coserve_loaded(name: str) -> None:
+    """coserve.load_base casts a meta model to BF16, assigns the checkpoint tensors, then calls the shared helper."""
+    if name.startswith("GPTBigCode"):
+        cfg = hf.GPTBigCodeConfig(vocab_size=128, n_embd=32, n_layer=2, n_head=4, n_positions=64)
+    else:
+        cfg = (hf.Gemma3TextConfig if name.startswith("Gemma3") else hf.Qwen3Config)(**DECODER)
+    torch.manual_seed(5)
+    source = getattr(hf, name)(cfg)
+    with torch.device("meta"):
+        model = getattr(hf, name)(cfg).to(torch.bfloat16)
+    model.load_state_dict({k: v.to(torch.bfloat16) for k, v in source.state_dict().items()}, strict=False, assign=True)
+    loaded = {n: (p, p.detach().clone()) for n, p in model.named_parameters()}
+
+    mq._reinit_meta_buffer_submodules(model, cfg, torch.device("cpu"))
+
+    for n, p in model.named_parameters():
+        assert p is loaded[n][0] and torch.equal(p, loaded[n][1]), n
+    for n, b in source.named_buffers():
+        got = model.get_buffer(n)
+        # Rotary frequencies stay FP32 in a BF16 model, as from_pretrained keeps them.
+        assert got.dtype == (torch.bfloat16 if n.endswith("embed_scale") else b.dtype), n
+        assert torch.equal(got, b.to(got.dtype)), n
+
+
+# =====================================================================================
+# R7-2: MoE expert modules whose gate or output is not plain SwiGLU
+# =====================================================================================
+
+EXPERT_CONFIG = {
+    "_experts_implementation": "eager",
+    "hidden_size": 32,
+    "hidden_act": "silu",
+    "mlp_hidden_act": "silu",
+    "mlp_bias": False,
+    "num_experts": 4,
+    "num_local_experts": 4,
+    "n_routed_experts": 4,
+    "moe_num_experts": 4,
+    "moe_intermediate_size": 24,
+    "moe_hidden_size": 32,
+    "moe_latent_size": None,
+    "intermediate_size": 24,
+    "swiglu_limit": 10.0,
+    "swiglu_limits": [7.0],
+    "limit_after_act": True,
+    "swiglu_alpha": 1.702,
+    "mlp_gate_softcap": 8.0,
+    "mlp_up_softcap": 8.0,
+    "post_norm_eps": 1e-8,
+    "rms_norm_eps": 1e-6,
+}
+SUPPORTED_EXPERTS = {
+    "qwen3_moe.Qwen3MoeExperts": (),
+    "olmoe.OlmoeExperts": (),
+    "mixtral.MixtralExperts": (),
+    "deepseek_v4.DeepseekV4Experts": (),
+    "bailing_hybrid.BailingHybridExperts": (0,),
+    "step3p7.Step3p7Experts": (0,),
+    "muse_spark.MuseSparkExperts": (),
+    "inkling2.Inkling2Experts": (),
+    "hy_v4.HYV4Experts": (),
+    "glm5_next.Glm5NextTextExperts": (),
+    "minimax_m3_vl.MiniMaxM3VLExperts": (),
+}
+REFUSED_EXPERTS = [
+    "aria.AriaExperts",
+    "gpt_oss.GptOssExperts",
+    "openai_privacy_filter.OpenAIPrivacyFilterExperts",
+    "llama4.Llama4TextExperts",
+    "nemotron_h.NemotronHExperts",
+]
+
+
+def _hf_experts(name: str, *extra) -> nn.Module:
+    model_type, cls = name.split(".")
+    module = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+    torch.manual_seed(5)
+    experts = getattr(module, cls)(SimpleNamespace(**EXPERT_CONFIG), *extra)
+    with torch.no_grad():
+        for n, p in experts.named_parameters():
+            p.normal_(1.0, 0.3) if "norm" in n else p.normal_(0.0, 0.25)
+    return experts
+
+
+def _routed_inputs(scale: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(6)
+    x = torch.randn(16, 32, generator=gen) * scale
+    index = torch.stack([torch.randperm(4, generator=gen)[:2] for _ in range(16)])
+    return x, index, torch.softmax(torch.randn(16, 2, generator=gen), dim=-1)
+
+
+# At 4.0 most pre-activations are past the swiglu limits, at 1.0 almost none.
+@pytest.mark.parametrize("scale", [1.0, 4.0])
+@pytest.mark.parametrize("name", SUPPORTED_EXPERTS)
+def test_expert_wrapper_computes_what_the_hf_module_computes(name: str, scale: float) -> None:
+    experts = _hf_experts(name, *SUPPORTED_EXPERTS[name])
+    inputs = _routed_inputs(scale)
+    for rank in (0, 4):
+        wrapped = MoeExpertsLoRA.from_hf_experts(experts, load_in_4bit=False, compute_dtype=torch.float32, rank=rank)
+        with torch.no_grad():
+            torch.testing.assert_close(wrapped(*inputs), experts(*inputs), atol=1e-5, rtol=1e-5)
+        assert {n for n, p in wrapped.named_parameters() if p.requires_grad} == {
+            n for n, _ in wrapped.named_parameters() if "lora" in n
+        }
+
+
+@pytest.mark.parametrize("name", ["deepseek_v4.DeepseekV4Experts", "muse_spark.MuseSparkExperts"])
+def test_expert_wrapper_keeps_gate_and_norm_in_4bit(name: str) -> None:
+    experts = _hf_experts(name)
+    wrapped = MoeExpertsLoRA.from_hf_experts(experts, load_in_4bit=True, compute_dtype=torch.float32, rank=0)
+    with torch.no_grad():
+        for e in range(4):
+            experts.gate_up_proj[e] = wrapped.gate_up_4bit.dequantize_expert(e, torch.float32)
+            experts.down_proj[e] = wrapped.down_4bit.dequantize_expert(e, torch.float32)
+        inputs = _routed_inputs(4.0)
+        torch.testing.assert_close(wrapped(*inputs), experts(*inputs), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "name", ["qwen3_moe.Qwen3MoeExperts", "deepseek_v4.DeepseekV4Experts", "muse_spark.MuseSparkExperts"]
+)
+@pytest.mark.parametrize("how", ["pickle", "deepcopy"])
+def test_wrapped_experts_can_be_copied_and_pickled(tmp_path: Path, name: str, how: str) -> None:
+    wrapped = MoeExpertsLoRA.from_hf_experts(_hf_experts(name), load_in_4bit=False, compute_dtype=torch.float32, rank=4)
+    inputs = _routed_inputs(4.0)
+    with torch.no_grad():
+        want = wrapped(*inputs)
+        if how == "pickle":
+            torch.save(wrapped, tmp_path / "experts.pt")
+            other = torch.load(tmp_path / "experts.pt", weights_only=False)
+        else:
+            other = copy.deepcopy(wrapped)
+        assert torch.equal(other(*inputs), want)
+        # The gate and norm of the copy use the copy's own parameters.
+        for p in other.parameters():
+            p.zero_()
+        assert not other(*inputs).any()
+        assert torch.equal(wrapped(*inputs), want)
+
+
+class _UndeclaredClampedExperts(nn.Module):
+    """Same parameters as an HF bank, but the clamp in its forward is not declared through the experts interface."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(torch.randn(4, 48, 32))
+        self.down_proj = nn.Parameter(torch.randn(4, 32, 24))
+        self.act_fn = nn.SiLU()
+
+
+@pytest.mark.parametrize("name", [*REFUSED_EXPERTS, "undeclared"])
+def test_expert_wrapper_refuses_what_it_cannot_reproduce(name: str) -> None:
+    experts = _UndeclaredClampedExperts() if name == "undeclared" else _hf_experts(name)
+    assert mq.is_hf_3d_experts_module(experts)
+    with pytest.raises(TypeError, match=type(experts).__name__):
+        MoeExpertsLoRA.from_hf_experts(experts, load_in_4bit=False, compute_dtype=torch.float32, rank=0)
+
+
+def _clamped_moe_trunk(model_type: str) -> nn.Module:
+    model = _model(model_type, **DECODER, **MOE)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "experts.gate_up_proj" in n:
+                p.mul_(400)  # init std 0.02 becomes 8, so pre-activations pass the limit
+            elif "post_expert_norm" in n:
+                p.normal_(0.0, 0.3)
+    return model
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_moe", "deepseek_v4", "muse_spark_text"])
+def test_wrapped_moe_trunk_computes_what_the_hf_trunk_computes(model_type: str) -> None:
+    model = _clamped_moe_trunk(model_type)
+    trunk = wrap_hf_signature_backbone(
+        copy.deepcopy(model), compute_dtype=torch.float32, lora_r=4, lora_dropout=0.0, gradient_checkpointing=False
+    )
+    assert any(isinstance(m, MoeExpertsLoRA) for m in trunk.modules())
+    assert all("lora" in n for n, p in trunk.named_parameters() if p.requires_grad)
+    torch.testing.assert_close(_hidden(trunk), _hidden(model), atol=2e-5, rtol=1e-4)
+
+
+def test_linear_subclass_with_its_own_forward_is_left_alone(tmp_path: Path) -> None:
+    """DeepSeek-V4's output projection is an nn.Linear subclass whose forward is block diagonal over head groups."""
+    model = _model("deepseek_v4", **DECODER, **MOE)
+    grouped = [n for n, m in model.named_modules() if type(m).__name__ == "DeepseekV4GroupedLinear"]
+    assert grouped
+    model.save_pretrained(tmp_path)
+    for source in (tmp_path, copy.deepcopy(model)):
+        trunk = _classifier(source, load_in_4bit=True, lora_r=4).backbone
+        for name in grouped:
+            kept = trunk.get_submodule(name)
+            assert type(kept).__name__ == "DeepseekV4GroupedLinear" and not kept.weight.requires_grad
+            assert torch.equal(kept.weight, model.get_submodule(name).weight)
+        assert _hidden(trunk).isfinite().all()
+    with pytest.raises(TypeError, match="o_a_proj"):
+        _classifier(model, lora_r=4, lora_targets=("o_a_proj",))
+
+
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "hy_v4"])
+def test_sparse_attention_indexer_is_neither_quantized_nor_adapted(model_type: str) -> None:
+    """The indexer casts its input to `weights_proj.weight.dtype`, so transformers keeps that layer out of 4-bit."""
+    model = _model(model_type, **DECODER, **MOE, index_topk=4)
+    ids = _ids(2, 24)  # rows longer than index_topk, so that the indexer selects tokens
+    adapted = wrap_hf_signature_backbone(
+        copy.deepcopy(model), compute_dtype=torch.float32, lora_r=4, lora_dropout=0.0, gradient_checkpointing=False
+    )
+    torch.testing.assert_close(_hidden(adapted, ids), _hidden(model, ids), atol=1e-6, rtol=1e-6)
+
+    quantized = wrap_hf_signature_backbone(
+        copy.deepcopy(model), load_in_4bit=True, compute_dtype=torch.float32, lora_r=0, gradient_checkpointing=False
+    )
+    with torch.no_grad():
+        for name, q in quantized.named_modules():
+            if isinstance(q, QuantizedLinear4bit):
+                model.get_submodule(name).weight.copy_(q.dequantize_weight(torch.float32))
+            elif isinstance(q, MoeExpertsLoRA):
+                experts = model.get_submodule(name)
+                for e in range(q.num_experts):
+                    experts.gate_up_proj[e] = q.gate_up_4bit.dequantize_expert(e, torch.float32)
+                    experts.down_proj[e] = q.down_4bit.dequantize_expert(e, torch.float32)
+    torch.testing.assert_close(_hidden(quantized, ids), _hidden(model, ids), atol=1e-6, rtol=1e-6)
+
+
+def test_wrapping_in_4bit_frees_the_original_banks() -> None:
+    model = _clamped_moe_trunk("deepseek_v4")
+    banks = [weakref.ref(m.gate_up_proj) for m in model.modules() if mq.is_hf_3d_experts_module(m)]
+    assert banks
+    wrap_hf_signature_backbone(model, load_in_4bit=True, compute_dtype=torch.float32, gradient_checkpointing=False)
+    gc.collect()
+    assert all(ref() is None for ref in banks)
+
+
+def test_trunk_with_unsupported_experts_is_refused_or_left_as_it_is() -> None:
+    model = _model("gpt_oss", **DECODER, **MOE)
+    ref = _hidden(model)
+    common = {"compute_dtype": torch.float32, "lora_r": 4, "lora_dropout": 0.0, "gradient_checkpointing": False}
+    for asked in ({"load_in_4bit": True, "lora_moe_experts": False}, {"load_in_4bit": False, "lora_moe_experts": True}):
+        with pytest.raises(TypeError, match="GptOssExperts"):
+            wrap_hf_signature_backbone(model, **common, **asked)
+        assert torch.equal(_hidden(model), ref)
+    trunk = wrap_hf_signature_backbone(model, **common, load_in_4bit=False, lora_moe_experts=False)
+    torch.testing.assert_close(_hidden(trunk), ref, atol=1e-6, rtol=1e-6)
+
+
+# =====================================================================================
 # R7-3: which trunks may train through the packed variable-length attention
 # =====================================================================================
 
@@ -311,6 +645,77 @@ def test_packed_kernel_refuses_inputs_it_would_ignore(monkeypatch, extra: str) -
     assert sv._attention(module, q, q, q, **kw)[0].shape == (1, 5, 4, 8)
     with pytest.raises(ValueError, match=extra):
         sv._attention(module, q, q, q, **{**kw, extra: torch.zeros(1, 1, 5, 5)})
+
+
+# =====================================================================================
+# R7-6: checkpoint layouts
+# =====================================================================================
+
+# One key of each family's Hub layout, whose names differ from the module tree's.
+HUB_LAYOUTS = {
+    "mixtral": "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+    "minimax_m2": "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+    "phimoe": "model.layers.0.block_sparse_moe.gate.weight",
+    "olmoe": "model.layers.0.mlp.experts.0.gate_proj.weight",
+    "deepseek_v4": "layers.0.ffn.experts.0.w1.weight",
+    "muse_spark_text": "layers.0.mlp.experts.post_expert_norm.weight",
+}
+
+
+def _save_hub_layout(model: nn.Module, out: Path) -> dict[str, str]:
+    """Save as the Hub checkpoint of the family is, in several shards. Returns the shard of every key."""
+    if HUB_LAYOUTS[model.config.model_type].startswith("model."):
+        lm = hf.AutoModelForCausalLM.from_config(model.config).float()
+        lm.base_model.load_state_dict(model.state_dict())
+        model = lm
+    model.save_pretrained(out, max_shard_size="60KB")
+    return json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+
+
+@pytest.mark.parametrize("load_in_4bit", [False, True])
+@pytest.mark.parametrize("model_type", HUB_LAYOUTS)
+def test_stream_loader_reads_hub_moe_layouts(tmp_path: Path, model_type: str, load_in_4bit: bool) -> None:
+    model = _clamped_moe_trunk(model_type)
+    keys = _save_hub_layout(model, tmp_path)
+    assert HUB_LAYOUTS[model_type] in keys
+    ref = hf.AutoModel.from_pretrained(tmp_path, dtype=torch.float32).eval()
+    assert torch.equal(_hidden(ref), _hidden(model))
+
+    streamed = _classifier(tmp_path, load_in_4bit=load_in_4bit).backbone
+    wrapped = _classifier(ref, load_in_4bit=load_in_4bit).backbone
+    want = wrapped.state_dict()
+    assert streamed.state_dict().keys() == want.keys()
+    for name, t in streamed.state_dict().items():
+        assert torch.equal(t, want[name]), name
+    if not load_in_4bit:
+        torch.testing.assert_close(_hidden(streamed), _hidden(model), atol=2e-5, rtol=1e-4)
+
+
+def test_stream_loader_reports_a_missing_expert(tmp_path: Path) -> None:
+    keys = _save_hub_layout(_clamped_moe_trunk("mixtral"), tmp_path)
+    lost = "model.layers.1.block_sparse_moe.experts.2.w3.weight"
+    shard = tmp_path / keys[lost]
+    save_file({k: v for k, v in load_file(shard).items() if k != lost}, shard)
+    index = json.loads((tmp_path / "model.safetensors.index.json").read_text())
+    del index["weight_map"][lost]
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    with pytest.raises(KeyError, match=r"layers\.1\.mlp\.experts"):
+        _classifier(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [(lambda w: w.to(torch.float8_e4m3fn), "float8_e4m3fn"), (lambda w: w[:, :-1].contiguous(), "shape")],
+    ids=["quantized", "wrong_shape"],
+)
+def test_stream_loader_refuses_weights_it_would_misread(tmp_path: Path, change, message: str) -> None:
+    model = _model("qwen3", **DECODER)
+    model.config.save_pretrained(tmp_path)
+    state = {k: v.contiguous() for k, v in model.state_dict().items()}
+    state["norm.weight"] = change(state["norm.weight"][None])[0].contiguous()
+    save_file(state, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match=message):
+        _classifier(tmp_path)
 
 
 # =====================================================================================

@@ -14,21 +14,26 @@ This module provides:
 2. `MoeExpertsLoRA`: True 4-bit NF4 double-quantized (or BF16 frozen) 3D MoE expert
    bank with coalesced `argsort` + `bincount` token routing (eliminating `[E+1, K, N]`
    `one_hot` and per-expert `torch.where` synchronizations), on-demand single-expert
-   dequantization, and FP32-master per-expert low-rank LoRA adapters.
+   dequantization, and FP32-master per-expert low-rank LoRA adapters. It runs the HF
+   module's own gate and post-expert norm, and refuses expert layouts it cannot reproduce.
 3. `load_hf_signature_classifier`: Meta-skeleton + `safetensors.safe_open` shard-streaming
    loader that quantizes 7B–30B+ dense and MoE trunks directly onto a single 22.5 GB L4
-   or 40 GB A100 in `< 1 GiB` host RAM, preserving BF16 MoE routers, stripping unused
-   `lm_head` weights, and enabling zero-pad `packed_varlen` + activation checkpointing +
-   selective multi-depth readout.
+   or 40 GB A100 in `< 1 GiB` host RAM, reading the same checkpoint layouts as
+   `from_pretrained`, preserving BF16 MoE routers, stripping unused `lm_head` weights, and
+   enabling zero-pad `packed_varlen` + activation checkpointing + selective multi-depth readout.
 """
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import functools
 import json
 import math
 import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +43,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
+from torch.nn.modules.module import register_module_parameter_registration_hook
 
 from myron.adapters.lora import LoRALinear
 
@@ -65,6 +71,8 @@ NF4_CODEBOOK_VALUES: tuple[float, ...] = (
 )
 
 _ROUTER_NAMES: frozenset[str] = frozenset({"gate", "router"})
+_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+
 _EXPERT_LORA: tuple[str, ...] = ("gate_up_lora_a", "gate_up_lora_b", "down_lora_a", "down_lora_b")
 
 
@@ -406,8 +414,10 @@ class MoeExpertsLoRA(nn.Module):
         num_experts: int,
         hidden_dim: int,
         intermediate_dim: int,
-        act_fn: Callable[[Tensor], Tensor],
+        act_fn: Callable[[Tensor], Tensor] | None,
         *,
+        gate_fn: Callable[[Tensor], Tensor] | None = None,
+        post_expert_norm_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
         load_in_4bit: bool = True,
         blocksize: int = 64,
         compute_dtype: torch.dtype = torch.bfloat16,
@@ -417,13 +427,19 @@ class MoeExpertsLoRA(nn.Module):
         use_rslora: bool = False,
         device: torch.device | str | None = None,
     ) -> None:
+        """`gate_fn` maps the gate-and-up output [N, 2I] to [N, I]; the default is SwiGLU, `act_fn(gate) * up`.
+
+        `post_expert_norm_fn(output, expert_ids)` is applied to every expert output before the routing weights.
+        """
         super().__init__()
-        if rank < 0:
-            raise ValueError("Expert LoRA rank must be >= 0")
+        if act_fn is None and gate_fn is None:
+            raise ValueError("MoeExpertsLoRA needs an act_fn or a gate_fn")
         self.num_experts = int(num_experts)
         self.hidden_dim = int(hidden_dim)
         self.intermediate_dim = int(intermediate_dim)
         self.act_fn = act_fn
+        self.gate_fn = gate_fn
+        self.post_expert_norm_fn = post_expert_norm_fn
         self.load_in_4bit = bool(load_in_4bit)
         self.compute_dtype = compute_dtype
         self.adapter_enabled = True
@@ -521,19 +537,30 @@ class MoeExpertsLoRA(nn.Module):
         use_rslora: bool = False,
         device: torch.device | str | None = None,
     ) -> MoeExpertsLoRA:
-        gu = getattr(experts_mod, "gate_up_proj", None)
-        dn = getattr(experts_mod, "down_proj", None)
-        act_fn = getattr(experts_mod, "act_fn", None)
-        if not isinstance(gu, Tensor) or not isinstance(dn, Tensor) or not callable(act_fn):
-            raise TypeError(f"{type(experts_mod).__name__} is not a 3D fused HF Experts module")
-        num_e, gu_out, h_dim = int(gu.shape[0]), int(gu.shape[1]), int(gu.shape[2])
-        inter_dim = gu_out // 2
+        """Replace a fused HF experts module, keeping its gate and post-expert norm; TypeError for other layouts."""
+        reason = _unsupported_experts(experts_mod)
+        if reason is not None:
+            raise TypeError(f"MoeExpertsLoRA cannot replace {type(experts_mod).__name__}: {reason}")
+        gu, dn = experts_mod.gate_up_proj, experts_mod.down_proj
+        num_e, gu_out, h_dim = (int(n) for n in gu.shape)
         dev = torch.device(device) if device is not None else (gu.device if not gu.is_meta else torch.device("cpu"))
+        # The module's own gate and norm run from a copy that does not hold its weight banks, so those can be freed.
+        ops = copy.copy(experts_mod)
+        ops._parameters = {}
+        ops._modules = {name: copy.deepcopy(child) for name, child in experts_mod.named_children()}
+
+        def method(name: str) -> Callable[..., Tensor]:
+            # Not a bound method: transformers sets its default gate under another name, which pickle cannot find.
+            return functools.partial(getattr(type(ops), name), ops)
+
+        has_norm = getattr(ops, "has_post_expert_norm", False)
         wrapped = cls(
             num_e,
             h_dim,
-            inter_dim,
-            act_fn,
+            gu_out // 2,
+            getattr(ops, "act_fn", None),
+            gate_fn=method("_apply_gate"),
+            post_expert_norm_fn=method("_apply_post_expert_norm") if has_norm else None,
             load_in_4bit=load_in_4bit,
             blocksize=blocksize,
             compute_dtype=compute_dtype,
@@ -543,6 +570,10 @@ class MoeExpertsLoRA(nn.Module):
             use_rslora=use_rslora,
             device=dev,
         )
+        for name, child in ops._modules.items():
+            if not any(p.is_meta for p in child.parameters()):
+                child.to(device=dev, dtype=compute_dtype)
+            wrapped.add_module(name, child.requires_grad_(False))
         if not gu.is_meta and not dn.is_meta:
             for e in range(num_e):
                 wrapped.set_expert_weights(e, gu.data[e], dn.data[e])
@@ -633,9 +664,15 @@ class MoeExpertsLoRA(nn.Module):
             offset += cnt
             tok_e = token_idx[sl]
             x_e = flat_hidden.index_select(0, tok_e)
-            gate, up = self._linear_gate_up(x_e, expert_idx).chunk(2, dim=-1)
-            mid_e = self.act_fn(gate) * up
+            gate_up = self._linear_gate_up(x_e, expert_idx)
+            if self.gate_fn is not None:
+                mid_e = self.gate_fn(gate_up)
+            else:
+                gate, up = gate_up.chunk(2, dim=-1)
+                mid_e = self.act_fn(gate) * up
             dn_e = self._linear_down(mid_e, expert_idx)
+            if self.post_expert_norm_fn is not None:
+                dn_e = self.post_expert_norm_fn(dn_e, flat_experts.index_select(0, order[sl]))
             weighted = dn_e * sorted_weights[sl].unsqueeze(-1).to(dn_e.dtype)
             out.index_add_(0, tok_e, weighted.to(out.dtype))
 
@@ -643,16 +680,58 @@ class MoeExpertsLoRA(nn.Module):
 
 
 def is_hf_3d_experts_module(mod: nn.Module) -> bool:
-    gu = getattr(mod, "gate_up_proj", None)
+    """A routed expert bank fused into 3D parameters, in any layout (`_unsupported_experts` judges the layout)."""
+    if isinstance(mod, MoeExpertsLoRA):
+        return False
+    up = getattr(mod, "gate_up_proj" if getattr(mod, "has_gate", True) else "up_proj", None)
     dn = getattr(mod, "down_proj", None)
-    return (
-        not isinstance(mod, MoeExpertsLoRA)
-        and isinstance(gu, Tensor)
-        and isinstance(dn, Tensor)
-        and gu.ndim == 3
-        and dn.ndim == 3
-        and callable(getattr(mod, "act_fn", None))
-    )
+    return isinstance(up, Tensor) and isinstance(dn, Tensor) and up.ndim == 3 and dn.ndim == 3
+
+
+def _unsupported_experts(mod: nn.Module) -> str | None:
+    """Why `MoeExpertsLoRA` cannot compute what this module computes, or None if it can.
+
+    Reads what transformers' `use_experts_implementation` puts on an experts class: the layout flags and hooks from
+    which its own batched and grouped kernels compute the experts without calling the class's forward.
+    """
+    if not is_hf_3d_experts_module(mod):
+        return "it has no 3D expert banks"
+    if not callable(getattr(mod, "_apply_gate", None)):
+        return "it does not declare its gate (`_apply_gate`, set by transformers' use_experts_implementation)"
+    if not getattr(mod, "has_gate", True):
+        return "its experts have no gate projection"
+    if getattr(mod, "has_bias", False):
+        return "its expert projections have biases"
+    gu, dn = tuple(mod.gate_up_proj.shape), tuple(mod.down_proj.shape)
+    if getattr(mod, "is_transposed", False) or gu != (dn[0], 2 * dn[2], dn[1]):
+        return f"gate_up_proj {gu} and down_proj {dn} are not [experts, 2 * inner, hidden] and [experts, hidden, inner]"
+    known = {"gate_up_proj", "down_proj"}
+    if getattr(mod, "has_post_expert_norm", False):
+        known |= {f"post_expert_norm.{n}" for n, _ in mod.post_expert_norm.named_parameters()}
+    other = {n for n, _ in (*mod.named_parameters(), *mod.named_buffers())} - known
+    return f"it also owns {sorted(other)}" if other else None
+
+
+def _experts_to_wrap(trunk: nn.Module, *, required: bool) -> list[tuple[str, nn.Module, str, nn.Module]]:
+    """(name, parent, attribute, module) of every expert bank `MoeExpertsLoRA` can replace.
+
+    When 4-bit storage or expert LoRA is `required`, a bank that cannot be replaced is an error: leaving it dense
+    and unadapted would silently drop most of the request. Otherwise the HF module keeps running as it is.
+    """
+    banks: list[tuple[str, nn.Module, str, nn.Module]] = []
+    for name, mod in trunk.named_modules():
+        if not is_hf_3d_experts_module(mod):
+            continue
+        reason = _unsupported_experts(mod)
+        if reason is None:
+            parent_path, _, attr = name.rpartition(".")
+            banks.append((name, trunk.get_submodule(parent_path) if parent_path else trunk, attr, mod))
+        elif required:
+            raise TypeError(
+                f"{type(mod).__name__} at {name!r} cannot be stored in 4-bit or given expert LoRA: {reason}. Pass "
+                "load_in_4bit=False and lora_moe_experts=False to keep these experts frozen as they are"
+            )
+    return banks
 
 
 def _is_router_module(mod_name: str) -> bool:
@@ -660,6 +739,29 @@ def _is_router_module(mod_name: str) -> bool:
     leaf = parts[-1]
     parent = parts[-2] if len(parts) >= 2 else ""
     return leaf in _ROUTER_NAMES or parent in _ROUTER_NAMES
+
+
+def _kept_in_fp32(trunk: nn.Module, dtype: torch.dtype | None = None) -> Callable[[str], bool]:
+    """Whether a module or tensor name is one that transformers keeps in FP32 in a model loaded at `dtype`.
+
+    Without a dtype, whether it does so in any half precision. transformers leaves those modules out of its own 4-bit
+    conversion, and they carry no LoRA either: their callers read `.weight.dtype` (a sparse-attention indexer casts
+    its input to it, which would be uint8).
+    """
+    kept = set(getattr(trunk, "_keep_in_fp32_modules_strict", None) or ())
+    if dtype in (None, torch.float16):
+        kept |= set(getattr(trunk, "_keep_in_fp32_modules", None) or ())
+    return lambda name: any(f".{part}." in f".{name}." for part in kept)
+
+
+def _is_dense_linear(mod: nn.Module) -> bool:
+    """A float layer computing x @ W^T + b, which can be stored in 4-bit and carry LoRA.
+
+    A subclass of nn.Linear with a forward of its own computes something else (DeepSeek-V4's grouped projection is
+    block diagonal) and stays as it is, as in transformers' 4-bit conversion. FalconLinear is the plain product.
+    """
+    cls = type(mod)
+    return isinstance(mod, nn.Linear) and (cls.forward is nn.Linear.forward or cls.__name__ == "FalconLinear")
 
 
 def _resolve_safetensors_map(snapshot_dir: Path) -> dict[str, Path]:
@@ -683,38 +785,186 @@ def _resolve_safetensors_map(snapshot_dir: Path) -> dict[str, Path]:
     return mapping
 
 
-def _match_ckpt_key(trunk_key: str, ckpt_map: Mapping[str, Path]) -> str | None:
-    for prefix in ("", "model.", "language_model.model.", "language_model.", "deberta.", "roberta.", "bert."):
-        cand = f"{prefix}{trunk_key}"
-        if cand in ckpt_map:
-            return cand
-    return None
+def _checkpoint_key_resolver(
+    trunk: nn.Module, wanted: Mapping[str, Tensor]
+) -> tuple[Callable[[str], tuple[str, Any, str | None]], Callable[[str], Any]]:
+    """How `from_pretrained` maps checkpoint keys onto this architecture.
+
+    Returns a function from a key to (tensor name, converter or None, source pattern it matched), and the sort key
+    of the order in which transformers visits the checkpoint.
+    """
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import WeightConverter, dot_natural_key, rename_source_key
+    except ModuleNotFoundError:  # transformers 4 module trees carry the checkpoint's own names
+        return lambda key: (key, None, None), str
+    transforms = get_model_conversion_mapping(trunk)
+    converters = [t for t in transforms if isinstance(t, WeightConverter)]
+    renames = [t for t in transforms if not isinstance(t, WeightConverter)]
+    by_pattern = {pattern: c for c in converters for pattern in c.source_patterns}
+
+    def resolve(key: str) -> tuple[str, Any, str | None]:
+        name, pattern = rename_source_key(key, renames, converters, trunk.base_model_prefix, wanted)
+        if name not in wanted and key in wanted:
+            return key, None, None
+        return name, by_pattern.get(pattern), pattern
+
+    return resolve, dot_natural_key
 
 
-def _reinit_meta_buffer_submodules(root: nn.Module, cfg: Any, device: torch.device) -> None:
-    """Re-initialize leaf submodules owning non-persistent computed buffers (e.g. `rotary_emb.inv_freq`)."""
-    for name, sub in list(root.named_modules()):
-        local_bufs = list(sub.named_buffers(recurse=False))
-        if not local_bufs or not any(b.is_meta for _, b in local_bufs):
-            continue
-        parent_path, _, attr = name.rpartition(".")
-        parent = root.get_submodule(parent_path) if parent_path else root
-        cls = type(sub)
-        rebuilt: nn.Module | None = None
-        for call in (
-            lambda c=cls: c(config=cfg, device=device),
-            lambda c=cls: c(cfg, device=device),
-            lambda c=cls: c(config=cfg).to(device),
-            lambda c=cls: c(cfg).to(device),
-        ):
-            try:
-                rebuilt = call()
-                break
-            except TypeError:
-                continue
-        if rebuilt is None:
-            raise RuntimeError(f"Could not materialize meta buffers on {name} ({cls.__name__})")
-        setattr(parent, attr, rebuilt)
+@dataclass
+class _Conversion:
+    """Checkpoint keys, grouped by source pattern, that a transformers converter turns into `target`."""
+
+    converter: Any
+    target: str
+    keys: dict[str, list[str]]
+
+
+class _TrunkCheckpoint:
+    """Reads trunk tensors by module name from safetensors shards, one tensor or one expert at a time.
+
+    Keys go through the same renames and converters as in `from_pretrained`, so a Hub layout with other names or one
+    tensor per expert (Mixtral's `block_sparse_moe.experts.<e>.w1.weight`) gives the same weights.
+    """
+
+    # Where a trunk sits in larger checkpoints, for keys that transformers does not resolve itself.
+    _PREFIXES = ("model.", "language_model.model.", "language_model.", "deberta.", "roberta.", "bert.")
+
+    def __init__(self, snapshot_dir: Path, trunk: nn.Module) -> None:
+        self._dir = snapshot_dir
+        self._files = _resolve_safetensors_map(snapshot_dir)
+        self._handles: dict[Path, Any] = {}
+        # Converters look up target shapes on the model, and the loader replaces modules of `trunk` as it goes.
+        self._skeleton = copy.deepcopy(trunk)
+        self._wanted = self._skeleton.state_dict()
+        self._plain: dict[str, str] = {}
+        self._converted: dict[str, _Conversion] = {}
+        self._made: dict[str, Tensor] = {}
+
+        resolve, order = _checkpoint_key_resolver(self._skeleton, self._wanted)
+        rest = [key for key in sorted(self._files, key=order) if not self._assign(key, *resolve(key))]
+        for prefix in self._PREFIXES:
+            found = self._plain.keys() | self._converted.keys()
+            for key in rest:
+                if key.startswith(prefix):
+                    name, converter, pattern = resolve(key.removeprefix(prefix))
+                    if name not in found:
+                        self._assign(key, name, converter, pattern)
+
+    def _assign(self, key: str, name: str, converter: Any, pattern: str | None) -> bool:
+        if name not in self._wanted:
+            return False
+        if converter is None:
+            self._plain.setdefault(name, key)
+            return True
+        group = self._converted.get(name) or _Conversion(converter, name, {})
+        # A key split into several tensors (a fused qkv) resolves to the first of them; the others share its group.
+        for target in converter.target_patterns:
+            self._converted[name.replace(converter.target_patterns[0], target)] = group
+        group.keys.setdefault(str(pattern), []).append(key)
+        return True
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._plain or name in self._converted
+
+    def close(self) -> None:
+        self._handles.clear()
+
+    def _handle(self, key: str) -> Any:
+        path = self._files[key]
+        if path not in self._handles:
+            self._handles[path] = safe_open(str(path), framework="pt", device="cpu")
+        return self._handles[path]
+
+    def _read(self, key: str) -> Tensor:
+        return self._handle(key).get_tensor(key)
+
+    def _checked(self, name: str, value: Tensor, shape: Sequence[int]) -> Tensor:
+        if tuple(value.shape) != tuple(shape):
+            raise ValueError(f"{name} in {self._dir} has shape {tuple(value.shape)}, the model expects {tuple(shape)}")
+        if self._wanted[name].is_floating_point() and value.dtype not in _FLOAT_DTYPES:
+            raise ValueError(
+                f"{name} in {self._dir} is stored as {value.dtype}: a quantized checkpoint needs its own loader, "
+                "this one reads float weights"
+            )
+        return value
+
+    def tensor(self, name: str) -> Tensor:
+        """The trunk tensor `name` on the CPU, in its stored dtype."""
+        if name not in self:
+            raise KeyError(f"Missing {name} in {self._dir}")
+        if name in self._plain:
+            value = self._read(self._plain[name])
+        else:
+            if name not in self._made:
+                group = self._converted[name]
+                converter = copy.deepcopy(group.converter)
+                for pattern, keys in group.keys.items():
+                    for key in keys:
+                        converter.add_tensor(group.target, key, pattern, functools.partial(self._read, key))
+                made = converter.convert(group.target, model=self._skeleton, config=self._skeleton.config)
+                self._made.update({n: t[0] if isinstance(t, list) else t for n, t in made.items()})
+            value = self._made.pop(name)
+        return self._checked(name, value, self._wanted[name].shape)
+
+    def expert_reader(self, name: str) -> Callable[[int], Tensor]:
+        """A function that reads expert `e`'s matrix of the bank `name`.
+
+        Banks stored whole or as one tensor per expert are read one expert at a time; other layouts are converted once.
+        """
+        shape = tuple(self._wanted[name].shape)
+        if name in self._plain:
+            bank: Any = self._handle(self._plain[name]).get_slice(self._plain[name])
+            stored_shape = tuple(bank.get_shape())
+            if stored_shape != shape:
+                raise ValueError(f"{name} in {self._dir} has shape {stored_shape}, the model expects {shape}")
+            return lambda e: self._checked(name, bank[e], shape[1:])
+
+        group = self._converted.get(name)
+        steps = [(type(op).__name__, getattr(op, "dim", None)) for op in group.converter.operations] if group else []
+        if group is None or steps not in ([("MergeModulelist", 0)], [("MergeModulelist", 0), ("Concatenate", 1)]):
+            bank = self.tensor(name)
+            return lambda e: bank[e]
+        parts = [group.keys.get(pattern, []) for pattern in group.converter.source_patterns]
+        if any(len(keys) != shape[0] for keys in parts):
+            stored = dict(zip(group.converter.source_patterns, map(len, parts), strict=True))
+            raise KeyError(f"Missing MoE expert weights for {name} in {self._dir}: {stored}, expected {shape[0]} each")
+        return lambda e: self._checked(name, torch.cat([self._read(keys[e]) for keys in parts]), shape[1:])
+
+
+def _reinit_meta_buffer_submodules(
+    root: nn.Module, cfg: Any, device: torch.device, dtype: torch.dtype | None = None
+) -> None:
+    """Fill the buffers that no checkpoint carries (rotary `inv_freq`, `position_ids`, `embed_scale`), in place.
+
+    The values come from a second instance of the model whose parameters stay on `meta`, so a module that owns such
+    a buffer keeps its loaded weights. It is built at `dtype` (default: the model's), as `from_pretrained` builds
+    it: rotary frequencies stay FP32 in a BF16 model. A persistent buffer that is still on `meta` is missing from
+    the checkpoint and is left for the caller to report.
+    """
+    pending = [
+        (name, mod, buffer)
+        for name, mod in root.named_modules()
+        for buffer, value in mod.named_buffers(recurse=False)
+        if value.is_meta and buffer in mod._non_persistent_buffers_set
+    ]
+    if not pending:
+        return
+
+    def to_meta(_module: nn.Module, _name: str, param: nn.Parameter | None) -> nn.Parameter | None:
+        return None if param is None else nn.Parameter(param.to("meta"), requires_grad=param.requires_grad)
+
+    default_dtype = torch.get_default_dtype()
+    hook = register_module_parameter_registration_hook(to_meta)
+    torch.set_default_dtype(dtype or next(p.dtype for p in root.parameters() if p.is_floating_point()))
+    try:
+        fresh = type(root)(copy.deepcopy(cfg))
+    finally:
+        torch.set_default_dtype(default_dtype)
+        hook.remove()
+    for name, mod, buffer in pending:
+        mod.register_buffer(buffer, fresh.get_submodule(name).get_buffer(buffer).to(device), persistent=False)
 
 
 def _supports_packed_varlen(trunk: nn.Module) -> bool:
@@ -769,32 +1019,16 @@ def _stream_load_quantized_trunk(
         cfg.use_cache = False
     with torch.device("meta"):
         trunk = AutoModel.from_config(cfg)
-
-    ckpt_map = _resolve_safetensors_map(snapshot_dir)
-    open_handles: dict[Path, Any] = {}
-
-    def get_handle(path: Path) -> Any:
-        h = open_handles.get(path)
-        if h is None:
-            h = safe_open(str(path), framework="pt", device="cpu")
-            open_handles[path] = h
-        return h
-
-    def read_tensor(ckpt_key: str) -> Tensor:
-        return get_handle(ckpt_map[ckpt_key]).get_tensor(ckpt_key)
+    # Everything still on `meta` below is read from the checkpoint. A module whose tensor factory ignores the device
+    # context (DiffLlama's lambda vectors) would otherwise keep its random values.
+    trunk.to("meta")
 
     expert_rank = lora_r if lora_moe_experts else 0
+    expert_banks = _experts_to_wrap(trunk, required=load_in_4bit or expert_rank > 0)
 
-    try:
+    with contextlib.closing(_TrunkCheckpoint(snapshot_dir, trunk)) as checkpoint:
         # 1. Replace 3D fused MoE expert modules and stream expert weights one expert at a time (< 16 MiB RAM).
-        moe_Replacements: list[tuple[str, nn.Module, str, nn.Module]] = []
-        for mod_name, mod in trunk.named_modules():
-            if is_hf_3d_experts_module(mod):
-                parent_path, _, attr = mod_name.rpartition(".")
-                parent = trunk.get_submodule(parent_path) if parent_path else trunk
-                moe_Replacements.append((mod_name, parent, attr, mod))
-
-        for mod_name, parent, attr, raw_experts in moe_Replacements:
+        for mod_name, parent, attr, raw_experts in expert_banks:
             wrapped_exp = MoeExpertsLoRA.from_hf_experts(
                 raw_experts,
                 load_in_4bit=load_in_4bit,
@@ -806,43 +1040,26 @@ def _stream_load_quantized_trunk(
                 use_rslora=use_rslora,
                 device=device,
             )
-            fused_gu_key = _match_ckpt_key(f"{mod_name}.gate_up_proj", ckpt_map)
-            fused_dn_key = _match_ckpt_key(f"{mod_name}.down_proj", ckpt_map)
-            if fused_gu_key is not None and fused_dn_key is not None:
-                gu_slice = get_handle(ckpt_map[fused_gu_key]).get_slice(fused_gu_key)
-                dn_slice = get_handle(ckpt_map[fused_dn_key]).get_slice(fused_dn_key)
-                for e in range(wrapped_exp.num_experts):
-                    wrapped_exp.set_expert_weights(e, gu_slice[e], dn_slice[e])
-            else:
-                for e in range(wrapped_exp.num_experts):
-                    g_key = _match_ckpt_key(f"{mod_name}.{e}.gate_proj.weight", ckpt_map)
-                    u_key = _match_ckpt_key(f"{mod_name}.{e}.up_proj.weight", ckpt_map)
-                    d_key = _match_ckpt_key(f"{mod_name}.{e}.down_proj.weight", ckpt_map)
-                    if g_key is None or u_key is None or d_key is None:
-                        raise KeyError(
-                            f"Missing MoE expert {e} weights for {mod_name} in {snapshot_dir}"
-                        )
-                    gu_2d = torch.cat((read_tensor(g_key), read_tensor(u_key)), dim=0)
-                    dn_2d = read_tensor(d_key)
-                    wrapped_exp.set_expert_weights(e, gu_2d, dn_2d)
-                    del gu_2d, dn_2d
+            read_gate_up = checkpoint.expert_reader(f"{mod_name}.gate_up_proj")
+            read_down = checkpoint.expert_reader(f"{mod_name}.down_proj")
+            for e in range(wrapped_exp.num_experts):
+                wrapped_exp.set_expert_weights(e, read_gate_up(e), read_down(e))
             setattr(parent, attr, wrapped_exp)
 
-        # 2. Replace 2D trunk nn.Linear projections (excluding MoE routers, which stay unquantized in compute_dtype).
+        # 2. Replace 2D trunk nn.Linear projections (excluding MoE routers, which stay unquantized in compute_dtype,
+        # and the layers transformers keeps in FP32).
+        stays_dense = _kept_in_fp32(trunk)
         lin_replacements: list[tuple[str, nn.Module, str, nn.Linear]] = []
         for mod_name, mod in trunk.named_modules():
-            if isinstance(mod, nn.Linear) and not _is_router_module(mod_name):
+            if _is_dense_linear(mod) and not _is_router_module(mod_name) and not stays_dense(mod_name):
                 parent_path, _, attr = mod_name.rpartition(".")
                 parent = trunk.get_submodule(parent_path) if parent_path else trunk
                 lin_replacements.append((mod_name, parent, attr, mod))
 
         for mod_name, parent, attr, lin in lin_replacements:
-            w_key = _match_ckpt_key(f"{mod_name}.weight", ckpt_map)
-            if w_key is None:
-                raise KeyError(f"Missing linear weight {mod_name}.weight in {snapshot_dir}")
-            b_key = _match_ckpt_key(f"{mod_name}.bias", ckpt_map)
-            w_val = read_tensor(w_key)
-            b_val = read_tensor(b_key) if (lin.bias is not None and b_key is not None) else None
+            w_val = checkpoint.tensor(f"{mod_name}.weight")
+            b_name = f"{mod_name}.bias"
+            b_val = checkpoint.tensor(b_name) if lin.bias is not None and b_name in checkpoint else None
             if load_in_4bit:
                 new_lin: nn.Module = make_4bit_linear(
                     w_val, b_val, compute_dtype=compute_dtype, blocksize=blocksize, device=device
@@ -863,32 +1080,28 @@ def _stream_load_quantized_trunk(
             setattr(parent, attr, new_lin)
             del w_val, b_val
 
-        # 3. Materialize remaining unquantized trunk parameters (embeddings, RMSNorm/LayerNorm, MoE routers) & buffers.
+        # 3. Materialize remaining unquantized trunk parameters (embeddings, RMSNorm/LayerNorm, MoE routers) and the
+        # buffers that are checkpoint state. The computed ones are filled below, whatever an old file still carries.
+        in_fp32 = _kept_in_fp32(trunk, compute_dtype)
         for mod_name, mod in trunk.named_modules():
             for p_name, param in list(mod.named_parameters(recurse=False)):
                 if not param.is_meta:
                     continue
-                full_name = f"{mod_name}.{p_name}" if mod_name else p_name
-                c_key = _match_ckpt_key(full_name, ckpt_map)
-                if c_key is None:
-                    raise KeyError(f"Missing parameter {full_name} in {snapshot_dir}")
-                t_val = read_tensor(c_key).to(device=device, dtype=compute_dtype).contiguous()
+                name = f"{mod_name}.{p_name}" if mod_name else p_name
+                dtype = torch.float32 if in_fp32(name) else compute_dtype
+                t_val = checkpoint.tensor(name).to(device=device, dtype=dtype).contiguous()
                 setattr(mod, p_name, nn.Parameter(t_val, requires_grad=False))
 
             for b_name, buf in list(mod.named_buffers(recurse=False)):
-                if not buf.is_meta:
+                if not buf.is_meta or b_name in mod._non_persistent_buffers_set:
                     continue
-                full_name = f"{mod_name}.{b_name}" if mod_name else b_name
-                c_key = _match_ckpt_key(full_name, ckpt_map)
-                if c_key is not None:
-                    b_val = read_tensor(c_key).to(device=device)
-                    if b_val.is_floating_point():
-                        b_val = b_val.to(dtype=compute_dtype)
-                    mod.register_buffer(b_name, b_val.contiguous())
-    finally:
-        open_handles.clear()
+                name = f"{mod_name}.{b_name}" if mod_name else b_name
+                b_val = checkpoint.tensor(name).to(device=device)
+                if b_val.is_floating_point():
+                    b_val = b_val.to(dtype=torch.float32 if in_fp32(name) else compute_dtype)
+                mod.register_buffer(b_name, b_val.contiguous())
 
-    _reinit_meta_buffer_submodules(trunk, cfg, device)
+    _reinit_meta_buffer_submodules(trunk, trunk.config, device, compute_dtype)
 
     meta_params = [n for n, p in trunk.named_parameters() if p.is_meta]
     meta_bufs = [n for n, b in trunk.named_buffers() if b.is_meta]
@@ -927,13 +1140,19 @@ def _inject_2d_lora_adapters(
             p.requires_grad_(False)
 
     is_all = lora_targets == "all-linear"
+    stays_dense = _kept_in_fp32(trunk)
     replacements: list[tuple[nn.Module, str, nn.Module]] = []
     for name, mod in trunk.named_modules():
-        if isinstance(mod, LoRALinear) or _is_router_module(name):
+        if isinstance(mod, LoRALinear) or _is_router_module(name) or stays_dense(name):
             continue
         if isinstance(mod, (nn.Linear, QuantizedLinear4bit)):
             t_name = _canonical_lora_target_name(name)
             if is_all or matches_lora_target(name, lora_targets) or matches_lora_target(t_name, lora_targets):
+                quantized = isinstance(mod, QuantizedLinear4bit) or type(mod).__module__.startswith("bitsandbytes.")
+                if not quantized and not _is_dense_linear(mod):
+                    if is_all:
+                        continue
+                    raise TypeError(f"{name} ({type(mod).__name__}) cannot carry LoRA: it is not a plain linear layer")
                 parent_path, _, attr = name.rpartition(".")
                 parent = trunk.get_submodule(parent_path) if parent_path else trunk
                 replacements.append((parent, attr, mod))
@@ -978,13 +1197,7 @@ def wrap_hf_signature_backbone(
     )
     expert_rank = lora_r if lora_moe_experts else 0
 
-    moe_list: list[tuple[nn.Module, str, nn.Module]] = []
-    for name, mod in backbone.named_modules():
-        if is_hf_3d_experts_module(mod):
-            parent_path, _, attr = name.rpartition(".")
-            parent = backbone.get_submodule(parent_path) if parent_path else backbone
-            moe_list.append((parent, attr, mod))
-    for parent, attr, raw_exp in moe_list:
+    for _, parent, attr, raw_exp in _experts_to_wrap(backbone, required=load_in_4bit or expert_rank > 0):
         setattr(
             parent,
             attr,
@@ -1002,9 +1215,10 @@ def wrap_hf_signature_backbone(
         )
 
     if load_in_4bit:
+        stays_dense = _kept_in_fp32(backbone)
         lin_list: list[tuple[nn.Module, str, nn.Linear]] = []
         for name, mod in backbone.named_modules():
-            if isinstance(mod, nn.Linear) and not _is_router_module(name):
+            if _is_dense_linear(mod) and not _is_router_module(name) and not stays_dense(name):
                 parent_path, _, attr = name.rpartition(".")
                 parent = backbone.get_submodule(parent_path) if parent_path else backbone
                 lin_list.append((parent, attr, mod))
@@ -1027,16 +1241,18 @@ def wrap_hf_signature_backbone(
         if isinstance(m, (MoeExpertsLoRA, QuantizedLinear4bit))
         for p in m.parameters()
     }
+    in_fp32 = _kept_in_fp32(backbone, compute_dtype)
     for name, mod in backbone.named_modules():
         for p_name, p in list(mod.named_parameters(recurse=False)):
             if id(p) in moe_owned or p.dtype == torch.uint8:
                 continue
-            setattr(mod, p_name, nn.Parameter(p.data.to(device=dev, dtype=compute_dtype), requires_grad=False))
+            dtype = torch.float32 if in_fp32(f"{name}.{p_name}") else compute_dtype
+            setattr(mod, p_name, nn.Parameter(p.data.to(device=dev, dtype=dtype), requires_grad=False))
         for b_name, b in list(mod.named_buffers(recurse=False)):
             b_new = b.to(device=dev)
             if b_new.is_floating_point() and "inv_freq" not in b_name:
-                b_new = b_new.to(dtype=compute_dtype)
-            mod.register_buffer(b_name, b_new)
+                b_new = b_new.to(dtype=torch.float32 if in_fp32(f"{name}.{b_name}") else compute_dtype)
+            mod.register_buffer(b_name, b_new, persistent=b_name not in mod._non_persistent_buffers_set)
 
     _inject_2d_lora_adapters(
         backbone,
