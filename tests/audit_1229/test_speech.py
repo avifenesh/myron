@@ -1,0 +1,136 @@
+"""Audit 2026-12-29, group `speech`: the RNN-T loss."""
+
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from myron.backends.torch_cuda.kernels import rnnt_loss as kernel
+from myron.backends.torch_cuda.runner import TorchTrainState
+from myron.recipes.audio_mm import (
+    AudioRnntBatch,
+    StreamingFastConformerRNNT,
+    StreamingRnntRecipe,
+)
+
+N_MELS = 5
+# Clip lengths with every remainder modulo the subsampling stride of 4, and a clip of one mel frame.
+LENGTHS = (43, 42, 41, 40, 1)
+# 100 encoder frames. The last ones are further from every clip than the 64 frames of left context.
+PADDED = 400
+
+
+def _asr(n_layers: int = 3) -> StreamingFastConformerRNNT:
+    """FP64, so that a leak stands out from rounding."""
+    torch.manual_seed(0)
+    return StreamingFastConformerRNNT(
+        vocab_size=7, n_mels=N_MELS, d_encoder=16, d_pred=8, d_joint=8, n_heads=4, n_layers=n_layers
+    ).double()
+
+
+def _clips() -> list[torch.Tensor]:
+    generator = torch.Generator().manual_seed(1)
+    return [torch.randn(n, N_MELS, dtype=torch.float64, generator=generator) for n in LENGTHS]
+
+
+def _batch(clips, texts, frames: int = PADDED, fill: float = 0.0) -> AudioRnntBatch:
+    mel = torch.full((len(clips), frames, N_MELS), fill, dtype=torch.float64)
+    for row, clip in zip(mel, clips):
+        row[: len(clip)] = clip
+    width = max(1, *map(len, texts))
+    return AudioRnntBatch(
+        mel_features=mel,
+        mel_lengths=torch.tensor([len(clip) for clip in clips], dtype=torch.int32),
+        targets=torch.tensor([text + [0] * (width - len(text)) for text in texts], dtype=torch.int32),
+        target_lengths=torch.tensor([len(text) for text in texts], dtype=torch.int32),
+    )
+
+
+def _recipe(model: StreamingFastConformerRNNT, train=(), slices=None) -> StreamingRnntRecipe:
+    return StreamingRnntRecipe(lambda: model, train, slices or {}, lookahead_choices=(3,))
+
+
+# ---------------------------------------------------------------------------
+# RC2-3: the loss passed torchaudio the lattice at the padded size of the whole batch.
+# ---------------------------------------------------------------------------
+
+
+def _checked_rnnt_loss(*, logits, targets, logit_lengths, target_lengths, blank, reduction):
+    """The checks of torchaudio 2.11 (libtorchaudio/rnnt/cpu/compute.cpp and gpu/compute.cu), then a scalar DP."""
+    lengths = (logit_lengths, target_lengths)
+    assert logits.dtype == torch.float32 and all(x.dtype == torch.int32 for x in (targets, *lengths))
+    assert logits.ndim == 4 and targets.ndim == 2 and all(x.shape == logits.shape[:1] for x in lengths)
+    assert len(targets) == len(logits) and all(x.is_contiguous() for x in (logits, targets, *lengths))
+    if logits.shape[1] != max(logit_lengths):
+        raise RuntimeError("input length mismatch")
+    if logits.shape[2] != max(target_lengths) + 1:
+        raise RuntimeError("output length mismatch")
+    if targets.shape[1] + 1 != logits.shape[2]:
+        raise RuntimeError("target length mismatch")
+    assert reduction == "sum"
+    clips = zip(logits, targets, logit_lengths.tolist(), target_lengths.tolist())
+    return torch.stack([kernel._pure_torch_rnnt_loss_single(*clip, blank) for clip in clips]).sum()
+
+
+@pytest.fixture(params=["stand-in", "installed"])
+def torchaudio_calls(request, monkeypatch) -> list[tuple[int, ...]]:
+    """Shapes of the logits that reach torchaudio. The stand-in covers machines without torchaudio."""
+    if request.param == "installed":
+        functional = pytest.importorskip("torchaudio.functional")
+    else:
+        functional = SimpleNamespace(rnnt_loss=_checked_rnnt_loss)
+        monkeypatch.setitem(sys.modules, "torchaudio", SimpleNamespace(functional=functional))
+        monkeypatch.setitem(sys.modules, "torchaudio.functional", functional)
+    calls, rnnt_loss = [], functional.rnnt_loss
+
+    def record(**kwargs):
+        calls.append(tuple(kwargs["logits"].shape))
+        return rnnt_loss(**kwargs)
+
+    monkeypatch.setattr(functional, "rnnt_loss", record)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("logit_lengths", "target_lengths", "clips_per_call", "shapes"),
+    [
+        pytest.param([10, 20, 8], [2, 0, 1], 9, [(2, 10, 3, 8)], id="the longest clip is silent"),
+        pytest.param([12, 10, 9], [2, 1, 2], 9, [(3, 12, 3, 8)], id="padded past the longest clip"),
+        pytest.param(
+            [20, 18, 12, 10, 7], [1, 2, 4, 3, 2], 2, [(2, 20, 3, 8), (2, 12, 5, 8), (1, 7, 3, 8)], id="split"
+        ),
+    ],
+)
+def test_each_torchaudio_call_ends_at_its_own_longest_clip(
+    torchaudio_calls, monkeypatch, logit_lengths, target_lengths, clips_per_call, shapes
+) -> None:
+    torch.manual_seed(0)
+    n = len(logit_lengths)
+    logits, targets = torch.randn(n, 20, 5, 8), torch.randint(1, 8, (n, 4), dtype=torch.int32)
+
+    def loss_and_grad(prefer_torchaudio: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        z = logits.clone().requires_grad_()
+        lengths = (torch.tensor(x, dtype=torch.int32) for x in (logit_lengths, target_lengths))
+        loss = kernel.int32_safe_rnnt_loss(z, targets, *lengths, prefer_torchaudio_cuda=prefer_torchaudio)
+        loss.backward()
+        return loss.detach(), z.grad
+
+    loss, grad = loss_and_grad(False)
+    monkeypatch.setattr(kernel, "_INT32_MAX", 2 * clips_per_call * logits[0].numel())
+    for prefer_torchaudio in (True, False):
+        split_loss, split_grad = loss_and_grad(prefer_torchaudio)
+        torch.testing.assert_close(split_loss, loss, rtol=1e-6, atol=0)
+        torch.testing.assert_close(split_grad, grad, rtol=0, atol=1e-5)
+    assert torchaudio_calls == shapes
+
+
+def test_recipe_trains_when_the_longest_clip_is_silent(torchaudio_calls) -> None:
+    model = _asr()
+    clips = [torch.randn(40, N_MELS), torch.randn(80, N_MELS)]
+    loss, _ = _recipe(model).forward_and_loss(TorchTrainState(model=model), _batch(clips, [[2, 3], []], frames=80))
+    loss.backward()
+    assert torchaudio_calls == [(1, 10, 3, 7)]
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())

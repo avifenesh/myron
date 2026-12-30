@@ -207,10 +207,13 @@ def int32_safe_rnnt_loss(
                 ta_rnnt = None
 
         n_sp = sp_logits.shape[0]
+        t_list, u_list = sp_tlens.tolist(), sp_ulens.tolist()
         for b0 in range(0, n_sp, max_b):
             b1 = min(n_sp, b0 + max_b)
-            sub_z = sp_logits[b0:b1].float().contiguous()
-            sub_y = sp_targets[b0:b1].contiguous()
+            # torchaudio refuses a lattice or targets longer than the longest clip and transcript of the call.
+            t, u = max(t_list[b0:b1]), max(u_list[b0:b1])
+            sub_z = sp_logits[b0:b1, :t, : u + 1].float().contiguous()
+            sub_y = sp_targets[b0:b1, :u].contiguous()
             sub_tl = sp_tlens[b0:b1].contiguous()
             sub_ul = sp_ulens[b0:b1].contiguous()
 
