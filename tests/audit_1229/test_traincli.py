@@ -148,6 +148,26 @@ def test_r10_3_the_exported_adapter_has_the_reported_score(tmp_path, ema_decay, 
     assert _score(peft) == pytest.approx(getattr(rec, field), abs=1e-6)
 
 
+# R10-7: a model carries one set of Myron adapters.
+
+
+def test_r10_7_a_second_wrap_is_refused(tmp_path):
+    model = _ToyLM()
+    _train(tmp_path / "first", model=model)
+    adapters = [n for n, m in model.named_modules() if isinstance(m, LoRALinear)]
+    assert adapters == ["model.q_proj", "model.o_proj"]
+    with pytest.raises(ValueError, match="already carries LoRA"):
+        _train(tmp_path / "second", model=model)
+    for targets in ("all-linear", ("q_proj",)):
+        with pytest.raises(ValueError, match="already carries LoRA"):
+            wrap_hf_causal_lm(model, lora_targets=targets, device="cpu", gradient_checkpointing=False, load_tokenizer=False)
+    # The refusal leaves the first wrap as it was.
+    assert [n for n, m in model.named_modules() if isinstance(m, LoRALinear)] == adapters
+    assert {n for n, p in model.named_parameters() if p.requires_grad} == {
+        f"{name}.{part}" for name in adapters for part in ("lora_a", "lora_b")
+    }
+
+
 # R10-8: rows without a supervised token are counted, and an eval slice does not vanish.
 
 LONG = " ".join(f"word{i}" for i in range(90))

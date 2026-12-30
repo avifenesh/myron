@@ -279,6 +279,12 @@ def wrap_hf_causal_lm(
             kw["attn_implementation"] = attn_implementation
         model = load_hf_causal_or_vlm_pretrained(base_model_id, dtype=dtype, **kw).to(device)
     else:
+        if lora_r > 0 and any(isinstance(m, LoRALinear) for m in model_or_id.modules()):
+            raise ValueError(
+                "the model already carries LoRA adapters: new ones would train on top of them, and PEFT cannot load the "
+                "nested export. Pass a freshly loaded model, or keep the first wrapper and give it another adapter with "
+                "load_peft_pretrained()"
+            )
         model = model_or_id.to(device)
         cfg = getattr(model, "config", None)
         base_model_id = str(getattr(cfg, "_name_or_path", "") or "")
