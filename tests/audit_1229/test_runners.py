@@ -496,6 +496,28 @@ def test_mlx_evaluates_in_eval_mode_and_trains_in_training_mode(mx, tmp_path, bu
     assert len(recipe.scores) == 3
 
 
+def test_mlx_keeps_the_modules_that_a_recipe_put_in_eval_mode(mx, tmp_path):
+    """Review of 30 December: train() on the whole model moved the BatchNorm statistics of a frozen encoder."""
+    import mlx.nn as mnn
+
+    class Recipe(_Modes):
+        def build_state(self, cfg):
+            self.encoder = mnn.Sequential(mnn.Linear(4, 4), mnn.BatchNorm(4))
+            self.encoder.freeze()
+            self.encoder.eval()
+            self.model = mnn.Sequential(self.encoder, mnn.Linear(4, 3), mnn.Dropout(0.5))
+            return MlxTrainState(model=self.model)
+
+        def forward_and_loss(self, state, batch):
+            assert [m.training for m in (state.model, *state.model.layers)] == [True, False, True, True]
+            return (state.model(batch) - 1.0).square().mean(), {}
+
+    recipe = Recipe()
+    MlxEngineRunner(_mlx_cfg(tmp_path, total_steps=4, eval_every=2)).run(recipe)
+    assert not any(m.training for m in recipe.encoder.modules())
+    assert recipe.encoder.layers[1].running_mean.tolist() == [0.0] * 4
+
+
 def test_mlx_resume_and_best_keep_batchnorm_statistics(mx, tmp_path):
     """R4-8: eval mode reads the running statistics, so a resume and best/ must hold them."""
     whole, first, second = _Modes(), _Modes(), _Modes()

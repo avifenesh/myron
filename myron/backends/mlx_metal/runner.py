@@ -340,7 +340,7 @@ class MlxEngineRunner:
             def run_eval() -> None:
                 if not eval_streams:
                     return
-                was_training = state.model.training
+                modes = [(module, module.training) for module in state.model.modules()]
                 state.model.eval()
                 res: dict[str, SliceMetric] = {}
                 for s_name, s_batches in eval_streams.items():
@@ -351,13 +351,15 @@ class MlxEngineRunner:
                     _atomic_save_safetensors(
                         self.cfg.run_dir / "best" / "weights.safetensors", _model_arrays(state.model)
                     )
-                if was_training:
-                    state.model.train()
+                for module, training in modes:  # A parent comes before its children, and train() sets those too.
+                    if module.training != training:
+                        module.train(training)
 
             has_step0_scores = saved is not None and saved["gate"]["step0"] is not None
             if step == 0 and eval_streams and not has_step0_scores:
                 run_eval()
-            state.model.train()
+            if not state.model.training:  # As mlx_lm.load returns it. Otherwise each module keeps the recipe's mode.
+                state.model.train()
 
             target_step = (
                 min(self.cfg.total_steps, self.cfg.stop_at_step)
