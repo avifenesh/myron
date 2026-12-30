@@ -41,7 +41,7 @@ class EncodedChatExample:
 
 
 class EncodedChatDataset(list):
-    """List of EncodedChatExample; `skipped_rows` holds (row_id, reason) for rows that raised during tokenization."""
+    """List of EncodedChatExample; `skipped_rows` holds (row_id, reason) for the rows left out of it."""
 
     skipped_rows: list[tuple[str, str]]
 
@@ -539,17 +539,18 @@ def tokenize_chat_dataset(
     are conditioned on a masked empty reasoning prefix (`<think>\\n</think>\\n` or `<|content_thinking|>\\n<|end_message|><|message_model|><|content_text|>`)
     so teacher-forced validation NLL scores $P(\\text{payload} \\mid \\text{prompt}, \\text{end\\_think})$.
 
-    A row that raises (template error, a turn that cannot be aligned exactly) is skipped, counted in the
-    returned list's `skipped_rows` and reported with a warning; it never aborts the dataset.
+    A row that raises (template error, a turn that cannot be aligned exactly) or has no supervised token (no
+    assistant turn, or a prompt that fills `max_length`) is skipped, counted in the returned list's `skipped_rows`
+    and reported with a warning; it never aborts the dataset.
     """
     raw_rows = load_jsonl_rows(rows_or_path)
     encoded_out = EncodedChatDataset()
     structured_tmpl = _uses_structured_reasoning_template(tokenizer)
 
-    def _encode_row(idx: int, row: Mapping[str, Any]) -> EncodedChatExample | None:
+    def _encode_row(idx: int, row: Mapping[str, Any]) -> EncodedChatExample:
         msgs = [_split_think_tags_if_needed(m, structured_tmpl) for m in normalize_chat_messages(row, default_system=default_system)]
         if not any(m["role"] == "assistant" for m in msgs):
-            return None
+            raise ValueError("no assistant turn")
 
         row_tpl_kw: dict[str, Any] = dict(chat_template_kwargs or {})
         if isinstance(row.get("chat_template_kwargs"), Mapping):
@@ -657,7 +658,7 @@ def tokenize_chat_dataset(
         lbl_clip = labels[:max_length]
         act = sum(1 for x in lbl_clip if x != -100)
         if act < 1 or len(ids_clip) < 2:
-            return None
+            raise ValueError(f"no supervised token within max_length={max_length}")
 
         s_name = str(row.get("slice") or "default")
         t_type = str(row.get("task_type") or "")
@@ -683,13 +684,12 @@ def tokenize_chat_dataset(
             rid = str(row.get("id") or row.get("task_id") or f"row_{idx:05d}")
             skipped.append((rid, f"{type(exc).__name__}: {exc}"))
             continue
-        if ex is not None:
-            encoded_out.append(ex)
+        encoded_out.append(ex)
     encoded_out.skipped_rows = skipped
     if skipped:
         warnings.warn(
-            f"tokenize_chat_dataset: skipped {len(skipped)}/{len(raw_rows)} rows that could not be tokenized "
-            f"exactly; first: {skipped[0][0]}: {skipped[0][1][:200]}",
+            f"tokenize_chat_dataset: skipped {len(skipped)}/{len(raw_rows)} rows that have no supervised token or could "
+            f"not be tokenized exactly; first: {skipped[0][0]}: {skipped[0][1][:200]}",
             stacklevel=2,
         )
     return encoded_out
