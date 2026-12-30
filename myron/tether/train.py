@@ -1471,17 +1471,19 @@ def load_tether_train_state(
     return {k: st[k] for k in ("global_step", "epoch", "next_batch", "extra")}
 
 
-def interrupted_run(ckpt_dir: Path) -> tuple[RowSplit, bool]:
-    """The split of the run whose training state is in `ckpt_dir`, and whether it is a warm-started one."""
+def interrupted_run(ckpt_dir: Path) -> tuple[RowSplit, bool, bool]:
+    """The split of the run whose training state is in `ckpt_dir`, whether it is a warm-started one, and whether its
+    selector learns on top of the target's embeddings (`bind_target_basis`)."""
     path = str(ckpt_dir / TRAIN_STATE_FILE)
-    extra = torch.load(path, map_location="cpu", weights_only=False, mmap=True)["extra"]
+    state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    extra = state["extra"]
     if "row_split" in extra:
         split = RowSplit.from_bytes(extra["row_split"])
     else:
         gap = f"the run in {ckpt_dir} began before checkpoints named the rows behind them"
         split = RowSplit(by_position=True, gap=gap)
     # A warm-started run measures a baseline before its first step, and no other run does.
-    return split, extra.get("base_overall_exp") is not None
+    return split, extra.get("base_overall_exp") is not None, any("._pred_basis_" in name for name in state["model"])
 
 
 def tether_resume_signature(args: Any, *, grad_accum: int, total_steps: int, tok_cache_id: str) -> dict[str, Any]:
@@ -1842,7 +1844,7 @@ def main() -> None:
     tokenization, start_dir = tokenization_id(tok), args.resume_from or args.warm_start_v2
     resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
     if resume:
-        start, was_warm_started = interrupted_run(Path(args.resume_from))
+        start, was_warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
     else:
         start = RowSplit.of_checkpoint(start_dir, tokenization) if start_dir else RowSplit()
     if is_master and start.gap and not resume:
@@ -1961,8 +1963,13 @@ def main() -> None:
                 flush=True,
             )
         if resume:
-            # The interrupted run goes on with its optimizer groups, and with its frozen trunk if it had one.
+            # The interrupted run goes on with its optimizer groups, with its frozen trunk if it had one, and with the
+            # target basis of its selector, which the inference weights have folded into the codebooks.
             warm_started_v3 = was_warm_started
+            if on_target_basis and model.candidate_selector is not None:
+                model.candidate_selector.bind_target_basis(
+                    _sdev(capturer.embed_weight, device), _sdev(capturer.lm_head_weight, device)
+                )
     elif args.warm_start_v2:
         v2_sd = load_file(str(Path(args.warm_start_v2) / "model.safetensors"))
         loaded, skipped = model.warm_start_from_v2_state_dict(

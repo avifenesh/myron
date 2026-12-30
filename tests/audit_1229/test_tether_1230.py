@@ -566,28 +566,44 @@ def test_two_runs_that_need_the_same_cache_build_it_once(ranks):
 
 
 class _Drafter(torch.nn.Module):
-    """A trunk weight and a new weight, with the interface of the Tether model that main() and the checkpoints use."""
+    """A trunk weight and a new weight, and a selector for six tokens where the options ask for one. The selector and
+    the ways in and out of a checkpoint are those of the Tether model."""
 
     def __init__(self, cfg):
         super().__init__()
+        torch.manual_seed(0)
         self.pre_head_norm = torch.nn.Linear(1, 1, bias=False)
         self.attention_conv = torch.nn.Linear(1, 1, bias=False)
         for p in self.parameters():
             torch.nn.init.ones_(p)
         self.candidate_selector = self.token_feedback = None
+        if cfg.use_trilinear_selector:
+            from myron.tether.model import TrilinearCandidateSelector
+
+            self.candidate_selector = TrilinearCandidateSelector(SimpleNamespace(
+                vocab_size=6, hidden_size=4, d_draft=3, selector_rank=2, selector_top_k=2, rms_norm_eps=1e-6,
+                tether_version=cfg.tether_version))
         self.config = SimpleNamespace(save_pretrained=lambda directory: None)
 
     def build_window_bool_mask(self, *args, **kw):
         return None
 
     def forward_training(self, *args, **kw):
-        return self.pre_head_norm.weight + self.attention_conv.weight, None, None
+        out = self.pre_head_norm.weight + self.attention_conv.weight
+        if self.candidate_selector is not None:
+            previous, candidates = torch.tensor([[1, 5]]), torch.tensor([[[0, 2], [3, 4]]])
+            out = out + self.candidate_selector.score_shortlist_parallel(torch.ones(1, 2, 3), previous, candidates).sum()
+        return out, None, None
 
     def warm_start_from_v2_state_dict(self, weights, **kw):
-        return len(weights), []
+        from myron.tether.model import Qwen4TetherModel
+
+        return Qwen4TetherModel.warm_start_from_v2_state_dict(self, weights, **kw)
 
     def export_inference_state_dict(self):
-        return {"w": torch.ones(1)}
+        from myron.tether.model import Qwen4TetherModel
+
+        return Qwen4TetherModel.export_inference_state_dict(self)
 
 
 class _Tether:
@@ -627,7 +643,8 @@ class _Tether:
         for name, stand_in in dict(
             AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: self.tok),
             TeacherFeatureCapture=lambda *a, **k: SimpleNamespace(
-                ple_emb=0, lookup_ple=None, embed_weight=torch.ones(1), lm_head_weight=torch.ones(1)),
+                ple_emb=0, lookup_ple=None, embed_weight=torch.arange(24.0).view(6, 4).sin(),
+                lm_head_weight=torch.arange(24.0).view(6, 4).cos()),
             Qwen4TetherModel=_Drafter,
             extract_batch_training_tensors=extract,
             plan_epoch_batches=plan,
@@ -758,20 +775,32 @@ def test_an_interrupted_run_continues_with_its_split(tether, tmp_path, parent):
     assert not set(third.validated) & set(whole.trained)
 
 
-@pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("flags", ["", "--tether-v3", "--tether-v4 --v4-gdn"], ids=["v2", "v3", "v4"])
-def test_an_interrupted_run_ends_with_the_weights_of_an_uninterrupted_one(tether, tmp_path, flags, warm):
-    """A run that started from another drafter has its own optimizer groups, and does not train the trunk at first."""
+@pytest.mark.parametrize("start", ["nothing", "a v2 drafter", "its own kind"])
+@pytest.mark.parametrize("flags", ["", "--tether-v3", "--tether-v4 --v4-gdn", "--tether-v4 --v4-gdn --v4-selector"],
+                         ids=["v2", "v3", "v4", "v4-selector"])
+def test_an_interrupted_run_ends_with_the_weights_of_an_uninterrupted_one(tether, tmp_path, flags, start):
+    """A run that started from another drafter has its own optimizer groups, and does not train the trunk at first.
+
+    A selector that no start checkpoint has learns on top of the target's embeddings. The inference weights have the sum
+    of both, and the training state has them apart.
+    """
+    from safetensors.torch import load_file
+
+    has_selector = "v3" in flags or "selector" in flags
     flags = [*flags.split(), "--freeze-trunk-steps", 20]
-    tether(range(100), "first", *flags)
-    start = ["--warm-start-v2", tmp_path / "first" / "latest"] if warm else []
-    tether(range(400), "whole", *flags, *start)
-    tether(range(400), "part", *flags, *start, stop_after=10)
+    if start != "nothing":
+        tether(range(100), "first", *(flags if start == "its own kind" else []))
+    start_flags = [] if start == "nothing" else ["--warm-start-v2", tmp_path / "first" / "latest"]
+    tether(range(400), "whole", *flags, *start_flags)
+    tether(range(400), "part", *flags, *start_flags, stop_after=10)
     tether(range(400), "part", *flags, "--resume-from", tmp_path / "part" / "latest")
     whole, part = (torch.load(tmp_path / out / "latest" / "training_state.pt", weights_only=False)
                    for out in ("whole", "part"))
     assert whole["global_step"] == part["global_step"] == 47
-    assert whole["model"] == part["model"] and len(whole["model"]) == 2
+    assert len(whole["model"]) == (2 if not has_selector else 5 if start == "its own kind" else 9)
+    weights = [load_file(tmp_path / out / "latest" / "model.safetensors") for out in ("whole", "part")]
+    for a, b in ((whole["model"], part["model"]), weights):
+        assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
 
 
 def _split_by_position(rows, val_size):
