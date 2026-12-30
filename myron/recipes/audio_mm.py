@@ -53,7 +53,8 @@ def build_multichunk_streaming_mask(
 
     A frame t in chunk c = t // chunk_frames can attend to frame k iff:
       t - left_context_frames <= k <= (c + 1) * chunk_frames - 1 + lookahead_frames
-    Supports lookahead in {0, 3, 6, 13} (e.g. 80 / 320 / 560 / 1120 ms at 80ms subsampled frame stride).
+    With lookahead_frames > 0 every layer reads past the chunk, so the look-ahead of a stack grows with its depth.
+    For the same look-ahead at any depth make it part of the chunk: chunk_frames = look-ahead + 1, lookahead_frames = 0.
     """
     idx = torch.arange(num_frames, device=device)
     t_col = idx.unsqueeze(1)  # [T, 1]
@@ -129,11 +130,19 @@ class StreamingFastConformerRNNT(nn.Module):
         return l2.clamp(min=1).to(torch.int32)
 
     def encode(self, mel_features: Tensor, lookahead_frames: int = 3) -> Tensor:
+        """Encode mel frames [B, T_mel, F] to [B, T_enc, D], one encoder frame per 4 mel frames.
+
+        A frame sees its own chunk of lookahead_frames + 1 frames, 64 frames to the left and nothing after the chunk,
+        so the look-ahead is the same at any depth ("chunked_limited" in NeMo's cache-aware FastConformer). A chunk
+        needs its own 4 * (lookahead_frames + 1) mel frames and no later one, which is 40 / 160 / 280 / 560 ms for a
+        look-ahead of 0 / 3 / 6 / 13 at a 10 ms hop. The 3 mel frames that the two strided convolutions read past the
+        centre of a frame are part of that.
+        """
         # mel_features: [B, T_mel, F] -> Conv1d expects [B, F, T_mel]
         w_dt = self.enc_proj.weight.dtype
         x = self.subsample(mel_features.to(w_dt).transpose(1, 2)).transpose(1, 2)  # [B, T_enc, D]
         mask = build_multichunk_streaming_mask(
-            x.shape[1], chunk_frames=4, lookahead_frames=lookahead_frames, device=x.device
+            x.shape[1], chunk_frames=lookahead_frames + 1, lookahead_frames=0, device=x.device
         )
         for ln1, attn, conv, ln2, ffn in zip(
             self.enc_norms1, self.enc_attns, self.enc_convs, self.enc_norms2, self.enc_ffns

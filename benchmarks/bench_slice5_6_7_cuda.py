@@ -453,7 +453,8 @@ def run_slice6_benchmark(device: torch.device, work_dir: Path) -> dict[str, Any]
     del z_giant, y_giant
     _clear_cuda()
 
-    # 4. Multi-lookahead streaming encoder+joint throughput ({0, 3, 6, 13} = 80/320/560/1120 ms)
+    # 4. Multi-lookahead streaming encoder+joint throughput. A chunk is {0, 3, 6, 13} + 1 encoder frames of 4 mel frames
+    # each, 40/160/280/560 ms at a 10 ms hop. That includes the 3 mel frames that the strided convolutions look ahead.
     asr_bench_m = StreamingFastConformerRNNT(
         vocab_size=1024, n_mels=80, d_encoder=256, d_pred=256, d_joint=256, n_heads=4, n_layers=4
     ).to(device=device, dtype=torch.bfloat16)
@@ -473,7 +474,7 @@ def run_slice6_benchmark(device: torch.device, work_dir: Path) -> dict[str, Any]
         lookahead_rows.append(
             {
                 "lookahead_frames": la,
-                "chunk_plus_lookahead_ms_at_80ms_stride": (1 + la) * 80,
+                "chunk_ms_at_10ms_hop": (1 + la) * 40,
                 "peak_delta_gib": la_gib,
                 "median_ms": la_ms,
                 "mel_frames_per_s": round((16 * 400) / (la_ms / 1000.0)),

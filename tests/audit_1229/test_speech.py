@@ -1,4 +1,4 @@
-"""Audit 2026-12-29, group `speech`: the RNN-T loss."""
+"""Audit 2026-12-29, group `speech`: RNN-T loss and streaming encoder."""
 
 from __future__ import annotations
 
@@ -134,3 +134,39 @@ def test_recipe_trains_when_the_longest_clip_is_silent(torchaudio_calls) -> None
     loss.backward()
     assert torchaudio_calls == [(1, 10, 3, 7)]
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+# ---------------------------------------------------------------------------
+# RC2-4: the look-ahead grew with the depth, on top of a fixed chunk of 4 frames.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_layers", [1, 3])
+@pytest.mark.parametrize("lookahead", [0, 3, 6, 13])
+def test_a_chunk_needs_four_mel_frames_per_frame_at_any_depth(lookahead, n_layers) -> None:
+    model, chunk = _asr(n_layers), lookahead + 1
+    mel = torch.randn(1, 240, N_MELS, dtype=torch.float64)
+    encoded = model.encode(mel, lookahead)
+    for end in range(chunk, 60, chunk):
+        later, last = mel.clone(), mel.clone()
+        later[:, 4 * end :] = 5 * torch.randn_like(later[:, 4 * end :])
+        last[:, 4 * end - 1] += 1
+        for heard in (later, mel[:, : 4 * end]):
+            torch.testing.assert_close(model.encode(heard, lookahead)[:, :end], encoded[:, :end], rtol=0, atol=1e-10)
+        # The first frame of the chunk hears the last mel frame of the chunk.
+        assert (model.encode(last, lookahead) - encoded)[0, end - chunk].abs().max() > 1e-6
+
+
+def test_weights_from_before_the_chunk_change_load() -> None:
+    shapes = {
+        "subsample.0.weight": (16, 5, 3), "subsample.0.bias": (16,),
+        "subsample.2.weight": (16, 16, 3), "subsample.2.bias": (16,),
+        "enc_norms1.0.weight": (16,), "enc_norms2.0.weight": (16,),
+        "enc_attns.0.in_proj_weight": (48, 16), "enc_attns.0.out_proj.weight": (16, 16),
+        "enc_convs.0.weight": (16, 1, 3), "enc_convs.0.bias": (16,),
+        "enc_ffns.0.0.weight": (32, 16), "enc_ffns.0.2.weight": (16, 32),
+        "pred_emb.weight": (7, 8), "pred_rnn.weight_ih_l0": (24, 8), "pred_rnn.weight_hh_l0": (24, 8),
+        "pred_rnn.bias_ih_l0": (24,), "pred_rnn.bias_hh_l0": (24,),
+        "enc_proj.weight": (8, 16), "pred_proj.weight": (8, 8), "joint_out.weight": (7, 8), "joint_out.bias": (7,),
+    }  # fmt: skip
+    _asr(n_layers=1).load_state_dict({name: torch.zeros(shape) for name, shape in shapes.items()})
