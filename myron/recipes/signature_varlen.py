@@ -209,6 +209,9 @@ def selective_trunk_states(
 ) -> Sequence[Tensor]:
     """Capture only the requested multi-depth states + final hidden state without `output_hidden_states=True`.
 
+    Depth d is what layer d receives. The output of layer d - 1 is not always that: DeBERTa-v2 puts a
+    convolution after its first layer, and ELECTRA projects its embeddings before the first one.
+
     Falls back cleanly to `output_hidden_states=True` on custom backbones that do
     not expose a standard HF `.layers` / `.encoder.layer` stack.
     """
@@ -236,32 +239,15 @@ def selective_trunk_states(
     captured: dict[int, Tensor] = {}
     handles: list[Any] = []
 
-    if 0 in needed:
-        hook_emb = getattr(trunk, "embeddings", None)
-        if not isinstance(hook_emb, nn.Module):
-            hook_emb = emb_mod
-        if not isinstance(hook_emb, nn.Module):
-            return backbone(
-                input_ids=ids,
-                attention_mask=mask,
-                output_hidden_states=True,
-                return_dict=True,
-            ).hidden_states
+    for d in sorted(needed - {num_layers}):
         handles.append(
-            hook_emb.register_forward_hook(
-                lambda _m, _i, out: captured.__setitem__(0, out[0] if isinstance(out, tuple) else out)
+            layers[d].register_forward_pre_hook(
+                lambda _m, args, kwargs, idx=d: captured.__setitem__(
+                    idx, args[0] if args else kwargs["hidden_states"]
+                ),
+                with_kwargs=True,
             )
         )
-
-    for d in sorted(needed):
-        if 1 <= d < num_layers:
-            handles.append(
-                layers[d - 1].register_forward_hook(
-                    lambda _m, _i, out, idx=d: captured.__setitem__(
-                        idx, out[0] if isinstance(out, tuple) else out
-                    )
-                )
-            )
 
     # Ensure frozen-embedding LoRA/QLoRA trunks propagate gradients under activation checkpointing.
     need_emb_grad = (

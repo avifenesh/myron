@@ -114,9 +114,9 @@ class MultiDepthSpanReadout(nn.Module):
         if self.drop_first_token and mask.shape[1] >= 4:
             lengths = mask.sum(dim=1)
             can_drop = (lengths >= 3.0).unsqueeze(1)
-            first_col = torch.zeros_like(mask[:, :1])
-            dropped = torch.cat([first_col, mask[:, 1:]], dim=1)
-            content_mask = torch.where(can_drop, dropped, mask)
+            # The first token of the row, which is not column 0 when the row is padded on the left.
+            first = (mask > 0.0) & (mask.cumsum(dim=1) == 1.0)
+            content_mask = mask.masked_fill(first & can_drop, 0.0)
         else:
             content_mask = mask
 
@@ -464,6 +464,26 @@ class OrthogonalSignatureClassifier(nn.Module):
         return self.head(feat, meta_features=meta_features)
 
 
+def _check_head_parts(
+    head: OrthogonalSignatureHead,
+    subcenter_diversity_weight: float,
+    route_adv_weight: float,
+    prompt_purity_weight: float,
+) -> None:
+    """Refuse a loss weight whose term would silently be left out on this head."""
+    if prompt_purity_weight > 0.0 and head.adv_prompt_to_writer is None:
+        raise ValueError(
+            "prompt_purity_weight > 0 requires OrthogonalSignatureHead constructed with prompt_purity_weight > 0"
+        )
+    if subcenter_diversity_weight > 0.0 and head.sub_centers > 1 and head.subcenter_temp <= 0.0:
+        raise ValueError(
+            "subcenter_diversity_weight > 0 requires OrthogonalSignatureHead constructed with subcenter_temp > 0"
+        )
+    # A head built for one route has nothing to be invariant to, so only a head without routes is a mistake.
+    if route_adv_weight > 0.0 and head.n_routes < 1:
+        raise ValueError("route_adv_weight > 0 requires OrthogonalSignatureHead constructed with n_routes > 1")
+
+
 def compute_orthogonal_signature_loss(
     model: OrthogonalSignatureClassifier,
     batch: SignatureBatch,
@@ -480,11 +500,18 @@ def compute_orthogonal_signature_loss(
     route_adv_weight: float = 0.0,
     prompt_purity_weight: float = 0.0,
     hard_pair_boost: Tensor | None = None,
+    route_pos_boost: float = 1.0,
+    ortho_proj_weight: float = 0.0,
 ) -> tuple[Tensor, dict[str, float]]:
-    if prompt_purity_weight > 0.0 and model.head.adv_prompt_to_writer is None:
-        raise ValueError(
-            "prompt_purity_weight > 0 requires OrthogonalSignatureHead constructed with prompt_purity_weight > 0"
-        )
+    """The default loss, plus opt-in terms that are off until their weight is set.
+
+    `route_pos_boost` weights same-class pairs from two known routes in the contrastive term.
+    `ortho_proj_weight` acts on the share of each prompt direction that lies along the signature
+    directions (logged as `ortho_overlap`, 0 to about 1). `ortho_weight` holds the mean over all
+    pairs of directions, which is that share divided by `sig_dim`, next to the adversary term, so it
+    barely constrains the two projections.
+    """
+    _check_head_parts(model.head, subcenter_diversity_weight, route_adv_weight, prompt_purity_weight)
     cos_sim, sim_sub, u_sig, u_prompt = model.forward_subcenters(
         batch.input_ids,
         batch.attention_mask,
@@ -518,21 +545,32 @@ def compute_orthogonal_signature_loss(
         label_smoothing=label_smoothing,
     )
 
-    # 1b. Opt-in anti-collapse subcenter mutual diversity + batch load-balance
+    # 1b. How each class uses its own sub-centres. Sub-centre m of one class has nothing to do with
+    # sub-centre m of another, so rows are averaged within their class and never across classes.
+    true_sub = sim_sub[torch.arange(B, device=logits.device), batch.labels]  # [B, M]
+    if model.head.subcenter_temp > 0.0:
+        assign_p = F.softmax(true_sub / max(model.head.subcenter_temp, 0.08), dim=-1)
+    else:
+        assign_p = F.one_hot(true_sub.argmax(dim=-1), num_classes=M).float()
+    in_class = F.one_hot(batch.labels, num_classes=C).float()  # [B, C]
+    rows = in_class.sum(dim=0)  # [C]
+    sub_use = (in_class.t() @ assign_p) / rows.clamp_min(1.0).unsqueeze(1)  # [C, M]
+    several = rows >= 2.0
+
+    # Opt-in anti-collapse subcenter mutual diversity + per-class load-balance
     sub_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
-    sub_max_share = 1.0 / max(1, M)
-    if M > 1 and model.head.subcenter_temp > 0.0 and subcenter_diversity_weight > 0.0:
+    if M > 1 and subcenter_diversity_weight > 0.0:
         proto_norm = F.normalize(model.head.prototypes.float(), dim=-1)  # [C, M, Ds]
         proto_gram = torch.einsum("cmd,cnd->cmn", proto_norm, proto_norm)
         off_mask = ~torch.eye(M, dtype=torch.bool, device=logits.device)
         sub_repel = F.relu(proto_gram[:, off_mask] - 0.35).pow(2).mean()
 
-        true_sub = sim_sub[torch.arange(B, device=logits.device), batch.labels]  # [B, M]
-        assign_p = F.softmax(true_sub / max(model.head.subcenter_temp, 0.08), dim=-1)
-        mean_assign = assign_p.mean(dim=0).clamp_min(1e-6)
-        load_balance = (mean_assign * (mean_assign * float(M)).log()).sum()
+        use = sub_use.clamp_min(1e-6)
+        uneven = (use * (use * float(M)).log()).sum(dim=1)  # 0 when even, log M on one sub-centre
+        # n rows reach at most n sub-centres, so that much unevenness is not a collapse.
+        unavoidable = (float(M) / rows.clamp(1.0, float(M))).log()
+        load_balance = (F.relu(uneven - unavoidable) * several).sum() / several.sum().clamp_min(1)
         sub_loss = sub_repel + 0.6 * load_balance
-        sub_max_share = float(mean_assign.max().detach().item())
 
     # 2. Supervised Contrastive loss in u_sig space (default matches 8b865ce formula; signed mode is opt-in)
     supcon_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
@@ -560,10 +598,10 @@ def compute_orthogonal_signature_loss(
         has_pos = same_cls.any(dim=1)
         if has_pos.any():
             log_prob = sim_mat - torch.logsumexp(boosted_sim, dim=1, keepdim=True)
-            if batch.route_ids is not None:
+            if batch.route_ids is not None and route_pos_boost != 1.0:
                 valid_r = (batch.route_ids >= 0).unsqueeze(0) & (batch.route_ids >= 0).unsqueeze(1)
                 diff_r = (batch.route_ids.unsqueeze(0) != batch.route_ids.unsqueeze(1)) & valid_r
-                pos_w = same_cls.float() * torch.where(diff_r, 2.0, 1.0)
+                pos_w = same_cls.float() * torch.where(diff_r, route_pos_boost, 1.0)
                 pos_sum = pos_w.sum(dim=1).clamp_min(1.0)
                 row_loss = -(log_prob.masked_fill(~same_cls, 0.0).mul(pos_w).sum(dim=1) / pos_sum)
             else:
@@ -591,7 +629,7 @@ def compute_orthogonal_signature_loss(
             p_row = -(p_log_prob.masked_fill(~same_pg, 0.0).sum(dim=1) / p_cnt)
             prompt_loss = p_row[has_pg_pos].mean()
 
-    # 4. Strict Subspace Orthogonality + Cross-Covariance + GRL Disentanglement
+    # 4. Projection overlap + Cross-Covariance + GRL Disentanglement
     w_ortho = model.head.orthogonality_penalty()
     u_sig_c = u_sig - u_sig.mean(dim=0, keepdim=True)
     u_prm_c = u_prompt - u_prompt.mean(dim=0, keepdim=True)
@@ -608,7 +646,10 @@ def compute_orthogonal_signature_loss(
         + ortho_weight * ortho_total
     )
 
-    # (b) Opt-in subcenter diversity, prompt-purity GRL, and route-invariance GRL
+    # (b) Opt-in projection overlap, subcenter diversity, prompt-purity GRL, and route-invariance GRL
+    overlap = w_ortho * model.head.sig_dim
+    if ortho_proj_weight > 0.0:
+        total = total + ortho_proj_weight * overlap
     if subcenter_diversity_weight > 0.0:
         total = total + subcenter_diversity_weight * sub_loss
     if prompt_purity_weight > 0.0 and model.head.adv_prompt_to_writer is not None:
@@ -633,6 +674,9 @@ def compute_orthogonal_signature_loss(
             acc18 = float((pred18 == batch.labels[target_mask]).float().mean().item())
         else:
             acc18 = 0.0
+        # The largest share one sub-centre has of its class, over the classes with several rows in the batch.
+        counted = torch.where(several.any(), several, rows > 0.0).float()
+        sub_max_share = float(((sub_use.max(dim=1).values * counted).sum() / counted.sum()).item())
 
     metrics = {
         "loss": float(total.detach().item()),
@@ -640,6 +684,7 @@ def compute_orthogonal_signature_loss(
         "supcon_loss": float(supcon_loss.detach().item()),
         "prompt_loss": float(prompt_loss.detach().item()),
         "ortho_pen": float((w_ortho + cross_cov).detach().item()),
+        "ortho_overlap": float(overlap.detach().item()),
         "sub_max_share": sub_max_share,
         "scale": float(scale.detach().item()),
         "batch_acc18": acc18,
@@ -839,7 +884,13 @@ class OrthogonalSignatureRecipe:
         cavity_alpha: float = 0.0,
         cavity_sim_thr: float = 0.68,
         primary_eval_mode: str = "auto",
+        route_pos_boost: float = 1.0,
+        ortho_proj_weight: float = 0.0,
     ) -> None:
+        if primary_eval_mode not in ("auto", "raw", "suite_auto", "cavity"):
+            raise ValueError(f"primary_eval_mode must be auto, raw, suite_auto or cavity, not {primary_eval_mode!r}")
+        if primary_eval_mode == "cavity" and cavity_alpha <= 0.0:
+            raise ValueError("primary_eval_mode='cavity' needs cavity_alpha > 0; without it the score is 'raw'")
         self._state_builder = state_builder
         self._data_builder = data_builder
         self.class_weights = class_weights
@@ -854,6 +905,8 @@ class OrthogonalSignatureRecipe:
         self.route_adv_weight = route_adv_weight
         self.prompt_purity_weight = prompt_purity_weight
         self.hard_pair_boost = hard_pair_boost
+        self.route_pos_boost = route_pos_boost
+        self.ortho_proj_weight = ortho_proj_weight
         self.cavity_alpha = cavity_alpha
         self.cavity_sim_thr = cavity_sim_thr
         self.sinkhorn_alpha = sinkhorn_alpha
@@ -872,6 +925,10 @@ class OrthogonalSignatureRecipe:
         state = self._state_builder(cfg)
         policy = getattr(state.model, "training_batching", None)
         self._batching_identity = policy.identity() if isinstance(policy, SignatureBatching) else None
+        if isinstance(state.model, OrthogonalSignatureClassifier):
+            _check_head_parts(
+                state.model.head, self.subcenter_diversity_weight, self.route_adv_weight, self.prompt_purity_weight
+            )
         return state
 
     def build_data(
@@ -946,6 +1003,8 @@ class OrthogonalSignatureRecipe:
             route_adv_weight=self.route_adv_weight,
             prompt_purity_weight=self.prompt_purity_weight,
             hard_pair_boost=self.hard_pair_boost,
+            route_pos_boost=self.route_pos_boost,
+            ortho_proj_weight=self.ortho_proj_weight,
         )
 
     def evaluate_slice(
@@ -999,6 +1058,8 @@ class OrthogonalSignatureRecipe:
         Z, Up, Y = Z[valid], Up[valid], Y[valid]
         if len(Y) == 0:
             return SliceMetric(score=float("nan"), count=0)
+        if not (np.isfinite(Z).all() and np.isfinite(Up).all()):
+            return SliceMetric(score=float("nan"), count=int(len(Y)))  # argmax over NaN would score class 0
 
         z_shift = Z - Z.max(axis=1, keepdims=True)
         lp_raw = z_shift - np.log(np.exp(z_shift).sum(axis=1, keepdims=True))
