@@ -927,6 +927,8 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
         return f"Verification failed ({info.get('reason', 'mismatch')}). Re-verify step by step and emit the exact required format."
 
     comp_models = tuple(m.strip() for m in args.compaction_models.split(",") if m.strip())
+    if comp_models and args.cot_max_words <= 0:
+        print("[harvest] --compaction-models does nothing without --cot-max-words: every trace stays as written", file=sys.stderr)
     if args.max_turns < 1:
         raise ValueError(f"--max-turns must be >= 1, got {args.max_turns}")
     # One verification turn per ladder entry: greedy first, then 0.25 hotter per retry (capped at 1.0).
@@ -1255,7 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
         "traces again and retries items whose calls failed or that were rejected under other teacher settings",
     )
     p_hv.add_argument("--model", default="qwen4-max", help="Comma-separated teacher model cascade")
-    p_hv.add_argument("--compaction-models", default="", help="Optional fast non-thinking CoT compaction model(s)")
+    p_hv.add_argument("--compaction-models", default="", help="Model(s) for the calls of --cot-max-words, also ones that are not in --model")
     p_hv.add_argument("--base-url", default="")
     p_hv.add_argument("--api-key-env", default="OPENAI_API_KEY")
     p_hv.add_argument("--qwen-subscription", action="store_true", help="Authenticate via local Qwen CLI OAuth subscription")

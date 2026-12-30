@@ -358,8 +358,7 @@ class OpenAICompatibleHarvestClient:
     def snapshot_model_telemetry(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             out: dict[str, dict[str, Any]] = {}
-            for m in self.model_cascade:
-                st = self._stats[m]
+            for m, st in self._stats.items():  # the cascade, then the compaction models that are not in it
                 pass_rate = (
                     st.verify_passes / float(st.verify_attempts)
                     if st.verify_attempts > 0
@@ -412,9 +411,14 @@ class OpenAICompatibleHarvestClient:
         excl = set(exclude_models or ())
         pref_allow = set(preferred_models or ()) if ignore_disabled_for_preferred else set()
         with self._lock:
+            cascade = self.model_cascade
+            if ignore_disabled_for_preferred:  # the compaction tier, which may name a model that does not solve
+                cascade += tuple(m for m in preferred_models or () if m not in cascade)
+                for m in cascade:
+                    self._stats.setdefault(m, _ModelBanditState())
             avail = [
                 m
-                for m in self.model_cascade
+                for m in cascade
                 if m not in self._exhausted_models
                 and (m not in self._disabled_models or m in pref_allow)
                 and m not in excl

@@ -221,6 +221,7 @@ myron harvest \
   --qwen-subscription \
   --model qwen4-max \
   --compaction-models qwen3.8-flash \
+  --cot-max-words 200 \
   --thinking-budget 1100 \
   --concurrency 12 \
   --boxed-exact \

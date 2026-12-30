@@ -273,8 +273,9 @@ def test_l6_8_an_interrupt_stops_the_calls_and_keeps_what_finished(tmp_path):
 
 @pytest.fixture
 def server():
-    """An API on localhost. Solve calls answer at once. Compaction calls stream for up to 8 s, as a slow model does."""
-    state = SimpleNamespace(solved=[], compacting=0, deltas=[SOLVED])
+    """An API on localhost. Solve calls answer at once. Compaction calls stream for up to 8 s, as a slow model does, unless
+    `compacted` has an answer for them."""
+    state = SimpleNamespace(solved=[], compacting=0, deltas=[SOLVED], compacted=None, asked=[])
     lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -286,12 +287,16 @@ def server():
             self.wfile.flush()
 
         def do_POST(self):
-            messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = request["messages"]
+            state.asked.append(("compact" if _is_compaction(messages) else "solve", request["model"]))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             try:
-                if _is_compaction(messages):
+                if _is_compaction(messages) and state.compacted:
+                    self._send(state.compacted)
+                elif _is_compaction(messages):
                     with lock:
                         state.compacting += 1
                     for _ in range(160):
@@ -404,7 +409,7 @@ def test_l6_8_a_cache_whose_last_line_was_cut_is_resumed(tmp_path, last):
     cache = tmp_path / "cache.jsonl"
     text = "\u05e9\u05dc\u05d5\u05dd 391"
     assert _harvest(lambda *a: text, 3, cache=cache).receipt.verified_admitted == 3
-    lines = cache.read_bytes()
+    lines, cut = cache.read_bytes(), _cached(cache)[-1]["prompt"]  # the workers may finish in any order
     # The first byte of a two-byte letter, or everything but the line feed.
     cache.write_bytes(lines[: lines.rfind("\u05d5".encode()) + 1] if last == "half a line" else lines[:-1])
     if last == "half a line":
@@ -413,8 +418,8 @@ def test_l6_8_a_cache_whose_last_line_was_cut_is_resumed(tmp_path, last):
     else:
         resumed = _harvest(lambda *a: text, 4, cache=cache)
     assert resumed.receipt.verified_admitted == 4
-    assert resumed.calls == (["question 2?", "question 3?"] if last == "half a line" else ["question 3?"])
-    assert [d["task_id"] for d in _cached(cache)] == ["t0", "t1", "t2", "t3"]
+    assert sorted(resumed.calls) == ([cut, "question 3?"] if last == "half a line" else ["question 3?"])
+    assert sorted(d["task_id"] for d in _cached(cache)) == ["t0", "t1", "t2", "t3"]
 
 
 def test_l6_8_a_damaged_line_in_the_middle_still_stops_the_run(tmp_path):
@@ -670,6 +675,47 @@ def test_l5_7_ordinary_files_load_as_before(tmp_path):
     path.write_bytes(b'{"a": 1}\n\n[2]\n')
     with pytest.raises(ValueError, match=r"rows.jsonl:3: expected JSON object"):
         load_jsonl_rows(path)
+
+
+# --compaction-models X was dropped without a word when X was not in --model, and the solver compacted its own traces.
+
+
+@pytest.mark.parametrize("solvers", ["solver", "solver,compactor"])
+def test_the_compaction_model_need_not_be_a_solver(tmp_path, monkeypatch, server, solvers):
+    monkeypatch.setenv("AUDIT_KEY", "x")
+    server.compacted = "<think>seventeen times twenty three is that</think>391"
+    rows = _jsonl(tmp_path / "in.jsonl", [{"id": f"t{i}", "prompt": f"question {i}?"} for i in range(2)])
+    status, out = tmp_path / "status.json", tmp_path / "out.jsonl"
+    command = [
+        "harvest", "--input-jsonl", str(rows), "--output-jsonl", str(out), "--api-key-env", "AUDIT_KEY", "--base-url", server.url,
+        "--model", solvers, "--compaction-models", "compactor", "--cot-max-words", "10", "--status-file", str(status),
+        "--concurrency", "1",
+    ]  # fmt: skip
+    assert cli.main(command) == 0
+    assert [model for kind, model in server.asked if kind == "compact"] == ["compactor"] * 2
+    if solvers == "solver":
+        assert [model for kind, model in server.asked if kind == "solve"] == ["solver"] * 2
+    assert [r["response"] for r in load_jsonl_rows(out)] == [server.compacted] * 2
+    calls = {m: t["calls"] for m, t in json.loads(status.read_text())["per_model_telemetry"].items()}
+    assert set(calls) == {"solver", "compactor"} and sum(calls.values()) == 4
+
+
+def test_a_compaction_model_that_is_gone_leaves_the_call_to_the_solver(monkeypatch):
+    client = hv.OpenAICompatibleHarvestClient("http://localhost/v1", "key", "solver")
+    names = dict(enable_thinking=False, preferred_models=("compactor",))
+    assert client._select_ordered_models(**names) == ["solver"]
+    assert client._select_ordered_models(**names, ignore_disabled_for_preferred=True) == ["compactor", "solver"]
+    client._mark_exhausted("compactor")
+    assert client._select_ordered_models(**names, ignore_disabled_for_preferred=True) == ["solver"]
+    assert client._select_ordered_models(enable_thinking=True) == ["solver"] and client.enabled_models == ("solver",)
+
+
+def test_compaction_models_without_a_word_limit_say_so(tmp_path, monkeypatch, server, capsys):
+    monkeypatch.setenv("AUDIT_KEY", "x")
+    rows = _jsonl(tmp_path / "in.jsonl", [{"id": "t0", "prompt": "question 0?"}])
+    command = ["harvest", "--input-jsonl", str(rows), "--output-jsonl", str(tmp_path / "out.jsonl"), "--api-key-env", "AUDIT_KEY"]
+    assert cli.main([*command, "--base-url", server.url, "--compaction-models", "compactor"]) == 0
+    assert "--compaction-models does nothing without --cot-max-words" in capsys.readouterr().err
 
 
 # L7-5: the control file in the README is the one the harvester reads, and what it cannot use is reported.
