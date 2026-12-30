@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -18,7 +19,7 @@ from myron.contracts.library_bridge import build_sha256_manifest
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import ParityReport, RunConfig, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import uniform_swa_soup
-from myron.weight_ops.wise_ft import sweep_layerwise_wise_ft
+from myron.weight_ops.wise_ft import has_dora, sweep_layerwise_wise_ft
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class AutonomousStageChainer:
     """Runs pre-flight LeakageGuard -> sequential ValDelta-gated stages -> SWA + WiSE-FT -> SHA-256 Seal.
 
     Every stage needs eval slices: the next stage and the sealed checkpoint take only weights that passed its gate.
+    DoRA adapters cannot be mixed, so a chain with them seals its last stage without the soup and the sweep.
     """
 
     def __init__(
@@ -71,6 +73,11 @@ class AutonomousStageChainer:
         final_parity_fn: Callable[[dict[str, Tensor]], ParityReport] | None = None,
     ) -> ChainedPipelineReceipt:
         t0 = time.perf_counter()
+        for st_spec in stages:
+            if st_spec.config.eval_every <= 0:
+                raise ValueError(
+                    f"Stage {st_spec.name!r} has eval_every={st_spec.config.eval_every}, so nothing it trains could pass its gate"
+                )
         self.output_root.mkdir(parents=True, exist_ok=True)
 
         # 1. Pre-Flight Zero-Leakage Corpus Audit before spending 1 GPU millisecond
@@ -89,14 +96,15 @@ class AutonomousStageChainer:
         for st_spec in stages:
             recipe = st_spec.recipe_factory(prev_best_weights)
             runner = CudaEngineRunner(st_spec.config)
+            runner.needs_eval = True
             st_rec: StageReceipt = runner.run(recipe)
             stage_summaries[st_spec.name] = asdict(st_rec)
 
             prev_best_weights = st_spec.config.run_dir / "best" / "weights.pt"
             if not prev_best_weights.exists():
                 raise RuntimeError(
-                    f"Stage {st_spec.name!r} left no {prev_best_weights}: no evaluation passed its validation gate "
-                    "(a recipe without eval slices never has one), so there is nothing to pass on or seal"
+                    f"Stage {st_spec.name!r} left no {prev_best_weights}: no evaluation passed its validation gate, "
+                    "so there is nothing to pass on or seal"
                 )
             collected_best_sds.append(torch.load(prev_best_weights, map_location="cpu", weights_only=True))
 
@@ -104,8 +112,16 @@ class AutonomousStageChainer:
         winner_alphas: Mapping[str, float] | None = None
 
         # 3. Optional Post-Stage SWA Soup + Layer-Wise WiSE-FT Pareto Sweep
+        can_mix = not any(map(has_dora, collected_best_sds))
+        if wise_ft_grid is not None and not can_mix:
+            warnings.warn(
+                "This chain has DoRA adapters, which cannot be mixed: the best weights of its last stage are sealed, "
+                "without the soup and the WiSE-FT sweep",
+                stacklevel=2,
+            )
         if (
-            base_state_dict_fn is not None
+            can_mix
+            and base_state_dict_fn is not None
             and wise_ft_grid is not None
             and group_classifier is not None
             and slice_evaluator_fn is not None

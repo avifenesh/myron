@@ -763,47 +763,77 @@ class AsyncLLM:
 # ---------------------------------------------------------------------------
 
 
-def test_chain_refuses_a_stage_that_left_no_gated_weights(tmp_path):
-    """A recipe without eval slices never writes best/, and the next stage would silently start from the base."""
+class _ChainLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.emb, self.head = nn.Embedding(24, 24), nn.Linear(24, 24, bias=False)
+        self.q_proj = nn.Linear(24, 24, bias=False)
+
+    def forward_hidden(self, x):
+        return F.silu(self.q_proj(self.emb(x)))
+
+
+def _chain_stage(root, name, *, slices=("g",), given=None, use_dora=False, **settings):
     from myron.adapters import inject_lora
-    from myron.fleet import AutonomousStageChainer, PipelineStageSpec
+    from myron.fleet import PipelineStageSpec
     from myron.recipes import SftBatch, SftPreferenceRecipe
 
     ids = torch.randint(0, 24, (4, 12), generator=torch.Generator().manual_seed(3))
     batch = SftBatch(input_ids=ids, labels=ids)
 
-    class LM(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.emb, self.head = nn.Embedding(24, 24), nn.Linear(24, 24, bias=False)
-            self.q_proj = nn.Linear(24, 24, bias=False)
-
-        def forward_hidden(self, x):
-            return F.silu(self.q_proj(self.emb(x)))
-
-    given = []
-
-    def stage(name, slices):
-        def factory(prev):
+    def factory(prev):
+        if given is not None:
             given.append((name, prev))
 
-            def build():
-                m = LM()
-                inject_lora(m, target_suffixes=("q_proj",), rank=4, alpha=8.0)
-                if prev is not None:
-                    m.load_state_dict(torch.load(prev, weights_only=True))
-                return m, m.forward_hidden, m.head.weight
+        def build():
+            torch.manual_seed(0)
+            m = _ChainLM()
+            inject_lora(m, target_suffixes=("q_proj",), rank=4, alpha=8.0, use_dora=use_dora)
+            if prev is not None:
+                m.load_state_dict(torch.load(prev, weights_only=True))
+            return m, m.forward_hidden, m.head.weight
 
-            return SftPreferenceRecipe(model_builder=build, train_batches=[batch], eval_slices=slices, chunk_size=32)
+        return SftPreferenceRecipe(
+            model_builder=build, train_batches=[batch], eval_slices=dict.fromkeys(slices, [batch]), chunk_size=32
+        )
 
-        cfg = RunConfig(run_dir=tmp_path / name, total_steps=2, eval_every=1, ckpt_every=1)
-        return PipelineStageSpec(name, cfg, factory)
+    cfg = {"total_steps": 2, "eval_every": 1, "ckpt_every": 1, "lr": 1e-2} | settings
+    return PipelineStageSpec(name, RunConfig(run_dir=root / name, **cfg), factory)
 
+
+def test_chain_refuses_a_stage_that_would_leave_no_gated_weights(tmp_path):
+    """A recipe without eval slices never writes best/, and the next stage would silently start from the base.
+
+    Review of 30 December: the refusal came only after the stage had trained.
+    """
+    from myron.fleet import AutonomousStageChainer
+
+    given = []
     chain = AutonomousStageChainer("p", tmp_path / "out")
-    with pytest.raises(RuntimeError, match="s1_no_eval"):
-        chain.execute([stage("s1_no_eval", {}), stage("s2", {"g": [batch]})])
-    assert given == [("s1_no_eval", None)], "a later stage ran without the first one's weights"
-    assert not (tmp_path / "out" / "sealed_checkpoint").exists()
+    with pytest.raises(ValueError, match="eval slices"):
+        chain.execute([_chain_stage(tmp_path, "s1", slices=(), given=given), _chain_stage(tmp_path, "s2", given=given)])
+    assert given == [("s1", None)], "a later stage ran without the first one's weights"
+    with pytest.raises(ValueError, match="s2.*eval_every"):
+        chain.execute([_chain_stage(tmp_path, "s1", given=given), _chain_stage(tmp_path, "s2", given=given, eval_every=0)])
+    assert len(given) == 1
+    assert not list(tmp_path.rglob("*.pt")) and not (tmp_path / "out" / "sealed_checkpoint").exists()
+
+
+@pytest.mark.parametrize("n_stages", [1, 2])
+def test_a_dora_chain_seals_its_last_stage_without_the_sweep(tmp_path, n_stages):
+    """Review of 30 December: DoRA adapters cannot be mixed, and the chain said so after every stage had trained."""
+    from myron.fleet import AutonomousStageChainer
+    from myron.protocol import SliceMetric, SliceScores
+
+    stages = [_chain_stage(tmp_path, f"s{i}", use_dora=True) for i in range(n_stages)]
+    with pytest.warns(UserWarning, match="DoRA"):
+        receipt = AutonomousStageChainer("p", tmp_path / "out").execute(
+            stages, lambda: {}, [{"g": 0.5}], lambda key: "g", lambda sd: SliceScores(1, 1.0, {"g": SliceMetric(1.0, 4)})
+        )
+    assert receipt.wise_ft_winner_alphas is None
+    sealed = torch.load(tmp_path / "out/sealed_checkpoint/v1/data/weights.pt", weights_only=True)
+    last = torch.load(tmp_path / f"s{n_stages - 1}/best/weights.pt", weights_only=True)
+    assert sealed.keys() == last.keys() and all(torch.equal(sealed[k], last[k]) for k in last)
 
 
 class _BestOnlyRunner:

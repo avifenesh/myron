@@ -288,6 +288,7 @@ class CudaEngineRunner:
         self._partial: PartialResume | None = None
         self._world_size = 1
         self._legacy_rng: dict[str, Any] | None = None
+        self.needs_eval = False  # For a caller that goes on from best/, which only an evaluation writes.
 
     def _export(self, model: nn.Module) -> tuple[dict[str, torch.Tensor], bool]:
         if self._partial is not None:
@@ -675,6 +676,8 @@ class CudaEngineRunner:
                 train_stream, eval_streams = recipe.build_data(self.cfg)
                 if eval_streams:
                     check_primary_metric(self.cfg.primary_metric, eval_streams.keys())
+                elif self.needs_eval:
+                    raise ValueError("The recipe has no eval slices, so none of its weights could pass the validation gate")
                 self._optimizer_key = (
                     optimizer_identity(state.model, optimizer)
                     if self.cfg.torch_strict_optimizer_resume is True

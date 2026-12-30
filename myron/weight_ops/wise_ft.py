@@ -27,6 +27,11 @@ _LORA_NAME = re.compile(
 _DORA_MAGNITUDE_KEY = re.compile(r"(^|\.)(dora_m|lora_magnitude_vector)(\.|$)")
 
 
+def has_dora(state_dict: Iterable[str]) -> bool:
+    """Tell if any of these keys is a DoRA magnitude."""
+    return any(_DORA_MAGNITUDE_KEY.search(key) for key in state_dict)
+
+
 def _lora_factor(key: str) -> str | None:
     """Return "A" or "B" for a LoRA factor and None for any other tensor. Refuse adapters with no exact merge here."""
     if _DORA_MAGNITUDE_KEY.search(key):
