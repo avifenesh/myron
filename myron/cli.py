@@ -1023,6 +1023,7 @@ def _cmd_data_mark(args: argparse.Namespace) -> int:
         teacher_quantization=args.teacher_quantization,
         logit_softcap=args.logit_softcap,
         source_dataset_path=(args.source_dataset or None),
+        accept_findings=args.accept_findings,
         languages=langs,
         licences=lics,
         quality_tier=args.quality_tier,
@@ -1304,6 +1305,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--teacher-quantization", default="")
     p_dm.add_argument("--logit-softcap", type=float, default=None)
     p_dm.add_argument("--source-dataset", default="", help="Source JSONL or asset directory. Records its SHA-256; for Top-K shards its rows also decide the thinking policy")
+    p_dm.add_argument(
+        "--accept-findings", action="append", default=[], metavar="GLOB",
+        help="Files that you have checked yourself: what the secret scan reports in them goes into MANIFEST.json instead of stopping the mark. Repeatable",
+    )
     p_dm.add_argument("--languages", default="", help="Comma-separated ISO codes or language names")
     p_dm.add_argument("--licences", default="", help="Comma-separated licence identifiers")
     p_dm.add_argument("--quality-tier", default="verified")

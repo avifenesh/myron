@@ -6,6 +6,8 @@ ceiling relief, and post-use cleanup of ephemeral distillation shards.
 from __future__ import annotations
 
 import dataclasses
+import filecmp
+import fnmatch
 import functools
 import hashlib
 import io
@@ -18,7 +20,7 @@ import tarfile
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,9 @@ CANONICAL_KIND_MAP: dict[str, str] = {
     "receipts": "receipts",
     "harness": "harness",
 }
+
+# Held-out data does not belong in the folders where a training job looks for its input.
+_TRAINABLE_KINDS = frozenset({"datasets", "corpora"})
 
 # Keep the original import path for clients inspecting the role vocabulary.
 HELD_OUT_SPLITS = leak_guard.HELD_OUT_SPLITS
@@ -87,6 +92,7 @@ _GOVERNANCE_ROOT_MARKERS: frozenset[str] = frozenset(
         METADATA_STUB_GZ,
     }
 )
+_STUB_ARCHIVES = (METADATA_STUB_ZST, METADATA_STUB_GZ)
 # A directory with one of these is an asset of its own, whatever directory it sits in.
 _ASSET_MARKERS = frozenset({NEVER_TRAIN_MARKER, SEALED_MARKER, EPHEMERAL_DISTILL_MARKER, "MANIFEST.json"})
 # What capture_topk_shards and the external packers call their files, for a capture that never got to list them.
@@ -272,6 +278,32 @@ def _holds_unread_rows(path: Path) -> bool:
         stream.seek(0)
         first, second = stream.readline().strip(), stream.readline().strip()
         return first.startswith(b"{") and first.endswith(b"}") and second.startswith(b"{")
+
+
+def _sort_findings(
+    root: Path, hits: Sequence[str], accepts: Callable[[str], bool]
+) -> tuple[list[str], dict[str, list[str]]]:
+    """The secret scan's findings that stand, and by file those in files whose findings somebody has checked."""
+    standing: list[str] = []
+    accepted: dict[str, list[str]] = {}
+    for hit in hits:
+        parts = hit.split(":")  # A file name can hold a colon too.
+        names = (":".join(parts[:n]) for n in range(len(parts) - 1, 0, -1))
+        name = next((n for n in names if os.path.lexists(root / n)), "")
+        if name and accepts(name):
+            accepted.setdefault(name, []).append(hit[len(name) + 1 :])
+        else:
+            standing.append(hit)
+    return standing, accepted
+
+
+def _accepted_files(root: Path) -> frozenset[str]:
+    """The files whose findings were accepted when the asset was marked. Its manifest pins the bytes that were checked."""
+    try:
+        doc = json.loads((root / "MANIFEST.json").read_text(encoding="utf-8"))
+        return frozenset(doc["metadata"]["secret_scan"]["accepted"]) if "files" in doc else frozenset()
+    except (KeyError, TypeError, ValueError, OSError):
+        return frozenset()
 
 
 def _scan_problems(hits: Sequence[str]) -> list[str]:
@@ -730,6 +762,7 @@ def mark_asset(
     teacher_quantization: str = "",
     logit_softcap: float | None = None,
     source_dataset_path: str | Path | None = None,
+    accept_findings: Sequence[str] = (),
     languages: Sequence[str] = (),
     licences: Sequence[str] = (),
     quality_tier: str = "verified",
@@ -740,6 +773,10 @@ def mark_asset(
 
     `thinking_policy` holds an asset to its own rows, and Top-K shards to the rows they came from: those of
     `source_dataset_path`, or without one the profile recorded by the capture or by the last mark that named a source.
+
+    `accept_findings` are globs of files that you have checked yourself, such as a git pack that the secret scan cannot
+    open. What the scan reports in them goes into the manifest instead of stopping the mark, and `verify_asset` and
+    `seal_asset` accept it for the same bytes.
     """
     root = Path(asset_dir)
     if not root.is_dir() or root.is_symlink():
@@ -749,14 +786,14 @@ def mark_asset(
 
     c_kind = canonical_kind(kind)
     ex_held_out, ex_never_train, ex_ephem = _read_existing_protections(root)
-    if held_out and c_kind != "evals":
+    if held_out and c_kind in _TRAINABLE_KINDS:
         raise ValueError(
-            f"A held-out asset needs kind 'evals', not '{c_kind}', which would file it among other data; "
+            f"Held-out data needs kind 'evals', not '{c_kind}', which would file it among data to train on; "
             "never_train protects an asset of any kind"
         )
-    if ex_held_out:
+    held_out = bool(held_out or ex_held_out or c_kind == "evals")
+    if held_out and c_kind in _TRAINABLE_KINDS:
         c_kind = "evals"  # like its other protections, a new mark cannot take this away
-    held_out = c_kind == "evals"
     never_train = bool(never_train or held_out or ex_never_train)
 
     if never_train and (ephemeral_distill or ex_ephem):
@@ -764,9 +801,16 @@ def mark_asset(
     if thinking_policy not in ("auto", "required", "forbidden"):
         raise ValueError(f"Unsupported thinking_policy '{thinking_policy}'")
 
-    clean_secrets, secret_hits = scan_for_secrets(root)
-    if not clean_secrets:
-        raise ValueError(f"Refusing to mark asset after the secret scan: {'; '.join(_scan_problems(secret_hits[:5]))}")
+    _, secret_hits = scan_for_secrets(root)
+    standing, accepted = _sort_findings(
+        root, secret_hits, lambda name: any(fnmatch.fnmatchcase(name, glob) for glob in accept_findings)
+    )
+    if standing:
+        more = f"; and {len(standing) - 5} more" if len(standing) > 5 else ""
+        raise ValueError(
+            f"Refusing to mark asset after the secret scan: {'; '.join(_scan_problems(standing[:5]))}{more}. For files "
+            "that you have checked yourself, accept_findings (--accept-findings GLOB) records this in the manifest instead"
+        )
 
     src_sha = ""
     src_thinking: dict[str, Any] | None = None
@@ -885,6 +929,8 @@ def mark_asset(
         "distillation": dist_meta,
         "provenance": prov_meta,
     }
+    if accepted:
+        meta["secret_scan"] = {"accepted": accepted}
     if extra_metadata:
         for k, v in dict(extra_metadata).items():
             if k in ("rows", "thinking", "distillation", "provenance") and isinstance(meta.get(k), dict):
@@ -948,9 +994,9 @@ def verify_asset(
         )
 
     if check_secrets:
-        ok_sec, secret_hits = scan_for_secrets(root)
-        if not ok_sec:
-            errors.extend(_scan_problems(secret_hits))
+        _, secret_hits = scan_for_secrets(root)
+        standing, _ = _sort_findings(root, secret_hits, _accepted_files(root).__contains__)
+        errors.extend(_scan_problems(standing))
 
     for m_chk in (NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER, SEALED_MARKER, "MANIFEST.json", "README.md"):
         mp_chk = root / m_chk
@@ -1197,12 +1243,22 @@ def _file_states(root: Path) -> dict[str, tuple[int, int]]:
     return {fp.relative_to(root).as_posix(): ((st := fp.lstat()).st_size, st.st_mtime_ns) for fp in files}
 
 
+def _stage_for(root: Path, use: str) -> Path:
+    """A new directory whose files can be renamed into `root`.
+
+    It is beside `root`, so that a stopped run leaves nothing in the asset, or inside when `root` is a volume of its own
+    or its parent is read-only.
+    """
+    beside = os.access(root.parent, os.W_OK | os.X_OK) and not root.is_mount()
+    return Path(tempfile.mkdtemp(prefix=f".{root.name}.{use}-", dir=root.parent if beside else root))
+
+
 def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any], archived: Mapping[str, tuple[int, int]]) -> dict[str, Any]:
     """Swap the payload of a sealed asset for a stub, and return what SEALED_ON_DRIVE.txt says in the end.
 
     Only that marker records where the payload is, so it goes in before the first file goes out, with its totals still
-    open. New files are written beside the asset and renamed into it. Whatever stops the purge, the directory is then
-    either the whole asset or a stub that `restore_sealed_asset` accepts.
+    open. New files are staged and renamed into it. Whatever stops the purge, the directory is then either the whole
+    asset or a stub that `restore_sealed_asset` accepts.
 
     `archived` is what `_file_states` found before the asset was verified and copied. A file that came in or changed
     since then has no copy, so it stops the purge.
@@ -1220,7 +1276,7 @@ def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any], archived: Mapping[st
         if not os.access(base, os.W_OK | os.X_OK):
             raise PermissionError(f"Cannot purge '{root}': no permission to delete from '{base}'")
         payload += [fp for name in names if (fp := Path(base) / name).relative_to(root).as_posix() not in keep]
-    stage = Path(tempfile.mkdtemp(prefix=f".{root.name}.seal-", dir=str(root.parent)))
+    stage = _stage_for(root, "seal")
 
     def publish(doc: dict[str, Any]) -> dict[str, Any]:
         with (stage / SEALED_MARKER).open("w", encoding="utf-8") as stream:
@@ -1247,7 +1303,7 @@ def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any], archived: Mapping[st
                 (root / SEALED_MARKER).unlink(missing_ok=True)
             raise
         for base, _, _ in os.walk(root, topdown=False):
-            if Path(base) != root and not any(Path(base).iterdir()):
+            if Path(base) not in (root, stage) and not any(Path(base).iterdir()):
                 Path(base).rmdir()
         return publish({**doc, "purged_files": len(payload), "reclaimed_bytes": reclaimed})
     finally:
@@ -1309,9 +1365,9 @@ def seal_asset(
     doc = json.loads(man_path.read_text(encoding="utf-8"))
     entry = doc.get("registry_entry", doc)
     c_kind = canonical_kind(str(entry["kind"]))
-    if ver.held_out and c_kind != "evals":
+    if ver.held_out and c_kind in _TRAINABLE_KINDS:
         raise ValueError(
-            f"Held-out asset '{root}' is recorded with kind '{c_kind}' and would be filed under {c_kind}/; mark it again with kind 'evals'"
+            f"Held-out asset '{root}' is recorded with kind '{c_kind}' and would be filed among data to train on; mark it again with kind 'evals'"
         )
     asset_id = str(entry["id"]).strip()
     version = str(entry.get("version") or "v1").strip()
@@ -1453,13 +1509,25 @@ def seal_asset(
     )
 
 
+def _refuse_to_lose(root: Path, names: Iterable[str]) -> None:
+    if lost := sorted(names):
+        raise ValueError(
+            f"'{root}' has files that came in or changed after it was sealed: {', '.join(lost[:5])}. The archive does not "
+            "have them, so move them out before the restore"
+        )
+
+
 def restore_sealed_asset(
     asset_dir: str | Path,
     *,
     remote_override: str = "",
     rclone_bin: str = "rclone",
 ) -> AssetVerificationReceipt:
-    """Stage remote payload in a sibling directory, verify pinned `manifest_sha256` and all bytes, then atomically replace the stub."""
+    """Fetch the payload, verify the pinned `manifest_sha256` and every byte, then move it into the stub's directory.
+
+    The marker that says where the payload is goes out last. Whatever stops the restore, the directory is then either a
+    stub that can be restored again or the whole asset. A file that the archive does not have as it is stops it.
+    """
     root = Path(asset_dir).resolve()
     seal_p = root / SEALED_MARKER
     if seal_p.is_symlink() or not seal_p.is_file():
@@ -1477,7 +1545,18 @@ def restore_sealed_asset(
     if not remote_uri:
         raise ValueError("No remote_uri specified in SEALED_ON_DRIVE.txt")
 
-    stage_dir = Path(tempfile.mkdtemp(prefix=f".{root.name}.restore-", dir=str(root.parent)))
+    archive = seal_doc.get("metadata_archive")
+    own = {SEALED_MARKER, "MANIFEST.json", *([archive] if archive else _STUB_ARCHIVES)}
+    present = {
+        (path := Path(base) / name).relative_to(root).as_posix(): path
+        for base, dirs, names in os.walk(root)
+        for name in (*names, *(d for d in dirs if (Path(base) / d).is_symlink()))
+    }
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    if "files" in man:  # This layout lists every file, so what is new here shows before anything is fetched.
+        _refuse_to_lose(root, present.keys() - own - {str(rec["path"]) for rec in man["files"]})
+
+    stage_dir = _stage_for(root, "restore")
     try:
         if _is_local_archive_root(remote_uri):
             src_dir = _resolve_local_archive_path(remote_uri)
@@ -1515,22 +1594,26 @@ def restore_sealed_asset(
                 "Retrieved MANIFEST.json SHA-256 does not match pinned SEALED_ON_DRIVE.txt manifest_sha256"
             )
 
-        staged_ver = verify_asset(stage_dir, check_secrets=False)
-        if not staged_ver.passed:
-            raise RuntimeError(
-                f"Restored payload failed SHA-256 verification: {'; '.join(staged_ver.errors)}"
-            )
+        intact, errors = verify_sha256_manifest(stage_dir)
+        if not intact:
+            raise RuntimeError(f"Restored payload failed SHA-256 verification: {'; '.join(errors)}")
 
-        backup_dir = Path(tempfile.mkdtemp(prefix=f".{root.name}.stub-bak-", dir=str(root.parent)))
-        backup_dir.rmdir()
-        os.replace(root, backup_dir)
-        try:
-            os.replace(stage_dir, root)
-        except Exception:
-            if not root.exists() and backup_dir.exists():
-                os.replace(backup_dir, root)
-            raise
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        payload = list(_file_states(stage_dir))
+        _refuse_to_lose(
+            root,
+            (
+                rel
+                for rel, path in present.items()
+                if rel not in own
+                and (path.is_symlink() or rel not in payload or not filecmp.cmp(path, stage_dir / rel, shallow=False))
+            ),
+        )
+        for rel in payload:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(stage_dir / rel, root / rel)
+        for name in own.difference(payload) - {SEALED_MARKER}:
+            (root / name).unlink(missing_ok=True)
+        seal_p.unlink()
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)

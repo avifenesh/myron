@@ -7,6 +7,7 @@ its remotes in a directory, plus one round trip through the installed binary on 
 
 from __future__ import annotations
 
+import errno
 import filecmp
 import hashlib
 import json
@@ -236,6 +237,8 @@ for step in range(100):
         sys.addaudithook(before_change)
         if sys.argv[2] == "seal":
             dg.seal_asset(root, remote_root=str(root.parent / "archive"), purge_local_payload=True)
+        elif sys.argv[2] == "restore":
+            dg.restore_sealed_asset(root)
         else:
             dg.clean_workspace_storage([root], dry_run=False)
         os._exit(0)
@@ -911,6 +914,97 @@ def test_R1_4_kill_before_any_step_leaves_a_whole_asset_or_a_restorable_stub(tmp
 
 
 # ---------------------------------------------------------------------------
+# Review of 30 December: a restore replaced the stub's directory, with everything that had come into it since the seal.
+# ---------------------------------------------------------------------------
+
+
+def _sealed_dataset(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    ds = tmp_path / "ds"
+    before = _three_part_dataset(ds)
+    dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    return ds, before
+
+
+@pytest.mark.parametrize("name", ["data/new_batch.jsonl", "notes.md", dg.NEVER_TRAIN_MARKER, "README.md"])
+def test_restore_does_not_drop_what_came_into_the_stub(tmp_path, monkeypatch, name):
+    ds, before = _sealed_dataset(tmp_path)
+    stub = _names(ds)
+    (ds / name).parent.mkdir(exist_ok=True)
+    (ds / name).write_text("written after the seal\n", encoding="utf-8")
+    copied = []
+    copy2 = shutil.copy2
+    monkeypatch.setattr(dg.shutil, "copy2", lambda *args, **kwargs: copied.append(args) or copy2(*args, **kwargs))
+    with pytest.raises(ValueError, match=f"{name}.*move them out"):
+        dg.restore_sealed_asset(ds)
+    assert (ds / name).read_text(encoding="utf-8") == "written after the seal\n"
+    assert _names(ds) == sorted({*stub, name}) and sorted(p.name for p in tmp_path.iterdir()) == ["archive", "ds"]
+    assert bool(copied) == (name == "README.md")  # a new file is found before anything is fetched
+    (ds / name).unlink()
+    assert dg.restore_sealed_asset(ds).passed and _hashes(ds) == before
+
+
+def test_a_stub_that_does_not_name_its_archive_restores(tmp_path):
+    ds, before = _sealed_dataset(tmp_path)
+    doc = json.loads((ds / dg.SEALED_MARKER).read_text(encoding="utf-8"))
+    del doc["metadata_archive"]
+    (ds / dg.SEALED_MARKER).write_text(json.dumps(doc), encoding="utf-8")
+    assert dg.restore_sealed_asset(ds).passed and _hashes(ds) == before
+
+
+def test_restore_does_not_write_through_a_link(tmp_path):
+    ds, _ = _sealed_dataset(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (ds / "data").symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="data.*move them out"):
+        dg.restore_sealed_asset(ds)
+    assert not any(elsewhere.iterdir())
+
+
+def test_restore_keeps_the_mode_of_the_directory(tmp_path):
+    ds, before = _sealed_dataset(tmp_path)
+    ds.chmod(0o750)
+    assert dg.restore_sealed_asset(ds).passed and _hashes(ds) == before
+    assert ds.stat().st_mode & 0o777 == 0o750
+
+
+def test_kill_before_any_step_of_a_restore_leaves_a_stub_that_restores(tmp_path):
+    _, before = _sealed_dataset(tmp_path)
+    killed = _kill_at_every_step(tmp_path, "restore")
+    assert len(killed) > 5
+    seen = [_assert_whole_or_restorable(root, before) for root in killed]
+    assert seen[0] == "sealed_stub" and seen[-1] == "verified"
+
+
+@pytest.mark.parametrize("place", ["read_only_parent", "own_volume"])
+def test_an_asset_whose_parent_cannot_be_used_is_purged_and_restored(tmp_path, monkeypatch, place):
+    home = tmp_path / "home"
+    ds, archive = home / "ds", str(tmp_path / "archive")
+    before = _three_part_dataset(ds)
+    if place == "own_volume":
+        replace = os.replace
+
+        def on_one_volume(src, dst):
+            if Path(src).is_relative_to(ds) != Path(dst).is_relative_to(ds):
+                raise OSError(errno.EXDEV, "Cross-device link")
+            replace(src, dst)
+
+        monkeypatch.setattr(Path, "is_mount", lambda self: self == ds)
+        monkeypatch.setattr(dg.os, "replace", on_one_volume)
+    elif os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    else:
+        home.chmod(0o555)
+    try:
+        receipt = dg.seal_asset(ds, remote_root=archive, purge_local_payload=True)
+        assert receipt.purged_files == 3 and dg.verify_asset(ds).status == "sealed_stub"
+        assert dg.restore_sealed_asset(ds).passed and _hashes(ds) == before
+    finally:
+        home.chmod(0o755)
+    assert [p.name for p in home.iterdir()] == ["ds"]
+
+
+# ---------------------------------------------------------------------------
 # R1-5: a failed `rclone lsf` was read as "nothing there", and the copy then replaced a published version.
 # ---------------------------------------------------------------------------
 
@@ -1138,6 +1232,63 @@ def test_a_file_that_was_not_scanned_is_not_called_a_secret(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Review of 30 December: an asset with a git pack, or with a vendored file that only looks like it holds a key, could no
+# longer be marked or sealed, with no way to say that somebody had checked the file.
+# ---------------------------------------------------------------------------
+
+_PACK = b"PACK\x00\x00\x00\x02" + bytes(24)
+_FAKE_KEY = "hf_" + "Z9y8X7w6" * 4
+
+
+def _harness(root: Path) -> Path:
+    _jsonl(root / "rows.jsonl", [_PLAIN])
+    (root / "repo/.git").mkdir(parents=True)
+    (root / "repo/.git/pack-1.pack").write_bytes(_PACK)
+    (root / "repo/hub.py").write_text(f"EXAMPLE = '{_FAKE_KEY}'\n", encoding="utf-8")
+    return root
+
+
+def test_findings_in_checked_files_are_accepted_and_recorded(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MYRON_SCRUMP_BIN", "off")
+    root, archive = _harness(tmp_path / "h"), tmp_path / "archive"
+    mark = ["data", "mark", str(root), "--id", "h", "--kind", "harness"]
+    with pytest.raises(ValueError, match="hub.py.*pack-1.pack.*--accept-findings"):
+        cli_main(mark)
+    with pytest.raises(ValueError, match="hub.py") as refused:
+        cli_main([*mark, "--accept-findings", "*.pack"])
+    assert "pack-1.pack" not in str(refused.value)
+    assert cli_main([*mark, "--accept-findings", "*.pack", "--accept-findings", "repo/hub.py"]) == 0
+    text = (root / "MANIFEST.json").read_text(encoding="utf-8")
+    assert json.loads(text)["metadata"]["secret_scan"] == {
+        "accepted": {
+            "repo/.git/pack-1.pack": ["0:not_scanned:git pack, no decoder"],
+            "repo/hub.py": ["1:huggingface_token"],
+        }
+    }
+    assert _FAKE_KEY not in text
+    report = dg.verify_asset(root)
+    assert report.passed and len(report.secret_findings) == 2
+    dg.seal_asset(root, remote_root=str(archive), purge_local_payload=True)
+    assert dg.restore_sealed_asset(root).passed
+
+
+@pytest.mark.parametrize("change", ["accepted_file", "another_file", "mark_again"])
+def test_an_accepted_finding_covers_the_bytes_that_were_checked(tmp_path, monkeypatch, change):
+    monkeypatch.setenv("MYRON_SCRUMP_BIN", "off")
+    root = _harness(tmp_path / "h")
+    dg.mark_asset(root, asset_id="h", kind="harness", accept_findings=["repo/*"])
+    if change == "mark_again":
+        with pytest.raises(ValueError, match="hub.py"):
+            dg.mark_asset(root, asset_id="h", kind="harness")
+        return
+    changed = root / ("repo/hub.py" if change == "accepted_file" else "rows.jsonl")
+    changed.write_text(changed.read_text(encoding="utf-8") + f"# {_FAKE_KEY}\n", encoding="utf-8")
+    assert not dg.verify_asset(root).passed
+    with pytest.raises(ValueError, match="Pre-seal verification failed"):
+        dg.seal_asset(root, remote_root=str(tmp_path / "archive"))
+
+
+# ---------------------------------------------------------------------------
 # R1-8: a held-out asset could carry kind 'datasets', and seal then filed it among the trainable data.
 # ---------------------------------------------------------------------------
 
@@ -1152,14 +1303,27 @@ def test_R1_8_remarked_eval_stays_an_eval_and_is_filed_as_one(tmp_path):
     assert [p.relative_to(archive).as_posix() for p in archive.glob("*/*/*")] == ["evals/ev_1/v1"]
 
 
-def test_R1_8_new_held_out_asset_of_another_kind_is_refused(tmp_path):
+@pytest.mark.parametrize("kind", ["datasets", "corpora"])
+def test_R1_8_new_held_out_asset_among_trainable_data_is_refused(tmp_path, kind):
     ho = tmp_path / "ho"
     _jsonl(ho / "rows.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
     with pytest.raises(ValueError, match="kind 'evals'"):
-        dg.mark_asset(ho, asset_id="ho_1", kind="datasets", held_out=True)
+        dg.mark_asset(ho, asset_id="ho_1", kind=kind, held_out=True)
     assert _names(ho) == ["rows.jsonl"]
     man = dg.mark_asset(ho, asset_id="ho_1", kind="datasets", never_train=True)
     assert (man["kind"], man["held_out"], man["never_train"]) == ("datasets", False, True)
+
+
+@pytest.mark.parametrize("kind", ["receipts", "checkpoints", "harness"])
+def test_a_held_out_asset_that_is_no_data_keeps_its_kind(tmp_path, kind):
+    """Review of 30 December: the receipts of a held-out eval are held out too, and are no eval."""
+    ho, archive = tmp_path / "ho", tmp_path / "archive"
+    _jsonl(ho / "scores.jsonl", [{"id": "1", "prompt": "q", "response": "a"}])
+    dg.mark_asset(ho, asset_id="ho_1", kind=kind, held_out=True)
+    man = dg.mark_asset(ho, asset_id="ho_1", kind=kind)
+    assert (man["kind"], man["held_out"], man["metadata"]["lifecycle"]) == (kind, True, "held_out_eval")
+    assert dg.verify_asset(ho).passed
+    assert dg.seal_asset(ho, remote_root=str(archive)).remote_uri == str(archive / kind / "ho_1" / "v1")
 
 
 def test_R1_8_seal_refuses_a_held_out_asset_recorded_under_another_kind(tmp_path):
