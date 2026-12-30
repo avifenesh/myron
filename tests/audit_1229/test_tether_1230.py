@@ -6,10 +6,13 @@ Every test runs Myron's own code on CPU. Only the GPU model, vLLM and the size o
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
+import itertools
 import json
 import os
 import pickle
+import random
 import runpy
 import signal
 import subprocess
@@ -18,6 +21,7 @@ import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -522,3 +526,383 @@ def test_two_runs_that_need_the_same_cache_build_it_once(ranks):
     first.proc.kill()  # the second run takes over, and its other rank does not mistake that for its own rank 0
     assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
     assert "TEACHER" in zero.said() and "TEACHER" in one.said()
+
+
+# ---------------------------------------------------------------------------
+# L4-3: which rows are held out depends on the rows, and a start checkpoint is not validated on what it has seen
+# ---------------------------------------------------------------------------
+
+
+class _Drafter(torch.nn.Module):
+    """One weight with the interface of the Tether model that main() and the checkpoints use."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.pre_head_norm = torch.nn.Linear(1, 1, bias=False)
+        self.candidate_selector = self.token_feedback = None
+        self.config = SimpleNamespace(save_pretrained=lambda directory: None)
+
+    def build_window_bool_mask(self, *args, **kw):
+        return None
+
+    def forward_training(self, *args, **kw):
+        return self.pre_head_norm.weight, None, None
+
+    def warm_start_from_v2_state_dict(self, weights, **kw):
+        return len(weights), []
+
+    def export_inference_state_dict(self):
+        return {"w": torch.ones(1)}
+
+
+class _Tether:
+    """Runs "myron tether train" on rows known by a number, with stand-ins for vLLM, the teacher and the model.
+
+    The rows come from a token cache in the format of earlier versions. Row n starts with token 1000 + n.
+    """
+
+    def __init__(self, monkeypatch, tmp_path, capsys):
+        import myron.tether.train as mod
+
+        self.mod, self.tmp, self.capsys, self.llm = mod, tmp_path, capsys, mock.MagicMock()
+        self.tok = SimpleNamespace(chat_template="x", special_tokens_map={}, get_vocab=lambda: {"a": 0})
+        self.plan = mod.plan_epoch_batches
+        batch = dict.fromkeys("anchors max_l ctx_valid bonus_emb anchor_hidden kv_padded prefix_emb bonus_ple_emb "
+                              "prefix_ple_embs bonus_ids prev2_ids prev1_ids gdn_states teacher_mixed_h target_top_ids "
+                              "target_top_lp valid_mask prefix_ids total_tokens".split(), 0)
+
+        def extract(llm, capturer, rows, **kw):
+            if len(self.now.batches) == self.now.stop_after:
+                raise KeyboardInterrupt
+            self.now.batches.append([self.number(r) for r in rows])
+            return batch
+
+        def plan(rows, *args, **kw):
+            self.now.trained += [self.number(r) for r in rows]
+            return self.plan(rows, *args, **kw)
+
+        def evaluate(model, llm, capturer, rows, **kw):
+            self.now.validated = [self.number(r) for r in rows]
+            return {"overall_expected_tokens_per_cycle": 2.0, "by_domain": {}}
+
+        monkeypatch.setenv("TETHER_STUDENT_DEVICE", "cpu")
+        monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=self.llm))
+        for name, stand_in in dict(
+            AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: self.tok),
+            TeacherFeatureCapture=lambda *a, **k: SimpleNamespace(
+                ple_emb=0, lookup_ple=None, embed_weight=torch.ones(1), lm_head_weight=torch.ones(1)),
+            Qwen4TetherModel=_Drafter,
+            extract_batch_training_tensors=extract,
+            plan_epoch_batches=plan,
+            evaluate_validation=evaluate,
+            compute_dpace_tether_loss=lambda out, *a, **k: (out.sum(), collections.defaultdict(lambda: 1.0)),
+        ).items():
+            monkeypatch.setattr(mod, name, stand_in)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=2**36))
+        monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+        self.monkeypatch = monkeypatch
+
+    @staticmethod
+    def row(n, cap, size=None):
+        """Tokens and assistant mask of row n, cut at cap. Its length is between 40 and 199 unless size is given."""
+        size = min(cap, size or 40 + n * 37 % 160)
+        return [1000 + n] * size, [False] * 8 + [True] * (size - 8)
+
+    @staticmethod
+    def number(row):
+        return row[0][0] - 1000
+
+    def __call__(self, numbers, out, *flags, cap=64, size=lambda n: None, stop_after=-1):
+        raw = [{"id": f"{place}-{n}"} for place, n in enumerate(numbers)]
+        (self.tmp / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in raw))
+        cache = f"tok_cache_{self.mod.tok_cache_key(self.tok, raw, cap)}_n{len(raw)}_L{cap}.pkl"
+        (self.tmp / cache).write_bytes(pickle.dumps([(*self.row(n, cap, size(n)), "prose", 1) for n in numbers]))
+        self.monkeypatch.setattr(sys, "argv", [
+            "train", "--model-path", "m", "--harvest-glob", str(self.tmp / "rows.jsonl"), "--cache-dir", str(self.tmp),
+            "--output-dir", str(self.tmp / out), "--max-seq-len", str(cap), "--batch-size", "8", "--epochs", "1",
+            "--eval-every", "4", "--freeze-trunk-steps", "0", *map(str, flags)])
+        self.now = SimpleNamespace(trained=[], validated=[], batches=[], stop_after=stop_after)
+        self.capsys.readouterr()
+        with contextlib.suppress(KeyboardInterrupt):
+            self.mod.main()
+        self.now.said = self.capsys.readouterr().out
+        return self.now
+
+
+@pytest.fixture
+def tether(monkeypatch, tmp_path, capsys):
+    return _Tether(monkeypatch, tmp_path, capsys)
+
+
+def test_rows_added_to_a_corpus_never_turn_training_rows_into_validation_rows(tether):
+    small = tether(range(600), "small", "--val-size", 24)
+    grown = tether([*range(600, 700), *range(600)], "grown", "--val-size", 24)
+    for run, rows in ((small, 600), (grown, 700)):
+        assert len(run.validated) == 24 and len(run.trained) == rows - 24
+        assert not set(run.validated) & set(run.trained)
+    assert not set(grown.validated) & set(small.trained)
+    assert set(grown.validated) & set(small.validated)
+
+
+@pytest.mark.parametrize("flag", ["--warm-start-v2", "--resume-from"])
+@pytest.mark.parametrize("change", ["more rows", "larger validation", "longer rows", "shorter rows"])
+def test_a_start_checkpoint_is_not_validated_on_rows_it_was_trained_on(tether, tmp_path, flag, change):
+    first = tether(range(600), "first", "--val-size", 24, cap=128)
+    start = (flag, tmp_path / "first" / "best")
+    second = {
+        "more rows": lambda: tether(range(1200), "second", *start, cap=128),
+        "larger validation": lambda: tether(range(620), "second", "--val-size", 31, *start, cap=128),
+        "longer rows": lambda: tether(range(620), "second", "--val-size", 24, *start, cap=256),
+        "shorter rows": lambda: tether(range(620), "second", "--val-size", 24, *start, cap=64),
+    }[change]()
+    assert first.trained and second.trained and second.validated
+    assert not set(second.validated) & set(first.trained)
+    assert not set(second.validated) & set(second.trained)
+    assert "Warning" not in second.said
+
+
+def test_rows_of_every_earlier_checkpoint_stay_out_of_validation(tether, tmp_path):
+    first = tether(range(500), "first")
+    second = tether(range(500, 1000), "second", "--warm-start-v2", tmp_path / "first" / "best")
+    third = tether(range(1500), "third", "--warm-start-v2", tmp_path / "second" / "best_raw")
+    assert len(third.validated) == 75
+    assert not set(third.validated) & {*first.trained, *second.trained}
+
+
+def test_a_start_checkpoint_without_a_record_gives_a_warning(tether, tmp_path):
+    from safetensors.torch import save_file
+
+    (tmp_path / "old").mkdir()
+    save_file({"w": torch.ones(1)}, tmp_path / "old" / "model.safetensors")
+    first = tether(range(600), "first", "--warm-start-v2", tmp_path / "old")
+    second = tether(range(600), "second", "--resume-from", tmp_path / "first" / "best")
+    for run in (first, second):  # what the older checkpoint has seen stays unknown for the ones after it
+        assert run.trained and run.validated
+        warning, = (line for line in run.said.splitlines() if "Warning" in line)
+        assert "validation" in warning and str(tmp_path / "old") in warning
+
+
+def test_a_start_checkpoint_with_another_chat_template_gives_a_warning(tether, tmp_path):
+    """Its rows have other token ids, so the digests cannot say which of them it was trained on."""
+    tether(range(300), "first")
+    tether.tok.chat_template = "y"
+    second = tether(range(300), "second", "--warm-start-v2", tmp_path / "first" / "best")
+    assert second.trained and any("Warning" in line and "template" in line for line in second.said.splitlines())
+
+
+def test_copies_of_a_row_stay_on_one_side(tether):
+    run = tether([n for n in range(300) for _ in range(2)], "out")
+    assert len(run.validated) == 30 and len(run.trained) == 570
+    assert not set(run.validated) & set(run.trained)
+
+
+def test_long_rows_keep_their_share_of_validation(tether):
+    run = tether(range(700), "out", cap=4096, size=lambda n: 3800 + n % 9 if n < 200 else None)
+    assert len(run.validated) == 35 and sum(n < 200 for n in run.validated) == 7
+    assert not set(run.validated) & set(run.trained)
+
+
+@pytest.mark.parametrize("parent", [False, True])
+def test_an_interrupted_run_continues_with_its_split(tether, tmp_path, parent):
+    start = ("--tether-v3",)
+    if parent:
+        tether(range(300, 800), "parent")
+        start += ("--warm-start-v2", tmp_path / "parent" / "best")
+    whole = tether(range(800), "whole", *start)
+    part = tether(range(800), "part", *start, stop_after=30)
+    rest = tether(range(800), "part", "--tether-v3", "--resume-from", tmp_path / "part" / "latest")
+    assert len(part.batches) == 30 and "Resumed exact training state" in rest.said
+    done = len(whole.batches) - len(rest.batches)
+    assert 0 < done <= 30 and part.batches[:done] + rest.batches == whole.batches
+    assert part.validated == rest.validated == whole.validated
+    third = tether(range(1200), "third", "--warm-start-v2", tmp_path / "part" / "best")
+    assert not set(third.validated) & set(whole.trained)
+
+
+def _split_by_position(rows, val_size):
+    """The split of runs before 2026-12-30: (training rows, validation rows)."""
+    rows, rng = list(rows), random.Random(20261210)
+    rng.shuffle(rows)
+    n = min(val_size, max(24, len(rows) // 20))
+    long, short = [r for r in rows if len(r[0]) >= 3800], [r for r in rows if len(r[0]) < 3800]
+    if len(long) < 64:
+        return rows[n:], rows[:n]
+    long_n = min(48, len(long) // 10, n // 5)
+    train = short[n - long_n:] + long[long_n:]
+    rng.shuffle(train)
+    return train, short[:n - long_n] + long[:long_n]
+
+
+def _batches_by_position(tether, n, size, val_size):
+    """Numbers of the rows that such a run on rows 0 to n - 1 trained on, by batch, and of those it validated on."""
+    rows = [(*tether.row(i, 4096, size(i)), "prose", 1) for i in range(n)]
+    train, val = _split_by_position(rows, val_size)
+    plan = tether.plan(train, 0, batch_size=8, max_batch_tokens=0, dp_world_size=1, grad_accum=1)
+    return [[tether.number(r) for r in batch] for batch in plan], [tether.number(r) for r in val]
+
+
+@pytest.mark.parametrize("long", [0, 100])
+def test_a_run_from_before_the_change_is_resumed_with_its_own_split(tether, tmp_path, long):
+    size = lambda n: 3800 + n % 9 if n < long else None
+    tether(range(700), "run", cap=4096, size=size)
+    latest = tmp_path / "run" / "latest"
+    state = torch.load(latest / "training_state.pt", weights_only=False)
+    state["extra"].pop("row_split", None)
+    state.update(global_step=4, next_batch=4)
+    torch.save(state, latest / "training_state.pt")
+    (latest / "training_meta.json").write_text(json.dumps({"step": 4}))
+    (latest / "row_split.npz").unlink(missing_ok=True)
+
+    batches, val = _batches_by_position(tether, 700, size, 360)
+    once = tether(range(700), "run", "--resume-from", latest, cap=4096, size=size, stop_after=10)
+    again = tether(range(700), "run", "--resume-from", latest, cap=4096, size=size)  # from step 12 of the resumed run
+    assert once.batches == batches[4:14] and again.batches == batches[12:]
+    assert once.validated == again.validated == val
+
+
+@pytest.mark.parametrize("long", [0, 100])
+def test_a_run_without_validation_trains_as_it_did_before(tether, long):
+    size = lambda n: 3800 + n % 9 if n < long else None
+    run = tether(range(700), "run", "--val-size", 0, cap=4096, size=size)
+    assert (run.batches, run.validated) == _batches_by_position(tether, 700, size, 0)
+
+
+def test_a_corpus_without_an_unseen_row_is_refused_before_the_teacher_loads(tether, tmp_path):
+    tether(range(100), "first", "--val-size", 0)
+    start = ("--warm-start-v2", tmp_path / "first" / "latest")
+    tether.llm.reset_mock()
+    with pytest.raises(ValueError, match="--val-size 0"):
+        tether(range(100), "second", *start)
+    assert not tether.llm.called
+    assert len(tether(range(100), "second", "--val-size", 0, *start).trained) == 100
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_ranks_that_split_the_corpus_differently_stop(tether, monkeypatch, same):
+    group = SimpleNamespace(all_gather_obj=lambda mine: [mine, mine if same else 0])
+    for name, stand_in in {
+        "utils": SimpleNamespace(StatelessProcessGroup=SimpleNamespace(create=lambda **kw: group)),
+        "device_communicators.pynccl": SimpleNamespace(PyNcclCommunicator=lambda *a, **k: mock.MagicMock()),
+    }.items():
+        monkeypatch.setitem(sys.modules, f"vllm.distributed.{name}", stand_in)
+    ranks = ("--dp-world-size", 2, "--dp-rank", 0, "--feedback-from-slot0")
+    if same:
+        assert tether(range(300), "out", *ranks).batches
+    else:
+        with pytest.raises(RuntimeError, match="rank"):
+            tether(range(300), "out", *ranks)
+        assert not tether.now.batches
+
+
+class _DFlash2:
+    """Runs "myron dflash2 train" on conversations known by a number, with stand-ins for the teacher and the model."""
+
+    def __init__(self, monkeypatch, tmp_path, capsys):
+        import myron.dflash2.train as mod
+
+        self.mod, self.tmp, self.capsys, self.monkeypatch = mod, tmp_path, capsys, monkeypatch
+        net, pack, tau = torch.nn.Linear(1, 1), mod.pack, itertools.count(1)
+        net.cuda = lambda: net
+
+        def packed(rows, budget):
+            self.now.append([self.number(r) for r in rows])
+            return pack(rows, budget)
+
+        for name, stand_in in dict(
+            DFlash2=lambda cfg: net,
+            load_export=lambda *a: None,
+            export_state_dict=lambda model: {"w": torch.ones(1)},
+            Teacher=lambda *a: SimpleNamespace(run=lambda rows: [(None, None)] * len(rows)),
+            seq_loss=lambda *a, **k: None,
+            evaluate=lambda *a: ([0.5], next(tau), 1.0),
+            pack=packed,
+        ).items():
+            monkeypatch.setattr(mod, name, stand_in)
+        monkeypatch.setattr(mod.D2Config, "from_json", lambda path: SimpleNamespace(taps=()))
+        from safetensors.torch import save_file
+
+        (tmp_path / "old").mkdir()
+        (tmp_path / "old" / "config.json").write_text("{}")
+        save_file({"w": torch.ones(1)}, tmp_path / "old" / "model.safetensors")
+
+    @staticmethod
+    def number(row):
+        return row["ids"][2] - 1000
+
+    @staticmethod
+    def rows(n, calls=1, domain="math", tag=None):
+        """The calls of conversation n: each repeats the first user turn, which starts with token 1000 + n."""
+        for call in range(calls):
+            prompt = [1, 5, 1000 + n, 2, *([1, 6, 7, 2, 1, 5, 8, 2] * call), 1, 6]
+            yield {"domain": domain, "thinking": True, "finish": "stop", "prompt_ids": prompt,
+                   "response_ids": [9] * 20, **({"session": tag} if tag else {})}
+
+    def __call__(self, rows, init, out, *flags):
+        (self.tmp / "shard.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.monkeypatch.setattr(sys, "argv", [
+            "train", "--target", "t", "--init", str(self.tmp / init), "--data", str(self.tmp / "shard.jsonl"),
+            "--out", str(self.tmp / out), "--budget", "200", *map(str, flags)])
+        self.now = []
+        self.capsys.readouterr()
+        self.mod.main()
+        validated, trained = self.now
+        return SimpleNamespace(validated=validated, trained=trained, said=self.capsys.readouterr().out)
+
+    def singles(self, numbers):
+        return [row for n in numbers for row in self.rows(n)]
+
+
+@pytest.fixture
+def dflash2(monkeypatch, tmp_path, capsys):
+    return _DFlash2(monkeypatch, tmp_path, capsys)
+
+
+def test_dflash2_holds_out_the_same_conversations_for_every_seed_and_corpus_size(dflash2):
+    small = dflash2(dflash2.singles(range(400)), "old", "small", "--eval-rows", 20)
+    grown = dflash2(dflash2.singles([*range(400, 500), *range(400)]), "old", "grown", "--eval-rows", 20, "--seed", 1)
+    assert len(small.validated) == len(grown.validated) == 20
+    assert not set(grown.validated) & set(small.trained) and set(grown.validated) & set(small.validated)
+
+
+@pytest.mark.parametrize("kept", ["best", "last"])
+def test_dflash2_does_not_validate_on_conversations_its_start_was_trained_on(dflash2, kept):
+    first = dflash2(dflash2.singles(range(300)), "old", "first", "--eval-rows", 20)
+    second = dflash2(dflash2.singles(range(300, 600)), f"first/{kept}", "second", "--eval-rows", 20)
+    third = dflash2(dflash2.singles(range(700)), f"second/{kept}", "third", "--eval-rows", 60)
+    assert len(third.validated) == 60 and len(third.trained) == 640
+    assert not set(third.validated) & {*first.trained, *second.trained}
+
+
+def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
+    first = dflash2(dflash2.singles(range(100)), "old", "first", "--eval-rows", 10)
+    second = dflash2(dflash2.singles(range(100)), "first/best", "second", "--eval-rows", 10)
+    for run in (first, second):
+        assert run.trained and run.validated
+        warning, = (line for line in run.said.splitlines() if "Warning" in line)
+        assert str(tmp_path / "old") in warning
+
+
+def test_dflash2_does_not_take_a_new_session_for_an_old_one_with_the_same_tag(dflash2):
+    """Every agent run numbers its sessions from s0000."""
+    sessions = lambda numbers: [r for i, n in enumerate(numbers) for r in dflash2.rows(n, 5, "agent", f"s{i:04d}")]
+    first = dflash2(sessions(range(40)), "old", "first", "--eval-rows", 20)
+    second = dflash2(sessions(range(40, 80)), "first/best", "second", "--eval-rows", 20)
+    same = dflash2(sessions(range(40)), "first/best", "same", "--eval-rows", 20)
+    for run in (first, second, same):
+        assert len(run.validated) == 20 and len(run.trained) == 180
+        assert not set(run.validated) & set(run.trained)
+    assert not set(same.validated) & set(first.trained)
+
+
+def test_dflash2_holds_out_the_only_conversation_that_is_new(dflash2):
+    dflash2(dflash2.singles(range(10)), "old", "first", "--eval-rows", 0)
+    for n in range(100, 120):
+        assert dflash2(dflash2.singles([*range(10), n]), "first/last", f"second{n}", "--eval-rows", 1).validated == [n]
+
+
+def test_dflash2_refuses_data_without_an_unseen_conversation(dflash2):
+    dflash2(dflash2.singles(range(50)), "old", "first", "--eval-rows", 0)
+    with pytest.raises(ValueError, match="--eval-rows 0"):
+        dflash2(dflash2.singles(range(50)), "first/last", "second")
+    assert len(dflash2(dflash2.singles(range(50)), "first/last", "second", "--eval-rows", 0).trained) == 50

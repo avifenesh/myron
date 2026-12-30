@@ -12,6 +12,11 @@ Key v3 upgrades (`--tether-v3`):
     modules `2x`, sparse codebooks `6x` with `weight_decay=0.0`).
   - Unassisted validation (`inject_missing_gt=False`) reporting exact autoregressive Top-16 block
     acceptance length (`expected_tokens_per_cycle == true_al`).
+
+A digest of its tokens decides whether a row is held out for validation, not its place in the corpus. So rows that are
+added later turn no training row into a validation row, unless there are more rows to hold out. Every checkpoint keeps
+the digests of its rows in `row_split.npz`, and a run that starts from a checkpoint does not validate on rows that the
+checkpoint was trained on.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ from transformers import AutoTokenizer
 
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
+from myron.contracts.row_split import SPLIT_FILE, RowSplit, hold_out, row_digest
 from myron.tether.model import (
     Qwen4TetherConfig,
     Qwen4TetherModel,
@@ -280,6 +286,14 @@ def tok_cache_key(tok: Any, raw_rows: list[dict[str, Any]], max_seq_len: int) ->
     return h.hexdigest()[:16]
 
 
+def tokenization_id(tok: Any) -> str:
+    """Names what decides a row's token ids besides the row: the code version, the tokenizer and the chat template."""
+    import hashlib
+
+    template = str(getattr(tok, "chat_template", "") or "").encode()
+    return hashlib.sha256(TOK_CACHE_VERSION.encode() + _tokenizer_fingerprint(tok) + template).hexdigest()[:16]
+
+
 def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[Any, ...] | None:
     """Tokenize one row; a row that raises comes back as `("__error__", row_id, reason)` instead of killing the pool."""
     try:
@@ -403,6 +417,83 @@ def _wait_for_tok_cache(cache: Path, rank: int, started: float) -> None:
                 state = "it has not begun" + (f", an earlier run failed: {older}" if older else "")
             print(f"[train] rank {rank} is waiting for rank 0 to write {cache} ({(now - begin) / 60:.0f} min): {state}", flush=True)
         time.sleep(1.0)
+
+
+Row = tuple[list[int], list[bool], str, int]  # token ids, assistant mask, domain, number of turns
+
+
+def _seen_rows(rows: list[Row], digests: list[int], start: RowSplit, max_seq_len: int) -> set[int]:
+    """Digests of the rows that the weights behind `start` were trained on.
+
+    Another run may have cut its rows at another length, so they are compared at that length. A row that is cut shorter
+    here cannot be compared, and counts as seen.
+    """
+    seen: set[int] = set()
+    for limit in start.trained:
+        known = start.seen(limit)
+        for (ids, mask, *_), d in zip(rows, digests):
+            if len(ids) == max_seq_len < limit:
+                seen.add(d)
+            elif (row_digest(ids[:limit], mask[:limit]) if len(ids) > limit else d) in known:
+                seen.add(d)
+    return seen
+
+
+def split_corpus(
+    rows: list[Row],
+    val_size: int,
+    max_seq_len: int,
+    start: RowSplit,
+    *,
+    resume: bool = False,
+    tokenization: str = "",
+    log: Callable[[str], None] = print,
+) -> tuple[list[Row], list[Row], RowSplit]:
+    """(training rows, validation rows, record) of a run, the same on every rank.
+
+    Validation takes the rows with the smallest digests. Rows of 3,800 tokens and more have a share of their own once
+    there are 64 of them. `start` is the record of the weights the run starts from: a row they were trained on is not
+    validated on. With `resume` the run goes on with the split that `start` describes.
+    """
+    rng = random.Random(20261210)
+    rows = list(rows)
+    rng.shuffle(rows)
+    digests = [row_digest(x[0], x[1]) for x in rows]
+    val_n = min(val_size, max(24, len(rows) // 20))
+    parts: list[tuple[list[int], int]] = [(list(range(len(rows))), val_n)]
+    long_rows = [i for i, x in enumerate(rows) if len(x[0]) >= 3800]
+    if len(long_rows) >= 64:
+        val_long_n = min(48, len(long_rows) // 10, val_n // 5)
+        short_rows = [i for i, x in enumerate(rows) if len(x[0]) < 3800]
+        parts = [(short_rows, val_n - val_long_n), (long_rows, val_long_n)]
+    by_position = resume and start.by_position
+    if by_position:
+        val = [i for part, n in parts for i in part[:n]]
+        train = [i for part, n in parts for i in part[n:]]
+    else:
+        seen: set[int] = set()
+        if resume:
+            held = set(start.validation.tolist())
+        else:
+            seen = _seen_rows(rows, digests, start, max_seq_len)
+            held = set().union(*(hold_out([digests[i] for i in part], n, seen) for part, n in parts))
+        val = sorted((i for i, d in enumerate(digests) if d in held), key=lambda i: digests[i])
+        train = [i for part, _ in parts for i in part if digests[i] not in held]
+        if seen and val_n and not val:
+            raise ValueError(
+                f"none of the {len(rows)} rows is left to validate on: the weights this run starts from were trained "
+                "on them, or on longer versions of them. Add rows they have not seen, or pass --val-size 0"
+            )
+        if seen and len(val) < val_n:
+            log(
+                f"[train] Validation has {len(val)} rows instead of {val_n}: the weights this run starts from were "
+                "trained on the other rows, or on longer versions of them"
+            )
+    if len(parts) > 1:
+        rng.shuffle(train)
+    val_digests, train_digests = [digests[i] for i in val], [digests[i] for i in train]
+    record = start.with_run(val_digests, train_digests, max_seq_len, tokenization, by_position)
+    return [rows[i] for i in train], [rows[i] for i in val], record
 
 
 class TeacherFeatureCapture:
@@ -1292,8 +1383,11 @@ def save_tether_checkpoint(
     step: int,
     val_summary: dict[str, Any] | None = None,
     train_state: dict[str, Any] | None = None,
+    split: RowSplit | None = None,
 ) -> None:
-    """Save inference weights, meta and (optionally) the full training state, each file atomically.
+    """Save inference weights, the digests of their rows, meta and (optionally) the full training state.
+
+    Each file is replaced atomically.
 
     `training_meta.json` is written last and carries the step; a resume checks that `training_state.pt`
     has the same step, so a crash between files cannot pair weights and state from different steps.
@@ -1302,6 +1396,8 @@ def save_tether_checkpoint(
     model.config.save_pretrained(out_dir)
     state = model.export_inference_state_dict()
     _atomic_write(out_dir / "model.safetensors", lambda f: save_file(state, f))
+    if split is not None:
+        split.save(out_dir)
     if train_state is not None:
         if int(train_state["global_step"]) != int(step):
             raise ValueError(f"train_state step {train_state['global_step']} != checkpoint step {step}")
@@ -1371,6 +1467,15 @@ def load_tether_train_state(
     optimizer.load_state_dict(st["optimizer"])  # casts moments to each param's device
     scheduler.load_state_dict(st["scheduler"])
     return {k: st[k] for k in ("global_step", "epoch", "next_batch", "extra")}
+
+
+def resumed_split(ckpt_dir: Path) -> RowSplit:
+    """The split of the interrupted run whose training state is in `ckpt_dir`."""
+    path = str(ckpt_dir / TRAIN_STATE_FILE)
+    extra = torch.load(path, map_location="cpu", weights_only=False, mmap=True)["extra"]
+    if "row_split" in extra:
+        return RowSplit.from_bytes(extra["row_split"])
+    return RowSplit(by_position=True, gap=f"the run in {ckpt_dir} began before checkpoints named the rows behind them")
 
 
 def tether_resume_signature(args: Any, *, grad_accum: int, total_steps: int, tok_cache_id: str) -> dict[str, Any]:
@@ -1562,7 +1667,7 @@ def main() -> None:
     ap.add_argument("--freeze-trunk-steps", type=int, default=500, help="Freeze warm-started v2 trunk for first N steps")
     ap.add_argument("--gpu-mem-util", type=float, default=0.62)
     ap.add_argument("--eval-every", type=int, default=300)
-    ap.add_argument("--val-size", type=int, default=360)
+    ap.add_argument("--val-size", type=int, default=360, help="Rows held out for validation, at most 5%% of the corpus or 24 rows, whichever is more (0: none)")
     ap.add_argument("--cpu-offload-gb", type=float, default=0.0, help="vLLM teacher weights kept in host RAM (GiB), for GPUs that cannot hold the FP8 teacher")
     ap.add_argument("--resume-from", default="")
     ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
@@ -1685,20 +1790,32 @@ def main() -> None:
     tokenized_4: list[tuple[list[int], list[bool], str, int]] = [
         (x[0], x[1], x[2], x[3] if len(x) > 3 else 1) for x in tokenized
     ]
-    rng = random.Random(20261210)
-    rng.shuffle(tokenized_4)
-    val_n = min(args.val_size, max(24, len(tokenized_4) // 20))
-    long_all = [x for x in tokenized_4 if len(x[0]) >= 3800]
-    short_all = [x for x in tokenized_4 if len(x[0]) < 3800]
-    if len(long_all) >= 64:
-        val_long_n = min(48, len(long_all) // 10, val_n // 5)
-        val_short_n = val_n - val_long_n
-        val_raw_4 = short_all[:val_short_n] + long_all[:val_long_n]
-        train_data_4 = short_all[val_short_n:] + long_all[val_long_n:]
-        rng.shuffle(train_data_4)
+    tokenization, start_dir = tokenization_id(tok), args.resume_from or args.warm_start_v2
+    resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
+    if resume:
+        start = resumed_split(Path(args.resume_from))
     else:
-        val_raw_4 = tokenized_4[:val_n]
-        train_data_4 = tokenized_4[val_n:]
+        start = RowSplit.of_checkpoint(start_dir, tokenization) if start_dir else RowSplit()
+    if is_master and start.gap and not resume:
+        print(
+            f"[train] Warning: validation may contain rows that the start weights were trained on, and the baseline of "
+            f"step 0 is then too high: {start.gap}",
+            flush=True,
+        )
+    elif is_master and resume and start.by_position:
+        print(
+            f"[train] Keeping the validation rows of {args.resume_from}, an older run that chose them by position",
+            flush=True,
+        )
+    train_data_4, val_raw_4, split_record = split_corpus(
+        tokenized_4,
+        args.val_size,
+        args.max_seq_len,
+        start,
+        resume=resume,
+        tokenization=tokenization,
+        log=lambda m: print(m, flush=True) if is_master else None,
+    )
     val_data = [(x[0], x[1], x[2]) for x in val_raw_4]
     tot_train_toks = sum(len(x[0]) for x in train_data_4)
     tot_asst_toks = sum(sum(x[1]) for x in train_data_4)
@@ -1853,6 +1970,12 @@ def main() -> None:
             rank=args.dp_rank,
             world_size=args.dp_world_size,
         )
+        splits = dp_pg.all_gather_obj((len(train_data_4), split_record.validation.tolist()))
+        if any(s != splits[0] for s in splits):
+            raise RuntimeError(
+                "the ranks hold out different rows: every rank needs the same options, and all files of the checkpoint "
+                f"that the run starts from, {SPLIT_FILE} included"
+            )
         dp_nccl = PyNcclCommunicator(dp_pg, device=device)
         with torch.no_grad():
             for p in model.parameters():
@@ -2016,7 +2139,7 @@ def main() -> None:
             }
             if "long_ctx_4k_plus" in val0:
                 base_long_exp = float(val0["long_ctx_4k_plus"]["expected_tokens_per_cycle"])
-            save_tether_checkpoint(model, out_dir / "best", 0, val0)
+            save_tether_checkpoint(model, out_dir / "best", 0, val0, split=split_record)
         if dp_nccl is not None:
             sync_v = torch.tensor([best_exp_tok if is_master else 0.0], dtype=torch.float32, device=device)
             dp_nccl.all_reduce(sync_v, out_tensor=sync_v)
@@ -2214,7 +2337,7 @@ def main() -> None:
                     print(f"[VAL step {global_step}] {json.dumps(val_sum)}", flush=True)
                     if val_sum["overall_expected_tokens_per_cycle"] >= best_raw_exp_tok:
                         best_raw_exp_tok = val_sum["overall_expected_tokens_per_cycle"]
-                        save_tether_checkpoint(model, out_dir / "best_raw", global_step, val_sum)
+                        save_tether_checkpoint(model, out_dir / "best_raw", global_step, val_sum, split=split_record)
                     dom_deltas: dict[str, float] = {}
                     regressed_doms: list[str] = []
                     for d_name, d_info in val_sum.get("by_domain", {}).items():
@@ -2244,7 +2367,7 @@ def main() -> None:
                         )
                     if val_sum["overall_expected_tokens_per_cycle"] >= best_exp_tok and not regressed_doms:
                         best_exp_tok = val_sum["overall_expected_tokens_per_cycle"]
-                        save_tether_checkpoint(model, out_dir / "best", global_step, val_sum)
+                        save_tether_checkpoint(model, out_dir / "best", global_step, val_sum, split=split_record)
                         print(f"[VAL-BEST step {global_step}] Promoted non-regressing best ({best_exp_tok:.3f}) -> {out_dir / 'best'}", flush=True)
                     save_tether_checkpoint(
                         model,
@@ -2265,8 +2388,10 @@ def main() -> None:
                                 "base_dom_exp": base_dom_exp,
                                 "base_long_exp": base_long_exp,
                                 "base_overall_exp": base_overall_exp,
+                                "row_split": split_record.to_bytes(),
                             },
                         ),
+                        split=split_record,
                     )
                 if dp_nccl is not None:
                     sync_v = torch.tensor([best_exp_tok if is_master else 0.0], dtype=torch.float32, device=device)

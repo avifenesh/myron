@@ -17,7 +17,9 @@ Each step:
      softmax at T and the 0.9 proposal nucleus (memra's MEMRA_Q4E_PROPOSAL_TOP_P), and the
      expected tokens per round tau, the mean over blocks of 1 + sum_k prod_{i<=k} alpha_i.
      The held-out rows are whole conversations (agent sessions, where the shard names them), in
-     the data's proportion of domains.
+     the data's proportion of domains. A digest of the conversation decides, so they stay held out
+     when shards are added, and none is a conversation that the --init weights were trained on, as
+     far as --init has the row_split.npz that every checkpoint keeps.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import math
 import os
 import random
 import time
+from collections.abc import Set
 from pathlib import Path
 
 import torch
@@ -37,6 +40,7 @@ from torch.utils.checkpoint import checkpoint
 
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
+from myron.contracts.row_split import RowSplit, digest, hold_out, row_digest
 
 from .model import D2Config, DFlash2, export_state_dict, load_export, param_count
 from .regen import SAMPLING
@@ -56,12 +60,13 @@ def conversation(prompt: list[int]) -> int:
     turns = [i for i, t in enumerate(prompt) if t == prompt[0]]
     header = prompt[turns[-1]:turns[-1] + 2]
     k = next(k for k, i in enumerate(turns) if prompt[i:i + 2] == header)
-    return hash(tuple(prompt[turns[k - 1]:turns[k]] if k else prompt))
+    return row_digest(prompt[turns[k - 1]:turns[k]] if k else prompt)
 
 
 def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tuple[list[dict], dict[str, int]]:
     """Load regen shards. Returns (rows, counts) where counts says what was cut or dropped and why.
-    A row's "group" is its agent session when the shard names one, else its conversation.
+    A row's "group" is its agent session when the shard names one, else its conversation. Its "conversation" is the key
+    that checkpoints keep. It joins the two, because every agent run numbers its sessions from s0000.
 
     Rows longer than max_len keep the whole prompt and lose the end of the response. The teacher is
     causal, so every kept position has the same features and next-token target as in the full row,
@@ -108,8 +113,12 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
                 if truncated:
                     resp = resp[: max_len - p0]
                     counts["truncated"] += 1
+                group = key = conversation(r["prompt_ids"])
+                if r.get("session"):
+                    tag = str(r["session"]).encode()
+                    group, key = digest(tag), digest(tag, key.to_bytes(8, "big"))
                 rows.append({"ids": r["prompt_ids"] + resp, "p0": p0, "thinking": bool(r["thinking"]),
-                             "domain": r.get("domain"), "group": r.get("session") or conversation(r["prompt_ids"])})
+                             "domain": r.get("domain"), "group": group, "conversation": key})
     counts["kept"] = len(rows)
     counts["conversations"] = len({r["group"] for r in rows})
     if counts["read"] == 0:
@@ -117,32 +126,32 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
     return rows, counts
 
 
-def split_held(rows: list[dict], n: int, rng: random.Random) -> tuple[list[dict], list[dict]]:
+def split_held(rows: list[dict], n: int, rng: random.Random,
+               trained: Set[int] = frozenset()) -> tuple[list[dict], list[dict]]:
     """(held, train): each domain holds out whole groups until it has given its share of n rows.
 
     By domain, because a draw over all groups often misses the few agent sessions among thousands of single prompts.
-    The last group of a domain always trains.
+    The digests of the groups decide which ones. A group with a conversation in `trained` is not held out, and at least
+    one group of each domain trains.
     """
-    groups: dict = {}
+    domain: dict = {}  # of a group: that of its first row
     for r in rows:
-        groups.setdefault(r["group"], []).append(r)
-    domains: dict = {}
-    for g in groups.values():
-        domains.setdefault(g[0]["domain"], []).append(g)
-    held: list[dict] = []
-    train: list[dict] = []
-    for order in domains.values():
-        rng.shuffle(order)
-        quota, taken = n * sum(map(len, order)) / len(rows), 0
-        for g in order[:-1]:
-            (held if taken < quota else train).extend(g)
-            taken += len(g)
-        train += order[-1]
+        domain.setdefault(r["group"], r["domain"])
+    domains: dict = {}  # the groups of a domain, one entry per row
+    for r in rows:
+        domains.setdefault(domain[r["group"]], []).append(r["group"])
+    seen = {r["group"] for r in rows if r["conversation"] in trained}
+    held: set[int] = set()
+    for groups in domains.values():
+        train_on = seen.intersection(groups) or {max(groups)}
+        held |= hold_out(groups, n * len(groups) / len(rows), train_on)
     if n and not held:
-        raise ValueError(f"--eval-rows {n}: none of the {len(rows)} rows can be held out; there are {len(groups)} "
-                         f"conversations in {len(domains)} domains, and each domain needs one to train on")
+        raise ValueError(f"--eval-rows {n}: none of the {len(rows)} rows can be held out; there are {len(domain)} "
+                         f"conversations in {len(domains)} domains, each domain needs one to train on, and the --init "
+                         f"weights were trained on {len(seen)}. Add rows, or pass --eval-rows 0")
+    train = [r for r in rows if r["group"] not in held]
     rng.shuffle(train)
-    return held, train
+    return sorted((r for r in rows if r["group"] in held), key=lambda r: r["group"]), train
 
 
 def pack(rows: list[dict], budget: int) -> list[list[dict]]:
@@ -502,7 +511,7 @@ def main() -> None:
     ap.add_argument("--q-top-p", type=float, default=0.9)
     ap.add_argument("--eval-rows", type=int, default=160,
                     help="held-out rows for tau, from each domain in proportion; whole conversations are held out, so "
-                         "there can be up to one more session")
+                         "there can be up to one more session, and fewer rows when --init was trained on the rest")
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--gpu-mem", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=20261220)
@@ -526,7 +535,15 @@ def main() -> None:
     print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
           flush=True)
     rng = random.Random(args.seed)
-    held, rows = split_held(rows, args.eval_rows, rng)
+    start = RowSplit.of_checkpoint(args.init)
+    if start.gap:
+        print(f"[d2] Warning: the held-out rows may contain rows that the --init weights were trained on, and the "
+              f"baseline tau is then too high: {start.gap}", flush=True)
+    held, rows = split_held(rows, args.eval_rows, rng, start.seen())
+    if start.trained and len(held) < args.eval_rows:
+        print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: the --init weights were trained on the "
+              "others", flush=True)
+    split = start.with_run((r["conversation"] for r in held), (r["conversation"] for r in rows))
     eval_batches = pack(held, args.budget)
     if args.memra_bin:
         env = dict(kv.split("=", 1) for kv in args.memra_env.split())
@@ -599,6 +616,7 @@ def main() -> None:
                     d.mkdir(exist_ok=True)
                     save_file(export_state_dict(model), str(d / "model.safetensors.tmp"))
                     os.replace(d / "model.safetensors.tmp", d / "model.safetensors")
+                    split.save(d)
                     (d / "config.json").write_text((Path(args.init) / "config.json").read_text())
                     (d / "receipt.json").write_text(json.dumps({"step": step, "tau": tau, "alpha": alpha,
                                                                  "tau_base": tau0, "alpha_base": alpha0}))
@@ -606,6 +624,7 @@ def main() -> None:
     d.mkdir(exist_ok=True)
     save_file(export_state_dict(model), str(d / "model.safetensors.tmp"))
     os.replace(d / "model.safetensors.tmp", d / "model.safetensors")
+    split.save(d)
     (d / "config.json").write_text((Path(args.init) / "config.json").read_text())
     print(f"[d2] done best tau {best:.3f} base {tau0:.3f}", flush=True)
 
