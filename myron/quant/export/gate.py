@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import subprocess
 
 import numpy as np
@@ -23,8 +24,8 @@ def vllm_scores(python, model, windows, out_npz, topk=20, max_num_seqs=None):
                           capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"vLLM scoring failed for {model}:\n{(proc.stdout + proc.stderr)[-4000:]}")
-    # The worker reports its version on a line of its own, among the lines vLLM logs.
-    reported = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith('{"vllm"')]
+    # The worker prints its report last. It can follow a line that vLLM or one of its processes left unfinished.
+    reported = [json.loads(found) for found in re.findall(r'\{"vllm": [^{}]*\}', proc.stdout)]
     with np.load(out_npz, allow_pickle=False) as scores:
         return dict(scores, vllm=reported[-1]["vllm"] if reported else None)
 

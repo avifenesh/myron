@@ -816,6 +816,14 @@ def test_the_receipt_names_the_vllm_that_scored(lab, tmp_path):
     assert record(tmp_path, "fp8")["versions"]["vllm"] == "0.35.0+standin"
 
 
+def test_the_vllm_version_is_found_behind_an_unfinished_line(lab, tmp_path):
+    engine = lab.vllm_log.with_name("__init__.py")
+    engine.write_text(engine.read_text().replace('"INFO 12-29 loading", model)',
+                                                 '"INFO {loading}", model, end="" if model.endswith("fp8") else "\\n")'))
+    assert lab.export(lab.model("model-A"), "fp8", tmp_path) == 0
+    assert record(tmp_path, "fp8")["versions"]["vllm"] == "0.35.0+standin"
+
+
 def test_scores_from_two_vllm_versions_are_not_compared():
     scores = dict(actual=np.zeros(2, np.float32), top_ids=np.zeros((2, 2), np.int64),
                   top_lp=np.zeros((2, 2), np.float32), sample=np.array(""))
@@ -883,6 +891,30 @@ exit 0
         gguf.ensure_llama_cpp()
     assert gguf.ensure_llama_cpp()[2] == gguf.LLAMA_CPP_COMMIT
     assert tools() == {"second"} and not (checkout / ".venv-convert").exists()
+
+
+@pytest.mark.parametrize("with_uv", [True, False], ids=["uv", "pip"])
+def test_a_converter_environment_that_was_not_completed_is_made_again(tmp_path, monkeypatch, with_uv):
+    root, py, made = tmp_path / "llama.cpp", tmp_path / "llama.cpp" / ".venv-convert" / "bin" / "python", []
+    (root / "requirements").mkdir(parents=True)
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/uv" if with_uv and name == "uv" else None)
+
+    def run(argv, **kwargs):
+        if "install" in argv:
+            made.append("install")
+            if len(made) == 1:
+                raise KeyboardInterrupt
+        else:
+            assert not py.parent.parent.exists()
+            _executable(py, "")
+        return ""
+
+    monkeypatch.setattr(gguf, "_run", run)
+    with pytest.raises(KeyboardInterrupt):
+        gguf.converter_python(root)
+    for _ in range(2):  # made again once, then kept
+        assert gguf.converter_python(root) == py and py.exists()
+    assert made == ["install", "install"]
 
 
 # --- Q10-8: a paragraph without words is no reason to refuse a file

@@ -81,12 +81,17 @@ def converter_python(root):
     if not py.exists():
         req = root / "requirements" / "requirements-convert_hf_to_gguf.txt"
         uv = shutil.which("uv")
-        if uv:
-            _run([uv, "venv", "-q", "--python", "3.12", root / ".venv-convert"])
-            _run([uv, "pip", "install", "-q", "--python", py, "-r", req], cwd=root / "requirements")
-        else:
-            _run([sys.executable, "-m", "venv", root / ".venv-convert"])
-            _run([py, "-m", "pip", "install", "-q", "-r", req], cwd=root / "requirements")
+        try:
+            if uv:
+                _run([uv, "venv", "-q", "--python", "3.12", root / ".venv-convert"])
+                _run([uv, "pip", "install", "-q", "--python", py, "-r", req], cwd=root / "requirements")
+            else:
+                _run([sys.executable, "-m", "venv", root / ".venv-convert"])
+                _run([py, "-m", "pip", "install", "-q", "-r", req], cwd=root / "requirements")
+        except BaseException:
+            # A Python without its packages would pass for a complete environment in every later run.
+            shutil.rmtree(root / ".venv-convert", ignore_errors=True)
+            raise
     return py
 
 
