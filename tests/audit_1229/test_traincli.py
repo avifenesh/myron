@@ -5,10 +5,12 @@ The real entry points on CPU, with a character tokenizer and tiny models.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import re
 import shutil
+import time
 from collections import OrderedDict
 from datetime import timedelta
 from pathlib import Path
@@ -516,19 +518,25 @@ def test_r10_9_a_jsonl_beside_shards_of_unknown_origin_is_not_enough(tmp_path, s
 
 @pytest.fixture
 def harvest(tmp_path, monkeypatch, capsys):
-    """Run myron harvest on one output file. state.reply(model, messages, max_tokens) is the teacher."""
+    """Run myron harvest on one output file. state.reply(model, messages, max_tokens) is the teacher.
+
+    state.budgets has the thinking budget of each call.
+    """
     import myron.harvester as hv
 
-    state = SimpleNamespace(asked=[], reply=None)
+    state = SimpleNamespace(asked=[], budgets=[], reply=None)
 
     class Teacher:
         def __init__(self, *, base_url, api_key, model, governor):
             self.model_cascade, self.governor = tuple(model), governor
 
-        def complete(self, messages, *, temperature, max_tokens, enable_thinking, top_logprobs=None):
+        def complete(self, messages, *, max_tokens, thinking_budget_tokens=None, cancel_event=None, **_):
             state.asked.append(messages[1]["content"])
+            state.budgets.append(thinking_budget_tokens)
             text, cut = state.reply(self.model_cascade[0], messages, max_tokens)
-            return hv.ChatCompletionResult(content=text, model_used=self.model_cascade[0], cutoff_reason=cut)
+            return hv.ChatCompletionResult(
+                content=text, model_used=self.model_cascade[0], cutoff_reason=cut, completion_tokens=len(text)
+            )
 
     monkeypatch.setattr(hv, "OpenAICompatibleHarvestClient", Teacher)
     monkeypatch.setenv("AUDIT_KEY", "x")
@@ -536,6 +544,7 @@ def harvest(tmp_path, monkeypatch, capsys):
     def run(*flags, answers=("391",)):
         rows = [{"id": f"t{i}", "prompt": f"question {i}?", "answer": a} for i, a in enumerate(answers)]
         state.asked.clear()
+        state.budgets.clear()
         code = cli.main([
             "harvest", "--input-jsonl", str(_jsonl(tmp_path / "in.jsonl", rows)), "--output-jsonl", str(tmp_path / "out.jsonl"),
             "--api-key-env", "AUDIT_KEY", "--base-url", "http://127.0.0.1:9", "--concurrency", "1", *flags,
@@ -543,7 +552,7 @@ def harvest(tmp_path, monkeypatch, capsys):
         assert code == 0
         written = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
         return SimpleNamespace(
-            asked=list(state.asked), written={r["id"]: r["response"] for r in written}, err=capsys.readouterr().err,
+            asked=list(state.asked), budgets=list(state.budgets), written={r["id"]: r["response"] for r in written}, err=capsys.readouterr().err,
             receipt=json.loads((tmp_path / "out.receipt.json").read_text()),
         )
 
@@ -590,6 +599,171 @@ def test_r10_2_the_hint_names_the_limit_that_cut_the_reply(harvest):
     harvest.state.reply = lambda model, messages, cap: ("391", "thinking_budget")
     cut = harvest.run("--thinking-budget", "600")
     assert "600 tokens" in cut.err and "raise --thinking-budget" in cut.err and "--max-solve-tokens" not in cut.err
+
+
+def _set_budget(control, tokens):
+    control.write_text(json.dumps({"thinking_budget_tokens": tokens}))
+
+
+def test_r10_2_a_budget_raised_during_a_call_is_tried_on_the_next_run(harvest, tmp_path):
+    control = tmp_path / "control.json"
+    _set_budget(control, 400)
+
+    def reply(model, messages, cap):
+        if harvest.state.budgets[-1] == 4000:
+            return "391", ""
+        _set_budget(control, 4000)
+        return "39", "thinking_budget"
+
+    harvest.state.reply = reply
+    flags = ("--max-turns", "1", "--thinking-budget", "400", "--control-file", str(control))
+    first, second, third = (harvest.run(*flags) for _ in range(3))
+    assert first.budgets == [400] and first.receipt["effective_thinking_budget_final"] == 4000
+    assert second.budgets == [4000] and second.written == {"t0": "391"} and second.err == ""
+    assert third.asked == []
+    assert "a thinking budget of 400 tokens" in first.err
+    assert f"asks again with 4000 tokens from thinking_budget_tokens in {control}" in first.err
+
+
+def test_r10_2_each_turn_counts_with_its_own_budget(harvest, tmp_path):
+    control, status = tmp_path / "control.json", tmp_path / "status.json"
+    _set_budget(control, 2000)
+
+    def reply(model, messages, cap):
+        if len(harvest.state.budgets) == 1:
+            _set_budget(control, 400)
+            for _ in range(200):  # until the harvester has read it
+                if json.loads(status.read_text())["effective_thinking_budget_tokens"] == 400:
+                    break
+                time.sleep(0.05)
+        return r"\boxed{5}", ""
+
+    harvest.state.reply = reply
+    flags = ("--boxed-exact", "--control-file", str(control), "--status-file", str(status))
+    assert harvest.run(*flags).budgets == [2000, 400]
+    # Neither budget alone gives the attempts that were rejected.
+    harvest.state.reply = lambda model, messages, cap: (r"\boxed{5}", "")
+    _set_budget(control, 2000)
+    assert harvest.run(*flags).budgets == [2000, 2000]
+    assert harvest.run(*flags).budgets == []
+    _set_budget(control, 400)
+    assert harvest.run(*flags).budgets == [400, 400]
+
+
+def test_r10_2_the_hint_names_the_budget_of_the_control_file(harvest, tmp_path):
+    control = tmp_path / "control.json"
+    _set_budget(control, 400)
+    harvest.state.reply = lambda model, messages, cap: ("39", "thinking_budget")
+    cut = harvest.run("--thinking-budget", "2000", "--control-file", str(control))
+    assert cut.budgets == [400, 400]
+    assert "2 teacher call(s) on 1 item(s) stopped at a thinking budget of 400 tokens" in cut.err
+    assert f"raise thinking_budget_tokens in {control} " in cut.err and "--thinking-budget" not in cut.err
+
+
+def test_r10_2_the_hint_names_the_budget_the_yield_governor_left(harvest):
+    def reply(model, messages, cap):
+        # Short answers after much reasoning make the governor lower the budget.
+        return (r"\boxed{391}" + " " * 4000, "") if harvest.state.budgets[-1] == 2000 else ("39", "thinking_budget")
+
+    harvest.state.reply = reply
+    flags, answers = ("--boxed-exact", "--max-turns", "1", "--thinking-budget", "2000"), ("391",) * 12
+    first = harvest.run(*flags, answers=answers)
+    lowered = sorted({b for b in first.budgets if b < 2000})
+    assert len(lowered) > 1 and f"a thinking budget of {lowered[0]} to {lowered[-1]} tokens" in first.err
+    assert "asks again with 2000 tokens from --thinking-budget" in first.err
+    second = harvest.run(*flags, answers=answers)
+    assert second.budgets and len(second.written) == len(answers) and second.err == ""
+
+
+@pytest.fixture
+def stream(monkeypatch):
+    """The HTTP side of the harvest client. stream.reply(request body) gives the reasoning and the answer to stream."""
+    state = SimpleNamespace(sent=[], reply=None)
+
+    def urlopen(request, timeout=None):
+        body = json.loads(request.data)
+        state.sent.append((body["model"], body.get("thinking_budget")))
+        reasoning, answer = state.reply(body)
+        deltas = [{"reasoning_content": reasoning}] * bool(reasoning) + [{"content": answer}] * bool(answer)
+        lines = [b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n" for d in deltas]
+        return contextlib.nullcontext(lines)
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setenv("AUDIT_KEY", "x")
+    return state
+
+
+def _harvest_http(tmp_path, capsys, *flags):
+    rows = _jsonl(tmp_path / "in.jsonl", [{"id": "t0", "prompt": "17*23?", "answer": "391"}])
+    assert cli.main([
+        "harvest", "--input-jsonl", str(rows), "--output-jsonl", str(tmp_path / "out.jsonl"), "--api-key-env", "AUDIT_KEY",
+        "--base-url", "http://127.0.0.1:9", "--concurrency", "1", "--max-turns", "1", "--boxed-exact", *flags,
+    ]) == 0
+    return json.loads((tmp_path / "out.receipt.json").read_text()), capsys.readouterr().err
+
+
+def test_r10_2_reasoning_stopped_by_the_client_is_a_cutoff_and_not_a_failed_call(tmp_path, capsys, stream):
+    # This server ignores thinking_budget, so the client ends the stream itself.
+    stream.reply = lambda body: ("hmm " * 2000, "") if body["max_tokens"] < 36000 else ("hmm " * 2000, r"\boxed{391}")
+    receipt, err = _harvest_http(tmp_path, capsys, "--thinking-budget", "400")
+    assert (receipt["rejected_unsolved"], receipt["call_failed"], receipt["length_cutoffs"]) == (1, 0, 1)
+    assert "a thinking budget of 400 tokens" in err and "raise --thinking-budget" in err and "calls failed" not in err
+    # The same budget would end the same way. A larger one is tried.
+    _harvest_http(tmp_path, capsys, "--thinking-budget", "400")
+    assert stream.sent == [("qwen4-max", 400)]
+    receipt, err = _harvest_http(tmp_path, capsys, "--thinking-budget", "4000")
+    assert receipt["verified_admitted"] == 1 and err == "" and stream.sent[1:] == [("qwen4-max", 4000)]
+
+
+def test_r10_2_a_cascade_with_one_failed_model_gives_no_verdict(tmp_path, capsys, stream):
+    def reply(body):
+        if body["model"] == "down":
+            raise TimeoutError("timed out")
+        return "hmm " * 2000, ""
+
+    stream.reply = reply
+    receipt, err = _harvest_http(tmp_path, capsys, "--thinking-budget", "400", "--model", "down,long")
+    assert {model for model, _ in stream.sent} == {"down", "long"}
+    assert receipt["call_failed"] == 1 and "Run the same command again" in err
+
+
+def test_r10_2_a_model_enabled_again_is_tried(tmp_path, capsys, stream):
+    control = tmp_path / "control.json"
+    control.write_text(json.dumps({"disabled_models": ["strong"]}))
+    stream.reply = lambda body: ("", r"\boxed{391}" if body["model"] == "strong" else r"\boxed{5}")
+    flags = ("--model", "weak,strong", "--control-file", str(control))
+    assert _harvest_http(tmp_path, capsys, *flags)[0]["rejected_unsolved"] == 1
+    assert _harvest_http(tmp_path, capsys, *flags)[0]["rejected_unsolved"] == 1
+    assert [model for model, _ in stream.sent] == ["weak"]
+    control.write_text(json.dumps({"disabled_models": ["weak"]}))
+    assert _harvest_http(tmp_path, capsys, *flags)[0]["verified_admitted"] == 1
+    assert [model for model, _ in stream.sent] == ["weak", "strong"]
+
+
+def test_r10_2_a_compacted_trace_keeps_the_settings_it_was_solved_with(tmp_path):
+    import myron.harvester as hv
+
+    class Teacher:
+        model_cascade = ("teacher",)
+
+        def complete(self, messages, *, temperature, max_tokens, enable_thinking, top_logprobs=None):
+            words = "short linear derivation here" if "compacting" in messages[0]["content"] else "long " * 60
+            return hv.ChatCompletionResult(content=f"<think>{words}</think>391", model_used="teacher")
+
+    cache = tmp_path / "cache.jsonl"
+
+    def harvest(**caps):
+        policy = hv.HarvestPolicyConfig(max_concurrency=1, temperature_ladder=(0.0,), **caps)
+        run = hv.VerifiedDistillHarvester(Teacher(), lambda spec, reply: ("391" in reply, {}), lambda *a: "retry", policy=policy)
+        run.harvest([hv.HarvestItemSpec("a", "general", "sys", "17*23?")], cache_jsonl=cache)
+        return json.loads(cache.read_text().splitlines()[-1])
+
+    solved = harvest(thinking_budget_tokens=400)
+    compacted = harvest(thinking_budget_tokens=900, cot_max_words=20)
+    assert compacted["cot_compacted"] and not solved["cot_compacted"]
+    for name in ("solve_settings", "thinking_budgets"):
+        assert compacted[name] == solved[name]
+    assert solved["thinking_budgets"] == [400]
 
 
 @pytest.mark.parametrize("change", [("--model", "better"), ("--system-prompt", "GOOD"), ("--max-turns", "3")])
@@ -657,7 +831,7 @@ def test_r10_2_a_broken_verifier_stops_before_any_paid_call(tmp_path):
         raise RuntimeError("sandbox is down")
 
     assert harvest(lambda spec, reply: (True, {}))[1].verified_admitted == 1
-    with pytest.raises(RuntimeError, match="sandbox is down"):
+    with pytest.raises(RuntimeError, match="item 'a' in .*cache.jsonl: RuntimeError: sandbox is down"):
         harvest(broken)
     assert Teacher.calls == 1
 

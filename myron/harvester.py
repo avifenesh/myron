@@ -66,6 +66,10 @@ class ChatCompletionResult:
         return ans
 
 
+class ThinkingBudgetExceeded(RuntimeError):
+    """Every model of a call reasoned past the thinking budget, so the client stopped the streams without an answer."""
+
+
 class ChatCompletionClient(Protocol):
     def complete(
         self,
@@ -315,6 +319,11 @@ class OpenAICompatibleHarvestClient:
             self._disabled_models = set(disabled)
 
     @property
+    def enabled_models(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(m for m in self.model_cascade if m not in self._disabled_models)
+
+    @property
     def thinking_budget_cutoffs(self) -> int:
         with self._lock:
             return self._thinking_budget_cutoffs
@@ -475,6 +484,7 @@ class OpenAICompatibleHarvestClient:
         budget_est = thinking_budget_tokens if (enable_thinking and thinking_budget_tokens) else max_tokens
         est_tok = sum(len(m.get("content", "")) // 4 for m in messages) + min(max(128, budget_est), 900)
         last_err_detail = "unknown"
+        over_budget: set[str] = set()
 
         ordered_models = self._select_ordered_models(
             enable_thinking=enable_thinking,
@@ -613,6 +623,7 @@ class OpenAICompatibleHarvestClient:
                                 ):
                                     with self._lock:
                                         self._thinking_budget_cutoffs += 1
+                                    over_budget.add(model_id)
                                     raise TimeoutError(
                                         f"sse_thinking_budget_cutoff({reason_chars // 4}>{thinking_budget_tokens})"
                                     )
@@ -761,7 +772,8 @@ class OpenAICompatibleHarvestClient:
                     with self._lock:
                         self._stats[model_id].in_flight = max(0, self._stats[model_id].in_flight - 1)
 
-        raise RuntimeError(f"Harvest cascade exhausted ({ordered_models}); last error: {last_err_detail}")
+        failure = ThinkingBudgetExceeded if over_budget.issuperset(ordered_models) else RuntimeError
+        raise failure(f"Harvest cascade exhausted ({ordered_models}); last error: {last_err_detail}")
 
 
 @dataclass(frozen=True)
@@ -779,6 +791,8 @@ class HarvestPolicyConfig:
     max_compact_tokens: int = 750
     fallback_policy: str = "strict_teacher_only"  # "strict_teacher_only" | "oracle_guided_teacher"
     top_logprobs: int | None = None
+    # Ask again for every cached rejection. A change of teacher settings does that by itself, but a change of model
+    # counts only when the client has `enabled_models` or `model_cascade`.
     retry_unsolved_cache: bool = False
     recompact_overbudget_cache: bool = True
     # Ceiling & runtime control-plane parameters:
@@ -845,7 +859,8 @@ class HarvestedTrace:
     total_latency_ms: float = 0.0
     failed_attempts: tuple[str, ...] = ()
     length_cutoffs: int = 0  # teacher calls cut by max_tokens or by the thinking budget (rejected)
-    solve_settings: str = ""  # digest of the prompt settings, models and caps the item was solved under
+    thinking_budgets: tuple[int | None, ...] = ()  # the budget each turn was asked with; None sends none
+    solve_settings: str = ""  # digest of the prompt settings, models and caps each turn was asked with
 
 
 @dataclass(frozen=True)
@@ -975,6 +990,7 @@ class VerifiedDistillHarvester:
         self._rt_lock = threading.Lock()
         self._active_concurrency_cap = max(1, policy.max_concurrency)
         self._effective_thinking_budget = policy.thinking_budget_tokens
+        self._control_thinking_budget: int | None = None  # from the control file; the next run starts with it
         self._effective_hedge_after_s = policy.hedge_after_s
         self._effective_max_stream_s = policy.max_stream_seconds
         self._paused = False
@@ -1073,8 +1089,9 @@ class VerifiedDistillHarvester:
             if "max_concurrency" in ctrl and ctrl["max_concurrency"] is not None:
                 self._active_concurrency_cap = max(1, int(ctrl["max_concurrency"]))
                 applied_parts.append(f"max_concurrency={self._active_concurrency_cap}")
+            self._control_thinking_budget = None
             if "thinking_budget_tokens" in ctrl and ctrl["thinking_budget_tokens"] is not None:
-                self._effective_thinking_budget = int(ctrl["thinking_budget_tokens"])
+                self._effective_thinking_budget = self._control_thinking_budget = int(ctrl["thinking_budget_tokens"])
                 applied_parts.append(f"thinking_budget_tokens={self._effective_thinking_budget}")
             if "hedge_after_s" in ctrl and ctrl["hedge_after_s"] is not None:
                 self._effective_hedge_after_s = float(ctrl["hedge_after_s"])
@@ -1499,6 +1516,14 @@ class VerifiedDistillHarvester:
         call_lats: list[float] = []
         failed_attempts: list[str] = []
         length_cutoffs = 0
+        # The control file and the yield governor can change the settings while the item runs.
+        turns: list[tuple[bool, int | None, tuple[str, ...]]] = []
+
+        def asked_with() -> dict[str, Any]:
+            return {
+                "thinking_budgets": tuple(budget for _, budget, _ in turns),
+                "solve_settings": self._solve_settings(item, turns),
+            }
 
         for turn_idx, temp in enumerate(self.policy.temperature_ladder, start=1):
             if cancel_ev.is_set() or self._stop_now_event.is_set():
@@ -1507,19 +1532,9 @@ class VerifiedDistillHarvester:
                 sl = self._in_flight.get(item.task_id)
                 if sl is not None:
                     sl.turn = turn_idx
-                t1_budget = self._effective_thinking_budget
 
-            if self.policy.turn_thinking_schedule is not None and len(self.policy.turn_thinking_schedule) > 0:
-                sched_idx = min(turn_idx - 1, len(self.policy.turn_thinking_schedule) - 1)
-                turn_enable_thinking = bool(self.policy.turn_thinking_schedule[sched_idx])
-            else:
-                turn_enable_thinking = self.policy.enable_teacher_thinking
-
-            turn_budget = (
-                t1_budget
-                if turn_idx == 1
-                else max(t1_budget, self.policy.escalation_thinking_budget_tokens)
-            )
+            turns.append(self._turn_settings(turn_idx))
+            turn_enable_thinking, turn_budget, _ = turns[-1]
             pref_models = (
                 self.policy.fast_tier_models
                 if turn_idx == 1 and self.policy.fast_tier_models
@@ -1540,7 +1555,7 @@ class VerifiedDistillHarvester:
                     temperature=temp,
                     max_tokens=self.policy.max_solve_tokens,
                     enable_thinking=turn_enable_thinking,
-                    thinking_budget=turn_budget if (turn_enable_thinking and turn_budget > 0) else None,
+                    thinking_budget=turn_budget,
                     preferred_models=pref_models,
                     slot_cancel=cancel_ev,
                     accept_fn=_verify_candidate,
@@ -1548,6 +1563,10 @@ class VerifiedDistillHarvester:
                 )
             except InterruptedError:
                 raise
+            except ThinkingBudgetExceeded as exc:
+                length_cutoffs += 1
+                failed_attempts.append(f"turn_{turn_idx}_thinking_budget_cutoff:{exc}")
+                continue
             except Exception as exc:
                 failed_attempts.append(f"turn_{turn_idx}_error:{exc}")
                 continue
@@ -1565,7 +1584,7 @@ class VerifiedDistillHarvester:
                 ok, v_meta = False, {
                     "reason": f"{res.cutoff_reason}_cutoff",
                     "max_tokens": self.policy.max_solve_tokens,
-                    "thinking_budget": turn_budget if turn_enable_thinking else None,
+                    "thinking_budget": turn_budget,
                 }
             else:
                 try:
@@ -1597,6 +1616,7 @@ class VerifiedDistillHarvester:
                         total_latency_ms=round(tot_ms + ex_ms, 2),
                         failed_attempts=tuple(failed_attempts),
                         length_cutoffs=length_cutoffs,
+                        **asked_with(),
                     ),
                     call_lats,
                 )
@@ -1666,6 +1686,7 @@ class VerifiedDistillHarvester:
                             total_latency_ms=round(tot_ms, 2),
                             failed_attempts=tuple(failed_attempts),
                             length_cutoffs=length_cutoffs,
+                            **asked_with(),
                         ),
                         call_lats,
                     )
@@ -1687,18 +1708,31 @@ class VerifiedDistillHarvester:
                 total_latency_ms=round(tot_ms, 2),
                 failed_attempts=tuple(failed_attempts),
                 length_cutoffs=length_cutoffs,
+                **asked_with(),
             ),
             call_lats,
         )
 
-    def _solve_settings(self, item: HarvestItemSpec) -> str:
+    def _turn_settings(self, turn_idx: int) -> tuple[bool, int | None, tuple[str, ...]]:
+        """Whether a turn that starts now thinks, the thinking budget it sends, and the models that may answer."""
+        p = self.policy
+        if p.turn_thinking_schedule:
+            thinks = bool(p.turn_thinking_schedule[min(turn_idx, len(p.turn_thinking_schedule)) - 1])
+        else:
+            thinks = p.enable_teacher_thinking
+        with self._rt_lock:
+            budget = self._effective_thinking_budget
+        if turn_idx > 1:
+            budget = max(budget, p.escalation_thinking_budget_tokens)
+        models = getattr(self.client, "enabled_models", None) or getattr(self.client, "model_cascade", ())
+        return thinks, budget if thinks and budget > 0 else None, tuple(models)
+
+    def _solve_settings(self, item: HarvestItemSpec, turns: Sequence[tuple[bool, int | None, tuple[str, ...]]]) -> str:
         """Digest of what a rejection depends on besides the prompt and the verifier."""
         p = self.policy
         settings = (
-            item.system_prompt, getattr(self.client, "model_cascade", ()), p.fast_tier_models, p.heavy_tier_models,
-            p.temperature_ladder, p.max_solve_tokens, p.enable_teacher_thinking, p.turn_thinking_schedule,
-            self._effective_thinking_budget, p.escalation_thinking_budget_tokens, p.parallel_turn1_samples,
-            p.fallback_policy,
+            item.system_prompt, turns, p.fast_tier_models, p.heavy_tier_models, p.temperature_ladder,
+            p.max_solve_tokens, p.parallel_turn1_samples, p.fallback_policy,
         )
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:16]
 
@@ -1718,7 +1752,8 @@ class VerifiedDistillHarvester:
             return False
         if tr.verified:
             return bool(self.verifier_fn(item, tr.response)[0])
-        if self.policy.retry_unsolved_cache or tr.solve_settings != self._solve_settings(item):
+        turns = [self._turn_settings(i) for i, _ in enumerate(self.policy.temperature_ladder, start=1)]
+        if self.policy.retry_unsolved_cache or tr.solve_settings != self._solve_settings(item, turns):
             return False
         if any(map(_CALL_ERROR_RE.match, tr.failed_attempts)):
             return False
@@ -1740,23 +1775,15 @@ class VerifiedDistillHarvester:
             )
             if not did_c:
                 return tr, call_lats
-            updated = HarvestedTrace(
-                task_id=tr.task_id,
-                task_type=tr.task_type,
-                prompt=tr.prompt,
+            updated = replace(
+                tr,
                 response=comp_txt,
-                verified=True,
-                solved_at_turn=tr.solved_at_turn,
-                provenance=tr.provenance,
-                teacher_model=tr.teacher_model,
                 cot_compacted=True,
                 cot_word_count=_cot_word_count(comp_txt),
                 api_calls=tr.api_calls + ex_calls,
                 prompt_tokens=tr.prompt_tokens + ex_p,
                 completion_tokens=tr.completion_tokens + ex_c,
                 total_latency_ms=round(tr.total_latency_ms + ex_ms, 2),
-                failed_attempts=tr.failed_attempts,
-                length_cutoffs=tr.length_cutoffs,
             )
             self._record_token_accounting_and_yield_governor(ex_p, ex_c, comp_txt, True)
             return updated, call_lats
@@ -1913,11 +1940,20 @@ class VerifiedDistillHarvester:
                 if not line.strip():
                     continue
                 d = json.loads(line)
-                d["failed_attempts"] = tuple(d.get("failed_attempts", ()))
+                for name in ("failed_attempts", "thinking_budgets"):
+                    d[name] = tuple(d.get(name, ()))
                 tr_c = HarvestedTrace(**d)
                 item = spec_by_id.get(tr_c.task_id)
-                if item is not None and not self._cached_verdict_holds(item, tr_c):
-                    continue
+                if item is not None:
+                    try:
+                        holds = self._cached_verdict_holds(item, tr_c)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"The verifier raised on the cached trace of item {tr_c.task_id!r} in {cache_jsonl}: "
+                            f"{type(exc).__name__}: {exc}"
+                        ) from exc
+                    if not holds:
+                        continue
                 known = cached_by_id.get(tr_c.task_id)
                 if tr_c.verified or known is None or not known.verified:
                     cached_by_id[tr_c.task_id] = tr_c
@@ -1979,7 +2015,6 @@ class VerifiedDistillHarvester:
                             continue
                         if tr_opt is None:
                             continue
-                        tr_opt = replace(tr_opt, solve_settings=self._solve_settings(spec_by_id[tr_opt.task_id]))
                         with write_lock:
                             cached_by_id[tr_opt.task_id] = tr_opt
                             all_call_lats.extend(lats)
@@ -2084,6 +2119,7 @@ class VerifiedDistillHarvester:
                 "max_solve_tokens": self.policy.max_solve_tokens,
                 "thinking_budget_tokens": self.policy.thinking_budget_tokens,
                 "effective_thinking_budget_final": int(final_snap["effective_thinking_budget_tokens"]),
+                "control_file_thinking_budget_tokens": self._control_thinking_budget,
                 "escalation_thinking_budget_tokens": self.policy.escalation_thinking_budget_tokens,
                 "max_stream_seconds": self._effective_max_stream_s,
                 "cot_max_words": self.policy.cot_max_words,

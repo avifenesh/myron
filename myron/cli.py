@@ -764,25 +764,42 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     out_p.with_suffix(".receipt.json").write_text(rec_json + "\n", encoding="utf-8")
     print(rec_json)
 
-    def _unsolved_attempts(kind: str) -> list[list[str]]:
-        """The attempts of one kind per item without an admitted trace. Admitted ones may come from other limits."""
-        found = [[a for a in tr.failed_attempts if re.match(rf"turn_\d+_{kind}:", a)] for tr in traces if not tr.verified]
+    def _unsolved_attempts(kind: str) -> list[list[tuple[str, int | None]]]:
+        """Attempts of one kind with their thinking budget, per item without an admitted trace.
+
+        Admitted traces may come from a run with other limits.
+        """
+        found = [
+            [(a, budget) for a, budget in zip(tr.failed_attempts, tr.thinking_budgets) if re.match(rf"turn_\d+_{kind}:", a)]
+            for tr in traces
+            if not tr.verified
+        ]
         return [attempts for attempts in found if attempts]
 
-    for kind, limit, flag in (
-        ("length_cutoff", f"max_tokens={args.max_solve_tokens}", "--max-solve-tokens"),
-        ("thinking_budget_cutoff", f"a thinking budget of {args.thinking_budget} tokens", "--thinking-budget"),
-    ):
-        if cut := _unsolved_attempts(kind):
-            print(
-                f"[harvest] {sum(map(len, cut))} teacher call(s) on {len(cut)} item(s) stopped at {limit} and were "
-                f"rejected; raise {flag} if this is not intended",
-                file=sys.stderr,
-            )
+    def _report_cutoffs(cut: list[list[tuple[str, int | None]]], limit: str, way_out: str) -> None:
+        print(
+            f"[harvest] {sum(map(len, cut))} teacher call(s) on {len(cut)} item(s) stopped at {limit} and were "
+            f"rejected; {way_out}",
+            file=sys.stderr,
+        )
+
+    if cut := _unsolved_attempts("length_cutoff"):
+        _report_cutoffs(cut, f"max_tokens={args.max_solve_tokens}", "raise --max-solve-tokens if this is not intended")
+    if cut := _unsolved_attempts("thinking_budget_cutoff"):
+        # The control file and the yield governor change the budget during a run. The next run starts with `coming`.
+        budgets = sorted({budget for attempts in cut for _, budget in attempts})
+        controlled = rec.effective_caps["control_file_thinking_budget_tokens"]
+        coming = args.thinking_budget if controlled is None else controlled
+        setting = "--thinking-budget" if controlled is None else f"thinking_budget_tokens in {args.control_file}"
+        if 0 < coming <= budgets[-1]:
+            way_out = f"raise {setting} if this is not intended"
+        else:
+            way_out = f"the same command asks again with {coming if coming > 0 else 'no'} tokens from {setting}"
+        _report_cutoffs(cut, f"a thinking budget of {' to '.join(map(str, budgets[:1] + budgets[1:][-1:]))} tokens", way_out)
     if failed := _unsolved_attempts("error"):
         print(
             f"[harvest] {len(failed)} item(s) have no verdict because teacher calls failed, for example "
-            f"{failed[0][-1].partition(':')[2][:300]}. Run the same command again to retry them",
+            f"{failed[0][-1][0].partition(':')[2][:300]}. Run the same command again to retry them",
             file=sys.stderr,
         )
     return 0
@@ -1053,7 +1070,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_hv.add_argument("--rpm-limit", type=int, default=0)
     p_hv.add_argument("--tpm-limit", type=int, default=0)
     p_hv.add_argument("--status-file", default="")
-    p_hv.add_argument("--control-file", default="")
+    p_hv.add_argument(
+        "--control-file", default="",
+        help="JSON file that is read again during the run; its thinking_budget_tokens replaces --thinking-budget",
+    )
     p_hv.add_argument("--boxed-exact", action="store_true", help="Verify \\boxed{answer} against `answer` field")
     p_hv.set_defaults(func=_cmd_harvest)
 
