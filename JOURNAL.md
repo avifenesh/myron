@@ -4,6 +4,41 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-30 08:45 Jerusalem · Correctness audit of the quantization, contract, command and tool code
+
+The audit of 26 December covered the training math. This one read the quantization toolkit, the data contracts, the commands, the adapters, the MLX runner, the drafters and the tools at fe53c33, file by file, and then looked across files for precision, reruns, atomic writes, concurrency and receipts. 200 findings were checked a second time: 197 hold, 191 of them shown by a script that runs the real code, and 3 do not. Many describe one defect from different sides. They come to about 165.
+
+This entry covers 108 of the 197. Each code fix has a test in `tests/audit_1229/` that fails on fe53c33 (1,109 cases there, controls included). The exceptions need CUDA, Triton, MLX or pyarrow, which the test machine does not have, and are skipped there.
+
+| Area | Main defects on fe53c33 |
+| --- | --- |
+| Data governance | a finished Top-K run marked permanent shards as disposable, and `data clean --apply` then deleted them; a purge took every file below the marker; a failed remote listing was read as an empty remote; an interrupted `seal --purge-local` left an asset that could not be verified or restored |
+| Secret scan | files above 64 MiB, `.env`, logs, scripts, `.bz2` and `.xz` were reported clean without being read; RSA, EC, DSA and OpenSSH keys passed on hosts without scrump |
+| Leak audit | a row whose text it could not read counted as audited; a passage shared by 20% of the eval rows was allowed at any length |
+| Quant export | the gate reused scores, importance matrix and held-out text that an earlier run left in `--out/.work`; exports from a Hub id lost `chat_template.jinja`; a failed rerun replaced the receipt of a finished export |
+| Commands | `myron train` into a used `--out-dir` continued the old run under new data or settings; `--seed` did not seed the LoRA init; with EMA on, a held gate exported weights that were not the scored ones; harvest reused rejections made under other settings |
+| Runners | an MLX resume forgot the gate and overwrote `best/`; an MLX checkpoint was three separate writes; WiSE-FT and SWA averaged LoRA factors instead of the update they stand for |
+| Adapters | the stream loader replaced the embeddings of BERT-type trunks with random ones; expert LoRA was saved without its scaling; a save first deleted the whole target directory |
+| Drafters and co-serve | routed MTP trained its full-rank weights in BF16, where most AdamW steps round away; the co-serve bench divided by the trainer's lifetime; DFlash2 regen overwrote finished shards; held-out tau multiplied pooled means |
+| EXL3 and 1214 | calibration caches were reused for other inputs; ChatML control tokens were encoded as plain text; a plan that does not fit was written with exit 0 |
+| Affine and sauce | weight groups beyond the FP16 range were stored as zeros; a model-wide cast rounded packed grids; wavefront offsets were int32; a measured table without a low-rate diagonal was mixed with defaults on another scale |
+
+What changes for a user:
+
+- `myron train` refuses a used `--out-dir` when inputs or settings differ. It also refuses run directories whose checkpoint is older than this change, since they have no `run_identity.json`. Old MLX checkpoints cannot be resumed either: start a new run from `ckpt/weights.safetensors`.
+- The same `--seed` gives another initial adapter than before. With EMA on, `best_raw/` and the export hold the averaged weights that were scored.
+- `data mark`, `verify` and `seal` read every byte, so they take longer. Parquet files need `pyarrow` and zstd files the `zstd` command; without them the check fails. Assets with files above 64 MiB that were marked or sealed before today were never scanned and need a new scan.
+- Only shards marked `--ephemeral-distill` are ever consumed or purged. Shards used before today need `--max-age-hours`.
+- `myron audit-leak` and the preflight fail on rows whose question they cannot read, and name the columns.
+- `myron quant export` redoes the BF16 passes and the importance matrix in every run, skips finished compressed-tensors formats, and reports `UNGATED` for an export without a gate. A `FAIL` still exits 0.
+- Routed MTP training needs more memory: by estimate 1.3 GiB more per step at hidden size 2,560 with four horizons.
+- `myron train-style --last-layers N` now back-propagates the top N blocks only. With `--last-layers 8` on a 64-block model of the Qwen3.8 layout, small and with random weights, a step takes 1.07 s instead of 2.07 s on the CPU and 0.10 s instead of 0.34 s on MPS. The losses are the same. Not timed on CUDA yet.
+- DFlash2 tau, co-serve TTFT, co-serve training rates and sauce ablation percentages cannot be compared with earlier logs.
+
+Still open: 58 confirmed findings of lower severity in the harvester, the speech and signature recipes, the 4090 proof, the importers and the tools; 18 in the Flash v2 files, which are being changed on another branch; 9 about published figures, which stay as they are; and 4 others: `docs/quant` links to the old drinkme layout, receipt checksum lists that name `__pycache__` files, the `asr_transducer_loss` sample on the web page, and the INT8 and INT4 drafter packers, which round their scales to FP16 after choosing the codes. The training recipes, Tether, GRPO, the loss kernels, the harvester, the campaign drivers and part of the bench scripts had no full second reading.
+
+---
+
 ## 2026-12-27 08:10 Jerusalem · LoRA subspace guard: review after the merge
 
 The result holds. The guard option was merged after an automated pass only, so it was reviewed again, with a repeat of the study on another GPU.

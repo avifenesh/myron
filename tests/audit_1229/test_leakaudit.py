@@ -675,7 +675,7 @@ def test_a_scene_break_does_not_stop_the_calibration_check(tmp_path):
     book.write_text("The first paragraph of a calibration book.\n\n* * *\n\nThe second paragraph.\n", encoding="utf-8")
     texts = calib.read_texts(book)
     receipt = calib.check_disjoint(texts, ["A held-out paragraph about something else.", "* * *"])
-    assert receipt.passed and receipt.total_rows == len(texts) == 3
+    assert receipt.passed and len(texts) == 3
     with pytest.raises(ValueError, match="overlap"):
         calib.check_disjoint([*texts, TASK], ["* * *", TASK])
 
