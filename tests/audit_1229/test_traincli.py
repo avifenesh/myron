@@ -505,6 +505,123 @@ def test_r10_9_topk_kd_refuses_an_eval_file_that_overlaps_the_shards(tmp_path, s
     assert shards.train("clean", eval_jsonl=shards.clean)[0].completed_steps == 12
 
 
+def _without_source_digest(directory):
+    """Shards as pack_myron_shards_from_hidden.py writes them: the manifest does not name their source."""
+    path = directory / "shard_manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["source_dataset_sha256"]
+    path.write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize("train_jsonl", [None, TRAIN[1:]], ids=["none", "in memory"])
+def test_r10_9_shards_without_a_source_digest_are_audited(tmp_path, shards, train_jsonl):
+    _without_source_digest(tmp_path / "shards")
+    leaked = _jsonl(tmp_path / "leaked.jsonl", [{"prompt": TRAIN[0]["prompt"], "response": "C3"}])
+    with pytest.raises(RuntimeError, match="the Top-K shards .* share text with eval_jsonl"):
+        shards.train("leaky", eval_jsonl=leaked, train_jsonl=train_jsonl)
+    assert shards.train("clean", eval_jsonl=shards.clean, train_jsonl=train_jsonl)[0].completed_steps == 12
+
+
+class _HanTokenizer(_CharTokenizer):
+    """Puts Chinese characters on the ids of the control characters."""
+
+    table = str.maketrans({c: chr(i) for i, c in enumerate("什么是机器学习中最常用的优化算法请详细说明", start=11)})
+    back = {v: chr(k) for k, v in table.items()}
+
+    def encode(self, text, add_special_tokens=False):
+        return super().encode(text.translate(self.table))
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(self.back.get(c, c) for c in super().decode(ids, skip_special_tokens))
+
+
+class _FoldingTokenizer(_CharTokenizer):
+    """A chat template without a system role, as in Gemma 3: the system prompt opens the first user turn."""
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        lead, turns = "", []
+        for m in messages:
+            if m["role"] == "system":
+                lead = m["content"] + "\n\n"
+            else:
+                turns.append(f"<turn>{m['role']}\n{lead}{m['content']}<|im_end|>\n")
+                lead = ""
+        return "".join(turns) + ("<turn>assistant\n" if add_generation_prompt else "")
+
+
+class _UnmarkedTokenizer(_CharTokenizer):
+    """A chat template that writes nothing before a user turn."""
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        turns = [f"answer: {m['content']}<|im_end|>\n" if m["role"] == "assistant" else f"{m['content']}\n" for m in messages]
+        return "".join(turns) + ("answer: " if add_generation_prompt else "")
+
+
+def _kd_and_sft(tmp_path, tokenizer, trained, held_out):
+    """Whether topk_kd on shards alone, and sft on the rows, refuse an eval file."""
+    rows = [{"response": "Paris"} | row for row in trained]
+    source, held_out = _jsonl(tmp_path / "rows.jsonl", rows), _jsonl(tmp_path / "eval.jsonl", held_out)
+    shard_dir = tmp_path / "shards"
+    capture_topk_shards(_ToyLM(), tokenizer, source, shard_dir, top_k=16, batch_size=2, dtype=torch.float32, device="cpu")
+    refused = []
+    for mode, inputs in (("topk_kd", {"train_jsonl": None, "shard_dir": shard_dir}), ("sft", {"train_jsonl": source})):
+        try:
+            _train(tmp_path / mode, mode=mode, tokenizer=tokenizer, eval_jsonl=held_out, total_steps=2, **inputs)
+            refused.append(False)
+        except RuntimeError as exc:
+            assert "LeakageGuard blocked training" in str(exc)
+            refused.append(True)
+    return refused
+
+
+@pytest.mark.parametrize(
+    ("tokenizer", "trained", "prompt", "leaked"),
+    [
+        (_CharTokenizer(), [{"prompt": "capital of France"}], "Capital of France?", True),
+        (_CharTokenizer(), [{"prompt": "17*23?"}], "17*23?", True),
+        (_CharTokenizer(), [{"system": "Be brief.", "prompt": "17*23?"}], "17*23?", True),
+        (
+            _CharTokenizer(),
+            [{"messages": [
+                {"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "17*23?"}, {"role": "assistant", "content": "391"},
+            ]}],
+            "17*23?",
+            True,
+        ),
+        # Inside a longer question or an answer, a few words are chance.
+        (_CharTokenizer(), [{"prompt": "tell me the capital of France", "response": "17*23?"}], "capital of France", False),
+        (_HanTokenizer(), [{"prompt": "什么是机器学习"}], "什么是机器学习", True),
+        (_HanTokenizer(), [{"prompt": "什么是机器学习中最常用的优化算法请详细说明"}], "什么是机器学习中最常用的优化算法请详细说明", True),
+        (_HanTokenizer(), [{"prompt": "什么是优化算法请详细说明"}], "优化算法", False),
+        (_FoldingTokenizer(), [{"system": "Be brief.", "prompt": "17*23?"}], "17*23?", True),
+        (_FoldingTokenizer(), [{"prompt": "17*23?"}], "17*23?", True),
+        (_FoldingTokenizer(), [{"system": "Be brief.", "prompt": "what is 17*23?"}], "17*23?", False),
+    ],
+    ids=[
+        "case", "digits", "system prompt", "second turn", "inside a sentence", "short Chinese", "Chinese sentence",
+        "inside Chinese", "folded system prompt", "folding template", "inside a folded turn",
+    ],
+)
+def test_r10_9_a_short_prompt_is_judged_as_in_sft(tmp_path, tokenizer, trained, prompt, leaked):
+    assert _kd_and_sft(tmp_path, tokenizer, trained, [{"prompt": prompt, "response": "x"}]) == [leaked, leaked]
+
+
+def test_r10_9_what_the_shards_cannot_show_is_said(tmp_path, capsys):
+    held_out = [{"id": "q1", "prompt": "17*23?", "response": "391"}, {"prompt": EVAL[0]["prompt"], "response": "C3"}]
+    trained = [{"prompt": "17*23?"}]
+    # Nothing marks where a user turn starts, so the short prompt cannot be judged. SFT reads the rows.
+    assert _kd_and_sft(tmp_path, _UnmarkedTokenizer(), trained, held_out) == [False, True]
+    err = capsys.readouterr().err
+    assert "Not compared with eval_jsonl: ids or groups (1), prompts under four words (1). " in err and "as train_jsonl" in err
+
+
+def test_r10_9_nothing_is_said_when_everything_was_compared(tmp_path, capsys, shards):
+    shards.train("all", eval_jsonl=_jsonl(tmp_path / "eval.jsonl", [{"prompt": "17*23?", "response": "391"}]), total_steps=2)
+    shards.train("rows", eval_jsonl=_jsonl(tmp_path / "ids.jsonl", [{**EVAL[0], "id": "q1"}]), train_jsonl=shards.source, total_steps=2)
+    assert "Not compared" not in capsys.readouterr().err
+
+
 def test_r10_9_the_captured_jsonl_is_audited_row_by_row(tmp_path, shards):
     # Its rows have fields that tokens do not keep, such as a group.
     with pytest.raises(RuntimeError, match="LeakageGuard blocked training: exact_hits=0, shingle_hits=0, group_overlap=1"):

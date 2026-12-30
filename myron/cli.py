@@ -34,6 +34,24 @@ from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, StageReceipt
 
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
+# Thai, Lao, Burmese, Khmer, kana and Han: no spaces, so a whole sentence is one word to the audit.
+_UNSPACED_RE = re.compile(
+    "[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]"
+)
+
+
+def _eval_prompts(eval_jsonl: str | Path, audit_field: str | None) -> tuple[set[str], set[str]]:
+    """The normalized prompts of an eval file: those long enough to recognize inside other text, and the others.
+
+    Under four words a match inside other text is chance. Two characters without spaces count as one word.
+    """
+    long: set[str] = set()
+    short: set[str] = set()
+    for item in _items(Path(eval_jsonl), audit_field):
+        for prompt in item.exact:
+            words = sum(len(_UNSPACED_RE.findall(word)) / 2 or 1 for word in prompt.split())
+            (long if words >= 4 else short).add(prompt)
+    return long, short
 
 
 def _shares_eval_text(texts: Sequence[str], eval_jsonl: str | Path, shingle_k: int, audit_field: str | None) -> bool:
@@ -44,10 +62,67 @@ def _shares_eval_text(texts: Sequence[str], eval_jsonl: str | Path, shingle_k: i
         if not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed:
             return True
     # The audit cannot tell where a prompt starts in running text, so it misses prompts shorter than a shingle.
-    # Under four words a match is chance.
     held = "\n".join(f" {normalize_text(text)} " for text in texts)
-    prompts = (p for item in _items(Path(eval_jsonl), audit_field) for p in item.exact)
-    return any(len(p.split()) >= 4 and f" {p} " in held for p in prompts)
+    long, _ = _eval_prompts(eval_jsonl, audit_field)
+    return any((p if _UNSPACED_RE.search(p) else f" {p} ") in held for p in long)
+
+
+def _user_turns(tok: Any, texts: Sequence[str]) -> set[str] | None:
+    """The normalized user turns of decoded training rows, or None when the chat template does not mark them."""
+    from myron.data import _encode_raw_text, _render_chat_text
+
+    first, reply, second, rule = "FIRSTQUESTION", "FIRSTREPLY", "SECONDQUESTION", "SYSTEMPROMPT"
+    chat = [{"role": "user", "content": first}, {"role": "assistant", "content": reply}, {"role": "user", "content": second}]
+    plain = _render_chat_text(tok, chat, add_generation_prompt=True)
+    ruled = _render_chat_text(tok, [{"role": "system", "content": rule}, *chat], add_generation_prompt=True)
+    # What stands before every user turn, compared from the end, and what stands after every one.
+    before = [text.partition(turn)[0][::-1] for text, turn in ((plain, first), (plain, second), (ruled, first))]
+    head = os.path.commonprefix(before)
+    if not head.strip():  # This template writes the system prompt into the first user turn.
+        head = os.path.commonprefix(before[:2])
+    foot = os.path.commonprefix([plain.partition(turn)[2] for turn in (first, second)])
+    end = _encode_raw_text(tok, foot)[:1]
+    if not tok.decode(end, skip_special_tokens=True):
+        foot = tok.decode(end, skip_special_tokens=False)
+    # Decoding can change the white space next to a special token.
+    head, foot = (r"\s*".join(map(re.escape, mark.split())) for mark in (head[::-1], foot))
+    if not (head and foot):
+        return None
+    frame = re.compile(rf"{head}(.*?)(?={foot})", re.DOTALL)
+
+    def turns(text: str) -> list[str]:
+        return [turn.strip() for turn in frame.findall(text)]
+
+    def last_paragraphs(text: str) -> list[str]:
+        return [turn.rpartition("\n\n")[2] for turn in turns(text)]
+
+    plain, ruled = (tok.decode(_encode_raw_text(tok, text), skip_special_tokens=False) for text in (plain, ruled))
+    # Nothing separates a system prompt inside a user turn from the question but the blank line between them.
+    readers = [turns] if turns(ruled) == [first, second] else [turns, last_paragraphs]
+    if turns(plain) != [first, second] or readers[-1](ruled) != [first, second]:
+        return None
+    return {normalize_text(turn) for text in texts for read in readers for turn in read(text)}
+
+
+def _audit_shards(
+    tok: Any, batches: Sequence[Any], shard_dir: str | Path, eval_jsonl: str | Path, shingle_k: int, audit_field: str | None
+) -> str:
+    """Audit the token ids of Top-K shards against an eval file. Returns what the ids cannot be compared with."""
+    texts = [tok.decode(ids, skip_special_tokens=False) for batch in batches for ids in batch.input_ids.tolist()]
+    _, short = _eval_prompts(eval_jsonl, audit_field)
+    turns = _user_turns(tok, texts) if short else set()
+    if _shares_eval_text(texts, eval_jsonl, shingle_k, audit_field) or (turns and not short.isdisjoint(turns)):
+        raise RuntimeError(
+            f"LeakageGuard blocked training: the Top-K shards in {shard_dir} share text with eval_jsonl. "
+            "Pass the JSONL they were captured from as train_jsonl to audit its rows instead"
+        )
+    rows = list(_items(Path(eval_jsonl), audit_field))
+    unread = {
+        "ids or groups": sum(bool(row.group) for row in rows),
+        "hex fields": sum(bool(row.raw_hex) for row in rows),
+        "prompts under four words": len(short) if turns is None else 0,
+    }
+    return ", ".join(f"{what} ({count})" for what, count in unread.items() if count)
 
 
 # train_causal_lm options that do not change what is trained, so a resumed run may change them.
@@ -417,12 +492,15 @@ def train_causal_lm(
                 expected_source_sha256=audited_sha,
             )
             manifest = json.loads((Path(shard_dir) / "shard_manifest.json").read_text(encoding="utf-8"))
-            if isinstance(eval_jsonl, (str, Path)) and manifest.get("source_dataset_sha256") != audited_sha:
-                texts = [tok.decode(ids, skip_special_tokens=True) for b in kd_batches for ids in b.input_ids.tolist()]
-                if _shares_eval_text(texts, eval_jsonl, int(audit_shingle_k), audit_field or None):
-                    raise RuntimeError(
-                        f"LeakageGuard blocked training: the Top-K shards in {shard_dir} share text with eval_jsonl. "
-                        "Pass the JSONL they were captured from as train_jsonl to audit its rows instead"
+            # A manifest without the digest says nothing about where its shards came from.
+            rows_audited = audited_sha is not None and manifest.get("source_dataset_sha256") == audited_sha
+            if isinstance(eval_jsonl, (str, Path)) and not rows_audited:
+                unread = _audit_shards(tok, kd_batches, shard_dir, eval_jsonl, int(audit_shingle_k), audit_field or None)
+                if unread and dctx.is_main:
+                    print(
+                        f"[train] the shards in {shard_dir} hold token ids only. Not compared with eval_jsonl: {unread}. "
+                        "Pass the JSONL they were captured from as train_jsonl to audit its rows",
+                        file=sys.stderr,
                     )
             recipe = OfflineTopKDistillRecipe(
                 model_builder=wrapped.as_builder(),
