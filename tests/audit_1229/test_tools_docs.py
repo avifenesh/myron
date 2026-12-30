@@ -7,23 +7,28 @@ downloads and the models.
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import json
 import subprocess
 import sys
 import threading
+import types
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from statistics import median
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import myron
 
 ROOT = Path(myron.__file__).resolve().parents[1]
 TOOLS = ROOT / "tools/quant"
+RECEIPTS = ROOT / "benchmarks/receipts"
 
 
 def script(name):
@@ -288,3 +293,149 @@ def test_cache_probe_restart_phase_keeps_its_rows(serve, panel, tmp_path, monkey
     report = cache_probe(monkeypatch, tmp_path, port, panel, phase="restart")
     assert list(report) == ["size", "phase", "after_restart", "after_restart_repeat"]
     assert asked[0] == asked[1]
+
+
+# ---------------------------------------------------------------------------
+# The MLX code runs on a small NumPy module in place of mlx.core. The packages around it import as empty ones.
+# ---------------------------------------------------------------------------
+
+STAND_INS = ("mlx", "mlx_lm", "omlx", "pyarrow", "drinkme")
+
+
+class Empty(types.ModuleType):
+    """Any name can be imported from it. Nothing in it does anything."""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return SimpleNamespace(__name__=name)
+
+
+class StandIns:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in STAND_INS:
+            return importlib.machinery.ModuleSpec(name, self, is_package=True)
+
+    def create_module(self, spec):
+        return Empty(spec.name)
+
+    def exec_module(self, module):
+        pass
+
+
+def numpy_mlx(core):
+    safetensors = pytest.importorskip("safetensors")
+    from safetensors.numpy import save_file
+
+    def load(path, return_metadata=False):
+        with safetensors.safe_open(path, "np") as fh:
+            arrays = {name: fh.get_tensor(name) for name in fh.keys()}
+            return (arrays, fh.metadata() or {}) if return_metadata else arrays
+
+    def logsumexp(x, axis, keepdims=False):
+        top = x.max(axis=axis, keepdims=True)
+        total = np.log(np.exp(x - top).sum(axis=axis, keepdims=True)) + top
+        return total if keepdims else total.squeeze(axis)
+
+    for name in ("float16", "float32", "exp", "expm1", "tanh", "sum", "argmax", "stack", "concatenate", "take_along_axis",
+                 "isfinite", "all", "array"):
+        setattr(core, name, getattr(np, name))
+    core.load, core.logsumexp = load, logsumexp
+    core.save_safetensors = lambda path, arrays, metadata=None: save_file(arrays, path, metadata=metadata)
+    core.array_equal = lambda a, b: np.bool_(np.array_equal(a, b))
+    core.eval = lambda *arrays: None
+    core.clear_cache = lambda: None
+    core.get_peak_memory = lambda: 0
+
+
+@pytest.fixture
+def mlx(monkeypatch):
+    for name in [n for n in sys.modules if n.split(".")[0] in STAND_INS]:
+        monkeypatch.delitem(sys.modules, name)
+    known = set(sys.modules)
+    monkeypatch.setattr(sys, "meta_path", [StandIns(), *sys.meta_path])
+    monkeypatch.syspath_prepend(str(TOOLS))
+    core = importlib.import_module("mlx.core")
+    numpy_mlx(core)
+    yield core
+    # Nothing that was imported on top of the stand-ins may stay for the next test.
+    for name in set(sys.modules) - known:
+        file = getattr(sys.modules[name], "__file__", None)
+        if name.split(".")[0] in STAND_INS or (file and Path(file).parent == TOOLS):
+            del sys.modules[name]
+
+
+# ---------------------------------------------------------------------------
+# bench_w8_choices.py: the dense model has to repeat its own logits. report_w8_refit.py still reads the committed panels.
+# ---------------------------------------------------------------------------
+
+
+class Scored:
+    """A model whose n-th forward pass draws its logits from seed(n)."""
+
+    def __init__(self, seed):
+        self.seed, self.logits = seed, []
+
+    def __call__(self, tokens):
+        rng = np.random.default_rng(self.seed(len(self.logits) + 1))
+        self.logits.append((3 * rng.standard_normal((1, tokens.shape[1], 151936))).astype(np.float16))
+        return self.logits[-1]
+
+
+def test_choice_scores_refuse_a_teacher_that_does_not_repeat_its_logits(mlx):
+    choices = importlib.import_module("bench_w8_choices")
+    models = {name: Scored(lambda n: 7) for name in choices.ARMS}
+    models["dense"] = Scored(lambda n: n)
+    with pytest.raises(ValueError, match="teacher failed self-comparison"):
+        choices.score(models, [1, 2, 3], 4, 2)
+    assert [len(models[name].logits) for name in choices.ARMS[1:]] == [0] * 4  # no other model ran before the refusal
+
+
+def test_choice_scores_compare_every_arm_with_the_dense_pass(mlx):
+    choices = importlib.import_module("bench_w8_choices")
+    models = {name: Scored(lambda n, i=i: 100 + i) for i, name in enumerate(choices.ARMS)}
+    row = choices.score(models, [1, 2, 3], 4, 2)
+    assert list(row) == list(choices.ARMS) and len(models["dense"].logits) == 2
+
+    def logp(name):
+        x = models[name].logits[0][0, -1].astype(np.float64)
+        return x - np.log(np.exp(x).sum())
+
+    p = logp("dense")
+    for name, (kl, nll, best, values) in row.items():
+        q = logp(name)
+        assert kl == pytest.approx((np.exp(p) * (p - q)).sum(), rel=1e-4, abs=1e-6)
+        assert nll == pytest.approx(-q[34], rel=1e-5) and best == q.argmax()
+        assert values == models[name].logits[0][0, -1, 32:36].tolist()
+    assert row["dense"][0] == 0
+
+
+@pytest.fixture
+def refit(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    module = importlib.import_module("report_w8_refit")
+    monkeypatch.setattr(module, "RESAMPLES", 256)  # the intervals are not looked at here
+    return module
+
+
+def choice_panel(refit, split):
+    folder = RECEIPTS / "quant"
+    names = ("qwen3-w8-fp16-refit.json", "qwen3-w8-fp16-swiglu.json")
+    run, base, validation = (json.loads((folder / n).read_bytes()) for n in (f"qwen3-w8-fp16-{split}.json", *names))
+    return run, (split, base, validation, {n: refit.sha(folder / n) for n in names})
+
+
+@pytest.mark.parametrize("split, questions", [("arc", 1172), ("commonsense", 1221)])
+def test_choice_report_reads_the_committed_panels_and_new_ones(split, questions, refit):
+    run, rest = choice_panel(refit, split)
+    assert refit.choices(run, *rest)["questions"] == questions
+    run["code"]["bench_w8_choices.py"] = refit.sha(TOOLS / "bench_w8_choices.py")
+    assert refit.choices(run, *rest)["questions"] == questions
+
+
+@pytest.mark.parametrize("name", ["bench_w8_choices.py", "w8_choice_data.py"])
+def test_choice_report_refuses_a_panel_from_an_unknown_script(name, refit):
+    run, rest = choice_panel(refit, "arc")
+    run["code"][name] = "3" * 64
+    with pytest.raises(ValueError, match="choice identity"):
+        refit.choices(run, *rest)

@@ -41,6 +41,9 @@ PINS = {
     "qwen3": "7e29b7055d8e526a0ede6e2740a3038ad24d0cef6a1abb446c411d3fbd0efa2d",
     "oq": OQ,
 }
+# The bench_w8_choices.py that wrote the two committed panels. It compared the dense prefill with itself, so their
+# zero dense KL does not show that a second prefill gives the same logits. The current file checks that.
+CHOICES_ONE_PREFILL = "5b7f761cb42c3f504bf31189985e53fb162f065c29cfc020c1af56b657438417"
 
 
 def mean_intervals(delta, names):
@@ -303,10 +306,10 @@ def choice_delta(incumbent, trial):
 
 
 def choices(run, name, base, conditional, hashes):
-    files = [ROOT / "tools/quant" / f for f in ("bench_w8_choices.py", "w8_choice_data.py")]
+    code = {f: sha(ROOT / "tools/quant" / f) for f in ("bench_w8_choices.py", "w8_choice_data.py")}
     require(run["split"] == name and run["source_sha256"] == tasks.SPLITS[name][0]
             and run["template_sha256"] == tasks.TEMPLATE and run["columns"] == tasks.COLS
-            and run["code"] == {p.name: sha(p) for p in files}
+            and run["code"] in (code, {**code, "bench_w8_choices.py": CHOICES_ONE_PREFILL})
             and run["parent_sha256"] == hashes["qwen3-w8-fp16-refit.json"]
             and run["validation_sha256"] == hashes["qwen3-w8-fp16-swiglu.json"]
             and all(run[k] == base[k] for k in ("device", "mlx", "dtype")), "choice identity")

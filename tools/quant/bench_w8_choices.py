@@ -57,22 +57,25 @@ def freeze(root, results, reuse, temp):
 
 
 def score(models, ids, size, gold):
-    """One unpadded prefill per model. No state is reused between questions."""
+    """One unpadded prefill per model, scored against a separate dense prefill that the dense arm has to repeat.
+
+    No state is reused between questions.
+    """
     tokens = mx.array([ids])
     label = mx.array([32 + gold])
+    reference = models["dense"](tokens)[:, -1, :]
+    mx.eval(reference)
     row = {}
     for name in ARMS:
         logits = models[name](tokens)[:, -1, :]
         require(logits.shape == (1, 151936) and logits.dtype == mx.float16, "different vocabulary or dtype")
-        if name == "dense":
-            reference = logits
         kl, top1, nll = metrics(reference, logits, label)[0]
+        require(name != "dense" or (kl == 0 and top1 == 1), "teacher failed self-comparison")
         best = mx.argmax(logits, axis=1).item()
         values = logits[0, 32:32 + size].tolist()
         require(np.isfinite(values).all() and top1 == (best == (row["dense"][2] if row else best)),
                 "inconsistent prediction")
         row[name] = [kl, nll, best, values]
-    require(row["dense"][0] == 0, "teacher failed self-comparison")
     return row
 
 
