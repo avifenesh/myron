@@ -92,7 +92,10 @@ def test_tempered_weights_and_nonbinding_flags_do_not_reprice_identical_banks():
         pinned, scored = solver._eval_one(replace(rec, rtaq_top_fraction=.5, rtaq_min_k=3))
         assert pinned.per_layer_k == plan.per_layer_k and ledger.est_kl_proxy == scored.est_kl_proxy
     constrained, ledger = solver._eval_one(replace(rec, decode_bpw_cap=3.5))
-    assert constrained.per_layer_k[0] == [4] * 8 and ledger.decode_code_bpw <= 3.5
+    # The cap rules out K4 on all of layer 1. K4 on the quiet layer 0 alone is legal.
+    quiet = evaluate_recipe(replace(constrained, per_layer_k={0: [4] * 8, 1: [3] * 8}, per_layer_k_down=None),
+                            DOOR, model, stats, alpha)
+    assert max(ledger.decode_code_bpw, quiet.decode_code_bpw) <= 3.5 and ledger.est_kl_proxy <= quiet.est_kl_proxy
 
 
 def test_asymmetric_rate_boundary_is_not_rounded():

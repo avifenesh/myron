@@ -6,17 +6,23 @@ fails on the code before its fix. References written out here:
 - Tile layout (Q2-1): numpy's row-major index of a tile in the tensor that wavefront() builds.
 - Kendall tau-a (Q3-5): (concordant - discordant) / (n * (n - 1) / 2), Kendall 1938.
 - Data mass of an expert (Q3-6, Q2-3): fit tokens routed to it times their domain-balanced weight.
+- Storage-limited allocation (Q1-2): one hull step at a time, best gain per unit first.
+- Allocation with a traffic cap (Q1-2): the Lagrangian dual bound over both prices.
 """
 
 from __future__ import annotations
 
+import heapq
 import importlib.util
 import itertools
 import json
+import math
+import random
 import subprocess
 import sys
 import textwrap
 import types
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -27,8 +33,9 @@ from safetensors.torch import save_file
 from myron.quant import allocator as alloc
 from myron.quant import killtests, multi_depth_sauce, secret_sauce
 from myron.quant.cli import main as quant_cli
+from myron.quant.contracts import ExpertLayerStats
 from myron.quant.doors import DOORS, MODELS
-from myron.quant.solver import RecursiveQuantSolver
+from myron.quant.solver import RecursiveQuantSolver, seed_candidates_for_door
 
 QWEN = MODELS["qwen4-35b-a3b"]
 MEASURED = alloc.QWEN4_L12_EMPIRICAL_REL_MSE_SAUCE
@@ -433,3 +440,139 @@ def test_q2_3_decision_boost_only_moves_weight_between_tokens():
     relative = boosted / weights
     torch.testing.assert_close(relative, relative[1] * torch.tensor([2.0, 1.0, 2.0, 1.0, 1.0]))
     assert torch.equal(secret_sauce.boost_decision_tokens(weights, torch.zeros(5, dtype=torch.bool), 2.0), weights)
+
+
+# ------------------------------------------------------------------------------------------------
+# Q1-2: a fixed 22-step bisection left budget unspent when expert weights span more than 2**22
+# ------------------------------------------------------------------------------------------------
+
+
+def _heavy_tailed_stats(model):
+    """Lognormal routing (sigma 2) with one expert per layer that holds half of the token share."""
+    rng, tokens, stats = random.Random(7), 131072, {}
+    for layer in range(model.num_layers):
+        traffic = [max(1, int(1e6 * math.exp(rng.gauss(0, 2.0)))) for _ in range(model.num_routed_experts)]
+        counts = alloc._slot_counts(traffic, tokens, model.top_k_experts)
+        share = [c * rng.uniform(0.5, 2.0) * 0.06 for c in counts]
+        share[(layer * 17 + 3) % model.num_routed_experts] = 0.5 * tokens
+        stats[layer] = ExpertLayerStats(layer, tokens, counts, share, share, share)
+    return stats
+
+
+def _greedy_fill(weights, hull, capacity):
+    """Buy hull steps one at a time, best gain per unit first, until none that still pays fits."""
+    level, spare = [0] * len(weights), capacity - len(weights) * hull[0][0]
+
+    def offer(i):
+        if level[i] + 1 < len(hull) and weights[i] > 0:
+            (cost, loss), (next_cost, next_loss) = hull[level[i]:level[i] + 2]
+            heapq.heappush(offers, (weights[i] * (next_loss - loss) / (next_cost - cost), -i, next_cost - cost))
+
+    offers = []
+    for i in range(len(weights)):
+        offer(i)
+    while offers:
+        _, i, extra = heapq.heappop(offers)
+        if extra <= spare:
+            spare -= extra
+            level[-i] += 1
+            offer(-i)
+    return spare, math.fsum(w * hull[j][1] for w, j in zip(weights, level, strict=True))
+
+
+@pytest.mark.parametrize("model_id, target, pairs", [
+    ("dsv41-flash-1214", 4.7, ((2, 2), (2, 3), (3, 3), (3, 4), (4, 4), (4, 5), (5, 5))),
+    ("qwen4-35b-a3b", 7.93, ((4, 4), (4, 5), (5, 5), (5, 6), (6, 6), (7, 7), (7, 8), (8, 8))),
+])
+def test_q1_2_heavy_tailed_experts_use_the_storage_target(model_id, target, pairs):
+    model = MODELS[model_id]
+    stats, alpha = _heavy_tailed_stats(model), alloc.default_v41_alpha(model.num_layers)
+    recipe = replace(seed_candidates_for_door(DOORS["2x-spark-1m"], model)[0], allowed_2d_pairs=pairs,
+                     routed_target_bpw=target, decode_bpw_cap=0, encoder_sauce="swiglu_2hess_gptaq",
+                     super_expert_energy_share=0, rtaq_top_fraction=0, k_bucket_penalty=0, include_drafter=False)
+    gate_up, down = alloc.allocate_routed_experts_2d(recipe, model, stats, alpha)
+
+    table = alloc.DEFAULT_2D_EPS_SAUCE
+    hull = [(alloc.projection_units(*p), table[p]) for p in alloc.lower_convex_hull_2d(pairs, table)]
+    weights = [w for layer in range(model.num_layers)
+               for w in alloc.expert_importance(recipe, alpha[layer], stats[layer], model.num_routed_experts)]
+    assert max(weights) / min(w for w in weights if w) > 2**22
+    bank = [p for layer in range(model.num_layers) for p in zip(gate_up[layer], down[layer], strict=True)]
+    capacity = math.floor(target * 6 * len(bank))
+    spare = capacity - sum(alloc.projection_units(*p) for p in bank)
+    best_spare, best_loss = _greedy_fill(weights, hull, capacity)
+    assert spare == best_spare < 6
+    assert math.fsum(w * table[p] for w, p in zip(weights, bank, strict=True)) == pytest.approx(best_loss, rel=1e-12)
+
+
+def _dual_bound(loss, units, traffic, storage, heat):
+    """Largest Lagrangian dual value over both prices: no bank within both budgets has a smaller loss."""
+
+    def dual(store_price, heat_price):
+        cost = loss + (store_price + heat_price * traffic[:, None]) * units
+        pick = units[cost.argmin(1)]
+        return cost.min(1).sum() - store_price * storage - heat_price * heat, pick.sum(), (traffic * pick).sum()
+
+    def best(heat_price):
+        # The dual is concave in each price and its slope is the excess over that budget.
+        lo, hi = 1e-20, 1.0
+        for _ in range(50):
+            mid = math.sqrt(lo * hi)
+            lo, hi = (mid, hi) if dual(mid, heat_price)[1] > storage else (lo, mid)
+        return max(dual(price, heat_price) for price in (0.0, lo, hi)), dual(hi, heat_price)[2]
+
+    lo, hi, bound = 1e-20, 1.0, best(0.0)[0][0]
+    for _ in range(50):
+        mid = math.sqrt(lo * hi)
+        (value, *_), used = best(mid)
+        bound = max(bound, value)
+        lo, hi = (mid, hi) if used > heat else (lo, mid)
+    return bound
+
+
+# The first two caps need a traffic price above 32. No price meets the third at full storage.
+@pytest.mark.parametrize("target, cap", [(2.566, 2.616), (2.801, 2.851), (2.801, 2.751)])
+def test_q1_2_heavy_tailed_traffic_under_a_decode_cap_stays_near_the_optimum(target, cap):
+    model = MODELS["dsv41-flash-1214"]
+    stats, alpha = _heavy_tailed_stats(model), alloc.default_v41_alpha(model.num_layers)
+    pairs = ((2, 2), (2, 3), (3, 3), (3, 4), (4, 4), (4, 5), (5, 5))
+    recipe = replace(seed_candidates_for_door(DOORS["2x-spark-1m"], model)[0], allowed_2d_pairs=pairs,
+                     routed_target_bpw=target, decode_bpw_cap=cap, encoder_sauce="swiglu_2hess_gptaq",
+                     super_expert_energy_share=0, rtaq_top_fraction=0, k_bucket_penalty=0, include_drafter=False)
+    gate_up, down = alloc.allocate_routed_experts_2d(recipe, model, stats, alpha)
+
+    rows = [(w, c) for layer in range(model.num_layers) for w, c in zip(
+        alloc.expert_importance(recipe, alpha[layer], stats[layer], model.num_routed_experts), stats[layer].counts)]
+    weights, traffic = np.array(rows).T
+    units = np.array([alloc.projection_units(*p) for p in pairs], dtype=float)
+    table = np.array([alloc.DEFAULT_2D_EPS_SAUCE[p] for p in pairs])
+    chosen = np.array([pairs.index(p) for layer in range(model.num_layers)
+                       for p in zip(gate_up[layer], down[layer], strict=True)])
+    storage, heat = target * 6 * len(weights), cap * 6 * traffic.sum()
+    assert units[chosen].sum() <= storage and (traffic * units[chosen]).sum() <= heat
+    bound = _dual_bound(weights[:, None] * table, units, traffic, storage, heat)
+    assert (weights * table[chosen]).sum() <= 1.005 * bound
+
+
+def test_q1_2_no_step_that_pays_and_fits_both_budgets_is_left():
+    rng = random.Random(1229)
+    pairs, table = ((2, 2), (2, 3), (3, 3), (3, 4), (4, 4), (5, 5)), alloc.DEFAULT_2D_EPS_SAUCE
+    hull = [alloc.projection_units(*p) for p in alloc.lower_convex_hull_2d(pairs, table)]
+    base = replace(seed_candidates_for_door(DOORS["2x-spark-1m"], QWEN)[0], allowed_2d_pairs=pairs,
+                   encoder_sauce="swiglu_2hess_gptaq", super_expert_energy_share=0, rtaq_top_fraction=0,
+                   k_bucket_penalty=0, include_drafter=False)
+    for _ in range(300):
+        experts, tokens = rng.randint(4, 24), 1000
+        model = replace(QWEN, num_layers=1, num_routed_experts=experts, top_k_experts=2, drafter_reads_layers=())
+        counts = alloc._slot_counts([math.ceil(1e6 * math.exp(rng.gauss(0, 2))) for _ in range(experts)], tokens, 2)
+        share = [math.exp(-12 * rng.random()) for _ in range(experts)]
+        stats = {0: ExpertLayerStats(0, tokens, counts, share, share, share)}
+        recipe = replace(base, routed_target_bpw=rng.uniform(2, 5), decode_bpw_cap=rng.choice((0, rng.uniform(2, 5))))
+        gate_up, down = alloc.allocate_routed_experts_2d(recipe, model, stats, {0: 1.0})
+        units = [alloc.projection_units(*p) for p in zip(gate_up[0], down[0], strict=True)]
+        spare = recipe.routed_target_bpw * 6 * experts - sum(units)
+        room = (recipe.decode_bpw_cap or math.inf) * 6 * 2 * tokens - sum(u * c for u, c in zip(units, counts, strict=True))
+        assert spare >= 0 and room >= 0
+        for unit, count in zip(units, counts, strict=True):
+            step = min((u for u in hull if u > unit), default=math.inf) - unit
+            assert step > spare or step * count > room

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 import json
 from functools import lru_cache
 from heapq import heappop, heappush
@@ -535,7 +535,7 @@ def allocate_routed_experts_2d(
         raise ValueError("invalid expert objective")
     # A point above the global hull (or dominated by a cheaper, forbidden
     # rate) can be the cheapest legal choice for an entire group.
-    pairs, hulls, slopes, previous = {}, {}, {}, {}
+    pairs, hulls, slopes, previous, following = {}, {}, {}, {}, {}
     for floor in groups:
         eligible = [p for p in raw_pairs if pair_bpw(*p) >= floor]
         if not eligible:
@@ -547,6 +547,7 @@ def allocate_routed_experts_2d(
         slopes[floor] = [(tbl[pairs[a]] - tbl[pairs[b]]) / (b / 6 - a / 6)
                          for a, b in zip(costs[:-1], costs[1:], strict=True)]
         previous[floor] = dict(zip(costs[1:], costs[:-1], strict=True))
+        following[floor] = dict(zip(costs[:-1], zip(costs[1:], slopes[floor], strict=True), strict=True))
 
     slots = sum(counts)
     capacity = _units_at_most(_nonnegative(recipe.routed_target_bpw), 6 * total, max(pairs) * total)
@@ -555,67 +556,105 @@ def allocate_routed_experts_2d(
     cap = _units_at_most(limit, 6 * slots, maximum) if limit else maximum
     minimum = [hulls[f][0] for f in floors]
     base = sum(minimum)
+    smallest = min((b - a for costs in hulls.values() for a, b in zip(costs[:-1], costs[1:], strict=True)),
+                   default=capacity + 1)
     if base > capacity:
         raise LayerBudgetError("minimum expert allocation exceeds routed target")
     if sum(a * b for a, b in zip(minimum, counts, strict=True)) > cap:
         raise LayerBudgetError("minimum expert allocation exceeds decode cap")
 
-    def solve_for_penalty(price):
-        effective = [w / (1.0 + price * (c / slots) * total) for w, c in zip(weights, counts, strict=True)]
-        # Count accepted steps by binary search in each sorted group instead
-        # of re-walking every expert for every trial storage price.
-        steps = []
+    def priced_weights(price):
+        return [w / (1.0 + price * (c / slots) * total) for w, c in zip(weights, counts, strict=True)]
+
+    def traffic(picks):
+        return sum(a * b for a, b in zip(picks, counts, strict=True))
+
+    def fill_storage(price):
+        """Take every hull step down to the lowest gain at which all of them fit in storage."""
+        effective = priced_weights(price)
+        # A step gains slope * effective weight per unit. The experts that take
+        # it at a given level are a tail of their group's ranking. Find it by
+        # binary search instead of walking every expert for every trial level.
+        ranking, steps = {}, []
         for floor, indices in groups.items():
-            costs = hulls[floor]
-            if len(costs) > 1:
-                ranked = sorted(effective[i] for i in indices if effective[i] > 0)
-                for j, slope in enumerate(slopes[floor]):
-                    steps.append((ranked, slope, costs[j + 1] - costs[j]))
-        lo_mu = 0.0
-        hi_mu = max(effective) * max((s for _, s, _ in steps), default=0) * 1.05
+            order = sorted((i for i in indices if effective[i]), key=effective.__getitem__)
+            ranked = [effective[i] for i in order]
+            ranking[floor] = order, ranked
+            for slope, a, b in zip(slopes[floor], hulls[floor][:-1], hulls[floor][1:], strict=True):
+                steps.append((ranked, slope, b - a))
+
+        def tail(ranked, slope, level):
+            return bisect_left(ranked, level, key=slope.__mul__)
+
+        def fits(level):
+            return base + sum(delta * (len(ranked) - tail(ranked, slope, level))
+                              for ranked, slope, delta in steps) <= capacity
+
+        # Bracket the level by halving, then search the gains in the bracket.
+        # Halving alone cannot reach the gains of a heavy-tailed bank.
+        lo, hi = 0.0, 2.0 * max((slope * ranked[-1] for ranked, slope, _ in steps if ranked), default=0.0)
         for _ in range(22):
-            mu = 0.5 * (lo_mu + hi_mu)
-            used = base + sum(delta * (len(ranked) - bisect_left(ranked, mu / slope))
-                              for ranked, slope, delta in steps)
-            if used > capacity:
-                lo_mu = mu
-            else:
-                hi_mu = mu
-
-        picks, candidates = minimum.copy(), []
-        for floor, indices in groups.items():
-            costs, gains = hulls[floor], slopes[floor]
-            cuts = [hi_mu / slope for slope in gains]
-            for i in indices:
-                if not effective[i]:
-                    continue
-                j = bisect_right(cuts, effective[i])
-                picks[i] = costs[j]
-                if j < len(gains):
-                    candidates.append((effective[i] * gains[j], i, costs[j + 1]))
-        spare = capacity - sum(picks)
-        if spare > 0:
-            for _, i, cost in sorted(candidates, reverse=True):
-                if cost - picks[i] <= spare:
-                    spare -= cost - picks[i]
-                    picks[i] = cost
-                if not spare:
-                    break
-        return picks, sum(a * b for a, b in zip(picks, counts, strict=True))
-
-    picks, used = solve_for_penalty(0.0)
-    if used > cap:
-        lo, hi = 0.0, 32.0
-        for _ in range(12):
             mid = 0.5 * (lo + hi)
-            trial, hot = solve_for_penalty(mid)
-            if hot > cap:
-                lo = mid
-            else:
-                hi = mid
-                picks = trial
+            lo, hi = (lo, mid) if fits(mid) else (mid, hi)
+        inside = sorted(slope * w for ranked, slope, _ in steps
+                        for w in ranked[tail(ranked, slope, lo):tail(ranked, slope, hi)])
+        lowest = bisect_left(inside, True, key=fits)
+        level = inside[lowest] if lowest < len(inside) else hi
 
-    if recipe.k_bucket_penalty > 0 or len(pairs) > MAX_K_GROUPS:
+        picks = minimum.copy()
+        for floor, (order, ranked) in ranking.items():
+            for slope, cost in zip(slopes[floor], hulls[floor][1:], strict=True):
+                for i in order[tail(ranked, slope, level):]:
+                    picks[i] = cost
+        return picks
+
+    def cool(picks):
+        """Meet the traffic cap: pay the smallest marginal distortion per unit of traffic removed."""
+        used, moves = traffic(picks), []
+
+        def offer(i):
+            cost = picks[i]
+            lower = previous[floors[i]].get(cost)
+            if lower is not None and counts[i]:
+                saved = counts[i] * (cost - lower)
+                loss = weights[i] * (tbl[pairs[lower]] - tbl[pairs[cost]])
+                heappush(moves, (loss / saved, i, lower, saved))
+
+        if used > cap:
+            for i in range(total):
+                offer(i)
+        while moves and used > cap:
+            _, i, lower, saved = heappop(moves)
+            picks[i] = lower
+            used -= saved
+            offer(i)
+
+    def spend(picks, price):
+        """Buy single steps, best gain first, until none is left that fits both budgets."""
+        spare, room = capacity - sum(picks), cap - traffic(picks)
+        effective, steps = priced_weights(price), []
+
+        def offer(i):
+            step = following[floors[i]].get(picks[i])
+            if step and effective[i]:
+                higher, slope = step
+                heappush(steps, (-slope * effective[i], -i, higher))
+
+        if spare >= smallest and room >= 0:
+            for i in range(total):
+                offer(i)
+        while steps and spare >= smallest:
+            _, i, higher = heappop(steps)
+            i, extra = -i, higher - picks[-i]
+            # A step that is too large or too hot now never fits later.
+            if extra <= spare and extra * counts[i] <= room:
+                picks[i] = higher
+                spare -= extra
+                room -= extra * counts[i]
+                offer(i)
+
+    def merge(picks):
+        """Move the experts of a rare rate to the next lower rate of their layer."""
         for start in range(0, total, n):
             buckets = {}
             for i in range(start, start + n):
@@ -627,30 +666,41 @@ def allocate_routed_experts_2d(
                         for i in indices:
                             picks[i] = lower
 
-    # Some discrete grids never cross the cap in the penalty search. Pay
-    # the smallest marginal distortion per unit of hot traffic removed,
-    # only moving to the previous point of this expert's legal hull.
-    used = sum(a * b for a, b in zip(picks, counts, strict=True))
-    if used > cap:
-        moves = []
+    def finish(picks, price):
+        if recipe.k_bucket_penalty > 0 or len(pairs) > MAX_K_GROUPS:
+            # Merge before cooling: an important expert that cooling leaves
+            # alone at its rate must keep it.
+            spend(picks, price)
+            merge(picks)
+            cool(picks)
+        else:
+            cool(picks)
+            spend(picks, price)
+        return picks
 
-        def offer(i):
-            cost = picks[i]
-            lower = previous[floors[i]].get(cost)
-            if lower is not None and counts[i]:
-                saved = counts[i] * (cost - lower)
-                loss = weights[i] * (tbl[pairs[lower]] - tbl[pairs[cost]])
-                heappush(moves, (loss / saved, i, lower, saved))
-
-        for i in range(total):
-            offer(i)
-        while moves and used > cap:
-            _, i, lower, saved = heappop(moves)
-            picks[i] = lower
-            used -= saved
-            offer(i)
-
-    if sum(picks) > capacity or used > cap:
+    picks = fill_storage(0.0)
+    banks = [(picks, 0.0)]
+    if traffic(picks) > cap:
+        # Find the lowest traffic price that meets the cap. It is normally below
+        # 32, but heavy-tailed counts can need far more. In the limit only the
+        # gain per unit of traffic ranks the steps, as it does in cool.
+        lo, hi = 0.0, 32.0
+        picks = fill_storage(hi)
+        while traffic(picks) > cap and hi < 2.0**50:
+            lo, hi = hi, 32.0 * hi
+            picks = fill_storage(hi)
+        for _ in range(12 if traffic(picks) <= cap else 0):
+            mid = 0.5 * (lo + hi)
+            trial = fill_storage(mid)
+            if traffic(trial) > cap:
+                lo = mid
+            else:
+                hi, picks = mid, trial
+        banks.append((picks, hi))
+    # The unpriced bank can still win: a price moves many equal experts at once.
+    picks = min((finish(*bank) for bank in banks), key=lambda bank: fsum(
+        w * tbl[pairs[cost]] for w, cost in zip(weights, bank, strict=True)))
+    if sum(picks) > capacity or traffic(picks) > cap:
         raise LayerBudgetError("expert allocation exceeds routed target or decode cap")
     k_gu_out = {i // n: [pairs[c][0] for c in picks[i:i+n]] for i in range(0, total, n)}
     k_d_out = {i // n: [pairs[c][1] for c in picks[i:i+n]] for i in range(0, total, n)}
