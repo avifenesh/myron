@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 from collections import Counter
@@ -18,6 +19,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import torch
 
 from myron.contracts.data_governance import (
+    EPHEMERAL_DISTILL_MARKER,
     assert_trainable_input,
     clean_workspace_storage,
     inspect_asset_content,
@@ -105,16 +107,37 @@ def _user_turns(tok: Any, texts: Sequence[str]) -> set[str] | None:
 
 
 def _audit_shards(
-    tok: Any, batches: Sequence[Any], shard_dir: str | Path, eval_jsonl: str | Path, shingle_k: int, audit_field: str | None
+    tok: Any,
+    batches: Sequence[Any],
+    shard_dir: Path,
+    eval_jsonl: str | Path,
+    shingle_k: int,
+    audit_field: str | None,
+    *,
+    source_known: bool,
+    rows_audited: bool,
 ) -> str:
-    """Audit the token ids of Top-K shards against an eval file. Returns what the ids cannot be compared with."""
+    """Audit the token ids of Top-K shards against an eval file. Returns a note on what the ids cannot show, or "".
+
+    `source_known`: the shard manifest has the digest of the JSONL they were captured from. `rows_audited`: the rows of
+    a JSONL that this digest does not confirm were already audited.
+    """
+    if source_known:
+        way_out = "Pass the JSONL they were captured from as train_jsonl to audit its rows instead"
+    else:
+        # Marking again without the flag would drop the marker.
+        flag = " --ephemeral-distill" if (shard_dir / EPHEMERAL_DISTILL_MARKER).exists() else ""
+        way_out = (
+            "Their manifest does not name the JSONL they were captured from. To audit its rows instead, record it with "
+            f"`myron data mark {shlex.quote(str(shard_dir))} --id ID --kind datasets{flag} --source-dataset JSONL` "
+            "and pass the same JSONL as train_jsonl"
+        )
     texts = [tok.decode(ids, skip_special_tokens=False) for batch in batches for ids in batch.input_ids.tolist()]
     _, short = _eval_prompts(eval_jsonl, audit_field)
     turns = _user_turns(tok, texts) if short else set()
     if _shares_eval_text(texts, eval_jsonl, shingle_k, audit_field) or (turns and not short.isdisjoint(turns)):
         raise RuntimeError(
-            f"LeakageGuard blocked training: the Top-K shards in {shard_dir} share text with eval_jsonl. "
-            "Pass the JSONL they were captured from as train_jsonl to audit its rows instead"
+            f"LeakageGuard blocked training: the Top-K shards in {shard_dir} share text with eval_jsonl. {way_out}"
         )
     rows = list(_items(Path(eval_jsonl), audit_field))
     unread = {
@@ -122,7 +145,11 @@ def _audit_shards(
         "hex fields": sum(bool(row.raw_hex) for row in rows),
         "prompts under four words": len(short) if turns is None else 0,
     }
-    return ", ".join(f"{what} ({count})" for what, count in unread.items() if count)
+    listed = ", ".join(f"{what} ({count})" for what, count in unread.items() if count)
+    if not listed:
+        return ""
+    compared = "Compared with eval_jsonl through train_jsonl alone" if rows_audited else "Not compared with eval_jsonl"
+    return f"the shards in {shard_dir} hold token ids only. {compared}: {listed}. {way_out}"
 
 
 # train_causal_lm options that do not change what is trained, so a resumed run may change them.
@@ -492,16 +519,21 @@ def train_causal_lm(
                 expected_source_sha256=audited_sha,
             )
             manifest = json.loads((Path(shard_dir) / "shard_manifest.json").read_text(encoding="utf-8"))
+            source_sha = manifest.get("source_dataset_sha256")
             # A manifest without the digest says nothing about where its shards came from.
-            rows_audited = audited_sha is not None and manifest.get("source_dataset_sha256") == audited_sha
-            if isinstance(eval_jsonl, (str, Path)) and not rows_audited:
-                unread = _audit_shards(tok, kd_batches, shard_dir, eval_jsonl, int(audit_shingle_k), audit_field or None)
-                if unread and dctx.is_main:
-                    print(
-                        f"[train] the shards in {shard_dir} hold token ids only. Not compared with eval_jsonl: {unread}. "
-                        "Pass the JSONL they were captured from as train_jsonl to audit its rows",
-                        file=sys.stderr,
-                    )
+            if isinstance(eval_jsonl, (str, Path)) and not (source_sha and source_sha == audited_sha):
+                note = _audit_shards(
+                    tok,
+                    kd_batches,
+                    Path(shard_dir),
+                    eval_jsonl,
+                    int(audit_shingle_k),
+                    audit_field or None,
+                    source_known=bool(source_sha),
+                    rows_audited=audited_sha is not None,
+                )
+                if note and dctx.is_main:
+                    print(f"[train] {note}", file=sys.stderr)
             recipe = OfflineTopKDistillRecipe(
                 model_builder=wrapped.as_builder(),
                 train_batches=kd_batches,
@@ -1033,7 +1065,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument(
         "--train-jsonl", default=None,
         help="Training JSONL (required for sft/smpo/dpo). With topk_kd: optionally the JSONL the shards were captured from. "
-        "--eval-jsonl is then audited against its rows, with their group and hex fields, instead of the decoded shards",
+        "--eval-jsonl is then audited against its rows, with their group and hex fields, instead of the decoded shards. "
+        "The shard manifest has to name that JSONL: capture-topk records it, and so does data mark --source-dataset",
     )
     p_tr.add_argument("--shard-dir", default=None, help="Bit-packed Top-K shard dir (required for topk_kd)")
     p_tr.add_argument("--eval-jsonl", default=None, help="Optional multi-slice validation JSONL (`slice` field activates ValDeltaGate)")

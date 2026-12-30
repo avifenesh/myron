@@ -9,6 +9,7 @@ import contextlib
 import copy
 import json
 import re
+import shlex
 import shutil
 import time
 from collections import OrderedDict
@@ -614,6 +615,49 @@ def test_r10_9_what_the_shards_cannot_show_is_said(tmp_path, capsys):
     assert _kd_and_sft(tmp_path, _UnmarkedTokenizer(), trained, held_out) == [False, True]
     err = capsys.readouterr().err
     assert "Not compared with eval_jsonl: ids or groups (1), prompts under four words (1). " in err and "as train_jsonl" in err
+
+
+def _record_source(text, source):
+    """Run the `myron data mark` command that a message prints, with its two placeholders filled in."""
+    command = shlex.split(re.search(r"`myron (data mark .*?)`", text)[1])
+    assert cli.main([{"ID": "kd_shards", "JSONL": str(source)}.get(word, word) for word in command]) == 0
+
+
+@pytest.mark.parametrize("temporary", [True, False], ids=["temporary shards", "shards without a marker"])
+def test_r10_9_the_way_out_for_shards_without_a_source_digest_works(tmp_path, capsys, shards, temporary):
+    marker = tmp_path / "shards" / "EPHEMERAL-DISTILL.txt"
+    _without_source_digest(marker.parent)
+    if not temporary:
+        marker.unlink()
+    # These words stand inside a longer training prompt, which the audit of the rows accepts.
+    inside = _jsonl(tmp_path / "inside.jsonl", [{"prompt": "machine code function variant 0", "response": "C3"}])
+    for train_jsonl in (None, shards.source):
+        with pytest.raises(RuntimeError, match="manifest does not name the JSONL") as refused:
+            shards.train("run", eval_jsonl=inside, train_jsonl=train_jsonl)
+    _record_source(str(refused.value), shards.source)
+    assert marker.exists() == temporary
+    capsys.readouterr()
+    assert shards.train("run", eval_jsonl=inside, train_jsonl=shards.source)[0].completed_steps == 12
+    assert "eval_jsonl" not in capsys.readouterr().err
+
+
+def test_r10_9_the_note_says_what_was_compared_with_which_file(tmp_path, capsys, shards):
+    _without_source_digest(tmp_path / "shards")
+    ids = _jsonl(tmp_path / "ids.jsonl", [{**EVAL[0], "id": "q1"}])
+
+    def note(name, train_jsonl):
+        shards.train(name, eval_jsonl=ids, train_jsonl=train_jsonl, total_steps=2)
+        return capsys.readouterr().err
+
+    alone, beside = note("alone", None), note("beside", shards.source)
+    assert "Not compared with eval_jsonl: ids or groups (1). " in alone
+    assert "Not compared" not in beside
+    assert "Compared with eval_jsonl through train_jsonl alone: ids or groups (1). " in beside
+    for text in (alone, beside):
+        assert "manifest does not name the JSONL" in text
+        _record_source(text, shards.source)
+        assert "eval_jsonl" not in note(f"after_{text is beside}", shards.source)
+        _without_source_digest(tmp_path / "shards")
 
 
 def test_r10_9_nothing_is_said_when_everything_was_compared(tmp_path, capsys, shards):
