@@ -259,6 +259,64 @@ def test_r10_8_rows_without_a_target_are_counted():
     assert "max_length=200" in encoded.skipped_rows[0][1] and "assistant" in encoded.skipped_rows[1][1]
 
 
+# R10-9: Top-K shards are audited too, from the JSONL they were captured from or from their own token ids.
+
+
+@pytest.fixture
+def shards(tmp_path):
+    source = _jsonl(tmp_path / "train.jsonl", [{**r, "group_id": f"g{i}"} for i, r in enumerate(TRAIN)])
+    out = tmp_path / "shards"
+    capture_topk_shards(_ToyLM(), _CharTokenizer(), source, out, top_k=16, batch_size=2, dtype=torch.float32, device="cpu")
+    clean = _jsonl(tmp_path / "clean.jsonl", EVAL)
+    same_group = _jsonl(tmp_path / "same_group.jsonl", [{**EVAL[0], "group_id": "g0"}])
+
+    def train(name, **options):
+        return _train(tmp_path / name, **({"mode": "topk_kd", "train_jsonl": None, "shard_dir": out} | options))
+
+    return SimpleNamespace(source=source, clean=clean, same_group=same_group, train=train)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"prompt": TRAIN[0]["prompt"], "response": "89F8C3"},
+        {"prompt": "WRITE machine code, function variant 0", "response": "C3"},
+        {"prompt": "an unrelated question", "response": f"see also: {TRAIN[0]['prompt']}"},
+    ],
+    ids=["same prompt", "shorter than a shingle", "in the answer"],
+)
+def test_r10_9_topk_kd_refuses_an_eval_file_that_overlaps_the_shards(tmp_path, shards, row):
+    leaked = _jsonl(tmp_path / "leaked.jsonl", [EVAL[0], {**row, "slice": "dev_mc"}])
+    with pytest.raises(RuntimeError, match="LeakageGuard blocked training: the Top-K shards .* share text with eval_jsonl"):
+        shards.train("leaky", eval_jsonl=leaked)
+    assert not (tmp_path / "leaky").exists()
+    assert shards.train("clean", eval_jsonl=shards.clean)[0].completed_steps == 12
+
+
+def test_r10_9_the_captured_jsonl_is_audited_row_by_row(tmp_path, shards):
+    # Its rows have fields that tokens do not keep, such as a group.
+    with pytest.raises(RuntimeError, match="LeakageGuard blocked training: exact_hits=0, shingle_hits=0, group_overlap=1"):
+        shards.train("same_group", eval_jsonl=shards.same_group, train_jsonl=shards.source)
+    assert shards.train("clean", eval_jsonl=shards.clean, train_jsonl=shards.source)[0].completed_steps == 12
+
+
+def test_r10_9_another_jsonl_does_not_vouch_for_the_shards(tmp_path, shards):
+    other = _jsonl(tmp_path / "other.jsonl", TRAIN[1:])
+    with pytest.raises(ValueError, match="Stale distillation shards"):
+        shards.train("other", eval_jsonl=shards.clean, train_jsonl=other)
+    # Without an eval file there is nothing to audit.
+    assert shards.train("no_eval", eval_jsonl=None, train_jsonl=other)[0].completed_steps == 12
+
+
+def test_r10_9_a_jsonl_beside_shards_of_unknown_origin_is_not_enough(tmp_path, shards):
+    out = tmp_path / "from_memory"
+    capture_topk_shards(_ToyLM(), _CharTokenizer(), TRAIN, out, top_k=16, batch_size=2, dtype=torch.float32, device="cpu")
+    leaked = _jsonl(tmp_path / "leaked.jsonl", [{"prompt": TRAIN[0]["prompt"], "response": "C3"}])
+    other = _jsonl(tmp_path / "other.jsonl", TRAIN[1:])
+    with pytest.raises(RuntimeError, match="the Top-K shards .* share text with eval_jsonl"):
+        shards.train("leaky", shard_dir=out, eval_jsonl=leaked, train_jsonl=other)
+
+
 # R10-2 and L7-8: a cached verdict holds only under the settings that produced it.
 
 

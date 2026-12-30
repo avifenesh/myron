@@ -147,6 +147,10 @@ class _DeterministicWordTokenizer:
                 i += 1
         return ids
 
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        special = {} if skip_special_tokens else {1: "<|im_end|>", 2: "<think>", 3: "</think>"}
+        return "".join(chr(i - 4) if i >= 4 else special.get(i, "") for i in ids)
+
 
 def test_discover_and_wrap_hf_architectures_and_moe_gate_exclusion() -> None:
     torch.manual_seed(7)

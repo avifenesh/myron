@@ -26,24 +26,25 @@ from myron.contracts.data_governance import (
 )
 from myron.contracts.jsonl_audit import _items, run_leak_audit
 from myron.contracts.leak_guard import normalize_text
-from myron.contracts.library_bridge import training_blocked
+from myron.contracts.library_bridge import sha256_file, training_blocked
 from myron.contracts.val_delta import ValDeltaGate
 from myron.protocol import RunConfig, StageReceipt
 
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
 
 
-def _refuse_eval_text(general_text: str, eval_jsonl: str | Path, shingle_k: int, audit_field: str | None) -> None:
-    """The guard protects what the model does on its general text, so eval rows inside that text would score as kept."""
+def _shares_eval_text(texts: Sequence[str], eval_jsonl: str | Path, shingle_k: int, audit_field: str | None) -> bool:
+    """Whether running text (a corpus, decoded tokens) holds an eval row, which an audit of dataset rows would find."""
     with tempfile.TemporaryDirectory() as tmp:
-        rows = Path(tmp) / "general_text.jsonl"
-        rows.write_text(json.dumps({"text": general_text}) + "\n", encoding="utf-8")
-        shared = not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed
-    # The audit sees one long row, so it misses eval prompts shorter than a shingle. Under four words a match is chance.
-    held = f" {normalize_text(general_text)} "
+        rows = Path(tmp) / "text.jsonl"
+        rows.write_text("".join(json.dumps({"text": text}) + "\n" for text in texts), encoding="utf-8")
+        if not run_leak_audit([rows], [eval_jsonl], shingle_k=shingle_k, audit_field=audit_field).passed:
+            return True
+    # The audit cannot tell where a prompt starts in running text, so it misses prompts shorter than a shingle.
+    # Under four words a match is chance.
+    held = "\n".join(f" {normalize_text(text)} " for text in texts)
     prompts = (p for item in _items(Path(eval_jsonl), audit_field) for p in item.exact)
-    if shared or any(len(p.split()) >= 4 and f" {p} " in held for p in prompts):
-        raise RuntimeError("LeakageGuard blocked training: subspace_text shares text with eval_jsonl")
+    return any(len(p.split()) >= 4 and f" {p} " in held for p in prompts)
 
 
 def train_causal_lm(
@@ -165,8 +166,11 @@ def train_causal_lm(
         subspace: dict[str, Any] | None = None
         if subspace_text is not None:
             chunks, general_text = read_general_text(tok, subspace_text)
-            if isinstance(eval_jsonl, (str, Path)):
-                _refuse_eval_text(general_text, eval_jsonl, int(audit_shingle_k), audit_field or None)
+            # The guard protects what the model does on this text, so eval rows inside it would score as kept.
+            if isinstance(eval_jsonl, (str, Path)) and _shares_eval_text(
+                [general_text], eval_jsonl, int(audit_shingle_k), audit_field or None
+            ):
+                raise RuntimeError("LeakageGuard blocked training: subspace_text shares text with eval_jsonl")
             guard = attach_subspace_guard(
                 wrapped.model,
                 chunks,
@@ -231,6 +235,9 @@ def train_causal_lm(
         elif mode_norm in ("topk_kd", "kd", "distill"):
             if shard_dir is None:
                 raise ValueError("mode='topk_kd' requires shard_dir (created via capture_topk_shards / `myron capture-topk`)")
+            audited_sha = None
+            if isinstance(train_jsonl, (str, Path)) and isinstance(eval_jsonl, (str, Path)):
+                audited_sha = sha256_file(Path(train_jsonl))
             t_th = alpha_kl if target_think_alpha is None else target_think_alpha
             t_pl = alpha_kl if target_payload_alpha is None else target_payload_alpha
             r_al = alpha_kl if replay_alpha is None else replay_alpha
@@ -241,7 +248,17 @@ def train_causal_lm(
                 target_think_alpha=t_th,
                 target_payload_alpha=t_pl,
                 replay_alpha=r_al,
+                # The pre-flight audit read train_jsonl, which says nothing about shards of another file.
+                expected_source_sha256=audited_sha,
             )
+            manifest = json.loads((Path(shard_dir) / "shard_manifest.json").read_text(encoding="utf-8"))
+            if isinstance(eval_jsonl, (str, Path)) and manifest.get("source_dataset_sha256") != audited_sha:
+                texts = [tok.decode(ids, skip_special_tokens=True) for b in kd_batches for ids in b.input_ids.tolist()]
+                if _shares_eval_text(texts, eval_jsonl, int(audit_shingle_k), audit_field or None):
+                    raise RuntimeError(
+                        f"LeakageGuard blocked training: the Top-K shards in {shard_dir} share text with eval_jsonl. "
+                        "Pass the JSONL they were captured from as train_jsonl to audit its rows instead"
+                    )
             recipe = OfflineTopKDistillRecipe(
                 model_builder=wrapped.as_builder(),
                 train_batches=kd_batches,
@@ -722,7 +739,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--model", required=True, help="HuggingFace student model ID or local path")
     p_tr.add_argument("--out-dir", required=True, help="Run directory for logs, checkpoints, and exported PEFT adapter")
     p_tr.add_argument("--mode", choices=("sft", "smpo", "dpo", "topk_kd"), default="sft")
-    p_tr.add_argument("--train-jsonl", default=None, help="Training JSONL (required for sft/smpo/dpo)")
+    p_tr.add_argument(
+        "--train-jsonl", default=None,
+        help="Training JSONL (required for sft/smpo/dpo). With topk_kd: optionally the JSONL the shards were captured from. "
+        "--eval-jsonl is then audited against its rows, with their group and hex fields, instead of the decoded shards",
+    )
     p_tr.add_argument("--shard-dir", default=None, help="Bit-packed Top-K shard dir (required for topk_kd)")
     p_tr.add_argument("--eval-jsonl", default=None, help="Optional multi-slice validation JSONL (`slice` field activates ValDeltaGate)")
     p_tr.add_argument("--lora-r", type=int, default=16)
