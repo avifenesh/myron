@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import hashlib
 import itertools
 import json
@@ -24,6 +25,7 @@ from myron.adapters.subspace import find_subspace_guard
 from myron.backends.decay import name_excluded_from_decay
 from myron.backends.torch_cuda.dist import DistContext
 from myron.backends.torch_cuda.finite_update import check_and_clip
+from myron.backends.torch_cuda.memory import is_out_of_memory
 from myron.backends.torch_cuda.module_modes import ModuleModes
 from myron.backends.torch_cuda.optimizer_identity import (
     optimizer_identity,
@@ -586,6 +588,45 @@ class CudaEngineRunner:
         n_run = sum(1 for w in weights if any(v > 0.0 for v in w.values()))
         return [(w, 1.0 / n_run if n_run else 0.0) for w in weights]
 
+    @staticmethod
+    def _backward_step(
+        recipe: TaskRecipe[TorchTrainState, Any], state: TorchTrainState, micro: list[Any], weights: list[Any]
+    ) -> tuple[float, dict[str, float]]:
+        """Accumulate the gradients of one step's micro-batches. Returns the step's loss and metrics."""
+        step_loss = 0.0
+        agg_metrics: dict[str, float] = {}
+        for batch, (w, mw) in zip(micro, weights):
+            if isinstance(w, dict):
+                live = {k: v for k, v in w.items() if v > 0.0}
+                if not live:
+                    continue
+                terms, met = recipe.forward_and_loss_terms(state, batch)  # type: ignore[attr-defined]
+                if sorted(terms) != sorted(w):
+                    raise ValueError(
+                        f"forward_and_loss_terms returned terms {sorted(terms)}, "
+                        f"loss_item_count counted {sorted(w)}"
+                    )
+                # A term with no items here is left out: its mean may be undefined.
+                scaled = sum(terms[k] * v for k, v in live.items())
+                scaled.backward()
+                step_loss += float(scaled.detach().item())
+                for k, v in met.items():
+                    agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) * float(mw)
+                continue
+            if w == 0.0:
+                continue
+            loss, met = recipe.forward_and_loss(state, batch)
+            if mw is None:
+                (loss / w).backward()
+                step_loss += float(loss.detach().item()) / w
+            else:
+                (loss * w).backward()
+                step_loss += float(loss.detach().item()) * w
+            for k, v in met.items():
+                m = float(v) / w if mw is None else float(v) * mw
+                agg_metrics[k] = agg_metrics.get(k, 0.0) + m
+        return step_loss, agg_metrics
+
     def run(self, recipe: TaskRecipe[TorchTrainState, Any]) -> StageReceipt:
         t0 = time.perf_counter()
         dctx = DistContext.detect_and_init()
@@ -876,36 +917,20 @@ class CudaEngineRunner:
 
                     weights = self._micro_weights(recipe, state, micro, dctx, trainable[0].device)
                     if weights is not None:
-                        for batch, (w, mw) in zip(micro, weights):
-                            if isinstance(w, dict):
-                                live = {k: v for k, v in w.items() if v > 0.0}
-                                if not live:
-                                    continue
-                                terms, met = recipe.forward_and_loss_terms(state, batch)  # type: ignore[attr-defined]
-                                if sorted(terms) != sorted(w):
-                                    raise ValueError(
-                                        f"forward_and_loss_terms returned terms {sorted(terms)}, "
-                                        f"loss_item_count counted {sorted(w)}"
-                                    )
-                                # A term with no items here is left out: its mean may be undefined.
-                                scaled = sum(terms[k] * v for k, v in live.items())
-                                scaled.backward()
-                                step_loss += float(scaled.detach().item())
-                                for k, v in met.items():
-                                    agg_metrics[k] = agg_metrics.get(k, 0.0) + float(v) * float(mw)
-                                continue
-                            if w == 0.0:
-                                continue
-                            loss, met = recipe.forward_and_loss(state, batch)
-                            if mw is None:
-                                (loss / w).backward()
-                                step_loss += float(loss.detach().item()) / w
-                            else:
-                                (loss * w).backward()
-                                step_loss += float(loss.detach().item()) * w
-                            for k, v in met.items():
-                                m = float(v) / w if mw is None else float(v) * mw
-                                agg_metrics[k] = agg_metrics.get(k, 0.0) + m
+                        again = False
+                        try:
+                            step_loss, agg_metrics = self._backward_step(recipe, state, micro, weights)
+                        except RuntimeError as exc:
+                            relieve = getattr(recipe, "on_out_of_memory", None)
+                            again = relieve is not None and is_out_of_memory(exc) and relieve()
+                            if not again:
+                                raise
+                        if again:
+                            # Not in the handler: there the exception still holds the activations of the failed pass.
+                            optimizer.zero_grad(set_to_none=True)
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            step_loss, agg_metrics = self._backward_step(recipe, state, micro, weights)
 
                         dctx.all_reduce_trainable_grads(trainable)
                         if dctx.is_distributed:

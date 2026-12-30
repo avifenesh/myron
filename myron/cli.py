@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -15,7 +16,7 @@ import warnings
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import torch
 
@@ -167,6 +168,56 @@ _NOT_TRAINING = frozenset(
 )
 # Inputs count by content, not by where they were read from.
 _INPUTS = frozenset({"model_or_id", "tokenizer", "train_jsonl", "shard_dir", "eval_jsonl"})
+
+
+def _trunk_tokens(batch: Any) -> int:
+    """Token positions that a micro-batch sends through the trunk, padding included."""
+    ids = (value for name, value in vars(batch).items() if name.endswith("_ids"))
+    return sum(t.numel() for t in ids if t.ndim == 2)
+
+
+@contextlib.contextmanager
+def _fitted_checkpointing(wrapped: Any, recipe: Any, cfg: RunConfig, dctx: Any) -> Iterator[None]:
+    """Train with activation checkpointing only on the decoder layers that the widest micro-batch has no memory for.
+
+    The run stays within the memory that is available now, so it does not press other users of the same memory. Should
+    a step run out of it, the runner checkpoints every layer from then on, without that limit, and repeats the step.
+    """
+    from myron.backends.torch_cuda.memory import available_share, memory_limit
+    from myron.hf import checkpoint_every_layer, fit_activation_checkpointing
+
+    layers = wrapped.checkpointed_layers
+    widest = max(recipe.train_batches, key=_trunk_tokens, default=None)
+    if dctx.device.type != "cuda" or not layers or widest is None:
+        yield
+        return
+
+    def widest_step() -> None:
+        loss, _ = recipe.forward_and_loss(recipe.build_state(cfg), widest)
+        loss.backward()
+
+    count = wrapped.checkpointed_layers = fit_activation_checkpointing(wrapped.model, widest_step, dctx.device)
+    if dctx.is_main:
+        print(
+            f"[train] activation checkpointing on {count} of {layers} layers: free GPU memory holds the activations "
+            f"of {'all' if not count else layers - count} for the widest micro-batch ({_trunk_tokens(widest):,} tokens)",
+            file=sys.stderr,
+        )
+    with contextlib.ExitStack() as limit:
+        if count < layers:
+            index = torch.cuda.current_device() if dctx.device.index is None else dctx.device.index
+            limit.enter_context(memory_limit(available_share(index), index))
+
+        def on_out_of_memory() -> bool:
+            limit.close()
+            changed = checkpoint_every_layer(wrapped.model)
+            if changed:
+                wrapped.checkpointed_layers = layers
+                print(f"[train] out of GPU memory: checkpointing all {layers} layers from here on", file=sys.stderr)
+            return changed
+
+        recipe.on_out_of_memory = on_out_of_memory
+        yield
 
 
 def _batches_sha256(streams: Mapping[str, Iterable[Any]]) -> str:
@@ -352,7 +403,7 @@ def train_causal_lm(
     audit_shingle_k: int = 12,
     audit_field: str | None = None,
     dtype: torch.dtype = torch.bfloat16,
-    gradient_checkpointing: bool | float = True,
+    gradient_checkpointing: bool | float | str = "auto",
     subspace_text: str | Path | None = None,
     subspace_energy: float | None = None,
     seed: int = 42,
@@ -362,8 +413,15 @@ def train_causal_lm(
     `out_dir` belongs to one run. The same call resumes its last checkpoint, also with more `total_steps`. Other data,
     base weights or training settings raise ValueError when there is a checkpoint; `run_identity.json` records them.
     `seed` fixes the initial adapter, the batch order and every draw during training.
+
+    `gradient_checkpointing="auto"` tries the widest micro-batch before the first step and checkpoints only the decoder
+    layers whose activations do not fit in the GPU memory that is free then. True checkpoints every layer, for the
+    lowest memory use, and a fraction that share of them. Without checkpointing, PyTorch's allocator can hold twice
+    the memory that the run needs. PYTORCH_ALLOC_CONF=expandable_segments:True prevents that; `myron train` sets it.
     """
     options = dict(locals())
+    if isinstance(gradient_checkpointing, str) and gradient_checkpointing != "auto":
+        raise ValueError(f"gradient_checkpointing must be 'auto', a bool or a fraction, got {gradient_checkpointing!r}")
     from myron.adapters.subspace import (
         DEFAULT_ENERGY,
         attach_subspace_guard,
@@ -427,7 +485,7 @@ def train_causal_lm(
             use_dora=use_dora,
             dtype=dtype,
             device=dctx.device,
-            gradient_checkpointing=gradient_checkpointing,
+            gradient_checkpointing=True if gradient_checkpointing == "auto" else gradient_checkpointing,
             load_tokenizer=(tokenizer is None and isinstance(model_or_id, (str, Path))),
         )
         tok = tokenizer if tokenizer is not None else wrapped.tokenizer
@@ -595,7 +653,9 @@ def train_causal_lm(
             raise claim
         resumed_from, record = claim
         runner = CudaEngineRunner(cfg, gate=gate)
-        receipt = runner.run(recipe)
+        auto = gradient_checkpointing == "auto"
+        with _fitted_checkpointing(wrapped, recipe, cfg, dctx) if auto else contextlib.nullcontext():
+            receipt = runner.run(recipe)
         if resumed_from == receipt.completed_steps > 0:
             receipt, resumed_from = dctx.broadcast_object(
                 _finished_receipt(run_path, receipt, record) if dctx.is_main else None
@@ -710,6 +770,10 @@ def _cmd_capture_topk(args: argparse.Namespace) -> int:
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
+    # Micro-batches differ in width. By default PyTorch keeps separate blocks for each width and can fill the card with
+    # them. It reads this variable at the first CUDA allocation. The user's own setting stays, under either name.
+    if not {"PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"} & os.environ.keys():
+        os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
     dt = torch.float32 if args.dtype == "fp32" else (torch.float16 if args.dtype == "fp16" else torch.bfloat16)
     targets: Sequence[str] | str = (
         "all-linear"
@@ -1128,11 +1192,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--audit-field", default="", help="Optional semantic content field for pre-flight eval leakage audit")
     p_tr.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     p_tr.add_argument("--no-grad-ckpt", action="store_true")
+
+    def fraction(text: str) -> float | str:
+        return text if text == "auto" else float(text)
+
     p_tr.add_argument(
         "--grad-ckpt-fraction",
-        type=float,
-        default=1.0,
-        help="Fraction of decoder layers that keep activation checkpointing (1.0 all, 0.0 none): lower is faster and uses more memory",
+        type=fraction,
+        default="auto",
+        help="Fraction of decoder layers with activation checkpointing (1.0 all, 0.0 none): lower is faster and uses "
+        "more memory. 'auto' tries the widest micro-batch first and checkpoints only what free GPU memory requires "
+        "(default: auto)",
     )
     p_tr.add_argument(
         "--subspace-text",

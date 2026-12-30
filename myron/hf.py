@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import math
@@ -424,25 +425,106 @@ def wrap_hf_causal_lm(
     )
 
 
+def _checkpointing_layers(model: nn.Module) -> list[nn.Module]:
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    return [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+
+
+def _checkpoint_evenly(layers: Sequence[nn.Module], count: int) -> None:
+    """Turn activation checkpointing on for `count` evenly spread layers and off for the others."""
+    on = {int(i * len(layers) / count) for i in range(count)} if count else set()
+    for i, m in enumerate(layers):
+        m.gradient_checkpointing = i in on
+
+
+def checkpoint_every_layer(model: nn.Module) -> bool:
+    """Turn activation checkpointing on for every decoder layer. False when it already was."""
+    layers = _checkpointing_layers(model)
+    changed = not all(m.gradient_checkpointing for m in layers)
+    _checkpoint_evenly(layers, len(layers))
+    return changed
+
+
 def _apply_checkpoint_fraction(model: nn.Module, setting: bool | float) -> int:
     """Keep activation checkpointing on round(f * L) evenly spread decoder layers; return how many are on.
 
     `True` / `False` mean all / none. A float in [0, 1] trades memory for speed: an uncheckpointed layer keeps its
     activations and skips the backward-time recompute of its forward.
     """
-    from transformers.modeling_layers import GradientCheckpointingLayer
-
-    layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+    layers = _checkpointing_layers(model)
+    on = [m for m in layers if m.gradient_checkpointing]
     if isinstance(setting, bool) or setting is None:
-        return sum(1 for m in layers if m.gradient_checkpointing) if setting else 0
+        return len(on) if setting else 0
     frac = float(setting)
     if not 0.0 <= frac <= 1.0:
         raise ValueError(f"gradient_checkpointing fraction must be in [0, 1], got {frac}")
-    keep = round(frac * len(layers))
-    on = {int(i * len(layers) / keep) for i in range(keep)} if keep else set()
-    for i, m in enumerate(layers):
-        m.gradient_checkpointing = m.gradient_checkpointing and i in on
+    if on:
+        _checkpoint_evenly(layers, round(frac * len(layers)))
     return sum(1 for m in layers if m.gradient_checkpointing)
+
+
+def _largest_that_fits(fits: Callable[[int], bool], most: int) -> int:
+    """The largest n in [0, most] that fits, trying `most` first. 0 is taken to fit and is not tried."""
+    low, high, n = 0, most, most
+    while low < high:
+        if fits(n):
+            low = n
+        else:
+            high = n - 1
+        n = (low + high + 1) // 2
+    return low
+
+
+# Share of the available memory that the tries below leave alone. Training sees batches of many widths, and the allocator
+# holds on to blocks of the earlier ones. With 14 GiB available, a Qwen3-1.7B adapter run without this share ran out of
+# memory. With a twentieth or a tenth it did not, and a tenth costs 1% of the speed.
+_SPARE_MEMORY = 0.1
+
+
+def fit_activation_checkpointing(model: nn.Module, widest_step: Callable[[], None], device: torch.device) -> int:
+    """Checkpoint only as many decoder layers as the available GPU memory requires, and return how many.
+
+    A layer that keeps its activations skips a second forward during the backward pass, so training is fastest when no
+    layer is checkpointed. `widest_step` runs the forward and backward of the largest micro-batch. It is tried for
+    real, first with no layer checkpointed and then by bisection. A teacher server on the same card keeps what it
+    holds. The tries leave no gradients and no random draws behind.
+    """
+    layers = _checkpointing_layers(model)
+    if device.type != "cuda" or not all(m.gradient_checkpointing for m in layers):
+        return sum(1 for m in layers if m.gradient_checkpointing)
+    from myron.backends.torch_cuda.memory import available_share, is_out_of_memory, memory_limit
+
+    # AdamW will hold two moments per trainable parameter during every backward pass but the first.
+    moments = 2 * sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+
+    def fits(kept: int) -> bool:
+        _checkpoint_evenly(layers, len(layers) - kept)
+        try:
+            held = torch.empty(moments, dtype=torch.uint8, device=device)
+            widest_step()
+            del held
+            fitted = True
+        except RuntimeError as exc:
+            if not is_out_of_memory(exc):
+                raise
+            fitted = False
+        # The exception is gone here, and with it the frames that held the activations of a failed try.
+        model.zero_grad(set_to_none=True)
+        gc.collect()
+        torch.cuda.empty_cache()
+        return fitted
+
+    index = torch.cuda.current_device() if device.index is None else device.index
+    share = available_share(index) * (1.0 - _SPARE_MEMORY)
+    training = model.training
+    with torch.random.fork_rng(devices=[index]), memory_limit(share, index):
+        model.train()
+        kept = _largest_that_fits(fits, len(layers))
+    model.train(training)
+    _checkpoint_evenly(layers, len(layers) - kept)
+    torch.cuda.reset_peak_memory_stats(index)
+    return len(layers) - kept
 
 
 # Every file save_peft_pretrained can write, in the order a reader may see them change.

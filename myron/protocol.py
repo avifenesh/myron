@@ -134,6 +134,9 @@ class TaskRecipe(Protocol[StateT, BatchT]):
     every micro-batch and rank, and defines `forward_and_loss_terms(state, batch) ->
     (Mapping[str, Tensor], metrics)` with each term's mean loss (weights folded in). The runner
     normalises each term by its own global count and skips a term with no items in a micro-batch.
+
+    Optional hook `on_out_of_memory() -> bool`: the torch runner calls it when the backward passes of a step run out
+    of GPU memory. True means that the recipe has reduced what it needs, and the runner repeats the step.
     """
 
     def build_state(self, cfg: RunConfig) -> StateT: ...
