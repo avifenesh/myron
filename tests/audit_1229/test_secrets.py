@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import torch
 
+from myron.contracts import secret_scan
 from myron.contracts.data_governance import mark_asset, seal_asset, verify_asset
 from myron.contracts.library_bridge import build_sha256_manifest
 from myron.contracts.secret_scan import resolve_scrump_binary, scan_for_secrets
@@ -730,3 +731,55 @@ def test_key_after_an_escaped_character(tmp_path: Path, before: str) -> None:
     row = json.dumps({"response": f"x{HF} task-{'a-b' * 12}\ntask-{'a-b' * 12}"}).encode()
     path = _dir(tmp_path, {"rows.jsonl": row}) / "rows.jsonl"
     assert scan_for_secrets(path, use_scrump=False) == (True, [])
+
+
+# scrump uses one core and reads about 25 MiB/s, so the batches of a large asset go to several of them at once.
+
+
+def _fake_scrump(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\nimport os, sys, time\n{body}")
+    path.chmod(0o755)
+    return path
+
+
+def test_scrump_reads_several_batches_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    met = tmp_path / "met"
+    met.mkdir()
+    # Alone, it waits for another one in vain. The first batches take the longest, and the findings keep their order.
+    scrump = _fake_scrump(
+        tmp_path / "scrump",
+        f"""
+records = sys.stdin.buffer.read().split(b"\x1e")
+open(os.path.join({str(met)!r}, str(os.getpid())), "w").close()
+end = time.monotonic() + 10
+while len(os.listdir({str(met)!r})) < 2:
+    if time.monotonic() > end:
+        sys.exit(9)
+    time.sleep(0.01)
+hits = [n for n, record in enumerate(records) if b"planted" in record]
+time.sleep(0.3 if b"slow" in records[0] else 0)
+for n in hits:
+    print(f'origin=Section("record {{n}}") rule=fake')
+sys.exit(3 if hits else 0)
+""",
+    )
+    monkeypatch.setattr(secret_scan, "_RECORD_BATCH_MAX_BYTES", len(CLEAN))
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    files = {f"rows{n}.jsonl": CLEAN + (b'"planted"\n' if n % 3 == 0 else b"") + (b"slow\n" if n < 2 else b"") for n in range(12)}
+    asset = _dir(tmp_path / "asset", files)
+    clean, hits = scan_for_secrets(asset, scrump_bin=scrump)
+    assert not clean and hits == [f"rows{n}.jsonl:scrump:fake" for n in sorted((0, 3, 6, 9), key=str)]
+
+
+@pytest.mark.parametrize(
+    "body,finding",
+    [
+        ("print('x' * 2**21)\nsys.stdin.buffer.read()\nsys.exit(0)", None),
+        ("sys.exit(7)", "rows.jsonl:0:scrump_error:exit_7"),
+    ],
+    ids=["writes before it reads", "stops reading"],
+)
+def test_scrump_with_a_large_input(tmp_path: Path, body: str, finding: str | None) -> None:
+    asset = _dir(tmp_path / "asset", {"rows.jsonl": CLEAN * 200})
+    scrump = _fake_scrump(tmp_path / "scrump", body)
+    assert scan_for_secrets(asset, scrump_bin=scrump) == (finding is None, [finding] if finding else [])

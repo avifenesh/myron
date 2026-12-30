@@ -40,9 +40,12 @@ import string
 import subprocess
 import tarfile
 import tempfile
+import threading
 import zipfile
 import zlib
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, BinaryIO
 
@@ -95,6 +98,8 @@ _BASE64 = (string.ascii_letters + string.digits + "+/=").encode()
 # A key stands alone. No scrump rule describes a value of more than 1000 characters.
 _PAYLOAD_CHARS = 1024
 _RECORD_BATCH_MAX_BYTES = 32 * 1024 * 1024
+# One scrump uses one core and reads about 25 MiB/s. Sixteen at once were no faster than eight.
+_SCRUMP_AT_ONCE = 8
 
 # Two parts of one file overlap by more than the longest key, PEM blocks included.
 _OVERLAP_BYTES = 64 * 1024
@@ -179,14 +184,22 @@ def _exec_scrump(
     stdin_bytes: bytes | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Execute `scrump` via Popen so `rclone` subprocess.run mocks do not intercept it."""
-    with subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as proc:
-        out, err = proc.communicate(stdin_bytes)
-        return proc.returncode, out, err
+    # The output goes to files, so the input can go in one write. communicate() writes 512 bytes at a time on macOS,
+    # and with several scrumps running, those writes wait for each other.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+            stdout=out,
+            stderr=err,
+            bufsize=0,
+        ) as proc, contextlib.suppress(BrokenPipeError):  # its exit status says why it stopped reading
+            rest = memoryview(stdin_bytes or b"")
+            while rest:
+                rest = rest[proc.stdin.write(rest) :]
+        out.seek(0)
+        err.seek(0)
+        return proc.returncode, out.read(), err.read()
 
 
 def _collect_asset_file_sha256s(root: Path) -> set[str]:
@@ -538,14 +551,24 @@ def _text_spans(data: bytes) -> list[tuple[int, int]]:
 class _Scan:
     """One scan: opens what is packed and gives the text of every file to the built-in patterns and to scrump."""
 
-    def __init__(self, root: Path, scrump_exe: str | None, part_bytes: int) -> None:
+    def __init__(
+        self, root: Path, scrump_exe: str | None, part_bytes: int, pool: ThreadPoolExecutor, at_once: int
+    ) -> None:
         self.scrump_exe = scrump_exe
         self.part_bytes = part_bytes
         self.scrump_hits: list[str] = []
         self.hits: list[str] = []
         self.batch: list[tuple[str, str, bytes]] = []
         self.batch_bytes = 0
-        self.witness_hashes = functools.cache(functools.partial(_collect_asset_file_sha256s, root))
+        self.pool = pool
+        self.at_once = at_once
+        self.running: deque[Future[list[str]]] = deque()
+        self._witnesses = functools.cache(functools.partial(_collect_asset_file_sha256s, root))
+        self._witness_lock = threading.Lock()
+
+    def witness_hashes(self) -> set[str]:
+        with self._witness_lock:  # reads every file of the asset, so only one thread does it
+            return self._witnesses()
 
     def scan_directory(self, root: Path) -> None:
         def unreadable(exc: OSError) -> None:
@@ -574,6 +597,7 @@ class _Scan:
 
     def result(self) -> tuple[bool, list[str]]:
         self._flush()
+        self._collect()
         findings = list(dict.fromkeys(map(_without_keys, self.scrump_hits + self.hits)))
         return not findings, findings
 
@@ -619,6 +643,7 @@ class _Scan:
         elif self.scrump_exe is not None and _SCRUMP_CAPTURE_RE.match(head):
             with self._scan_as_it_is(stream, rel, member) as file:
                 where = f" ({member})" if member else ""
+                self._collect()
                 self.scrump_hits += _run_scrump_file(self.scrump_exe, file.name, rel, where)
         elif suffix in _PACKED_SUFFIXES and _NOT_TEXT_RE.search(head) and not _NOT_PACKED_RE.match(head):
             raise _Unreadable(f"{suffix} data by its name, but damaged or packed in a format with no decoder")
@@ -758,12 +783,18 @@ class _Scan:
                 self._flush()
 
     def _flush(self) -> None:
+        """Start scrump on the batch. The number that run together also limits how much text is held in memory."""
         if self.batch:
-            self.scrump_hits += _run_scrump_record_batch(
-                self.scrump_exe, self.batch, get_witness_hashes=self.witness_hashes
-            )
+            self._collect(self.at_once - 1)
+            scan = functools.partial(_run_scrump_record_batch, get_witness_hashes=self.witness_hashes)
+            self.running.append(self.pool.submit(scan, self.scrump_exe, self.batch))
         self.batch = []
         self.batch_bytes = 0
+
+    def _collect(self, still_running: int = 0) -> None:
+        """Wait for the oldest runs and take their findings, in the order of the files."""
+        while len(self.running) > still_running:
+            self.scrump_hits += self.running.popleft().result()
 
 
 def scan_for_secrets(
@@ -781,9 +812,12 @@ def scan_for_secrets(
     target = Path(root_or_file)
     # Two parts are in memory together, and a part shorter than the overlap would only repeat itself.
     part_bytes = max(max_bytes_per_file // 2, _OVERLAP_BYTES)
-    scan = _Scan(target, resolve_scrump_binary(scrump_bin, use_scrump=use_scrump), part_bytes)
-    if target.is_dir():
-        scan.scan_directory(target)
-    else:
-        scan.scan_file(target, target.name)
-    return scan.result()
+    scrump_exe = resolve_scrump_binary(scrump_bin, use_scrump=use_scrump)
+    at_once = min(_SCRUMP_AT_ONCE, os.cpu_count() or 1)
+    with ThreadPoolExecutor(at_once) as pool:
+        scan = _Scan(target, scrump_exe, part_bytes, pool, at_once)
+        if target.is_dir():
+            scan.scan_directory(target)
+        else:
+            scan.scan_file(target, target.name)
+        return scan.result()
