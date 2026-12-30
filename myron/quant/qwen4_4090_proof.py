@@ -12,11 +12,28 @@ import os
 import shutil
 import sys
 import time
+import zipfile
 from pathlib import Path
-from typing import Dict, List, Sequence, TYPE_CHECKING
+from typing import Dict, Iterator, List, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import torch
+
+
+@contextlib.contextmanager
+def _replacing(path) -> Iterator[str]:
+    """Yield a temporary name beside `path` to write to, and rename it to `path` once the block has succeeded."""
+    head, name = os.path.split(path)
+    tmp = os.path.join(head, f".{name}.tmp")
+    # A killed run can leave this name behind, even as a second link to a base file. So it is removed, never opened.
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
 
 
 def source_signature(root) -> Dict[str, str]:
@@ -35,6 +52,10 @@ def compute_bf16_chat_eval_ref_and_alpha(
     alpha_out_json: str,
     sigma: float = 0.10,
 ) -> Dict[int, float]:
+    """Measure the BF16 model once: its top-128 log-probabilities on the panel, and the sensitivity of each layer.
+
+    Both are cached with a record of their inputs, and a call with other inputs raises. A cache that an older version left
+    cut short, or a reference that it kept in float16, is measured again."""
     import torch
     from exllamav3 import Config, Model
     from .exl3_stream import require_same_inputs, tensors_sha256
@@ -43,10 +64,16 @@ def compute_bf16_chat_eval_ref_and_alpha(
     source = source_signature(bf16_dir)
     ref_inputs = {"bf16": source, "panel": tensors_sha256([*eval_seqs, *eval_masks])}
     alpha_inputs = {"bf16": source, "calibration": tensors_sha256([sub_ids]), "sigma": sigma}
-    need_ref = not os.path.exists(ref_out_pt)
-    need_alpha = not os.path.exists(alpha_out_json)
+    need_ref = not zipfile.is_zipfile(ref_out_pt)  # what torch.save writes, unless it is missing or cut short
+    need_alpha = not os.path.exists(alpha_out_json) or os.path.getsize(alpha_out_json) == 0
     if not need_ref:
-        require_same_inputs(ref_out_pt, torch.load(ref_out_pt, map_location="cpu").get("inputs"), ref_inputs)
+        saved = torch.load(ref_out_pt, map_location="cpu")
+        # Float16 keeps 11 bits of a log-probability, which shows as a divergence even between equal models.
+        need_ref = any(lp.dtype == torch.float16 for lp in saved["top_lps"])
+        if not need_ref or saved.get("inputs") is not None:
+            require_same_inputs(ref_out_pt, saved.get("inputs"), ref_inputs)
+        if need_ref:
+            print(f"[qwen4_4090] {ref_out_pt} holds float16 log-probabilities, so the reference is measured again", flush=True)
     if not need_alpha:
         require_same_inputs(alpha_out_json, json.load(open(alpha_out_json)).get("inputs"), alpha_inputs)
     if not need_ref and not need_alpha:
@@ -74,17 +101,18 @@ def compute_bf16_chat_eval_ref_and_alpha(
                 nll = -lps.gather(-1, targets.unsqueeze(-1)).squeeze(-1).cpu()
                 top_lp, top_id = torch.topk(lps, 128, dim=-1)
                 top_ids_list.append(top_id.to(torch.int32).cpu())
-                top_lps_list.append(top_lp.to(torch.float16).cpu())
+                top_lps_list.append(top_lp.cpu())
                 nll_list.append(nll.to(torch.float32))
                 tot_scored += int(nll.numel())
                 nll_sum += float(nll.sum().item())
                 del logits, lg_sel, lps
         mean_nll = nll_sum / max(1, tot_scored)
-        torch.save(
-            {"top_ids": top_ids_list, "top_lps": top_lps_list, "nll": nll_list, "mean_nll": mean_nll, "scored_positions": tot_scored,
-             "inputs": ref_inputs},
-            ref_out_pt,
-        )
+        with _replacing(ref_out_pt) as tmp:
+            torch.save(
+                {"top_ids": top_ids_list, "top_lps": top_lps_list, "nll": nll_list, "mean_nll": mean_nll,
+                 "scored_positions": tot_scored, "inputs": ref_inputs},
+                tmp,
+            )
         print(
             f"[qwen4] Saved BF16 reference ({tot_scored:,} assistant positions across {len(eval_seqs)} convs, "
             f"BF16 NLL={mean_nll:.5f}, PPL={math.exp(mean_nll):.4f}) in {time.time() - t0:.1f}s",
@@ -137,7 +165,7 @@ def compute_bf16_chat_eval_ref_and_alpha(
             alpha[l] = kl_sum / max(1, n_tok) / (sigma ** 2)
             print(f"  [alpha_qwen4] layer {l:2d} ({'QSA' if (l + 1) % 4 == 0 else 'GDN'}): alpha={alpha[l]:.5f}", flush=True)
 
-    with open(alpha_out_json, "w") as f:
+    with _replacing(alpha_out_json) as tmp, open(tmp, "w") as f:
         json.dump({"sigma": sigma, "tokens": int(sub_ids.numel()), "alpha": {str(k): v for k, v in alpha.items()},
                    "inputs": alpha_inputs}, f, indent=2)
     print(f"[qwen4_4090] Measured 40-layer alpha_qwen4 in {time.time() - t_a0:.1f}s", flush=True)
