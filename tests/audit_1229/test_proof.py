@@ -1,7 +1,7 @@
-"""Audit 2026-12-29, group `proof`: the Qwen4 EXL3 build and its score.
+"""Audit 2026-12-29, group `proof`: the Qwen4 EXL3 build and its score, the GPU lease and the replay directory.
 
-ExLlamaV3 needs CUDA, so a stand-in package takes its place. The encoded shards are small files written here. Resume,
-assembly, manifest and scoring are the real code.
+ExLlamaV3 needs CUDA, so a stand-in package takes its place, and a script takes the place of nvidia-smi. The encoded
+shards are small files written here. Resume, assembly, manifest, scoring, locks and bindings are the real code.
 """
 
 from __future__ import annotations
@@ -9,14 +9,20 @@ from __future__ import annotations
 import builtins
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -701,3 +707,209 @@ def test_a_binding_that_was_cut_short_is_written_again(monkeypatch, tmp_path):
     (out / "_layers_tmp").mkdir()
     with pytest.raises(ValueError, match="Cannot verify"):
         bind_build_inputs(out, inputs)
+
+
+# ---------------------------------------------------------------------------
+# Q7-5, Q7-4, L6-6: the lease failed on devices without a memory reading, and its lock followed TMPDIR
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def smi(monkeypatch, tmp_path):
+    """A stand-in nvidia-smi. It prints `now`, and from its second call on `then`, if that is given."""
+    table, later = tmp_path / "smi", tmp_path / "smi.later"
+    script = tmp_path / "bin" / "nvidia-smi"
+    script.parent.mkdir()
+    script.write_text(f'#!/bin/sh\ncat "{table}"\n[ ! -f "{later}" ] || mv "{later}" "{table}"\n')
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(script.parent), prepend=os.pathsep)
+
+    def show(now, then=None):
+        table.write_text(now + "\n")
+        if then is not None:
+            later.write_text(then + "\n")
+
+    show("0, GPU-aaaa, 45, 3")
+    return show
+
+
+@pytest.fixture
+def session(monkeypatch, tmp_path):
+    """A login session of an account with its own home and TMPDIR."""
+    s = SimpleNamespace(home=tmp_path / "home", tmp=tmp_path / "tmp")
+    s.home.mkdir()
+    s.tmp.mkdir()
+    s.old_lock = s.tmp / "drinkme-gpu-locks" / "GPU-aaaa.lock"  # where versions before this change lock
+    s.lock = s.home / ".cache" / "myron" / "gpu-locks" / "GPU-aaaa.lock"
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(s.home)))
+    for name in ("DRINKME_GPU_UUID_LOCK_DIR", "DRINKME_GPU_INDEX_LOCK_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TMPDIR", str(s.tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return s
+
+
+HOLD = """
+import pwd, sys, types
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=sys.argv[1])
+from myron.quant.gpu_lease import lease_gpu
+with lease_gpu(0):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+@contextlib.contextmanager
+def other_session(home, **env):
+    """Another process that holds the lease of GPU 0."""
+    with subprocess.Popen([sys.executable, "-c", HOLD, str(home)], env={**os.environ, **env}, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        assert process.stdout.readline() == "held\n"
+        yield
+        process.stdin.close()
+        assert process.wait(timeout=60) == 0
+
+
+def leased(**kwargs):
+    from myron.quant.gpu_lease import lease_gpu
+
+    with lease_gpu(0, **kwargs) as uuid:
+        return uuid
+
+
+def busy(path):
+    """Whether a process that locks `path` as the lease does is refused."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def test_sessions_with_different_tmpdir_and_home_exclude_each_other(smi, session, tmp_path):
+    (tmp_path / "elsewhere").mkdir()
+    with other_session(session.home, TMPDIR=str(tmp_path / "elsewhere"), HOME=str(tmp_path / "elsewhere")):
+        with pytest.raises(RuntimeError, match="lock busy"):
+            leased()
+    assert leased() == "GPU-aaaa"
+    assert stat.S_IMODE(session.lock.parent.stat().st_mode) == 0o700
+
+
+def test_a_process_of_an_older_version_is_excluded_too(smi, session):
+    from myron.quant.gpu_lease import lease_gpu
+
+    session.old_lock.parent.mkdir()
+    with open(session.old_lock, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match=re.escape(f"lock busy at {session.old_lock.resolve()}")):
+            leased()
+        assert not busy(session.lock)  # the refused lease left nothing locked
+    with lease_gpu(0):
+        assert busy(session.old_lock)
+    assert not busy(session.old_lock)
+
+
+def test_the_lock_directories_from_the_environment_are_used(smi, session, monkeypatch, tmp_path):
+    from myron.quant.gpu_lease import lease_gpu
+
+    shared, by_index = tmp_path / "shared", tmp_path / "by-index"
+    monkeypatch.setenv("DRINKME_GPU_UUID_LOCK_DIR", str(shared))
+    with lease_gpu(0):
+        assert busy(shared / "GPU-aaaa.lock")
+        with pytest.raises(RuntimeError, match="lock busy"):
+            leased()
+    monkeypatch.setenv("DRINKME_GPU_UUID_LOCK_DIR", "")  # an empty value turns this lock off
+    monkeypatch.setenv("DRINKME_GPU_INDEX_LOCK_DIR", str(by_index))
+    with lease_gpu(0):
+        assert leased() == "GPU-aaaa"  # a directory that does not exist is not used
+        by_index.mkdir()
+        with lease_gpu(0):
+            assert busy(by_index / "gpu0.lock")
+    assert not session.lock.parent.exists() and not session.old_lock.parent.exists()
+
+
+@pytest.mark.parametrize("problem", ["no home", "no account", "no lock support"])
+def test_a_home_that_cannot_hold_locks_does_not_stop_the_lease(smi, session, monkeypatch, problem):
+    from myron.quant.gpu_lease import lease_gpu
+
+    if problem == "no home":
+        session.home.rmdir()
+        session.home.write_text("")
+    elif problem == "no account":  # docker run --user 1234
+        def getpwuid(uid):
+            raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+        monkeypatch.setattr(pwd, "getpwuid", getpwuid)
+        monkeypatch.setenv("HOME", "/dev/null")
+    else:  # a network file system without locks
+        flock = fcntl.flock
+
+        def without_locks(fd, how):
+            if session.lock.exists() and os.fstat(fd if isinstance(fd, int) else fd.fileno()).st_ino == session.lock.stat().st_ino:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return flock(fd, how)
+
+        monkeypatch.setattr(fcntl, "flock", without_locks)
+    with pytest.warns(UserWarning, match="DRINKME_GPU_UUID_LOCK_DIR"), lease_gpu(0) as uuid:
+        assert uuid == "GPU-aaaa" and busy(session.old_lock)
+    session.old_lock.unlink()
+    session.old_lock.parent.rmdir()
+    session.old_lock.parent.write_text("")
+    with pytest.raises(RuntimeError, match="DRINKME_GPU_UUID_LOCK_DIR"):
+        leased()
+
+
+def test_an_older_lock_directory_that_cannot_be_used_does_not_stop_the_lease(smi, session):
+    from myron.quant.gpu_lease import lease_gpu
+
+    session.old_lock.parent.write_text("")  # the same error class as a directory of another account
+    with pytest.warns(UserWarning, match="GPU-aaaa.*locked only in .*DRINKME_GPU_UUID_LOCK_DIR"), lease_gpu(0) as uuid:
+        assert uuid == "GPU-aaaa" and busy(session.lock)
+
+
+def test_lock_directories_that_are_one_place_are_locked_once(smi, session):
+    session.lock.parent.mkdir(parents=True)
+    session.old_lock.parent.symlink_to(session.lock.parent)
+    assert leased() == "GPU-aaaa"
+
+
+def test_the_memory_is_read_again_once_the_lock_is_held(smi, session):
+    smi("0, GPU-aaaa, 45, 3", then="0, GPU-aaaa, 45, 900")  # a process without a lease started in between
+    with pytest.raises(RuntimeError, match="Unleased process holds 900"):
+        leased()
+    smi("0, GPU-aaaa, 45, 20000", then="0, GPU-aaaa, 45, 3")  # the last holder just finished
+    assert leased() == "GPU-aaaa"
+
+
+@pytest.mark.parametrize("missing", ["[N/A]", "N/A", "[Not Supported]"])
+def test_a_device_that_does_not_report_its_memory_can_be_leased(smi, session, missing):
+    from myron.quant.gpu_lease import check_gpu_thermals
+
+    smi(f"0, GPU-aaaa, 45, {missing}\n1, GPU-bbbb, 50, 7")
+    assert [c["mem_mib"] for c in check_gpu_thermals()] == [None, 7.0]
+    with pytest.warns(UserWarning, match="GPU-aaaa.*memory"):
+        assert leased() == "GPU-aaaa"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert leased(require_idle_mib=None) == "GPU-aaaa"
+
+
+def test_a_device_that_does_not_report_its_temperature_can_be_leased(smi, session):
+    smi("0, GPU-aaaa, [N/A], 3")
+    with pytest.warns(UserWarning, match="GPU-aaaa.*temperature.*90"):
+        assert leased() == "GPU-aaaa"
+    smi("0, GPU-aaaa, [N/A], 900")
+    with pytest.warns(UserWarning, match="temperature"), pytest.raises(RuntimeError, match="Unleased process holds 900"):
+        leased()
+
+
+@pytest.mark.parametrize("row, error", [
+    ("0, GPU-aaaa, 91, [N/A]", "safety ceiling"), ("0, GPU-aaaa, [Unknown Error], 3", "Unknown Error"),
+    ("0, GPU-aaaa, 45, [Unknown Error]", "Unknown Error"), ("0, GPU-aaaa, 45, 900", "Unleased process"),
+])
+def test_a_hot_failing_or_used_card_is_refused(smi, session, row, error):
+    smi(row)
+    with pytest.raises((RuntimeError, ValueError), match=error):
+        leased()
