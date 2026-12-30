@@ -423,7 +423,7 @@ def train_causal_lm(
     `gradient_checkpointing="auto"` tries the widest micro-batch before the first step and checkpoints only the decoder
     layers whose activations do not fit in the GPU memory that is free then. True checkpoints every layer, for the
     lowest memory use, and a fraction that share of them. Without checkpointing, PyTorch's allocator can hold twice
-    the memory that the run needs. PYTORCH_ALLOC_CONF=expandable_segments:True prevents that; `myron train` sets it.
+    the memory that the run needs. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True prevents that; `myron train` sets it.
     """
     options = dict(locals())
     if isinstance(gradient_checkpointing, str) and gradient_checkpointing != "auto":
@@ -645,6 +645,7 @@ def train_causal_lm(
         if dctx.is_main:
             settings = {
                 **{k: v for k, v in options.items() if k not in _NOT_TRAINING | _INPUTS},
+                "lora_targets": lora_targets if isinstance(lora_targets, str) else sorted(set(lora_targets)),
                 "mode": mode_norm,
                 "world_size": dctx.world_size,
                 "base_sha256": _base_sha256(wrapped.model),
@@ -781,7 +782,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
     # Micro-batches differ in width. By default PyTorch keeps separate blocks for each width and can fill the card with
     # them. It reads this variable at the first CUDA allocation. The user's own setting stays, under either name.
     if not {"PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"} & os.environ.keys():
-        os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"  # Up to 2.8 the only name it reads.
     dt = torch.float32 if args.dtype == "fp32" else (torch.float16 if args.dtype == "fp16" else torch.bfloat16)
     targets: Sequence[str] | str = (
         "all-linear"

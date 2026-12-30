@@ -22,7 +22,7 @@ Three changes make the difference:
 
 - **The choice.** `--grad-ckpt-fraction auto` is the new default. It runs the widest micro-batch for real, first with no layer checkpointed and then by bisection. Only memory that is free at that moment counts, so a teacher server on the same card keeps what it holds. A tenth of the free memory is left alone: with 14 GiB free and nothing left alone, a run ran out of memory. If a step still does, the runner checkpoints every layer from there on and repeats the step. Other recipes can do the same with an `on_out_of_memory()` hook.
 - **The EMA.** Averaging the adapter on the CPU took 13 ms of every step while the GPU waited. The weights now leave the GPU in one queued copy and are averaged during the next step. An update takes 1.3 ms and the averages are the same to the last bit. This part alone gives 5.9% without checkpointing and 3.7% with it.
-- **The allocator.** Micro-batches differ in width, and PyTorch kept separate blocks for them: 94 GiB for the 8B run that needs 56. `myron train` now sets `PYTORCH_ALLOC_CONF=expandable_segments:True`, unless that variable is set already. Code that calls `train_causal_lm` has to set it itself, before the first CUDA allocation.
+- **The allocator.** Micro-batches differ in width, and PyTorch kept separate blocks for them: 94 GiB for the 8B run that needs 56. `myron train` now sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, unless that variable or `PYTORCH_ALLOC_CONF` is set already. Code that calls `train_causal_lm` has to set it itself, before the first CUDA allocation.
 
 What changes for a user: runs take more GPU memory than before. `--grad-ckpt-fraction 1` brings back the lowest use.
 

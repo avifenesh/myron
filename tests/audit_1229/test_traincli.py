@@ -252,6 +252,16 @@ def test_r10_1_total_steps_may_grow_but_not_fall_behind_the_checkpoint(tmp_path,
     assert receipt["total_steps_changes"] == [{"at_step": 12, "from": 12, "to": 24}]
 
 
+def test_the_order_of_the_lora_targets_is_no_setting(tmp_path):
+    """Review of 30 December: a set, which has no order of its own, was refused by the next process."""
+    run = {"out_dir": tmp_path / "run", "ckpt_every": 2}
+    _train(total_steps=2, lora_targets=("q_proj", "o_proj"), **run)
+    for steps, targets in ((4, ["o_proj", "q_proj"]), (6, {"q_proj", "o_proj"})):
+        assert _train(total_steps=steps, lora_targets=targets, **run)[0].completed_steps == steps
+    with pytest.raises(ValueError, match="lora_targets"):
+        _train(total_steps=8, lora_targets=("q_proj",), **run)
+
+
 def test_r10_1_a_checkpoint_of_unknown_origin_is_refused(tmp_path):
     run = tmp_path / "run"
     _train(run)

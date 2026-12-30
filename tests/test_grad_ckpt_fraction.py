@@ -201,8 +201,8 @@ def test_auto_is_the_default_of_myron_train(capsys):
     ("own", "expected"),
     [
         ({}, "expandable_segments:True"),
-        ({"PYTORCH_ALLOC_CONF": "max_split_size_mb:64"}, "max_split_size_mb:64"),
-        ({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:64"}, None),
+        ({"PYTORCH_ALLOC_CONF": "max_split_size_mb:64"}, None),
+        ({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:64"}, "max_split_size_mb:64"),
     ],
 )
 def test_myron_train_shares_memory_between_batch_widths(monkeypatch, own, expected):
@@ -218,4 +218,5 @@ def test_myron_train_shares_memory_between_batch_widths(monkeypatch, own, expect
     monkeypatch.setattr(cli, "train_causal_lm", stop)
     with pytest.raises(KeyboardInterrupt):
         cli.main(["train", "--model", "m", "--out-dir", "o", "--train-jsonl", "t"])
-    assert os.environ.get("PYTORCH_ALLOC_CONF") == expected
+    # PyTorch 2.8 and older read only this name, and newer versions still do.
+    assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == expected
