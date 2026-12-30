@@ -241,6 +241,12 @@ def test_r10_2_a_budget_from_the_control_file_counts(harvest, tmp_path):
     assert len(harvest.run(*flags).asked) == 2
 
 
+def test_r10_2_the_hint_names_the_limit_that_cut_the_reply(harvest):
+    harvest.state.reply = lambda model, messages, cap: ("391", "thinking_budget")
+    cut = harvest.run("--thinking-budget", "600")
+    assert "600 tokens" in cut.err and "raise --thinking-budget" in cut.err and "--max-solve-tokens" not in cut.err
+
+
 @pytest.mark.parametrize("change", [("--model", "better"), ("--system-prompt", "GOOD"), ("--max-turns", "3")])
 def test_r10_2_a_rejection_does_not_outlive_its_settings(harvest, change):
     def reply(model, messages, cap):
@@ -254,6 +260,25 @@ def test_r10_2_a_rejection_does_not_outlive_its_settings(harvest, change):
     assert harvest.run("--boxed-exact", *change).written == {"t0": r"\boxed{391}"}
     # Back under the first settings the verified trace still stands.
     assert harvest.run("--boxed-exact").asked == []
+
+
+def test_l7_8_failed_calls_are_retried_and_wrong_answers_are_not(harvest):
+    def outage(model, messages, cap):
+        if messages[1]["content"] != "question 1?":
+            raise RuntimeError("Harvest cascade exhausted (['teacher']); last error: HTTP 401 on teacher")
+        return r"\boxed{5}", ""
+
+    harvest.state.reply = outage
+    answers = ("391", "7", "391")
+    down = harvest.run("--boxed-exact", answers=answers)
+    assert down.written == {} and down.receipt["rejected_unsolved"] == 1 and down.receipt["call_failed"] == 2
+    assert down.receipt["provenance_breakdown"] == {"call_failed": 2, "rejected_unsolved": 1}
+    assert "2 item(s)" in down.err and "HTTP 401 on teacher" in down.err
+
+    harvest.state.reply = lambda model, messages, cap: (r"\boxed{391}", "")
+    up = harvest.run("--boxed-exact", answers=answers)
+    assert up.asked == ["question 0?", "question 2?"] and up.written.keys() == {"t0", "t2"}
+    assert up.receipt["call_failed"] == 0 and up.err == ""
 
 
 def test_l7_8_a_ladder_cut_short_by_a_failed_call_is_not_a_rejection(harvest):

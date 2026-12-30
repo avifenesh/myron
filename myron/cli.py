@@ -563,10 +563,26 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     rec_json = json.dumps(dataclasses.asdict(rec), indent=2)
     out_p.with_suffix(".receipt.json").write_text(rec_json + "\n", encoding="utf-8")
     print(rec_json)
-    if rec.length_cutoffs:
+
+    def _unsolved_attempts(kind: str) -> list[list[str]]:
+        """The attempts of one kind per item without an admitted trace. Admitted ones may come from other limits."""
+        found = [[a for a in tr.failed_attempts if re.match(rf"turn_\d+_{kind}:", a)] for tr in traces if not tr.verified]
+        return [attempts for attempts in found if attempts]
+
+    for kind, limit, flag in (
+        ("length_cutoff", f"max_tokens={args.max_solve_tokens}", "--max-solve-tokens"),
+        ("thinking_budget_cutoff", f"a thinking budget of {args.thinking_budget} tokens", "--thinking-budget"),
+    ):
+        if cut := _unsolved_attempts(kind):
+            print(
+                f"[harvest] {sum(map(len, cut))} teacher call(s) on {len(cut)} item(s) stopped at {limit} and were "
+                f"rejected; raise {flag} if this is not intended",
+                file=sys.stderr,
+            )
+    if failed := _unsolved_attempts("error"):
         print(
-            f"[harvest] {rec.length_cutoffs} teacher call(s) on {rec.items_with_length_cutoff} item(s) stopped at "
-            f"max_tokens={args.max_solve_tokens} and were rejected; raise --max-solve-tokens if this is not intended",
+            f"[harvest] {len(failed)} item(s) have no verdict because teacher calls failed, for example "
+            f"{failed[0][-1].partition(':')[2][:300]}. Run the same command again to retry them",
             file=sys.stderr,
         )
     return 0
@@ -785,7 +801,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 5. harvest
     p_hv = sub.add_parser("harvest", help="Run verifier-gated teacher harvesting with Roofline pace telemetry & live control.json")
     p_hv.add_argument("--input-jsonl", required=True)
-    p_hv.add_argument("--output-jsonl", required=True)
+    p_hv.add_argument(
+        "--output-jsonl", required=True,
+        help="Verified traces. OUTPUT.cache.jsonl beside it keeps every verdict for a rerun, which verifies the cached "
+        "traces again and retries items whose calls failed or that were rejected under other teacher settings",
+    )
     p_hv.add_argument("--model", default="qwen4-max", help="Comma-separated teacher model cascade")
     p_hv.add_argument("--compaction-models", default="", help="Optional fast non-thinking CoT compaction model(s)")
     p_hv.add_argument("--base-url", default="")
