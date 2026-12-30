@@ -130,7 +130,7 @@ def project(base, pack, out):
     mass = row_mass[keep]
     if not (torch.isfinite(mass).all() and (mass > 0).all() and (mass <= 1.00001).all()):
         raise ValueError("invalid min-p target mass")
-    path = out / "targets.safetensors"
+    path = out / "targets.partial"
     save_file({"ids": indices, "probabilities": scores}, path)
     by_domain = {}
     for domain in sorted(set(meta["domains"])):
@@ -144,6 +144,7 @@ def project(base, pack, out):
                   below_99=int((mass < .99).sum()), peak_cuda_bytes=torch.cuda.max_memory_allocated(),
                   by_domain=by_domain, truncated_replies=meta["truncated_replies"],
                   seconds=time.monotonic()-start)
+    path.replace(out / "targets.safetensors")
     _write(out / "targets.json", report)
     print(report, flush=True)
 
@@ -430,28 +431,29 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.epochs < 1 or args.out.resolve() == args.base.resolve():
         parser.error("use a distinct output directory and positive epoch count")
-    if args.single_from is not None:
-        if args.action not in ("train", "verify"):
-            parser.error("--single-from requires train or verify")
-        if args.action == "train":
-            args.out.mkdir(parents=True)
+    if args.single_from is not None and args.action not in ("train", "verify"):
+        parser.error("--single-from requires train or verify")
+    if args.action in ("project", "complete") and not args.pack:
+        parser.error("teacher projection requires --pack")
+    # These two start a directory. The other steps add to one, and each writes its .json last.
+    starts = args.action == "project" or (args.action == "train" and args.single_from is not None)
+    if starts:
+        # A write that was cut off leaves a .partial file, which the rerun replaces.
+        if args.out.exists() and (not args.out.is_dir() or any(p.suffix != ".partial" for p in args.out.iterdir())):
+            parser.error(f"--out must be a new or an empty directory, and {args.out} is not")
+    elif (args.out / f"{args.action}.json").exists() or (
+            args.action == "train" and (args.out / "draft.safetensors").exists()):
+        parser.error("refusing to overwrite completed output")
     check_memory("Flash distillation")
     limit_cuda(24)
     torch.manual_seed(1220)
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    if args.action in ("project", "complete"):
-        if not args.pack:
-            parser.error("teacher projection requires --pack")
-        if args.action == "project":
-            args.out.mkdir(parents=True)
-            project(args.base, args.pack, args.out)
-        else:
-            if (args.out / "complete.safetensors").exists():
-                parser.error("refusing to replace the shortlist supplement")
-            complete(args.base, args.pack, args.out)
+    if starts:
+        args.out.mkdir(parents=True, exist_ok=True)
+    if args.action == "project":
+        project(args.base, args.pack, args.out)
+    elif args.action == "complete":
+        complete(args.base, args.pack, args.out)
     else:
-        if (args.out / f"{args.action}.json").exists() or (
-                args.action == "train" and (args.out / "draft.safetensors").exists()):
-            parser.error("refusing to overwrite completed output")
         fit(args.base, args.out, verify=args.action == "verify", epochs=args.epochs,
             calibrate=args.action == "calibrate", single_from=args.single_from)
