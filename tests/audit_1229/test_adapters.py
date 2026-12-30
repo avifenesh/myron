@@ -244,6 +244,20 @@ def test_merged_lora_on_a_tied_head_leaves_the_embedding_alone() -> None:
 # R7-1: buffers a checkpoint does not carry
 # =====================================================================================
 
+# Their sinusoid table is computed from scratch, with frequencies in the default dtype of that moment.
+SINUSOIDAL = {
+    "vocab_size": 128,
+    "n_embd": 64,
+    "n_layer": 2,
+    "n_head": 4,
+    "rotary_dim": 16,
+    "n_positions": 2048,
+    "attn_pdrop": 0.0,
+    "embd_pdrop": 0.0,
+    "resid_pdrop": 0.0,
+    "bos_token_id": 1,
+    "eos_token_id": 2,
+}
 TRUNKS = {
     "bert": ENCODER,
     "roberta": ENCODER,
@@ -253,6 +267,8 @@ TRUNKS = {
     "gemma3_text": DECODER,
     "diffllama": DECODER,
     "qwen3": DECODER,
+    "gptj": SINUSOIDAL,
+    "codegen": SINUSOIDAL,
 }
 
 
@@ -330,13 +346,21 @@ def test_wrapping_a_model_does_not_turn_computed_buffers_into_checkpoint_state(m
     assert set(model.state_dict()) == keys
 
 
-@pytest.mark.parametrize("name", ["GPTBigCodeForCausalLM", "Gemma3ForCausalLM", "Qwen3ForCausalLM"])
+CAUSAL_LMS = {
+    "GPTBigCodeForCausalLM": lambda: hf.GPTBigCodeConfig(
+        vocab_size=128, n_embd=32, n_layer=2, n_head=4, n_positions=64
+    ),
+    "Gemma3ForCausalLM": lambda: hf.Gemma3TextConfig(**DECODER),
+    "Qwen3ForCausalLM": lambda: hf.Qwen3Config(**DECODER),
+    "GPTJForCausalLM": lambda: hf.GPTJConfig(**SINUSOIDAL),
+    "CodeGenForCausalLM": lambda: hf.CodeGenConfig(**SINUSOIDAL),
+}
+
+
+@pytest.mark.parametrize("name", CAUSAL_LMS)
 def test_meta_buffer_helper_keeps_the_weights_coserve_loaded(name: str) -> None:
     """coserve.load_base casts a meta model to BF16, assigns the checkpoint tensors, then calls the shared helper."""
-    if name.startswith("GPTBigCode"):
-        cfg = hf.GPTBigCodeConfig(vocab_size=128, n_embd=32, n_layer=2, n_head=4, n_positions=64)
-    else:
-        cfg = (hf.Gemma3TextConfig if name.startswith("Gemma3") else hf.Qwen3Config)(**DECODER)
+    cfg = CAUSAL_LMS[name]()
     torch.manual_seed(5)
     source = getattr(hf, name)(cfg)
     with torch.device("meta"):

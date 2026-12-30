@@ -939,9 +939,10 @@ def _reinit_meta_buffer_submodules(
     """Fill the buffers that no checkpoint carries (rotary `inv_freq`, `position_ids`, `embed_scale`), in place.
 
     The values come from a second instance of the model whose parameters stay on `meta`, so a module that owns such
-    a buffer keeps its loaded weights. It is built at `dtype` (default: the model's), as `from_pretrained` builds
-    it: rotary frequencies stay FP32 in a BF16 model. A persistent buffer that is still on `meta` is missing from
-    the checkpoint and is left for the caller to report.
+    a buffer keeps its loaded weights. As in `from_pretrained`, that instance is built with `dtype` (default: the
+    model's) as the default dtype, which sets the dtype of each buffer, and is initialized after the default dtype is
+    restored, which sets the values. A persistent buffer that is still on `meta` is missing from the checkpoint and
+    is left for the caller to report.
     """
     pending = [
         (name, mod, buffer)
@@ -960,6 +961,11 @@ def _reinit_meta_buffer_submodules(
     torch.set_default_dtype(dtype or next(p.dtype for p in root.parameters() if p.is_floating_point()))
     try:
         fresh = type(root)(copy.deepcopy(cfg))
+        torch.set_default_dtype(default_dtype)
+        # The constructor has already done this at `dtype`, where GPT-J's sinusoids get BF16 frequencies.
+        for mod in fresh.modules():
+            mod._is_hf_initialized = False
+        fresh.init_weights()
     finally:
         torch.set_default_dtype(default_dtype)
         hook.remove()
