@@ -1232,7 +1232,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--teacher-revision", default="")
     p_dm.add_argument("--teacher-quantization", default="")
     p_dm.add_argument("--logit-softcap", type=float, default=None)
-    p_dm.add_argument("--source-dataset", default="", help="Optional source JSONL/asset directory for SHA-256 lineage binding")
+    p_dm.add_argument("--source-dataset", default="", help="Source JSONL or asset directory. Records its SHA-256; for Top-K shards its rows also decide the thinking policy")
     p_dm.add_argument("--languages", default="", help="Comma-separated ISO codes or language names")
     p_dm.add_argument("--licences", default="", help="Comma-separated licence identifiers")
     p_dm.add_argument("--quality-tier", default="verified")

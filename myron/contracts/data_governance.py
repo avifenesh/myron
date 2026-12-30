@@ -55,15 +55,6 @@ CANONICAL_KIND_MAP: dict[str, str] = {
 HELD_OUT_SPLITS = leak_guard.HELD_OUT_SPLITS
 _row_is_held_out = leak_guard.row_is_held_out
 
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("openai_or_sk_token", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{24,}\b")),
-    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{24,}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
-    ("private_key_pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PRIVATE )?KEY-----")),
-)
-
 _ROW_SUFFIXES = frozenset({".jsonl", ".rows", ".ndjson"})
 # Formats that hold rows as well, which the row inspection does not read.
 _UNREAD_ROW_SUFFIXES = frozenset({".parquet", ".arrow", ".feather", ".csv", ".tsv"})
@@ -178,7 +169,7 @@ def scan_for_secrets(
     use_scrump: bool = True,
     scrump_bin: str | Path | None = None,
 ) -> tuple[bool, list[str]]:
-    """Scan text/metadata/JSONL and capture/archive files via `scrump` with Python regex fallback."""
+    """Read every file of an asset for tokens and private keys. See `myron.contracts.secret_scan`."""
     from myron.contracts.secret_scan import scan_for_secrets as _scan
 
     return _scan(

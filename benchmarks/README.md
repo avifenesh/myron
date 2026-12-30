@@ -57,7 +57,7 @@ python3 benchmarks/bench_slice3_cuda.py --out benchmarks/receipts/slice3_cuda.js
 python3 benchmarks/bench_slice4_cuda.py --out benchmarks/receipts/slice4_cuda.json
 
 # Slices 5, 6 & 7: Zero-KV 248K drafters + oMLX bundle, >2^31 INT32-safe RNN-T + silence blank, 3-stage chainer
-python3 benchmarks/bench_slice5_6_7_cuda.py --out-dir benchmarks/receipts
+python3 benchmarks/bench_slice5_6_7_cuda.py --out-s5 benchmarks/receipts/slice5_cuda.json --out-s6 benchmarks/receipts/slice6_cuda.json --out-s7 benchmarks/receipts/slice7_cuda.json
 
 # Slice 9: Clean-room CLI, 0-myron PEFT round-trip (RsLoRA + DoRA), and 2-GPU torchrun NCCL scaling
 python3 benchmarks/bench_slice9_usability_ddp_cuda.py --out benchmarks/receipts/slice9_usability_ddp_cuda.json

@@ -222,7 +222,7 @@ myron harvest \
   --control-file runs/harvest_control.json
 ```
 
-Edit `runs/harvest_control.json` atomically mid-flight (`max_concurrency`, `thinking_budget_tokens`, `pause`, `skip_task_ids`, `abort`) without restarting or dropping in-flight completions.
+Edit `runs/harvest_control.json` atomically mid-flight (`action` with `run`, `pause`, `drain`, `stop` or `cancel_stragglers`, and `max_concurrency`, `thinking_budget_tokens`, `rpm_limit`, `tpm_limit`, `disabled_models`, `hedge_after_s`, `max_stream_seconds`, `straggler_cutoff_s`) without restarting or dropping in-flight completions.
 
 ### 4. Strict Data Governance, Thinking & Ephemeral Distillation Marking, and Google Drive Sealing
 
@@ -246,7 +246,9 @@ myron data restore data/train_pool   # stages in sibling dir & verifies pinned M
 myron data clean runs/ --ceiling-gib 120 --include-intermediate-ckpts --apply
 ```
 
-Secret checks in `myron data mark|verify|seal` automatically invoke [`scrump`](https://github.com/avifenesh/scrump) (`scrump scan --fail-on-hit` on nested `.tar`/`.zst`/`.zip`/SQLite/binary capture artifacts and batched `scrump --records scan --fail-on-hit -` on text/JSONL shards) when `scrump` is installed, and retain built-in Python token/key regexes as a zero-dependency fallback when `scrump` is absent.
+`clean` and `train --clean-used-shards` act only on shards marked `--ephemeral-distill`, and delete only the files their manifest lists. Shards that were used before 30 December 2026 need `--max-age-hours`.
+
+Secret checks in `myron data mark|verify|seal` read every file of an asset, `.env` files, logs, scripts, archives, SQLite and Parquet included. A file that cannot be read fails the check and is reported as not scanned. Parquet needs `pyarrow`, and zstd files need the `zstd` command. The built-in token and key patterns always run, and [`scrump`](https://github.com/avifenesh/scrump) checks the unpacked text as well when it is installed.
 
 ---
 
