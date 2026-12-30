@@ -1364,7 +1364,7 @@ def seal_asset(
                 )
         else:
             dest_dir.parent.mkdir(parents=True, exist_ok=True)
-            stage_dest = Path(tempfile.mkdtemp(prefix=f".{asset_id}.seal-", dir=str(dest_dir.parent)))
+            stage_dest = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.seal-", dir=str(dest_dir.parent)))
             try:
                 shutil.rmtree(stage_dest)
                 shutil.copytree(root, stage_dest)
@@ -1648,7 +1648,7 @@ def _consumed_runs(root: Path) -> list[dict[str, Any]]:
         runs = _ephemeral_marker(root).get("consumed_by_runs")
         payload = ephemeral_payload_sha256(root) if runs else ""
         return [run for run in runs if run.get("payload_sha256") == payload] if payload else []
-    except (AttributeError, TypeError):
+    except (AttributeError, TypeError, OSError):
         return []  # an unreadable record proves nothing
 
 

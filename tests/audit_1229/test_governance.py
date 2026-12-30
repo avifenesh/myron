@@ -747,6 +747,23 @@ def test_R1_2_a_run_can_consume_shards_whose_marker_is_a_plain_note(tmp_path):
     assert [c.path for c in dg.clean_workspace_storage([tmp_path], dry_run=False).cleaned] == [str(shards)]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_R1_2_a_marker_that_cannot_be_read_does_not_end_the_clean(tmp_path):
+    locked, used = tmp_path / "locked", tmp_path / "used"
+    for shards in (locked, used):
+        _capture(shards, ["1+1"])
+        dg.mark_distill_consumed(shards, run_id="r")
+    marker = locked / dg.EPHEMERAL_DISTILL_MARKER
+    marker.chmod(0)
+    try:
+        receipt = dg.clean_workspace_storage([tmp_path], dry_run=False)
+    finally:
+        marker.chmod(0o644)
+    assert [Path(c.path).name for c in receipt.cleaned] == ["used"]
+    assert [Path(p).name for p in receipt.protected_skipped] == ["locked"]
+    assert (locked / "batch_0000.safetensors").is_file()
+
+
 def test_R1_2_cov_documented_flow_still_purges_used_shards(tmp_path):
     shards = tmp_path / "topk"
     _capture(shards, ["add two", "add three"])
@@ -1180,6 +1197,19 @@ def test_R1_9_overwrite_cannot_reach_beyond_one_version(tmp_path, monkeypatch, r
     with pytest.raises(ValueError, match="names no directory of its own"):
         dg.seal_asset(ds, remote_root=remote_root, overwrite_remote=True)
     assert _names(lib) == published
+
+
+@pytest.mark.parametrize("remote_root", ["fake:lib", "archive"], ids=["rclone", "local"])
+def test_R1_9_an_id_with_an_owner_is_sealed_and_restored(tmp_path, monkeypatch, rclone, remote_root):
+    monkeypatch.chdir(tmp_path)
+    ds = tmp_path / "ds"
+    _jsonl(ds / "a.jsonl", [{"id": "a", "prompt": "q", "response": "a"}])
+    dg.mark_asset(ds, asset_id="org/name", kind="datasets")
+    before = _hashes(ds)
+    assert dg.seal_asset(ds, remote_root=remote_root, purge_local_payload=True).remote_uri.endswith("/datasets/org/name/v1")
+    assert not (ds / "a.jsonl").exists()
+    dg.restore_sealed_asset(ds)
+    assert _hashes(ds) == before
 
 
 # ---------------------------------------------------------------------------
