@@ -503,13 +503,13 @@ class CudaEngineRunner:
             scores = SliceScores(step=step, primary=primary, slices=slice_results)
             decision = self.gate.evaluate(scores)
 
-            if decision.promote_best:
-                best_sd, _ = self._export(state.model)
-                _atomic_torch_save(best_sd, self.cfg.run_dir / "best" / "weights.pt")
-
-        if decision.save_best_raw:
-            raw_sd, _ = self._export(state.model)
-            _atomic_torch_save(raw_sd, self.cfg.run_dir / "best_raw" / "weights.pt")
+            # Inside the swap: with EMA on, both files hold the averaged weights that were scored.
+            if decision.promote_best or decision.save_best_raw:
+                scored_sd, _ = self._export(state.model)
+                if decision.promote_best:
+                    _atomic_torch_save(scored_sd, self.cfg.run_dir / "best" / "weights.pt")
+                if decision.save_best_raw:
+                    _atomic_torch_save(scored_sd, self.cfg.run_dir / "best_raw" / "weights.pt")
 
         if was_training and not self.cfg.torch_preserve_module_modes:
             state.model.train()

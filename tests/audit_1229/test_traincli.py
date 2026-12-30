@@ -121,6 +121,33 @@ def _files(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+# R10-3: the exported adapter is the one the receipt describes.
+
+
+def _score(peft_dir):
+    wrapped = wrap_hf_causal_lm(
+        _ToyLM(), lora_r=0, dtype=torch.float32, device="cpu", gradient_checkpointing=False, load_tokenizer=False
+    )
+    wrapped.load_peft_pretrained(peft_dir)
+    wrapped.model.eval()
+    slices = build_eval_slices(_CharTokenizer(), EVAL, batch_size=2)
+    with torch.no_grad():
+        scores = [token_mean_logprob_slice(wrapped.backbone_fn, wrapped.lm_head_weight, b).score for b in slices.values()]
+    return sum(scores) / len(scores)
+
+
+@pytest.mark.parametrize("ema_decay", [0.9, 0.0])
+@pytest.mark.parametrize(
+    ("tolerance", "source", "field"),
+    [(-10.0, "val_delta_best", "best_primary"), (10.0, "best_raw_val_delta_held", "best_raw_primary")],
+)
+def test_r10_3_the_exported_adapter_has_the_reported_score(tmp_path, ema_decay, tolerance, source, field):
+    run = tmp_path / "run"
+    rec, peft = _train(run, ema_decay=ema_decay, large_slice_tol=tolerance, small_slice_tol=tolerance)
+    assert _receipt(run)["exported_checkpoint_source"] == source
+    assert _score(peft) == pytest.approx(getattr(rec, field), abs=1e-6)
+
+
 # R10-8: rows without a supervised token are counted, and an eval slice does not vanish.
 
 LONG = " ".join(f"word{i}" for i in range(90))
