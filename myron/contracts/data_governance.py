@@ -1150,14 +1150,28 @@ def _write_compressed_metadata_stub(asset_dir: Path, keep_files: Sequence[str], 
     return METADATA_STUB_GZ
 
 
-def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any]) -> dict[str, Any]:
+def _file_states(root: Path) -> dict[str, tuple[int, int]]:
+    files = (Path(base) / name for base, _, names in os.walk(root) for name in names)
+    return {fp.relative_to(root).as_posix(): ((st := fp.lstat()).st_size, st.st_mtime_ns) for fp in files}
+
+
+def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any], archived: Mapping[str, tuple[int, int]]) -> dict[str, Any]:
     """Swap the payload of a sealed asset for a stub, and return what SEALED_ON_DRIVE.txt says in the end.
 
     Only that marker records where the payload is, so it goes in before the first file goes out, with its totals still
     open. New files are written beside the asset and renamed into it. Whatever stops the purge, the directory is then
     either the whole asset or a stub that `restore_sealed_asset` accepts.
+
+    `archived` is what `_file_states` found before the asset was verified and copied. A file that came in or changed
+    since then has no copy, so it stops the purge.
     """
     root = root.resolve()
+    changed = sorted({name for name, _ in _file_states(root).items() ^ archived.items()})
+    if changed:
+        raise RuntimeError(
+            f"'{root}' changed while it was being sealed, and nothing was purged: {', '.join(changed[:5])}. "
+            f"'{seal_doc['remote_uri']}' holds what was there before"
+        )
     keep = [n for n in ("MANIFEST.json", "README.md", NEVER_TRAIN_MARKER, EPHEMERAL_DISTILL_MARKER) if (root / n).is_file()]
     payload: list[Path] = []
     for base, _, names in os.walk(root):
@@ -1231,7 +1245,8 @@ def seal_asset(
     """Verify SHA-256s + zero secrets, copy to `<remote_root>/<kind>/<id>/<version>/`, run one-way check, and optionally purge local bulky files into a `SEALED_ON_DRIVE.txt` stub.
 
     A published version is immutable: the seal stops when the remote holds another revision of it or cannot be listed.
-    `overwrite_remote` replaces that revision and deletes the remote files the asset no longer has.
+    `overwrite_remote` replaces that revision and deletes the remote files the asset no longer has. A purge needs the asset
+    to be what was copied: a file that changed in the meantime stops it.
     """
     root = Path(asset_dir)
     if (root / SEALED_MARKER).exists():
@@ -1241,6 +1256,7 @@ def seal_asset(
             f"Refusing to seal temporary distillation asset '{root}' to permanent storage; clean after use or pass allow_ephemeral=True."
         )
 
+    archived = _file_states(root)
     ver = verify_asset(root, check_secrets=True)
     if not ver.passed or not ver.has_manifest:
         reasons = "; ".join(ver.errors) if ver.errors else "MANIFEST.json is required before sealing"
@@ -1379,6 +1395,7 @@ def seal_asset(
                 "verified_one_way": True,
                 "sealed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
+            archived,
         )
 
     return SealReceipt(

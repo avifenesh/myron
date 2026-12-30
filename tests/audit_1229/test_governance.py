@@ -677,6 +677,24 @@ def test_R1_4_payload_with_the_name_of_the_stub_archive_is_not_overwritten(tmp_p
     assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
 
 
+@pytest.mark.parametrize("name", ["data/late.jsonl", "data/part1.jsonl"], ids=["new_file", "changed_file"])
+def test_R1_4_files_that_change_during_the_copy_are_not_purged(tmp_path, monkeypatch, name):
+    ds = tmp_path / "ds"
+    _three_part_dataset(ds)
+    copytree = shutil.copytree
+
+    def slow_copytree(src, dst, *args, **kwargs):
+        copytree(src, dst, *args, **kwargs)
+        if Path(src) == ds:
+            _jsonl(ds / name, [{"id": "late", "prompt": "q", "response": "not in the archive"}])
+
+    monkeypatch.setattr(dg.shutil, "copytree", slow_copytree)
+    with pytest.raises(RuntimeError, match=f"changed while it was being sealed.*{name}"):
+        dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    assert "not in the archive" in (ds / name).read_text(encoding="utf-8")
+    assert {f"data/part{i}.jsonl" for i in range(3)} <= set(_names(ds)) and not (ds / dg.SEALED_MARKER).exists()
+
+
 def test_R1_4_kill_before_any_step_leaves_a_whole_asset_or_a_restorable_stub(tmp_path):
     before = _three_part_dataset(tmp_path / "ds")
     killed = _kill_at_every_step(tmp_path, "seal")
