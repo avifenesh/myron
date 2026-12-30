@@ -248,9 +248,9 @@ myron data restore data/train_pool   # stages in sibling dir & verifies pinned M
 myron data clean runs/ --ceiling-gib 120 --include-intermediate-ckpts --apply
 ```
 
-`clean` and `train --clean-used-shards` act only on shards marked `--ephemeral-distill`, and delete only the files their manifest lists. Shards that were used before 30 December 2026 need `--max-age-hours`.
+`myron capture-topk` marks its shards as temporary. `myron data mark DIR --id ID --kind datasets` without `--ephemeral-distill` makes them permanent. `clean` and `train --clean-used-shards` act only on temporary assets and delete the files their manifest lists. With `--max-age-hours`, `clean` also deletes the `batch_NNNN` files of a capture that was cut short. Shards that were used before 30 December 2026 need that option.
 
-Secret checks in `myron data mark|verify|seal` read every file of an asset, `.env` files, logs, scripts, archives, SQLite and Parquet included. A file that cannot be read fails the check and is reported as not scanned. Parquet needs `pyarrow`, and zstd files need the `zstd` command. The built-in token and key patterns always run, and [`scrump`](https://github.com/avifenesh/scrump) checks the unpacked text as well when it is installed.
+Secret checks in `myron data mark|verify|seal` read every file of an asset, `.env` files, logs, scripts, archives, SQLite and Parquet included. A file that cannot be read fails the check and is reported as not scanned. Parquet needs `pyarrow`, and zstd files need the `zstd` command. When you have checked a file yourself, `myron data mark --accept-findings GLOB` records what the scan reports in it instead of stopping. `verify` and `seal` then accept those bytes. The built-in token and key patterns always run, and [`scrump`](https://github.com/avifenesh/scrump) checks the unpacked text as well when it is installed.
 
 ---
 

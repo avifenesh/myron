@@ -4,6 +4,28 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-30 21:15 Jerusalem · What the review of the audit branch changed
+
+Two fresh reviews read the whole branch and ran it beside fe53c33: one the training side, one the data, fleet and quantization side. They found nothing wrong with automatic checkpointing or the queued EMA copy, and 22 other things. 19 are fixed in the code, each with a test that failed before. Three were wrong or missing statements, and the entries below are corrected.
+
+The ones that matter most:
+
+- **Leak audit.** The branch refused ordinary splits whose rows share a tool result, retrieved documents or a constant column. It also refused every split of a task set with one instruction, as fe53c33 does. An instruction passes now when more than half of the eval questions share it, and `--audit-field` covers the other cases. In 1,500 random splits a full copy of an eval row never passed.
+- **`myron data restore`** deleted files that were added to a sealed stub, as on fe53c33. It stops now and names them.
+- **`myron train`** failed at the first step on DeepSeek-V4 and GLM DSA, as on fe53c33. The default targets put LoRA on layers that cannot carry it.
+- **MLX.** The runner put the whole model back into training mode after an evaluation, so a frozen encoder trained its BatchNorm statistics.
+- **Harvest.** The first run on an older cache asked the teacher for every rejected item again.
+- **Fleet.** A stage without eval slices, and a DoRA chain with a WiSE-FT grid, stopped with an error after all of their training.
+- **Signature loader.** It refused GPT-OSS and Nemotron-H.
+
+The secret scan is faster as well. Nearly all of its time went into one `scrump` on one core. Up to eight run side by side now. On a Mac with 18 cores, 960 MiB of JSONL take 6.9 s instead of 51.8 on fe53c33 (7.5x, best of three runs).
+
+Tests: 3,625 pass on an RTX PRO 6000. On a Mac 3,513 pass and one fails, as on main: `test_vision_qual_requires_both_colors_and_label` needs the `openai` package. With MLX installed, 265 tests of the MLX code pass.
+
+Numbers: `benchmarks/receipts/secret_scan_mac.json`. Script: `experiments/secret_scan_1230/bench_scan.py`.
+
+---
+
 ## 2026-12-30 18:55 Jerusalem · `myron train` picks activation checkpointing by itself
 
 `myron train` checkpointed every decoder layer, also on a nearly empty card. It now tries the widest micro-batch before the first step and checkpoints only the layers whose activations do not fit in free memory. This is the next step named in the entry on partial activation checkpointing.
@@ -45,7 +67,7 @@ Also measured on the PRO 6000:
 
 Fixed as well: `myron coserve verify` compares its unpacked integers with compressed-tensors again. The package moved that function in 0.15.0. The check was skipped from then on, and `verify` still said `exact`.
 
-Tests: 3,550 pass on the PRO 6000 and 3,442 on a Mac. On the Spark the 71 tests of the new memory and EMA code pass. One fails there, as on main: `test_vision_qual_requires_both_colors_and_label` needs the `openai` package. Not run on any machine: 18 tests that need a Qwen4 module that mlx-lm 0.32.2 does not have, one that needs a Qwen4 checkpoint, and those for exllamav3 and for the A100.
+Tests: the entry above has the counts. On the Spark the 71 tests of the new memory and EMA code pass. Not run on any machine: 18 tests that need a Qwen4 module that mlx-lm 0.32.2 does not have, one that needs a Qwen4 checkpoint, and those for exllamav3 and for the A100.
 
 Numbers: `benchmarks/receipts/auto_checkpointing_pro6000.json` and `auto_checkpointing_gb10.json`. Script: `experiments/auto_checkpointing_1230/bench_train.py`.
 
@@ -55,7 +77,7 @@ Numbers: `benchmarks/receipts/auto_checkpointing_pro6000.json` and `auto_checkpo
 
 The audit of 26 December covered the training math. This one read the quantization toolkit, the data contracts, the commands, the adapters, the MLX runner, the drafters and the tools at fe53c33, file by file, and then looked across files for precision, reruns, atomic writes, concurrency and receipts. 200 findings were checked a second time: 197 hold, 191 of them shown by a script that runs the real code, and 3 do not. Many describe one defect from different sides. They come to about 165.
 
-This entry covers 108 of the 197. Each code fix has a test in `tests/audit_1229/` that fails on fe53c33 (1,109 cases there, controls included). The exceptions need CUDA, Triton, MLX or pyarrow. The first test machine had none of them and skipped those cases. They have since passed on an RTX PRO 6000 and with MLX installed.
+This entry covers 108 of the 197. Each code fix has a test that fails on fe53c33, nearly all of them in `tests/audit_1229/` (1,186 cases, controls included). Some need CUDA, Triton, MLX or pyarrow. The first test machine had none of them and skipped those cases. They have since passed on an RTX PRO 6000 and with MLX installed.
 
 | Area | Main defects on fe53c33 |
 | --- | --- |
@@ -74,13 +96,23 @@ What changes for a user:
 
 - `myron train` refuses a used `--out-dir` when inputs or settings differ. It also refuses run directories whose checkpoint is older than this change, since they have no `run_identity.json`. Old MLX checkpoints cannot be resumed either: start a new run from `ckpt/weights.safetensors`.
 - The same `--seed` gives another initial adapter than before. With EMA on, `best_raw/` and the export hold the averaged weights that were scored.
-- `data mark`, `verify` and `seal` read every byte, so they take longer. Parquet files need `pyarrow` and zstd files the `zstd` command; without them the check fails. Assets with files above 64 MiB that were marked or sealed before today were never scanned and need a new scan.
-- Only shards marked `--ephemeral-distill` are ever consumed or purged. Shards used before today need `--max-age-hours`.
-- `myron audit-leak` and the preflight fail on rows whose question they cannot read, and name the columns.
+- `data mark`, `verify` and `seal` read every byte, so they take longer. The scan runs up to eight `scrump` side by side to make up for it. Parquet files need `pyarrow` and zstd files the `zstd` command; without them the check fails. Assets with files above 64 MiB that were marked or sealed before today were never scanned and need a new scan.
+- When you have checked a file yourself, `myron data mark --accept-findings GLOB` records what the secret scan reports in it and goes on. `verify` and `seal` accept those bytes only.
+- Held-out data and corpora have to be of kind `evals`. One that was marked as `datasets` or `corpora` needs a new mark before it can be sealed. Held-out receipts, checkpoints and harnesses keep their kind.
+- `myron data mark --thinking-policy required` and `forbidden` refuse an asset without rows, and one with row files they cannot read.
+- Only temporary assets are ever consumed or purged. `myron capture-topk` marks its shards as temporary, and `myron data mark DIR --id ID --kind datasets` without `--ephemeral-distill` keeps them. With `--max-age-hours` the `batch_NNNN` files of a capture that was cut short go as well. Shards used before today need that option.
+- `seal_asset(overwrite_remote=True)` also deletes the remote files that the asset no longer has.
+- `myron audit-leak` and the preflight fail on rows whose question they cannot read, and name the columns. Tool calls and their results are never evidence of a leak. A system prompt and an unknown column count only inside the questions and answers of the training rows. An instruction that more than half of the eval questions share is no evidence either. For a set with several instructions, `--audit-field input` compares that column and leaves the instruction out.
+- `myron harvest` checks every cached answer again with the current verifier. It asks again for a rejection whose settings have changed.
+- A fleet stage without eval slices, or with `eval_every` 0, is refused before it trains.
+- The signature loader keeps experts that it cannot store in 4-bit or adapt dense and frozen, as before, and now warns. A second classifier on a trunk that already carries LoRA is refused.
 - `myron quant export` redoes the BF16 passes and the importance matrix in every run, skips finished compressed-tensors formats, and reports `UNGATED` for an export without a gate. A `FAIL` still exits 0.
 - Routed MTP training needs more memory: by estimate 1.3 GiB more per step at hidden size 2,560 with four horizons.
 - `myron train-style --last-layers N` now back-propagates the top N blocks only. With `--last-layers 8` on a 64-block model of the Qwen3.8 layout, small and with random weights, a step takes 1.07 s instead of 2.07 s on the CPU and 0.10 s instead of 0.34 s on MPS. The losses are the same. The full model on CUDA is in the entry above: up to 2.6x.
-- DFlash2 tau, co-serve TTFT, co-serve training rates and sauce ablation percentages cannot be compared with earlier logs.
+- The expert allocator can give another plan. Of 400 random models, 332 have a plan before and after, and 74 of those plans differ. The estimated distortion is lower for 72, by up to 16%, and higher for 2, by up to 0.03%.
+- `probe_exl3_layer_2d_eps` fits and tests on different rows. The built-in table was measured the old way.
+- `myron coserve parity` reads rank, alpha and targets from the adapter. The flags for them are gone.
+- DFlash2 tau, co-serve TTFT, co-serve training rates and sauce ablation percentages cannot be compared with earlier logs. Kendall's tau now counts ties as pairs, so ties lower it.
 
 Still open: 58 confirmed findings of lower severity in the harvester, the speech and signature recipes, the 4090 proof, the importers and the tools; 18 in the Flash v2 files, which are being changed on another branch; 9 about published figures, which stay as they are; and 4 others: `docs/quant` links to the old drinkme layout, receipt checksum lists that name `__pycache__` files, the `asr_transducer_loss` sample on the web page, and the INT8 and INT4 drafter packers, which round their scales to FP16 after choosing the codes. The training recipes, Tether, GRPO, the loss kernels, the harvester, the campaign drivers and part of the bench scripts had no full second reading.
 
