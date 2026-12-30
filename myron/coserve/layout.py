@@ -6,6 +6,8 @@ code = q + 2^(b-1), step = s and bias = -2^(b-1) * s, every weight decodes to th
 provided s is exact in FP16. to_affine checks that for every tensor and refuses otherwise.
 """
 
+import importlib.util
+
 import torch
 
 
@@ -42,6 +44,20 @@ def unpack_int32(packed, bits, columns):
     u = (packed.to(torch.int32).unsqueeze(-1) >> shifts) & mask
     u = u.reshape(*packed.shape[:-1], packed.shape[-1] * per)[..., :columns]
     return u.to(torch.int16) - (1 << (bits - 1))
+
+
+def library_unpack():
+    """compressed-tensors' own unpacker as an independent check of unpack_int32, or None without the package.
+
+    An installed package that has it in neither place is an error, so that the check cannot drop out unnoticed.
+    """
+    if importlib.util.find_spec("compressed_tensors") is None:
+        return None
+    try:
+        from compressed_tensors.compressors.pack_quantized import unpack_from_int32
+    except ModuleNotFoundError:  # before 0.15
+        from compressed_tensors.compressors.quantized_compressors.pack_quantized import unpack_from_int32
+    return unpack_from_int32
 
 
 def to_affine(q, scale, bits, group):

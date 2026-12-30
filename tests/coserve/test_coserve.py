@@ -1,10 +1,12 @@
 import json
+import sys
+from unittest import mock
 
 import pytest
 import torch
 
 from myron.coserve.bench import summarize_bench
-from myron.coserve.layout import reference, scheme, to_affine, unpack_int32
+from myron.coserve.layout import library_unpack, reference, scheme, to_affine, unpack_int32
 from myron.coserve.train import Governor, parse_metrics, token_windows
 
 
@@ -46,11 +48,27 @@ def test_unpack_inverts_pack(bits):
     assert torch.equal(unpack_int32(_pack(q, bits), bits, 256), q.to(torch.int16))
 
 
-def test_unpack_agrees_with_compressed_tensors():
-    pq = pytest.importorskip("compressed_tensors.compressors.quantized_compressors.pack_quantized")
-    q = torch.randint(-8, 8, (8, 256), generator=torch.Generator().manual_seed(1)).to(torch.int8)
-    packed = pq.pack_to_int32(q, 4)
-    assert torch.equal(unpack_int32(packed, 4, 256), q.to(torch.int16))
+@pytest.mark.parametrize("bits", [4, 8])
+def test_unpack_agrees_with_compressed_tensors(bits):
+    pytest.importorskip("compressed_tensors")
+    unpack = library_unpack()
+    half = 1 << (bits - 1)
+    q = torch.randint(-half, half, (8, 256), generator=torch.Generator().manual_seed(1)).to(torch.int8)
+    packed = sys.modules[unpack.__module__].pack_to_int32(q, bits)
+    assert torch.equal(unpack_int32(packed, bits, 256), q.to(torch.int16))
+    assert torch.equal(unpack(packed, bits, q.shape), q)
+
+
+def test_a_moved_library_unpacker_is_an_error(tmp_path, monkeypatch):
+    (tmp_path / "compressed_tensors" / "compressors").mkdir(parents=True)
+    for package in ("compressed_tensors", "compressed_tensors/compressors"):
+        (tmp_path / package / "__init__.py").touch()
+    monkeypatch.syspath_prepend(tmp_path)
+    with mock.patch.dict(sys.modules):
+        for name in [n for n in sys.modules if n.split(".")[0] == "compressed_tensors"]:
+            del sys.modules[name]
+        with pytest.raises(ModuleNotFoundError, match="quantized_compressors"):
+            library_unpack()
 
 
 @pytest.mark.parametrize("bits,group", [(4, 128), (4, 32), (8, 128)])

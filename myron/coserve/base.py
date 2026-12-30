@@ -8,7 +8,7 @@ from torch import nn
 
 from myron.quant.affine.weights import Packed
 
-from .layout import reference, scheme, to_affine, unpack_int32
+from .layout import library_unpack, reference, scheme, to_affine, unpack_int32
 
 
 class PackedLinear(Packed):
@@ -109,15 +109,6 @@ def load_base(path, device="cuda"):
     return model, dict(bits=bits, group=group, quantized_linears=len(names))
 
 
-def _library_unpack():
-    """compressed-tensors' own unpacker, when installed, as an independent check of unpack_int32."""
-    try:
-        from compressed_tensors.compressors.quantized_compressors.pack_quantized import unpack_from_int32
-    except ImportError:
-        return None
-    return unpack_from_int32
-
-
 def verify(path, device="cuda", limit=None):
     """Decode every imported matrix and compare it with the textbook dequantization, bit for bit.
 
@@ -126,7 +117,7 @@ def verify(path, device="cuda", limit=None):
     ckpt = Checkpoint(path)
     bits, group = scheme(ckpt.config)
     names = ckpt.quantized()[:limit]
-    lib = _library_unpack()
+    lib = library_unpack()
     worst, unpack_mismatch = 0.0, 0
     for name in names:
         layer, q, scale = import_linear(ckpt, name, bits, group, device)
