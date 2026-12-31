@@ -6,6 +6,7 @@ import math
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -460,26 +461,35 @@ def test_rows_that_rounding_alone_turns_do_not_judge_the_contrast(monkeypatch):
 
     monkeypatch.setattr(signature_varlen, "_kernel", rounded)
 
-    def build(beta=300.0, **kw):
+    rows = make_rows()
+
+    def build(beta=400.0, **kw):
         wrapped = tiny(dtype=torch.bfloat16)
-        torch.manual_seed(1)
+        torch.manual_seed(3)
         with torch.no_grad():
             for name, p in wrapped.model.named_parameters():
                 if name.endswith("lora_b"):
                     p.normal_(0, 0.05)
         config = WriterConfig(max_tokens=700, beta=beta, alpha=0.1, share_prefix=True)
-        return AuthorWriterRecipe(wrapped, make_rows(), config, fp32_sums=True, **kw)
+        return AuthorWriterRecipe(wrapped, rows, config, **{"fp32_sums": True, **kw})
+
+    # Give every row to the author who scores best, so that the near ties hold most of the gradient.
+    plain = build(fuse=False, fp32_sums=False, gradient_rows=0)
+    scores = author_writer.reference_pass(plain, [(i, plain.branches(i)) for i in range(len(rows))])[0]
+    rows = replace(rows, correct_slot=scores.view(len(rows), -1).argmax(1).numpy().astype(rows.correct_slot.dtype))
 
     recipe = build()
-    out = [i for i, _ in recipe.unsteady]
+    layers = recipe.fused_layers
     assert recipe.parity_gate(None).passed
+    out = [i for i, _ in recipe.unsteady]
     assert 0 < len(out) == recipe.parity.unsteady_rows and recipe.parity.grad_rows == 32 - len(out)
-    # What those rows give is on record and does not decide. The others' gradient does.
-    recipe.all_rows_reference *= 2
-    assert recipe.parity_gate(None).passed and recipe.parity.all_rows_grad_error > 0.4
-    recipe.gradient_reference *= 2
-    assert not recipe.parity_gate(None).passed
-    assert not build(beta=0.5).unsteady
+    # What all rows give is on record. The layers are fused as before.
+    assert recipe.parity.all_rows_grad_error > 0.15 >= recipe.parity.grad_error
+    assert layers == sum("_myron_fused" in layer.__dict__ for layer in recipe.wrapped.trunk.layers) > 0
+    # A gradient that passes on all rows needs no second look.
+    calm = build(beta=0.5)
+    monkeypatch.setattr(calm, "_steady_reference", lambda: pytest.fail("the rows passed"))
+    assert calm.parity_gate(None).passed and not calm.unsteady and calm.parity.all_rows_grad_error is None
 
     # The packed pass has no say in which rows count: with wrong positions the same ones do, and the gate refuses.
     real = author_writer.collate
@@ -491,8 +501,8 @@ def test_rows_that_rounding_alone_turns_do_not_judge_the_contrast(monkeypatch):
 
     monkeypatch.setattr(author_writer, "collate", shifted)
     wrong = build()
-    assert [i for i, _ in wrong.unsteady] == out
     assert not wrong.parity_gate(None).passed and wrong.parity.grad_error > 0.15
+    assert [i for i, _ in wrong.unsteady] == out
     monkeypatch.setattr(author_writer, "collate", real)
 
     # With most rows out nothing is left to judge by.

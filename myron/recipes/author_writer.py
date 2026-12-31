@@ -29,7 +29,11 @@ from torch import Tensor, nn
 
 from myron.adapters.lora import LoRALinear
 from myron.backends.torch_cuda.kernels.chunked_head import chunked_frozen_head_logprobs
-from myron.backends.torch_cuda.kernels.fused_decoder import fp8_backward_supported, fuse_decoder_layers
+from myron.backends.torch_cuda.kernels.fused_decoder import (
+    fp8_backward_supported,
+    fuse_decoder_layers,
+    unfuse_decoder_layers,
+)
 from myron.backends.torch_cuda.runner import TorchTrainState, adamw_param_groups
 from myron.hf import WrappedCausalLM, fit_activation_checkpointing
 from myron.protocol import ParityReport, RunConfig, SliceMetric
@@ -597,38 +601,41 @@ def _rounding_noise(trunk: nn.Module, dtype: torch.dtype, seed: int) -> Iterator
             h.remove()
 
 
-def steady_reference(recipe: AuthorWriterRecipe, items: Items, seeds: int = 3) -> tuple[list[float], Tensor, Tensor]:
-    """How far rounding moves the gradient of every item, the reference gradient of the steady ones, and that of all.
+def steady_reference(recipe: AuthorWriterRecipe, items: Items, seeds: int = 3) -> tuple[list[float], Tensor]:
+    """How far rounding moves the gradient of every item, and the reference gradient of the steady ones.
 
     The contrast's gradient of a row can be so sensitive that rounding alone, on any path, turns it. Such a row says
     nothing about the packed pass, and one of them can outweigh the rest of a mean. A row is left out when noise the
     size of the weights' rounding moves its own fp32 reference by more than the gate allows the packed pass, as the
-    root mean square over `seeds` draws. The packed pass has no part in that choice. Ranks share the work.
+    root mean square over `seeds` draws. A row that is out whatever the next draws give gets no more of them. The packed
+    pass has no part in that choice. Ranks share the work. Call it while the layers are not fused.
     """
     import torch.distributed as dist
 
     model, dtype = recipe.wrapped.model, recipe.wrapped.lm_head_weight.dtype
     ranks = dist.get_world_size() if recipe.world_size > 1 and dist.is_initialized() else 1
-    mine: dict[int, tuple[Tensor, float]] = {}
+    limit, moved = recipe.limits.grad_error, {}
+    kept = torch.zeros(sum(p.numel() for p in _adapters(model)))
     with _full_precision(model):
         for u in range(dist.get_rank() if ranks > 1 else 0, len(items), ranks):
-            grad, moves = reference_pass(recipe, items[u : u + 1])[1], []
+            grad, moved[u] = reference_pass(recipe, items[u : u + 1])[1], 0.0
             for seed in range(seeds):
                 with _rounding_noise(recipe.wrapped.trunk, dtype, seed):
-                    moves.append(_agreement(reference_pass(recipe, items[u : u + 1])[1], grad)[1])
-            mine[u] = grad, math.sqrt(sum(m * m for m in moves) / seeds)
-    limit, moved = recipe.limits.grad_error, {u: move for u, (_, move) in mine.items()}
-    zero = torch.zeros(sum(p.numel() for p in _adapters(model)))
-    kept, every = (sum((g for g, move in mine.values() if move <= most), zero) for most in (limit, math.inf))
+                    move = _agreement(reference_pass(recipe, items[u : u + 1])[1], grad)[1]
+                moved[u] = math.hypot(moved[u], move / math.sqrt(seeds))
+                if moved[u] > limit:
+                    break
+            else:
+                kept += grad
     if ranks > 1:
         parts: list[Any] = [None] * ranks
         dist.all_gather_object(parts, moved)
         moved = {u: move for part in parts for u, move in part.items()}
-        there = torch.stack((kept, every)).to(recipe.device)
+        there = kept.to(recipe.device)
         dist.all_reduce(there)
-        kept, every = there.cpu()
+        kept = there.cpu()
     moves = [moved[u] for u in range(len(items))]
-    return moves, kept / max(sum(m <= limit for m in moves), 1), every / len(items)
+    return moves, kept / max(sum(m <= limit for m in moves), 1)
 
 
 def packed_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Tensor]:
@@ -799,9 +806,9 @@ class AuthorWriterRecipe:
 
         `checkpoint` is the runner's `trainer_state.pt` that the run will resume, if there is one. The gate then
         measures its adapter. It compares the gradient on `gradient_rows` rows, drawn at random and the same in every
-        run, and the scores and the leaks on four picked rows. With 0 the gradient comes from those four too. With a
-        contrast it leaves out the rows that `steady_reference` finds too sensitive to judge, and refuses the run when
-        they are more than half.
+        run, and the scores and the leaks on four picked rows. With 0 the gradient comes from those four too. When a
+        contrast fails on all of the rows, the gate looks again without those that `steady_reference` finds too
+        sensitive to judge, and refuses the run when they are more than half.
         """
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
         self.world_size, self.watch = world_size, tuple(watch)
@@ -828,19 +835,13 @@ class AuthorWriterRecipe:
         self.probe = [(i, self.branches(i)) for i in probe_rows(rows)]
         self.reference = reference_pass(self, self.probe)
         self.gradient_probe: list[tuple[int, tuple[int, ...]]] = []
-        self.unsteady: list[tuple[int, tuple[int, ...]]] = []
+        self.unsteady: list[tuple[int, tuple[int, ...]]] = []  # those of them that the last gate left out
         if gradient_rows < 0:
             raise ValueError("gradient_rows must be 0 or more")
         if gradient_rows:
             drawn = np.random.default_rng(0).permutation(len(rows))[:gradient_rows]
             self.gradient_probe = [(int(i), self.branches(int(i))) for i in drawn]
-            if config.beta is None:
-                self.gradient_reference = reference_pass(self, self.gradient_probe)[1]
-            else:
-                moves, self.gradient_reference, self.all_rows_reference = steady_reference(self, self.gradient_probe)
-                steady = [m <= limits.grad_error for m in moves]
-                self.unsteady = [item for item, s in zip(self.gradient_probe, steady, strict=True) if not s]
-                self.gradient_probe = [item for item, s in zip(self.gradient_probe, steady, strict=True) if s]
+            self.gradient_reference = reference_pass(self, self.gradient_probe)[1]
         self.parity: WriterParity | None = None
         if fp8_backward is None:  # The contrast's gradient is too small a difference for FP8.
             fp8_backward = config.beta is None and fp8_backward_supported(wrapped.trunk)
@@ -952,20 +953,45 @@ class AuthorWriterRecipe:
     def build_data(self, cfg: RunConfig) -> tuple[Iterable[Any], Mapping[str, Iterable[Any]]]:
         return _Stream(self), {name: [rows] for name, rows in self.eval_rows.items()}
 
+    def _any_rank(self, value: bool) -> bool:
+        import torch.distributed as dist
+
+        if self.world_size == 1 or not dist.is_initialized():
+            return value
+        there = torch.tensor(int(value), device=self.device)
+        dist.all_reduce(there, op=dist.ReduceOp.MAX)
+        return bool(there)
+
+    def _steady_reference(self) -> tuple[list[float], Tensor]:
+        trunk = self.wrapped.trunk
+        unfuse_decoder_layers(trunk)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        try:
+            return steady_reference(self, self.gradient_probe)
+        finally:
+            if self.fused_layers:
+                fuse_decoder_layers(trunk, self.fp8_backward, self.fp32_sums)
+
     def parity_gate(self, state: TorchTrainState) -> ParityReport:
         got = check_parity(self, self.probe, self.reference)
-        if self.gradient_probe or self.unsteady:
-            four = got.grad_error
+        self.unsteady = []
+        if self.gradient_probe:
+            four, items = got.grad_error, self.gradient_probe
             with _RandomAdapters(self.wrapped.model):
-                if self.gradient_probe:
-                    grad = packed_pass(self, self.gradient_probe)[1]
-                    cosine, error = _agreement(grad, self.gradient_reference)
-                    got = replace(got, grad_cosine=cosine, grad_error=error)
-                if self.unsteady:
-                    grad = packed_pass(self, self.gradient_probe + self.unsteady)[1]
-                    got = replace(got, all_rows_grad_error=_agreement(grad, self.all_rows_reference)[1])
-            got = replace(got, grad_rows=len(self.gradient_probe), unsteady_rows=len(self.unsteady),
-                          four_rows_grad_error=four)
+                cosine, error = _agreement(packed_pass(self, items)[1], self.gradient_reference)
+                every = None
+                if self.config.beta is not None and self._any_rank(
+                    not (cosine >= self.limits.grad_cosine and error <= self.limits.grad_error)
+                ):
+                    every, (moves, reference) = error, self._steady_reference()
+                    steady = [m <= self.limits.grad_error for m in moves]
+                    self.unsteady = [item for item, s in zip(items, steady, strict=True) if not s]
+                    items = [item for item, s in zip(items, steady, strict=True) if s]
+                    if items and self.unsteady:
+                        cosine, error = _agreement(packed_pass(self, items)[1], reference)
+            got = replace(got, grad_cosine=cosine, grad_error=error, grad_rows=len(items),
+                          unsteady_rows=len(self.unsteady), all_rows_grad_error=every, four_rows_grad_error=four)
         self.parity = got
         return ParityReport(
             passed=got.passed,
