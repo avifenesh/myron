@@ -608,7 +608,7 @@ figure.plate figcaption strong {
   background: #e3efe9;
   font-weight: 600;
 }
-.matrix-table tbody tr:last-child td {
+.matrix-table tbody tr:last-child :is(th, td) {
   border-bottom: 0;
 }
 .matrix-table tbody tr:hover td {
@@ -873,6 +873,24 @@ figure.plate figcaption strong {
 }
 #glimmer .glimmer-fold .plate {
   max-width: 780px;
+}
+#glimmer .proposal-misses {
+  min-width: 0;
+  max-width: 68ch;
+  margin-block: 1.25rem;
+}
+#glimmer .proposal-misses caption {
+  text-align: left;
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+#glimmer .proposal-misses tbody th {
+  font-weight: 400;
+}
+#glimmer .proposal-misses :is(td, th:not(:first-child)) {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 :is(#layby-audit, #qwen-style, #glimmer, [id^="slice16-glimmer"]) summary {
   color: var(--teal-deep);

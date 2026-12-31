@@ -12,6 +12,10 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 [Open the A100 notebook](https://colab.research.google.com/github/avifenesh/myron/blob/main/experiments/qwen_style/colab.ipynb) or [run `myron train-style`](experiments/qwen_style/README.md). Myron trains rank-16 PEFT adapters and a classification head on Qwen3.8-27B or Qwen4-35B-A3B. The frozen base is a W8 pack built and loaded by `myron.quant`. Your JSONL needs raw `text` and an integer `label`.
 
+## Train a Glimmer DFlash2 assistant
+
+[`myron dflash2 glimmer`](docs/glimmer-dflash2.md) checks the Q24 token archive, compares the PyTorch forward pass with an MLX capture, and fine-tunes the proposal model against a frozen target. It exports an MLX assistant and compares accepted prefixes at the same draft widths on held-out conversations. The [Q24 pilot](docs/glimmer-dflash2.md#q24-pilot) kept the original assistant.
+
 ## Quantize
 
 For Mistral 5 Flash on two DGX Sparks, see the [Myron MXFP4 pack](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-MXFP4), [optional Tether heads](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Tether) and [conversion instructions](docs/quant/flash.md#download-the-tested-weights). This format requires Myron and a compatible Flare recipe. On [12 cold requests with 8,192 input tokens each](docs/quant/flash.md#cold-8k-results-on-two-dgx-sparks), native MTP delivered 20.83 decode tokens/s with BF16 projections. MXFP8 GDP weights with BF16 inputs and banded expert launches delivered [26.88 decode and 17.05 end-to-end tokens/s](docs/quant/flash.md#group-expert-rows-into-bands). The [precision comparison](docs/quant/flash.md#choosing-the-projection-precision) uses unbanded MXFP8 exports; neither met the original replay threshold.

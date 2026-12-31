@@ -520,6 +520,8 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     cfg = D2Config.from_json(Path(args.init) / "config.json")
+    if not getattr(cfg, "causal", True):
+        raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
     rows, row_counts = load_rows(args.data, args.max_len, args.keep_length_cut)
     print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
           flush=True)

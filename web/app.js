@@ -2303,7 +2303,7 @@
     if (cap) {
       cap.textContent = isCycle
         ? "The verify overhead was kernel routing. MLX 0.32.5 quantized matmul takes the same time for 1 row and for 16, at group 64 and 128 and at 4 to 8 bits. While a verify was armed, oMLX sent multi-row projections to its own kernels. For Glimmer's wide projections MLX's stock kernel is faster: 69 ms against 160 ms for 9 rows at group 128, 71 against 94 at group 64. With each routed shape timed once against stock, the server decodes at up to 45.1 tok/s on group 128 and 41.2 on group 64."
-        : "Sampled decode over eight mixed tasks, 9,216 tokens each. With the DFlash-2 assistant and the routing fix the group-128 import decodes at up to 45.1 tok/s, against 17.6 without a drafter. The 48 GB build decodes at up to 40.5 tok/s. Before the fix group 128 ran at 22.6 with a drafter and group 64 at 34.5.";
+        : "Sampled decode on the 64 GB M5 Pro over eight mixed tasks, 9,216 tokens each. With the DFlash-2 assistant and the routing fix the group-128 import decodes at up to 45.1 tok/s, against 17.6 without a drafter. The 48 GB build decodes at up to 40.5 tok/s. Before the fix group 128 ran at 22.6 with a drafter and group 64 at 34.5.";
     }
   }
 

@@ -4,6 +4,14 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-31 00:41 Jerusalem · Glimmer Q24 DFlash2 adaptation
+
+I measured the G128 assistant against three adaptations on the same frozen group-64 Q24 target. The [recipe](docs/glimmer-dflash2.md) links the block-diffusion, position-weighted supervision and overlap objectives. Glimmer needs a bidirectional draft block, five residual taps, absolute positions and a 1,024-row draft window. The causal Qwen4 path stays separate.
+
+One Instabox NVIDIA RTX PRO 6000 Blackwell Server Edition ran PyTorch 2.15.0+cu132 and CUDA 13.2. The joint run peaked at 74,130,775,552 allocated bytes. The first resume test changed 29,114 BF16 values. Deterministic algorithms and a cuBLAS workspace of `:4096:8` reproduced the uninterrupted two-step export byte for byte. The MLX and CUDA language tensors had the same digest. Selector-only choices and trees matched at all 22 positions. Full BF16 recomputation matched 20 of 22 choices, so discrete parity failed. A refreshed greedy trajectory supplies its own labels. The replay reports separate batched argmax disagreement.
+
+I reserved 16 conversation groups and regenerated up to 64 greedy tokens on each of 53 turns. The 3,346 observations include two stops and 51 window boundaries. I trained on sampled histories, pooled by reached position, clipped once per update and graded reloaded exports. Stock, projection, selector and joint accepted 3.6180, 3.6144, 3.6162 and 3.6233 proposals at width 8. Width 16 gave 5.1975, 5.1869, 5.1886 and 5.1975. Each arm saw 1,210,705 sequence positions over 128 updates. The joint arm qualified for a serving diagnostic only. The [CUDA receipt](benchmarks/receipts/glimmer_dflash2_q24_cuda.json) includes paired intervals, clipping counts, export digests and first misses at positions 2 through 5.
+
 ## 2026-12-30 21:15 Jerusalem · What the review of the audit branch changed
 
 Two fresh reviews read the whole branch and ran it beside fe53c33: one the training side, one the data, fleet and quantization side. They found nothing wrong with automatic checkpointing or the queued EMA copy, and 22 other things. 19 are fixed in the code, each with a test that failed before. Three were wrong or missing statements, and the entries below are corrected.

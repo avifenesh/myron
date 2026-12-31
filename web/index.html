@@ -828,6 +828,39 @@
         </div>
       </details>
 
+      <h3 id="glimmer-dflash2-q24">Training the DFlash2 assistant for Q24</h3>
+      <p>
+        I kept the 30B target frozen and trained three versions of its group-128 assistant on one RTX PRO 6000.
+        Each ran 128 updates on the same 256 replies. I compared the exported weights on 53 held-out turns,
+        including 30 prompts with at least 32,768 tokens.
+      </p>
+      <p>
+        At width 8, joint training moved the mean accepted prefix from 3.618 to 3.623 proposals.
+        The 95% interval for the change ran from −0.028 to +0.042. Width 16 stayed at 5.198.
+      </p>
+      <table class="matrix-table proposal-misses">
+        <caption>First rejections at positions 2 through 5, stock → joint</caption>
+        <thead>
+          <tr>
+            <th scope="col">Reason</th>
+            <th scope="col">Width 8</th>
+            <th scope="col">Width 16</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Vocabulary filter</th><td>12 → 12</td><td>12 → 12</td></tr>
+          <tr><th scope="row">Outside the top 16</th><td>200 → 199</td><td>247 → 254</td></tr>
+          <tr><th scope="row">Ranked below third</th><td>200 → 190</td><td>223 → 213</td></tr>
+          <tr><th scope="row">No verification slot</th><td>428 → 441</td><td>306 → 299</td></tr>
+        </tbody>
+      </table>
+      <p>
+        At width 8 the selector put the right token in the top three more often.
+        The tree still left 441 of those tokens unverified, up from 428.
+        <a href="https://github.com/avifenesh/myron/blob/main/docs/glimmer-dflash2.md">Training and parity checks</a>
+        · <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/glimmer_dflash2_q24_cuda.json">CUDA results</a>
+      </p>
+
       <h3 id="glimmer-published">Published, and Open Upstream</h3>
       <p>
         The <a href="https://github.com/avifenesh/glimmer15-mac-recipe/blob/main/CHANGES.md">recipe lists the changes</a> to oMLX. Alongside the six below, I submitted <a href="https://github.com/jundot/omlx/pull/6662">shared verification</a>, <a href="https://github.com/jundot/omlx/pull/6664">snapshot cleanup</a>, <a href="https://github.com/jundot/omlx/pull/6665">cache eviction</a> and a <a href="https://github.com/jundot/omlx/pull/6666">draft for freeing memory when a session ends</a>. Session joins, buffer growth and Glimmer video support are on my fork.
@@ -850,7 +883,7 @@
             <tr>
               <td>Hugging Face</td>
               <td><a href="https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128"><code>Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128</code></a></td>
-              <td>Meta's DFlash-2 drafter in the MLX layout at group 128, codes byte identical. The drafter for the 48 GB build.</td>
+              <td>Meta's DFlash-2 drafter in the MLX layout at group 128, codes byte identical. I use it on the 48 GB build and as the Q24 control.</td>
             </tr>
             <tr>
               <td>Hugging Face</td>
@@ -980,6 +1013,13 @@
             </tr>
           </thead>
           <tbody>
+            <tr>
+              <td><a href="#glimmer-dflash2-q24"><code>glimmer_dflash2_q24_cuda.json</code></a></td>
+              <td class="col-ours">RTX PRO 6000 Blackwell</td>
+              <td>96 GB</td>
+              <td>Glimmer Q24. Three matched fine-tunes of the DFlash2 assistant, 128 updates each. No gain at both draft widths.</td>
+              <td><code>24fa1335cc52...</code></td>
+            </tr>
             <tr>
               <td><code>slice1_2_cuda.json</code></td>
               <td class="col-ours">RTX PRO 6000 Blackwell (SM120)</td>

@@ -1,0 +1,1686 @@
+{
+  "cuda_check": {
+    "cuda_device_bytes_peak": 70388811264,
+    "data": {
+      "groups": 1570,
+      "holdout_groups": 16,
+      "previously_unseen": 746,
+      "read": 3394,
+      "train": 3341,
+      "unique_reply_tokens": 4257763,
+      "unique_tokens": 17491805,
+      "validation": 53
+    },
+    "hardware": {
+      "cublas_workspace": ":4096:8",
+      "cuda": "13.2",
+      "deterministic": true,
+      "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "matmul_precision": "highest",
+      "torch": "2.15.0+cu132"
+    },
+    "joint_check": {
+      "changed_bf16_values_on_restart_before_fix": 29114,
+      "different_parameters_on_restart_before_fix": 19,
+      "equal_after_fix": {
+        "after": true,
+        "before": true,
+        "contract": true,
+        "export_changes": true,
+        "holdout": true,
+        "paired": true,
+        "rows": true,
+        "step": true,
+        "tokens": true
+      },
+      "export_bitwise_equal_after_fix": true,
+      "greedy_observations": 32,
+      "optimizer_restored_step": 1,
+      "restored_export_sha256": "4ad0932bd5ea19230ca6f511c213aa663b9222b1ca694d266ecadd5db851c39b",
+      "rows": 4,
+      "sequence_tokens": 11681,
+      "trainable": 216255744,
+      "transport_roundtrip": true,
+      "updates": 2
+    },
+    "language_tensors_sha256": {
+      "sha256": "fdaa5bfed54e9e2ced727a870be1168e29c286ec6bd6ce4735ec5008ffe6812e",
+      "tensors": 1463
+    },
+    "parity": {
+      "blocks": {
+        "16": {
+          "fixed_candidates": 15,
+          "full_choices": 13,
+          "full_membership": 6,
+          "full_topk": 1,
+          "oracle_topk": 15,
+          "same_hidden_topk": 14,
+          "selector_only": 15,
+          "slots": 15,
+          "tree_fixed": 9,
+          "tree_fixed_paths": 15,
+          "tree_full": 9,
+          "tree_full_paths": 15,
+          "tree_only": 15,
+          "tree_only_paths": 15
+        },
+        "8": {
+          "fixed_candidates": 7,
+          "full_choices": 7,
+          "full_membership": 4,
+          "full_topk": 1,
+          "oracle_topk": 7,
+          "same_hidden_topk": 7,
+          "selector_only": 7,
+          "slots": 7,
+          "tree_fixed": 4,
+          "tree_fixed_paths": 7,
+          "tree_full": 7,
+          "tree_full_paths": 7,
+          "tree_only": 7,
+          "tree_only_paths": 7
+        }
+      },
+      "discrete_match": false,
+      "metrics": {
+        "context": {
+          "cosine": 0.99999606,
+          "relative_l2": 0.00280821
+        },
+        "final": {
+          "cosine": 0.99987135,
+          "relative_l2": 0.01604358
+        },
+        "full_logits16": {
+          "cosine": 0.99997311,
+          "relative_l2": 0.00734701
+        },
+        "full_logits8": {
+          "cosine": 0.9999961,
+          "relative_l2": 0.00288926
+        },
+        "hidden16": {
+          "cosine": 0.99952353,
+          "relative_l2": 0.03088466
+        },
+        "hidden8": {
+          "cosine": 0.99992837,
+          "relative_l2": 0.01199708
+        },
+        "layer1": {
+          "cosine": 0.99999361,
+          "relative_l2": 0.00357578
+        },
+        "layer13": {
+          "cosine": 0.99997649,
+          "relative_l2": 0.00685772
+        },
+        "layer25": {
+          "cosine": 0.99995439,
+          "relative_l2": 0.00955203
+        },
+        "layer37": {
+          "cosine": 0.99996221,
+          "relative_l2": 0.0086953
+        },
+        "layer49": {
+          "cosine": 0.99993776,
+          "relative_l2": 0.01115768
+        },
+        "same_hidden_head16": {
+          "cosine": 0.99999959,
+          "relative_l2": 0.00090985
+        },
+        "same_hidden_head8": {
+          "cosine": 0.99999966,
+          "relative_l2": 0.00082496
+        },
+        "score16": {
+          "cosine": 0.99998079,
+          "relative_l2": 0.00688073
+        },
+        "score8": {
+          "cosine": 0.99999488,
+          "relative_l2": 0.00322771
+        },
+        "teacher": {
+          "cosine": 0.99998928,
+          "relative_l2": 0.00476353
+        },
+        "tree_fixed16": {
+          "cosine": 0.99989633,
+          "relative_l2": 0.0151225
+        },
+        "tree_fixed8": {
+          "cosine": 0.99999582,
+          "relative_l2": 0.00298806
+        },
+        "tree_full16": {
+          "cosine": 0.99989508,
+          "relative_l2": 0.01511431
+        },
+        "tree_full8": {
+          "cosine": 0.9999989,
+          "relative_l2": 0.00155346
+        },
+        "tree_only16": {
+          "cosine": 1.0,
+          "relative_l2": 1.59e-06
+        },
+        "tree_only8": {
+          "cosine": 1.0,
+          "relative_l2": 1.48e-06
+        },
+        "unary16": {
+          "cosine": 0.99999194,
+          "relative_l2": 0.00420462
+        },
+        "unary8": {
+          "cosine": 0.99999727,
+          "relative_l2": 0.00234847
+        }
+      },
+      "prompt_tokens": 62,
+      "same_input_match": true,
+      "teacher_rows": 8,
+      "teacher_top1": 8
+    },
+    "parity_limit": "One synthetic 62-token prompt on the M6. Full head on identical taps. Ordered BF16 scores can differ across backends."
+  },
+  "pilot": {
+    "arms": {
+      "joint": {
+        "bf16_changed": 68502437,
+        "cuda_device_bytes_peak": 74130775552,
+        "export_sha256": "dd59d276bc1f777f5f58b8b7d62b2bc028127d2bfd12e0a966b046abf5b3f919",
+        "first_misses": {
+          "16": {
+            "after": {
+              "all": {
+                "budget": 654,
+                "filtered": 22,
+                "outside_topk": 386,
+                "ranking": 398
+              },
+              "positions_2_5": {
+                "budget": 299,
+                "filtered": 12,
+                "outside_topk": 254,
+                "ranking": 213
+              }
+            },
+            "before": {
+              "all": {
+                "budget": 637,
+                "filtered": 23,
+                "outside_topk": 391,
+                "ranking": 411
+              },
+              "positions_2_5": {
+                "budget": 306,
+                "filtered": 12,
+                "outside_topk": 247,
+                "ranking": 223
+              }
+            }
+          },
+          "8": {
+            "after": {
+              "all": {
+                "budget": 622,
+                "filtered": 18,
+                "outside_topk": 270,
+                "ranking": 283
+              },
+              "positions_2_5": {
+                "budget": 441,
+                "filtered": 12,
+                "outside_topk": 199,
+                "ranking": 190
+              }
+            },
+            "before": {
+              "all": {
+                "budget": 617,
+                "filtered": 18,
+                "outside_topk": 269,
+                "ranking": 290
+              },
+              "positions_2_5": {
+                "budget": 428,
+                "filtered": 12,
+                "outside_topk": 200,
+                "ranking": 200
+              }
+            }
+          }
+        },
+        "fixed_width_replay": {
+          "all": {
+            "16": {
+              "anchors": 1691,
+              "fixed_first_2_5": {
+                "after": 0.68671718,
+                "before": 0.6853255,
+                "ci95": [
+                  -0.00354349,
+                  0.0056595
+                ],
+                "delta": 0.00139168
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86129581,
+                "before": 0.86114118,
+                "ci95": [
+                  -0.00193188,
+                  0.00230856
+                ],
+                "delta": 0.00015463
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80361837,
+                "before": 0.8017628,
+                "ci95": [
+                  -0.00179357,
+                  0.00586799
+                ],
+                "delta": 0.00185557
+              },
+              "groups": 16,
+              "prefix": {
+                "after": 5.19751626,
+                "before": 5.19751626,
+                "ci95": [
+                  -0.04231771,
+                  0.04078482
+                ],
+                "delta": 0.0
+              },
+              "survival_2_5": {
+                "after": 0.60644589,
+                "before": 0.60629805,
+                "ci95": [
+                  -0.00487805,
+                  0.00441609
+                ],
+                "delta": 0.00014784
+              },
+              "turns": 53
+            },
+            "8": {
+              "anchors": 1691,
+              "fixed_first_2_5": {
+                "after": 0.67898562,
+                "before": 0.68022267,
+                "ci95": [
+                  -0.00628858,
+                  0.00366014
+                ],
+                "delta": -0.00123705
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85650224,
+                "before": 0.85402814,
+                "ci95": [
+                  0.00015691,
+                  0.00496818
+                ],
+                "delta": 0.0024741
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79696923,
+                "before": 0.79325808,
+                "ci95": [
+                  -0.00015403,
+                  0.00756673
+                ],
+                "delta": 0.00371115
+              },
+              "groups": 16,
+              "prefix": {
+                "after": 3.62329982,
+                "before": 3.61797753,
+                "ci95": [
+                  -0.02806282,
+                  0.04171187
+                ],
+                "delta": 0.00532229
+              },
+              "survival_2_5": {
+                "after": 0.54080426,
+                "before": 0.53947368,
+                "ci95": [
+                  -0.00537129,
+                  0.00840218
+                ],
+                "delta": 0.00133057
+              },
+              "turns": 53
+            }
+          },
+          "long": {
+            "16": {
+              "anchors": 960,
+              "fixed_first_2_5": {
+                "after": 0.69352205,
+                "before": 0.69161677,
+                "ci95": [
+                  0.00027278,
+                  0.00352113
+                ],
+                "delta": 0.00190528
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86336418,
+                "before": 0.86363636,
+                "ci95": [
+                  -0.00273224,
+                  0.00217984
+                ],
+                "delta": -0.00027218
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79667937,
+                "before": 0.79749592,
+                "ci95": [
+                  -0.00382305,
+                  0.00217391
+                ],
+                "delta": -0.00081655
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 5.43541667,
+                "before": 5.44375,
+                "ci95": [
+                  -0.06458333,
+                  0.04166667
+                ],
+                "delta": -0.00833333
+              },
+              "survival_2_5": {
+                "after": 0.61796875,
+                "before": 0.61666667,
+                "ci95": [
+                  -0.00494792,
+                  0.00703125
+                ],
+                "delta": 0.00130208
+              },
+              "turns": 30
+            },
+            "8": {
+              "anchors": 960,
+              "fixed_first_2_5": {
+                "after": 0.68916712,
+                "before": 0.68971149,
+                "ci95": [
+                  -0.00434075,
+                  0.00327154
+                ],
+                "delta": -0.00054437
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85601524,
+                "before": 0.85547088,
+                "ci95": [
+                  -0.00218221,
+                  0.00326619
+                ],
+                "delta": 0.00054437
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79286881,
+                "before": 0.79150789,
+                "ci95": [
+                  -0.00109051,
+                  0.00380849
+                ],
+                "delta": 0.00136091
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 3.74895833,
+                "before": 3.75625,
+                "ci95": [
+                  -0.03125,
+                  0.01666667
+                ],
+                "delta": -0.00729167
+              },
+              "survival_2_5": {
+                "after": 0.55729167,
+                "before": 0.5578125,
+                "ci95": [
+                  -0.00546875,
+                  0.0046875
+                ],
+                "delta": -0.00052083
+              },
+              "turns": 30
+            }
+          },
+          "long_followup": {
+            "16": {
+              "anchors": 768,
+              "fixed_first_2_5": {
+                "after": 0.68433571,
+                "before": 0.68263677,
+                "ci95": [
+                  -0.0003399,
+                  0.00375683
+                ],
+                "delta": 0.00169895
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86272511,
+                "before": 0.86476385,
+                "ci95": [
+                  -0.00509857,
+                  0.00102284
+                ],
+                "delta": -0.00203874
+              },
+              "fixed_top3_2_5": {
+                "after": 0.7961264,
+                "before": 0.79884472,
+                "ci95": [
+                  -0.00611829,
+                  0.00067936
+                ],
+                "delta": -0.00271831
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 5.28515625,
+                "before": 5.25651042,
+                "ci95": [
+                  -0.01302083,
+                  0.06901042
+                ],
+                "delta": 0.02864583
+              },
+              "survival_2_5": {
+                "after": 0.61425781,
+                "before": 0.61067708,
+                "ci95": [
+                  -0.00260417,
+                  0.00976562
+                ],
+                "delta": 0.00358073
+              },
+              "turns": 24
+            },
+            "8": {
+              "anchors": 768,
+              "fixed_first_2_5": {
+                "after": 0.68263677,
+                "before": 0.68365613,
+                "ci95": [
+                  -0.00507614,
+                  0.00306018
+                ],
+                "delta": -0.00101937
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85966701,
+                "before": 0.8600068,
+                "ci95": [
+                  -0.00339216,
+                  0.00236008
+                ],
+                "delta": -0.00033979
+              },
+              "fixed_top3_2_5": {
+                "after": 0.7961264,
+                "before": 0.79408767,
+                "ci95": [
+                  -0.00170707,
+                  0.00574324
+                ],
+                "delta": 0.00203874
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 3.68880208,
+                "before": 3.6875,
+                "ci95": [
+                  -0.03385417,
+                  0.04166667
+                ],
+                "delta": 0.00130208
+              },
+              "survival_2_5": {
+                "after": 0.55013021,
+                "before": 0.5485026,
+                "ci95": [
+                  -0.00585938,
+                  0.01041667
+                ],
+                "delta": 0.0016276
+              },
+              "turns": 24
+            }
+          },
+          "short": {
+            "16": {
+              "anchors": 731,
+              "fixed_first_2_5": {
+                "after": 0.67776584,
+                "before": 0.67704977,
+                "ci95": [
+                  -0.01059227,
+                  0.00974901
+                ],
+                "delta": 0.00071608
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85857501,
+                "before": 0.85785893,
+                "ci95": [
+                  -0.00272063,
+                  0.00394497
+                ],
+                "delta": 0.00071608
+              },
+              "fixed_top3_2_5": {
+                "after": 0.81274615,
+                "before": 0.80737558,
+                "ci95": [
+                  -0.00219029,
+                  0.01158305
+                ],
+                "delta": 0.00537057
+              },
+              "groups": 10,
+              "prefix": {
+                "after": 4.88508892,
+                "before": 4.87414501,
+                "ci95": [
+                  -0.04963235,
+                  0.06992084
+                ],
+                "delta": 0.01094391
+              },
+              "survival_2_5": {
+                "after": 0.59131327,
+                "before": 0.59268126,
+                "ci95": [
+                  -0.00965074,
+                  0.00497159
+                ],
+                "delta": -0.00136799
+              },
+              "turns": 23
+            },
+            "8": {
+              "anchors": 731,
+              "fixed_first_2_5": {
+                "after": 0.66559255,
+                "before": 0.66774078,
+                "ci95": [
+                  -0.01247002,
+                  0.00762306
+                ],
+                "delta": -0.00214823
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85714286,
+                "before": 0.85213033,
+                "ci95": [
+                  0.00163923,
+                  0.00776759
+                ],
+                "delta": 0.00501253
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80236305,
+                "before": 0.79556033,
+                "ci95": [
+                  -0.00181988,
+                  0.01268616
+                ],
+                "delta": 0.00680272
+              },
+              "groups": 10,
+              "prefix": {
+                "after": 3.45827633,
+                "before": 3.43638851,
+                "ci95": [
+                  -0.05208333,
+                  0.08618331
+                ],
+                "delta": 0.02188782
+              },
+              "survival_2_5": {
+                "after": 0.51915185,
+                "before": 0.51538988,
+                "ci95": [
+                  -0.01074219,
+                  0.01644749
+                ],
+                "delta": 0.00376197
+              },
+              "turns": 23
+            }
+          }
+        },
+        "stats_sha256": "0a4c5b87496bfb6887ff6b70d7e6b02a97a7d7b4327ae3ad47f5ace91ab03ec5",
+        "steps_above_clip": 128,
+        "trainable": 216255744,
+        "training_seconds_including_saves": 65.46597133
+      },
+      "projection": {
+        "bf16_changed": 1217006,
+        "cuda_device_bytes_peak": 67456089088,
+        "export_sha256": "f1028030f88d6b1d7a039dad9c3409aba062e8c354995bf21c8c4a47554262c2",
+        "first_misses": {
+          "16": {
+            "after": {
+              "all": {
+                "budget": 636,
+                "filtered": 22,
+                "outside_topk": 402,
+                "ranking": 404
+              },
+              "positions_2_5": {
+                "budget": 300,
+                "filtered": 12,
+                "outside_topk": 253,
+                "ranking": 219
+              }
+            },
+            "before": {
+              "all": {
+                "budget": 637,
+                "filtered": 23,
+                "outside_topk": 391,
+                "ranking": 411
+              },
+              "positions_2_5": {
+                "budget": 306,
+                "filtered": 12,
+                "outside_topk": 247,
+                "ranking": 223
+              }
+            }
+          },
+          "8": {
+            "after": {
+              "all": {
+                "budget": 630,
+                "filtered": 18,
+                "outside_topk": 271,
+                "ranking": 282
+              },
+              "positions_2_5": {
+                "budget": 445,
+                "filtered": 12,
+                "outside_topk": 202,
+                "ranking": 188
+              }
+            },
+            "before": {
+              "all": {
+                "budget": 617,
+                "filtered": 18,
+                "outside_topk": 269,
+                "ranking": 290
+              },
+              "positions_2_5": {
+                "budget": 428,
+                "filtered": 12,
+                "outside_topk": 200,
+                "ranking": 200
+              }
+            }
+          }
+        },
+        "fixed_width_replay": {
+          "all": {
+            "16": {
+              "anchors": 1691,
+              "fixed_first_2_5": {
+                "after": 0.68486161,
+                "before": 0.6853255,
+                "ci95": [
+                  -0.00397482,
+                  0.00231692
+                ],
+                "delta": -0.00046389
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86114118,
+                "before": 0.86114118,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80361837,
+                "before": 0.8017628,
+                "ci95": [
+                  -0.00047296,
+                  0.00401559
+                ],
+                "delta": 0.00185557
+              },
+              "groups": 16,
+              "prefix": {
+                "after": 5.18687167,
+                "before": 5.19751626,
+                "ci95": [
+                  -0.03800898,
+                  0.01420455
+                ],
+                "delta": -0.01064459
+              },
+              "survival_2_5": {
+                "after": 0.60792431,
+                "before": 0.60629805,
+                "ci95": [
+                  -0.00307779,
+                  0.00580383
+                ],
+                "delta": 0.00162626
+              },
+              "turns": 53
+            },
+            "8": {
+              "anchors": 1691,
+              "fixed_first_2_5": {
+                "after": 0.67852173,
+                "before": 0.68022267,
+                "ci95": [
+                  -0.0049871,
+                  0.00177906
+                ],
+                "delta": -0.00170094
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85402814,
+                "before": 0.85402814,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79542292,
+                "before": 0.79325808,
+                "ci95": [
+                  -0.00034663,
+                  0.00465198
+                ],
+                "delta": 0.00216484
+              },
+              "groups": 16,
+              "prefix": {
+                "after": 3.61442933,
+                "before": 3.61797753,
+                "ci95": [
+                  -0.02063706,
+                  0.01775605
+                ],
+                "delta": -0.0035482
+              },
+              "survival_2_5": {
+                "after": 0.539178,
+                "before": 0.53947368,
+                "ci95": [
+                  -0.00356394,
+                  0.00356386
+                ],
+                "delta": -0.00029568
+              },
+              "turns": 53
+            }
+          },
+          "long": {
+            "16": {
+              "anchors": 960,
+              "fixed_first_2_5": {
+                "after": 0.6927055,
+                "before": 0.69161677,
+                "ci95": [
+                  -0.00108696,
+                  0.00324851
+                ],
+                "delta": 0.00108873
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86363636,
+                "before": 0.86363636,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79885683,
+                "before": 0.79749592,
+                "ci95": [
+                  -0.00217868,
+                  0.00462963
+                ],
+                "delta": 0.00136091
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 5.44791667,
+                "before": 5.44375,
+                "ci95": [
+                  -0.00833333,
+                  0.01666667
+                ],
+                "delta": 0.00416667
+              },
+              "survival_2_5": {
+                "after": 0.62135417,
+                "before": 0.61666667,
+                "ci95": [
+                  0.0,
+                  0.00989583
+                ],
+                "delta": 0.0046875
+              },
+              "turns": 30
+            },
+            "8": {
+              "anchors": 960,
+              "fixed_first_2_5": {
+                "after": 0.68835057,
+                "before": 0.68971149,
+                "ci95": [
+                  -0.00408719,
+                  0.0016331
+                ],
+                "delta": -0.00136091
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85547088,
+                "before": 0.85547088,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79314099,
+                "before": 0.79150789,
+                "ci95": [
+                  -0.00081744,
+                  0.00433839
+                ],
+                "delta": 0.0016331
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 3.740625,
+                "before": 3.75625,
+                "ci95": [
+                  -0.03229167,
+                  0.00208333
+                ],
+                "delta": -0.015625
+              },
+              "survival_2_5": {
+                "after": 0.55572917,
+                "before": 0.5578125,
+                "ci95": [
+                  -0.00390625,
+                  -0.00052083
+                ],
+                "delta": -0.00208333
+              },
+              "turns": 30
+            }
+          },
+          "long_followup": {
+            "16": {
+              "anchors": 768,
+              "fixed_first_2_5": {
+                "after": 0.68365613,
+                "before": 0.68263677,
+                "ci95": [
+                  -0.00237449,
+                  0.00374787
+                ],
+                "delta": 0.00101937
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86476385,
+                "before": 0.86476385,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80020387,
+                "before": 0.79884472,
+                "ci95": [
+                  -0.00305188,
+                  0.00543663
+                ],
+                "delta": 0.00135916
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 5.27473958,
+                "before": 5.25651042,
+                "ci95": [
+                  -0.01041667,
+                  0.04817708
+                ],
+                "delta": 0.01822917
+              },
+              "survival_2_5": {
+                "after": 0.61751302,
+                "before": 0.61067708,
+                "ci95": [
+                  -0.00032552,
+                  0.0139974
+                ],
+                "delta": 0.00683594
+              },
+              "turns": 24
+            },
+            "8": {
+              "anchors": 768,
+              "fixed_first_2_5": {
+                "after": 0.68195719,
+                "before": 0.68365613,
+                "ci95": [
+                  -0.00542925,
+                  0.00204429
+                ],
+                "delta": -0.00169895
+              },
+              "fixed_hit_2_5": {
+                "after": 0.8600068,
+                "before": 0.8600068,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79680598,
+                "before": 0.79408767,
+                "ci95": [
+                  -0.00034083,
+                  0.00610998
+                ],
+                "delta": 0.00271831
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 3.6796875,
+                "before": 3.6875,
+                "ci95": [
+                  -0.02734375,
+                  0.01041667
+                ],
+                "delta": -0.0078125
+              },
+              "survival_2_5": {
+                "after": 0.5485026,
+                "before": 0.5485026,
+                "ci95": [
+                  -0.00227865,
+                  0.00260417
+                ],
+                "delta": 0.0
+              },
+              "turns": 24
+            }
+          },
+          "short": {
+            "16": {
+              "anchors": 731,
+              "fixed_first_2_5": {
+                "after": 0.6745435,
+                "before": 0.67704977,
+                "ci95": [
+                  -0.0097316,
+                  0.0031755
+                ],
+                "delta": -0.00250627
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85785893,
+                "before": 0.85785893,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80988185,
+                "before": 0.80737558,
+                "ci95": [
+                  -0.0004158,
+                  0.00469484
+                ],
+                "delta": 0.00250627
+              },
+              "groups": 10,
+              "prefix": {
+                "after": 4.84404925,
+                "before": 4.87414501,
+                "ci95": [
+                  -0.0754717,
+                  0.02698893
+                ],
+                "delta": -0.03009576
+              },
+              "survival_2_5": {
+                "after": 0.59028728,
+                "before": 0.59268126,
+                "ci95": [
+                  -0.00911475,
+                  0.0037769
+                ],
+                "delta": -0.00239398
+              },
+              "turns": 23
+            },
+            "8": {
+              "anchors": 731,
+              "fixed_first_2_5": {
+                "after": 0.66559255,
+                "before": 0.66774078,
+                "ci95": [
+                  -0.00821669,
+                  0.00543486
+                ],
+                "delta": -0.00214823
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85213033,
+                "before": 0.85213033,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79842463,
+                "before": 0.79556033,
+                "ci95": [
+                  -0.00212685,
+                  0.00695932
+                ],
+                "delta": 0.0028643
+              },
+              "groups": 10,
+              "prefix": {
+                "after": 3.44870041,
+                "before": 3.43638851,
+                "ci95": [
+                  -0.01978896,
+                  0.05330882
+                ],
+                "delta": 0.0123119
+              },
+              "survival_2_5": {
+                "after": 0.51744186,
+                "before": 0.51538988,
+                "ci95": [
+                  -0.00551181,
+                  0.00956464
+                ],
+                "delta": 0.00205198
+              },
+              "turns": 23
+            }
+          }
+        },
+        "stats_sha256": "06573d3cefa1837064a77ce75f4a9438704a15673e07424c62565d3f2f7549aa",
+        "steps_above_clip": 97,
+        "trainable": 1703936,
+        "training_seconds_including_saves": 270.32927951
+      },
+      "selector": {
+        "bf16_changed": 1518083,
+        "cuda_device_bytes_peak": 68904370176,
+        "export_sha256": "e95c2402357dc1a36f7a77976a82b565fe0cdf1ea883e4c0bc417d5d850f3592",
+        "first_misses": {
+          "16": {
+            "after": {
+              "all": {
+                "budget": 636,
+                "filtered": 22,
+                "outside_topk": 402,
+                "ranking": 404
+              },
+              "positions_2_5": {
+                "budget": 300,
+                "filtered": 12,
+                "outside_topk": 253,
+                "ranking": 219
+              }
+            },
+            "before": {
+              "all": {
+                "budget": 637,
+                "filtered": 23,
+                "outside_topk": 391,
+                "ranking": 411
+              },
+              "positions_2_5": {
+                "budget": 306,
+                "filtered": 12,
+                "outside_topk": 247,
+                "ranking": 223
+              }
+            }
+          },
+          "8": {
+            "after": {
+              "all": {
+                "budget": 629,
+                "filtered": 18,
+                "outside_topk": 272,
+                "ranking": 282
+              },
+              "positions_2_5": {
+                "budget": 444,
+                "filtered": 12,
+                "outside_topk": 203,
+                "ranking": 188
+              }
+            },
+            "before": {
+              "all": {
+                "budget": 617,
+                "filtered": 18,
+                "outside_topk": 269,
+                "ranking": 290
+              },
+              "positions_2_5": {
+                "budget": 428,
+                "filtered": 12,
+                "outside_topk": 200,
+                "ranking": 200
+              }
+            }
+          }
+        },
+        "fixed_width_replay": {
+          "all": {
+            "16": {
+              "anchors": 1691,
+              "fixed_first_2_5": {
+                "after": 0.68501624,
+                "before": 0.6853255,
+                "ci95": [
+                  -0.00369408,
+                  0.00238055
+                ],
+                "delta": -0.00030926
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86114118,
+                "before": 0.86114118,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80361837,
+                "before": 0.8017628,
+                "ci95": [
+                  -0.00047296,
+                  0.00401559
+                ],
+                "delta": 0.00185557
+              },
+              "groups": 16,
+              "prefix": {
+                "after": 5.18864577,
+                "before": 5.19751626,
+                "ci95": [
+                  -0.03589811,
+                  0.015625
+                ],
+                "delta": -0.00887049
+              },
+              "survival_2_5": {
+                "after": 0.60821999,
+                "before": 0.60629805,
+                "ci95": [
+                  -0.0026696,
+                  0.00602214
+                ],
+                "delta": 0.00192194
+              },
+              "turns": 53
+            },
+            "8": {
+              "anchors": 1691,
+              "fixed_first_2_5": {
+                "after": 0.67867636,
+                "before": 0.68022267,
+                "ci95": [
+                  -0.00478867,
+                  0.00192128
+                ],
+                "delta": -0.00154631
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85402814,
+                "before": 0.85402814,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79542292,
+                "before": 0.79325808,
+                "ci95": [
+                  -0.00034663,
+                  0.00465198
+                ],
+                "delta": 0.00216484
+              },
+              "groups": 16,
+              "prefix": {
+                "after": 3.61620343,
+                "before": 3.61797753,
+                "ci95": [
+                  -0.01886792,
+                  0.01969384
+                ],
+                "delta": -0.0017741
+              },
+              "survival_2_5": {
+                "after": 0.53962153,
+                "before": 0.53947368,
+                "ci95": [
+                  -0.00315241,
+                  0.0040075
+                ],
+                "delta": 0.00014784
+              },
+              "turns": 53
+            }
+          },
+          "long": {
+            "16": {
+              "anchors": 960,
+              "fixed_first_2_5": {
+                "after": 0.6927055,
+                "before": 0.69161677,
+                "ci95": [
+                  -0.00108696,
+                  0.00324851
+                ],
+                "delta": 0.00108873
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86363636,
+                "before": 0.86363636,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79885683,
+                "before": 0.79749592,
+                "ci95": [
+                  -0.00217868,
+                  0.00462963
+                ],
+                "delta": 0.00136091
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 5.45,
+                "before": 5.44375,
+                "ci95": [
+                  -0.003125,
+                  0.01770833
+                ],
+                "delta": 0.00625
+              },
+              "survival_2_5": {
+                "after": 0.62161458,
+                "before": 0.61666667,
+                "ci95": [
+                  0.00052083,
+                  0.00989583
+                ],
+                "delta": 0.00494792
+              },
+              "turns": 30
+            },
+            "8": {
+              "anchors": 960,
+              "fixed_first_2_5": {
+                "after": 0.68835057,
+                "before": 0.68971149,
+                "ci95": [
+                  -0.00408719,
+                  0.0016331
+                ],
+                "delta": -0.00136091
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85547088,
+                "before": 0.85547088,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79314099,
+                "before": 0.79150789,
+                "ci95": [
+                  -0.00081744,
+                  0.00433839
+                ],
+                "delta": 0.0016331
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 3.74166667,
+                "before": 3.75625,
+                "ci95": [
+                  -0.03229167,
+                  0.00416667
+                ],
+                "delta": -0.01458333
+              },
+              "survival_2_5": {
+                "after": 0.55598958,
+                "before": 0.5578125,
+                "ci95": [
+                  -0.00390625,
+                  0.0
+                ],
+                "delta": -0.00182292
+              },
+              "turns": 30
+            }
+          },
+          "long_followup": {
+            "16": {
+              "anchors": 768,
+              "fixed_first_2_5": {
+                "after": 0.68365613,
+                "before": 0.68263677,
+                "ci95": [
+                  -0.00237449,
+                  0.00374787
+                ],
+                "delta": 0.00101937
+              },
+              "fixed_hit_2_5": {
+                "after": 0.86476385,
+                "before": 0.86476385,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80020387,
+                "before": 0.79884472,
+                "ci95": [
+                  -0.00305188,
+                  0.00543663
+                ],
+                "delta": 0.00135916
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 5.27604167,
+                "before": 5.25651042,
+                "ci95": [
+                  -0.0078125,
+                  0.04817708
+                ],
+                "delta": 0.01953125
+              },
+              "survival_2_5": {
+                "after": 0.61783854,
+                "before": 0.61067708,
+                "ci95": [
+                  0.00032552,
+                  0.01432292
+                ],
+                "delta": 0.00716146
+              },
+              "turns": 24
+            },
+            "8": {
+              "anchors": 768,
+              "fixed_first_2_5": {
+                "after": 0.68195719,
+                "before": 0.68365613,
+                "ci95": [
+                  -0.00542925,
+                  0.00204429
+                ],
+                "delta": -0.00169895
+              },
+              "fixed_hit_2_5": {
+                "after": 0.8600068,
+                "before": 0.8600068,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79680598,
+                "before": 0.79408767,
+                "ci95": [
+                  -0.00034083,
+                  0.00610998
+                ],
+                "delta": 0.00271831
+              },
+              "groups": 6,
+              "prefix": {
+                "after": 3.68098958,
+                "before": 3.6875,
+                "ci95": [
+                  -0.02734375,
+                  0.01302083
+                ],
+                "delta": -0.00651042
+              },
+              "survival_2_5": {
+                "after": 0.54882812,
+                "before": 0.5485026,
+                "ci95": [
+                  -0.00195312,
+                  0.00292969
+                ],
+                "delta": 0.00032552
+              },
+              "turns": 24
+            }
+          },
+          "short": {
+            "16": {
+              "anchors": 731,
+              "fixed_first_2_5": {
+                "after": 0.67490154,
+                "before": 0.67704977,
+                "ci95": [
+                  -0.00915332,
+                  0.0034078
+                ],
+                "delta": -0.00214823
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85785893,
+                "before": 0.85785893,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.80988185,
+                "before": 0.80737558,
+                "ci95": [
+                  -0.0004158,
+                  0.00469484
+                ],
+                "delta": 0.00250627
+              },
+              "groups": 10,
+              "prefix": {
+                "after": 4.84541724,
+                "before": 4.87414501,
+                "ci95": [
+                  -0.07376058,
+                  0.02819237
+                ],
+                "delta": -0.02872777
+              },
+              "survival_2_5": {
+                "after": 0.59062927,
+                "before": 0.59268126,
+                "ci95": [
+                  -0.00873162,
+                  0.00411184
+                ],
+                "delta": -0.00205198
+              },
+              "turns": 23
+            },
+            "8": {
+              "anchors": 731,
+              "fixed_first_2_5": {
+                "after": 0.66595059,
+                "before": 0.66774078,
+                "ci95": [
+                  -0.00810811,
+                  0.00574517
+                ],
+                "delta": -0.00179019
+              },
+              "fixed_hit_2_5": {
+                "after": 0.85213033,
+                "before": 0.85213033,
+                "ci95": [
+                  0.0,
+                  0.0
+                ],
+                "delta": 0.0
+              },
+              "fixed_top3_2_5": {
+                "after": 0.79842463,
+                "before": 0.79556033,
+                "ci95": [
+                  -0.00212685,
+                  0.00695932
+                ],
+                "delta": 0.0028643
+              },
+              "groups": 10,
+              "prefix": {
+                "after": 3.45143639,
+                "before": 3.43638851,
+                "ci95": [
+                  -0.01584045,
+                  0.05514706
+                ],
+                "delta": 0.01504788
+              },
+              "survival_2_5": {
+                "after": 0.51812585,
+                "before": 0.51538988,
+                "ci95": [
+                  -0.0046875,
+                  0.00998273
+                ],
+                "delta": 0.00273598
+              },
+              "turns": 23
+            }
+          }
+        },
+        "stats_sha256": "7e3af68b70f7e9f837a4e1f4eef00b2189602e93590d2104fff5daacebcf9632",
+        "steps_above_clip": 102,
+        "trainable": 105152512,
+        "training_seconds_including_saves": 30.84808405
+      }
+    },
+    "both_widths_improved": false,
+    "candidate": "joint",
+    "domains": 15,
+    "followups": 39,
+    "holdout": {
+      "at_limit": 51,
+      "generated": 3346,
+      "scored": 53,
+      "source": "q24-greedy",
+      "stopped": 2,
+      "too_short": 0
+    },
+    "intervals": "95% paired conversation bootstrap, 10000 replicates. The same holdout selects the arm. These intervals are descriptive.",
+    "long_prompts": 30,
+    "longest_prompt": 118170,
+    "recipe": {
+      "anchors": 32,
+      "attention": "sdpa",
+      "batch_rows": 2,
+      "diverse": true,
+      "dtype": "bfloat16",
+      "greedy_holdout": 64,
+      "head_chunk": 64,
+      "holdout": 16,
+      "loss": "ce",
+      "lr": 1e-05,
+      "max_norm": 1.0,
+      "path": "tree",
+      "policy": "greedy",
+      "prefill_chunk": 2048,
+      "reuse_gib": 80.0,
+      "seed": 20261230,
+      "widths": [
+        8,
+        16
+      ],
+      "window": 1024
+    },
+    "replay_argmax_fraction_over_valid_positions": {
+      "16": 1.0,
+      "8": 1.0
+    },
+    "rows_per_arm": 256,
+    "scored_rows": 53,
+    "selection": "Prefer gains at both widths. Maximize width-8 mean accepted proposals. If no dual gain, use the best width-8 arm for a serving diagnostic only.",
+    "sequence_positions_per_arm": 1210705,
+    "steps_per_arm": 128,
+    "unary_ce": "joint only, coefficient 1"
+  }
+}

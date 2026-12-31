@@ -1,4 +1,4 @@
-"""DFlash2 drafter in PyTorch, matching the SGLang export that memra serves.
+"""DFlash2 drafter in PyTorch for causal Qwen4 and noncausal Glimmer blocks.
 
 Tensor names, shapes and math follow the published checkpoint (RadixArk/Qwen4-35B-A3B-Dflash2)
 and memra's drafter forward (crates/memra-engine/src/dflash.rs):
@@ -12,6 +12,10 @@ and memra's drafter forward (crates/memra-engine/src/dflash.rs):
   NeoX RoPE at absolute positions, causal, sliding window 2048.
 - final norm -> frozen target lm_head gives the unary logits; the candidate selector rescores
   the unary top-16 with <pred_codebook[prev] * hidden_projection(h), succ_codebook[cand]>.
+
+For Glimmer the taps are layer outputs. Each block reads the full block of
+anchor and MASK embeddings plus the window ending just before the anchor.
+Its dynamic convolutions remain causal. Mask embeddings never contain labels.
 """
 
 from __future__ import annotations
@@ -45,17 +49,30 @@ class D2Config:
     rank: int = 256
     top_k: int = 16
     vocab: int = 248320
+    causal: bool = True
 
     @classmethod
     def from_json(cls, path: str | Path) -> "D2Config":
         c = json.loads(Path(path).read_text())
         d = c["dflash_config"]
-        assert all(t == "sliding_attention" for t in c["layer_types"]), "only sliding layers supported"
-        assert c.get("is_causal", False), "only causal exports supported"
+        if c["layer_types"] != ["sliding_attention"] * c["num_hidden_layers"]:
+            raise ValueError("only sliding layers supported")
+        if not isinstance(c.get("is_causal"), bool):
+            raise ValueError("is_causal must be explicit")
+        taps = d["target_layer_ids"]
+        if (not taps or taps != sorted(set(taps)) or min(taps) < 0
+                or ("num_target_layers" in c and max(taps) >= c["num_target_layers"])):
+            raise ValueError("target layer indices must be unique, increasing and in range")
+        rope = c.get("rope_parameters") or {}
+        theta = rope.get("rope_theta", c.get("rope_theta"))
+        if (theta is None or rope.get("rope_type", "default") != "default"
+                or not math.isfinite(float(theta)) or float(theta) <= 0):
+            raise ValueError("expected default rope with explicit positive rope_theta")
         return cls(
             hidden=c["hidden_size"], layers=c["num_hidden_layers"], heads=c["num_attention_heads"],
             kv_heads=c["num_key_value_heads"], head_dim=c["head_dim"], inter=c["intermediate_size"],
-            eps=c["rms_norm_eps"], rope_theta=float(c["rope_theta"]), window=c["sliding_window"],
+            eps=c["rms_norm_eps"], rope_theta=float(theta), window=c["sliding_window"],
+            causal=c["is_causal"],
             block=d["block_size"], taps=tuple(d["target_layer_ids"]), mask_token=d["mask_token_id"],
             conv_k=d["conv_kernel_size"], conv_group=d["conv_group_size"], rank=d["selector_rank"],
             top_k=d["selector_top_k"], vocab=c["vocab_size"],
@@ -81,6 +98,7 @@ class Conv(nn.Module):
         super().__init__()
         self.k, self.g = cfg.conv_k, cfg.hidden // cfg.conv_group
         self.gs = cfg.conv_group
+        self.causal_block = cfg.causal
         base = torch.zeros(2, cfg.conv_k, cfg.hidden)
         base[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base)
@@ -91,7 +109,12 @@ class Conv(nn.Module):
         # x [N, B, H], dyn [N, B, k, G]
         n, b, h = x.shape
         blocks = x.reshape(n, b, self.g, self.gs)
-        coef = self.base_kernel[side].reshape(1, 1, self.k, self.g, self.gs) + dyn.unsqueeze(-1)
+        base = self.base_kernel[side]
+        if not self.causal_block:
+            # The Glimmer export uses the activation dtype here, including
+            # when training keeps an FP32 master for the convolution.
+            base = base.to(x.dtype)
+        coef = base.reshape(1, 1, self.k, self.g, self.gs) + dyn.unsqueeze(-1)
         out = coef[:, :, 0] * blocks
         for tap in range(1, self.k):
             shifted = F.pad(blocks[:, : b - tap], (0, 0, 0, 0, tap, 0))
@@ -147,13 +170,14 @@ class SelfAttn(nn.Module):
         kb = self.k_norm(self.k_proj(x).view(m * b, c.kv_heads, c.head_dim)).transpose(0, 1)
         vb = self.v_proj(x).view(m * b, c.kv_heads, c.head_dim).transpose(0, 1)
         q, kb = rope(q, pos, c.rope_theta), rope(kb, pos, c.rope_theta)
-        # Keys: [ctx (L) ; all block rows (M*B)]; a block row sees its own block causally.
+        # Keys: [ctx (L) ; all block rows (M*B)]. Never mix anchors.
         k = torch.cat((ctx_k, kb), 1)
         v = torch.cat((ctx_v, vb), 1)
         blk = torch.arange(m * b, device=x.device)
         same = (blk[:, None] // b) == (blk[None, :] // b)
-        causal = (blk[None, :] % b) <= (blk[:, None] % b)
-        mask = torch.cat((ctx_mask, same & causal), 1)
+        if c.causal:
+            same &= blk[None, :] <= blk[:, None]
+        mask = torch.cat((ctx_mask, same), 1)
         rep = c.heads // c.kv_heads
         k = k.repeat_interleave(rep, 0)
         v = v.repeat_interleave(rep, 0)
@@ -224,9 +248,10 @@ class DFlash2(nn.Module):
         m, b, _ = block_emb.shape
         L = ctx.shape[0]
         ctx_pos = torch.arange(L, device=ctx.device) + ctx_start
-        qpos = (anchors[:, None] + torch.arange(b, device=ctx.device)[None, :]).reshape(-1)
         qa = anchors.repeat_interleave(b)
-        ctx_mask = (ctx_pos[None, :] < qa[:, None]) & ((qpos[:, None] - ctx_pos[None, :]) < c.window)
+        # Glimmer shares a ring of window - 1 keys across the whole block.
+        end = qa + torch.arange(b, device=ctx.device).repeat(m) if c.causal else qa
+        ctx_mask = (ctx_pos[None, :] < qa[:, None]) & ((end[:, None] - ctx_pos[None, :]) < c.window)
         x = block_emb
         for layer in self.layers:
             x = layer(x, anchors, ctx, ctx_pos, ctx_mask)

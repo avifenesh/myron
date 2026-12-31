@@ -1,13 +1,14 @@
-"""myron dflash2 {regen,train}: DFlash2 drafter data and fine-tuning."""
+"""DFlash2 drafter data and fine-tuning."""
 
 from __future__ import annotations
 
 import sys
 
-USAGE = """usage: myron dflash2 {regen,train} [options]
+USAGE = """usage: myron dflash2 {regen,train,glimmer} [options]
 
   regen   regenerate assistant turns with the target under its serving sampler
-  train   fine-tune a DFlash2 export against the target (online vLLM teacher)
+  train   fine-tune a causal Qwen4 export with a vLLM or memra teacher
+  glimmer audit, check parity, adapt or compare Glimmer Q24 assistants
 
 'myron dflash2 <command> --help' lists each command's options."""
 
@@ -18,6 +19,10 @@ def main(argv: list[str] | None = None) -> int:
         print(USAGE)
         return 0
     cmd, rest = argv[0], argv[1:]
+    if cmd == "glimmer":
+        from .glimmer.cli import main as glimmer
+        return glimmer(rest)
+
     sys.argv = [f"myron dflash2 {cmd}", *rest]
     if cmd == "regen":
         from .regen import main as run

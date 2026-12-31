@@ -1286,6 +1286,13 @@ export = [
     { name = "gguf" },
     { name = "llmcompressor", marker = "python_full_version >= '3.11'" },
 ]
+glimmer = [
+    { name = "pyarrow", version = "25.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "pyarrow", version = "26.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "safetensors" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "transformers", version = "5.27.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
 hf = [
     { name = "peft", version = "0.21.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "peft", version = "0.22.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -1320,19 +1327,23 @@ requires-dist = [
     { name = "mlx", marker = "extra == 'mlx'", specifier = ">=0.18" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "peft", marker = "extra == 'hf'", specifier = ">=0.13" },
+    { name = "pyarrow", marker = "extra == 'glimmer'", specifier = ">=25" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "safetensors", specifier = ">=0.4.3" },
+    { name = "safetensors", marker = "extra == 'glimmer'", specifier = ">=0.8" },
     { name = "safetensors", marker = "extra == 'quant'", specifier = ">=0.8" },
     { name = "tokenizers", marker = "extra == 'quant'", specifier = ">=0.23" },
+    { name = "torch", marker = "python_full_version >= '3.11' and extra == 'glimmer'", specifier = ">=2.14,<2.16" },
     { name = "torch", marker = "python_full_version >= '3.11' and extra == 'quant'", specifier = ">=2.14,<2.16" },
     { name = "torch", marker = "extra == 'cuda'", specifier = ">=2.4" },
     { name = "torch", marker = "extra == 'hf'", specifier = ">=2.4" },
+    { name = "transformers", marker = "python_full_version >= '3.11' and extra == 'glimmer'", specifier = ">=5.27,<5.28" },
     { name = "transformers", marker = "python_full_version >= '3.11' and extra == 'quant'", specifier = ">=5.27" },
     { name = "transformers", marker = "extra == 'cuda'", specifier = ">=4.45" },
     { name = "transformers", marker = "extra == 'hf'", specifier = ">=4.45" },
     { name = "triton", marker = "python_full_version >= '3.11' and sys_platform == 'linux' and extra == 'quant'", specifier = ">=3.8,<3.10" },
 ]
-provides-extras = ["cuda", "hf", "mlx", "quant", "export", "dev"]
+provides-extras = ["cuda", "hf", "mlx", "glimmer", "quant", "export", "dev"]
 
 [[package]]
 name = "networkx"
