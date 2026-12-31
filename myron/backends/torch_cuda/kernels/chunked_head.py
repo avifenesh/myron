@@ -846,6 +846,14 @@ def _mm_fp32(a: Tensor, b_t: Tensor, out: Tensor) -> None:
         torch.mm(a.float(), b_t.float(), out=out)
 
 
+def _project_fp32(h: Tensor, w_t: Tensor, out: Tensor) -> None:
+    """h @ w_t into an fp32 `out`. An fp32 h over a half-precision head goes in two parts, so no bits of it are lost."""
+    part = h.to(w_t.dtype)
+    _mm_fp32(part, w_t, out)
+    if h.dtype != w_t.dtype and h.dtype == torch.float32:
+        out.add_((h - part).to(w_t.dtype) @ w_t)
+
+
 class _ChunkedFrozenHeadLogprobs(torch.autograd.Function):
     """Single-forward-pass log-probabilities + unit hidden derivative for a frozen vocabulary head.
 
@@ -931,12 +939,11 @@ class _ChunkedFrozenHeadLogprobs(torch.autograd.Function):
                     c_len = e - s
                     t_c = t_work[s:e]
                     h_c = h_work[s:e]
-                    h_w = h_c if h_c.dtype == weight.dtype else h_c.to(weight.dtype)
                     io_slice = buf_io[:c_len]
                     if fp32_logits:
-                        _mm_fp32(h_w, w_t, io_slice)
+                        _project_fp32(h_c, w_t, io_slice)
                     else:
-                        torch.mm(h_w, w_t, out=io_slice)
+                        torch.mm(h_c.to(weight.dtype), w_t, out=io_slice)
 
                     lse_c = lse_tile[:c_len]
                     _triton_lse_and_logp(
@@ -994,12 +1001,11 @@ class _ChunkedFrozenHeadLogprobs(torch.autograd.Function):
                     c_len = e - s
                     t_c = t_work[s:e]
                     h_c = h_work[s:e]
-                    h_w = h_c if h_c.dtype == weight.dtype else h_c.to(weight.dtype)
                     io_slice = buf_io[:c_len]
                     if fp32_logits:
-                        _mm_fp32(h_w, w_t, io_slice)
+                        _project_fp32(h_c, w_t, io_slice)
                     else:
-                        torch.mm(h_w, w_t, out=io_slice)
+                        torch.mm(h_c.to(weight.dtype), w_t, out=io_slice)
 
                     z = io_slice if same_fp32 else buf_fp32[:c_len].copy_(io_slice)
                     if bias is not None:
@@ -1081,7 +1087,8 @@ def chunked_frozen_head_logprobs(
 ) -> Tensor:
     """Single-pass per-token log-probabilities + precomputed unit hidden gradient for a frozen head.
 
-    With `fp32_logits` a bf16 head keeps the logits in fp32, without an fp32 copy of its weight.
+    With `fp32_logits` a bf16 head keeps the logits in fp32, without an fp32 copy of its weight. fp32 hidden states then
+    count in full too, for a second GEMM.
     """
     return _ChunkedFrozenHeadLogprobs.apply(
         hidden, weight, bias, targets, ignore_index, chunk_size, logit_softcap, backend, fp32_logits

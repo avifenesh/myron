@@ -75,6 +75,8 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--eval-every", type=int, default=0)
     t.add_argument("--fp8-backward", action=argparse.BooleanOptionalAction, default=None,
                    help="carry the frozen matrices' backward in FP8; default: where supported, without a contrast")
+    t.add_argument("--fp32-sums", action="store_true",
+                   help="add the residual stream, the adapters and the logits up in fp32; default: only the logits")
     t.add_argument("--checkpointed-layers", type=int, help="default: the fewest that fit")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--dry-run", action="store_true", help="print the packing and stop")
@@ -180,7 +182,8 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
         recipe = AuthorWriterRecipe(
             wrapped, rows, config, world_size=ctx.world_size, grad_accum=args.grad_accum,
             eval_rows={name: AuthorRows.load(path) for name, path in evals.items()},
-            fp8_backward=args.fp8_backward, checkpointed_layers=args.checkpointed_layers, plan=args.plan,
+            fp8_backward=args.fp8_backward, fp32_sums=args.fp32_sums,
+            checkpointed_layers=args.checkpointed_layers, plan=args.plan,
             watch=watch,
         )
         plan = recipe.plans[0]
@@ -212,6 +215,7 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
             "straggler_share": plan.straggler_share,
             "fused_layers": recipe.fused_layers,
             "fp8_backward": recipe.fp8_backward,
+            "fp32_sums": recipe.fp32_sums,
             "checkpointed_layers": recipe.checkpointed_layers,
             "parity": asdict(recipe.parity) | {"passed": recipe.parity.passed},
             "adapters": [str(a) for a in adapters],

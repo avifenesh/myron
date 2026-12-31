@@ -10,6 +10,8 @@ base GEMMs, seven adapter epilogues and about a dozen elementwise passes, and au
 - Backward recomputes what an elementwise kernel can rebuild (normalized inputs, the SwiGLU product), so a layer keeps
   about half the activations and fewer layers, often none, need activation checkpointing.
 - Optionally the frozen matrices carry gradients back in FP8. Only the gradient is then approximate, not the loss.
+- Optionally all sums of the forward pass stay in fp32 between bf16 GEMMs, for losses that are small differences between
+  sequences.
 
 The modules keep their names, parameters and adapters: base weights become views of the fused matrices, so exports,
 checkpoints and the original forward keep working.
@@ -332,6 +334,7 @@ class LinearGroup:
         self.weight = torch.zeros((sum(self.outs), columns), dtype=first.dtype, device=first.device)
         self.slabs: list[Tensor] = []
         self.weight8: Tensor | None = None
+        self.fp32_sums = False
         row, col = 0, self.width
         for m in linears:
             part = self.weight[row : row + m.out_features]
@@ -371,8 +374,28 @@ class LinearGroup:
         """x W^T, plus `onto` when given. Fills the adapter columns of `x`."""
         for m, slab in zip(self.linears, self.slabs):
             slab.copy_(m.lora_b.detach() * m.scaling)
+        if self.fp32_sums:
+            return self._forward_fp32(x, onto)
         x[:, self.width : self.width + self.rank] = x[:, : self.width] @ self.a().t()
         return x @ self.weight.t() if onto is None else torch.addmm(onto, x, self.weight.t())
+
+    def _forward_fp32(self, x: Tensor, onto: Tensor | None) -> Tensor:
+        """As `forward`, but nothing is rounded before the last sum. fp32 when `onto` is."""
+        inputs = x[:, : self.width]
+        h = inputs.float() @ torch.cat([m.lora_a.detach() for m in self.linears]).float().t()
+        x[:, self.width : self.width + self.rank] = h
+        y = _mm(inputs, self.weight[:, : self.width].t())
+        row = col = 0
+        for m in self.linears:
+            y[:, row : row + m.out_features].addmm_(
+                h[:, col : col + m.rank], m.lora_b.detach().float().t(), alpha=m.scaling
+            )
+            row, col = row + m.out_features, col + m.rank
+        if self.has_bias:
+            y.add_(self.weight[:, -1])
+        if onto is not None:
+            y.add_(onto)
+        return y.to(x.dtype if onto is None else onto.dtype)
 
     def backward(
         self, g: Tensor, quantized: tuple[Tensor, Tensor] | None = None
@@ -428,13 +451,13 @@ class _Qkv(torch.autograd.Function):
         r, h, raw, cos, sin = ctx.saved_tensors
         layer, group = ctx.layer, ctx.layer.qkv
         nq, nk, nv = group.outs
-        g = r.new_empty((len(r), nq + nk + nv))
+        g = gq.new_empty((len(r), nq + nk + nv))
         like = g if raw is None else raw
         rotate_backward(like[:, :nq], gq.contiguous(), cos, sin, layer.q_norm, layer.eps, g[:, :nq])
         rotate_backward(like[:, nq : nq + nk], gk.contiguous(), cos, sin, layer.k_norm, layer.eps, g[:, nq : nq + nk])
         g[:, nq + nk :] = gv.reshape(len(r), nv)
         gx, gh, scale = group.backward(g)
-        x = torch.empty_like(r)
+        x = torch.empty_like(r, dtype=g.dtype)
         rmsnorm_into(r, layer.norm1.weight, layer.eps, x)
         grads = group.param_grads(g, gh, x, h)
         return rmsnorm_backward(r, layer.norm1.weight, layer.eps, gx, gr, scale), None, None, None, *grads
@@ -458,8 +481,9 @@ class _Output(torch.autograd.Function):
     def backward(ctx, g: Tensor):
         a, h = ctx.saved_tensors
         group = ctx.layer.out
-        gx, gh, scale = group.backward(g)
-        grads = group.param_grads(g, gh, a, h)
+        g_half = g.to(a.dtype)
+        gx, gh, scale = group.backward(g_half)
+        grads = group.param_grads(g_half, gh, a, h)
         return g, gx.contiguous() if scale is None else gx.mul_(scale), None, *grads
 
 
@@ -487,11 +511,12 @@ class _Mlp(torch.autograd.Function):
         if getattr(ctx, "spent", False):
             raise RuntimeError("a fused decoder layer frees its activations in backward and cannot run it twice")
         ctx.spent = True
-        gp, gh, scale = down.backward(g)
+        g_half = g.to(gu.dtype)
+        gp, gh, scale = down.backward(g_half)
         quantized = swiglu_backward_(gu, gp, scale)
-        down_grads = down.param_grads(g, gh, gp, h_down)
+        down_grads = down.param_grads(g_half, gh, gp, h_down)
         gx, gh, scale = inner.backward(gu, quantized)
-        x = torch.empty_like(r)
+        x = torch.empty_like(r, dtype=gu.dtype)
         rmsnorm_into(r, layer.norm2.weight, layer.eps, x)
         grads = inner.param_grads(gu, gh, x, h_inner)
         return rmsnorm_backward(r, layer.norm2.weight, layer.eps, gx, g, scale), None, *grads, *down_grads
@@ -586,12 +611,18 @@ def fp8_backward_supported(trunk: nn.Module) -> bool:
     return torch.cuda.get_device_capability(p.device) >= (8, 9)
 
 
-def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False) -> int:
+def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False, fp32_sums: bool = False) -> int:
     """Fuse every decoder layer of `trunk` that can be. Returns how many were. Call it after the model is on its device.
 
     With `fp8_backward` the frozen matrices carry gradients back in FP8, from a copy at half their size. The forward
     pass, and so the loss, stays exact, and so do the adapters' own products.
+
+    With `fp32_sums` the embeddings leave in fp32 and every layer adds to them in fp32, so the trunk returns fp32 states,
+    and the adapters' products join the base's before anything is rounded. The base matrices and what they multiply stay
+    bf16. This needs every layer fused.
     """
+    if fp32_sums and (reasons := {why for layer in trunk.layers if (why := why_not_fused(layer))}):
+        raise ValueError(f"fp32 sums need every layer fused: {sorted(reasons)}")
     if fp8_backward and not fp8_backward_supported(trunk):
         raise ValueError("FP8 backward needs bf16 weights on a CUDA card with FP8 tensor cores, and triton")
     count = 0
@@ -600,16 +631,21 @@ def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False) -> int:
             if "_myron_fused" in layer.__dict__ or why_not_fused(layer):
                 continue
             layer._myron_fused = layer.forward = fused = FusedLayer(layer)
-            if fp8_backward:
-                for group in (fused.qkv, fused.out, fused.gate_up, fused.down):
+            for group in (fused.qkv, fused.out, fused.gate_up, fused.down):
+                group.fp32_sums = fp32_sums
+                if fp8_backward:
                     group.fp8_backward()
             fused.last = layer is trunk.layers[-1]
             count += 1
+    if fp32_sums:
+        trunk._myron_fp32_embeddings = trunk.get_input_embeddings().register_forward_hook(lambda _m, _i, out: out.float())
     return count
 
 
 def unfuse_decoder_layers(trunk: nn.Module) -> None:
     """Give fused layers their own forward back. The weights stay where they are."""
+    if (hook := trunk.__dict__.pop("_myron_fp32_embeddings", None)) is not None:
+        hook.remove()
     for layer in trunk.layers:
         if layer.__dict__.pop("_myron_fused", None) is not None:
             del layer.forward

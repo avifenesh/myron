@@ -689,6 +689,7 @@ class AuthorWriterRecipe:
         limits: GateLimits = GateLimits(),
         fuse: bool = True,
         fp8_backward: bool | None = None,
+        fp32_sums: bool = False,
         checkpointed_layers: int | None = None,
         plan: str | Path | None = None,
         watch: Sequence[Watch] = (),
@@ -719,7 +720,10 @@ class AuthorWriterRecipe:
         if fp8_backward is None:  # The contrast's gradient is too small a difference for FP8.
             fp8_backward = config.beta is None and fp8_backward_supported(wrapped.trunk)
         self.fp8_backward = fuse and fp8_backward
-        self.fused_layers = fuse_decoder_layers(wrapped.trunk, self.fp8_backward) if fuse else 0
+        if fp32_sums and not fuse:
+            raise ValueError("fp32 sums are a mode of the fused layers")
+        self.fp32_sums = fp32_sums
+        self.fused_layers = fuse_decoder_layers(wrapped.trunk, self.fp8_backward, fp32_sums) if fuse else 0
         self.checkpointed_layers = self._fit_checkpointing(checkpointed_layers)
 
     @property

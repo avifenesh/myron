@@ -49,7 +49,7 @@ class Words:
         return [ord(c) % 89 for c in text]
 
 
-def tiny(family="qwen3"):
+def tiny(family="qwen3", dtype=torch.float32):
     import transformers
 
     torch.manual_seed(5)
@@ -64,8 +64,8 @@ def tiny(family="qwen3"):
     }[family]
     if family == "qwen3":
         kw["head_dim"] = 8
-    net = model(config(**kw, attn_implementation="sdpa"))
-    return wrap_hf_causal_lm(net, lora_r=4, lora_alpha=8.0, dtype=torch.float32, device="cpu", load_tokenizer=False)
+    net = model(config(**kw, attn_implementation="sdpa")).to(dtype)
+    return wrap_hf_causal_lm(net, lora_r=4, lora_alpha=8.0, dtype=dtype, device="cpu", load_tokenizer=False)
 
 
 def make_records(n=40, seed=0):
@@ -234,6 +234,31 @@ def test_the_gate_moves_only_fresh_adapters():
     before = [p.clone() for p in b]
     with author_writer._RandomAdapters(wrapped.model):
         assert all(torch.equal(p, q) for p, q in zip(b, before, strict=True))
+
+
+@pytest.mark.parametrize("share_prefix", (False, True))
+def test_fp32_sums_bring_bf16_closer_to_fp32(monkeypatch, share_prefix):
+    def rounded(q, k, v, *args, **kw):
+        return reference_attention(q.float(), k.float(), v.float(), *args, **kw).to(q.dtype)
+
+    monkeypatch.setattr(signature_varlen, "_kernel", rounded)
+    rows, config = make_rows(), WriterConfig(max_tokens=700, beta=0.5, alpha=0.1, share_prefix=share_prefix)
+    errors = {}
+    for sums in (False, True):
+        wrapped = tiny(dtype=torch.bfloat16)
+        torch.manual_seed(0)
+        with torch.no_grad():
+            for name, p in wrapped.model.named_parameters():
+                if name.endswith("lora_b"):
+                    p.normal_(0, 0.05)
+        recipe = AuthorWriterRecipe(wrapped, rows, config, fuse=False)
+        items = [(i, recipe.branches(i)) for i in range(len(rows))]
+        reference = author_writer.reference_pass(recipe, items)
+        author_writer.fuse_decoder_layers(wrapped.trunk, fp32_sums=sums)
+        errors[sums] = got = author_writer.check_parity(recipe, items, reference)
+        assert got.leak_across == got.leak_from_future == 0.0
+    assert errors[True].mean_nats < 0.7 * errors[False].mean_nats
+    assert errors[True].grad_error < errors[False].grad_error
 
 
 RANK_PROGRAM = """
