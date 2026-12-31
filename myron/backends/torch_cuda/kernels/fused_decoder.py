@@ -640,12 +640,3 @@ def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False, fp32_sums:
     if fp32_sums:
         trunk._myron_fp32_embeddings = trunk.get_input_embeddings().register_forward_hook(lambda _m, _i, out: out.float())
     return count
-
-
-def unfuse_decoder_layers(trunk: nn.Module) -> None:
-    """Give fused layers their own forward back. The weights stay where they are."""
-    if (hook := trunk.__dict__.pop("_myron_fp32_embeddings", None)) is not None:
-        hook.remove()
-    for layer in trunk.layers:
-        if layer.__dict__.pop("_myron_fused", None) is not None:
-            del layer.forward

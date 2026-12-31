@@ -74,12 +74,15 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--stop-at-step", type=int, help="pause here; the same command without it resumes")
     t.add_argument("--save-steps", type=_steps, default=(), metavar="N,N,...", help="keep the adapter of these steps")
     t.add_argument("--ckpt-every", type=int, default=100)
-    t.add_argument("--eval-every", type=int, default=0)
+    t.add_argument("--eval-every", type=int, help="steps between scores of --eval; default: the start and the end only")
     t.add_argument("--fp8-backward", action=argparse.BooleanOptionalAction, default=None,
                    help="carry the frozen matrices' backward in FP8; default: where supported, without a contrast. The "
                         "gate before the first step decides whether that is exact enough; if it fails, turn this off")
     t.add_argument("--fp32-sums", action="store_true",
                    help="add the residual stream, the adapters and the logits up in fp32; default: only the logits")
+    t.add_argument("--gradient-rows", type=int, metavar="N",
+                   help="let the gate compare the gradient on N rows drawn at random, the same in every run; default: on "
+                        "its four rows, where a single row can decide")
     t.add_argument("--checkpointed-layers", type=int, help="default: the fewest that fit")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--dry-run", action="store_true", help="print the packing and stop")
@@ -186,8 +189,8 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
             wrapped, rows, config, world_size=ctx.world_size, grad_accum=args.grad_accum,
             eval_rows={name: AuthorRows.load(path) for name, path in evals.items()},
             fp8_backward=args.fp8_backward, fp32_sums=args.fp32_sums,
-            checkpointed_layers=args.checkpointed_layers, plan=args.plan,
-            watch=watch,
+            checkpointed_layers=args.checkpointed_layers, plan=args.plan, watch=watch,
+            checkpoint=args.run_dir / "ckpt" / "latest" / "trainer_state.pt", gradient_rows=args.gradient_rows,
         )
         plan = recipe.plans[0]
         total = args.steps or plan.steps * args.epochs
@@ -196,19 +199,19 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
                 run_dir=args.run_dir, total_steps=total, stop_at_step=args.stop_at_step, lr=args.lr,
                 warmup_steps=args.warmup_steps, min_lr_ratio=args.min_lr_ratio, weight_decay=args.weight_decay,
                 adam_betas=(0.9, 0.999), grad_accum=args.grad_accum, max_grad_norm=args.max_grad_norm,
-                eval_every=args.eval_every if evals else 0, ckpt_every=args.ckpt_every, save_trainable_only=True,
+                eval_every=(total if args.eval_every is None else args.eval_every) if evals else 0, ckpt_every=args.ckpt_every, save_trainable_only=True,
                 seed=args.seed, torch_cosine_at_step_end=True, torch_require_finite_update=True,
                 torch_strict_optimizer_resume=True, torch_save_steps=args.save_steps,
             )
         ).run(recipe)
         if not ctx.is_main:
             return None
-        final = {n: p.detach().clone() for n, p in wrapped.model.named_parameters() if p.requires_grad}
+        trained = {n for n, p in wrapped.model.named_parameters() if p.requires_grad}
         adapters = [args.run_dir / "adapter"]
         _export(wrapped, recipe, adapters[0], receipt.completed_steps)
         for saved in sorted(args.run_dir.glob("saves/step_*/weights.pt")):
             state = torch.load(saved, map_location=ctx.device, weights_only=True)
-            wrapped.model.load_state_dict({k: v for k, v in state.items() if k in final}, strict=False)
+            wrapped.model.load_state_dict({k: v for k, v in state.items() if k in trained}, strict=False)
             adapters.append(saved.parent)
             _export(wrapped, recipe, saved.parent, int(saved.parent.name.removeprefix("step_")))
         result = {
@@ -245,7 +248,7 @@ def _read(args: argparse.Namespace) -> dict[str, Any] | None:
 
     from myron.backends.torch_cuda.dist import DistContext
     from myron.backends.torch_cuda.kernels.fused_decoder import fuse_decoder_layers
-    from myron.recipes.author_writer import AuthorRows, score_authors
+    from myron.recipes.author_writer import AuthorRows, named_share, score_authors
 
     rows = AuthorRows.load(args.rows)
     authors = rows.candidate_id
@@ -257,15 +260,19 @@ def _read(args: argparse.Namespace) -> dict[str, Any] | None:
         fuse_decoder_layers(wrapped.trunk)
         scores = score_authors(wrapped, rows, authors, args.max_tokens, rank=ctx.rank, world_size=ctx.world_size)
         if ctx.is_distributed:
-            table = torch.from_numpy(np.nan_to_num(scores)).to(ctx.device)
+            table = torch.from_numpy(scores).to(ctx.device)
             dist.all_reduce(table)
             scores = table.cpu().numpy()
+        if not np.isfinite(scores).all():
+            raise FloatingPointError(f"{int((~np.isfinite(scores)).any(1).sum())} of {len(rows)} rows have scores that "
+                                     "are not finite. The adapter or the base model is broken")
         if not ctx.is_main:
             return None
         with args.out.open("wb") as f:
             np.savez(f, S=scores, author_id=authors, target_tokens=rows.target_tokens)
-        best = authors[np.arange(len(rows)), scores.argmax(1)]
-        return {"rows": len(rows), "candidates": int(authors.shape[1]), "named": float((best == rows.authors).mean())}
+        own = torch.from_numpy((authors == rows.authors[:, None]).argmax(1))
+        named = float(named_share(torch.from_numpy(scores), own).mean())
+        return {"rows": len(rows), "candidates": int(authors.shape[1]), "named": named}
     finally:
         ctx.cleanup()
 

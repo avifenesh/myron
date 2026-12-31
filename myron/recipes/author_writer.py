@@ -27,6 +27,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from myron.adapters.lora import LoRALinear
 from myron.backends.torch_cuda.kernels.chunked_head import chunked_frozen_head_logprobs
 from myron.backends.torch_cuda.kernels.fused_decoder import fp8_backward_supported, fuse_decoder_layers
 from myron.backends.torch_cuda.runner import TorchTrainState, adamw_param_groups
@@ -281,11 +282,14 @@ def plan_packs(lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 
     packs = _first_fit(lengths, order, capacity)
     fewest = max(1, math.ceil(int(lengths.sum()) / capacity))
     most = math.ceil(len(packs) / group) * group
-    for count in range(math.ceil(fewest / group) * group, most + 1, group):
+    for count in range(math.ceil(fewest / group) * group, min(most, len(lengths)) + 1, group):
         even = _even_fit(lengths, order, capacity, count)
         if even is not None:
             packs = even
             break
+    if len(packs) % group and most > len(lengths):
+        raise ValueError(f"{len(lengths)} units cannot fill {most} packs, {group} at the same time, with one or more in "
+                         "each. Use fewer cards, less accumulation or more rows")
     while len(packs) % group:  # Halve the pack with the most units.
         big = max(packs, key=len)
         packs.append(big[1::2])
@@ -452,6 +456,7 @@ class GateLimits:
     max_nats: float = 0.03
     grad_cosine: float = 0.99
     grad_error: float = 0.15
+    loss_error: float = 1e-3
 
 
 @dataclass(frozen=True)
@@ -468,6 +473,9 @@ class WriterParity:
     grad_error: float
     leak_across: float
     leak_from_future: float
+    loss_error: float  # the loss that trains against the reference scores' own, beyond what the scores explain
+    grad_rows: int = 0  # rows behind the gradient
+    four_rows_grad_error: float | None = None  # when the gradient has rows of its own, what the gate's four give
     limits: GateLimits = field(default_factory=GateLimits)
 
     @property
@@ -480,6 +488,7 @@ class WriterParity:
             and self.grad_error <= lim.grad_error
             and self.leak_across == 0.0
             and self.leak_from_future == 0.0
+            and self.loss_error <= lim.loss_error
         )
 
 
@@ -578,6 +587,31 @@ def packed_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Tenso
     return torch.cat([scores[u] for u in range(len(items))]), grad
 
 
+def weighted_loss(recipe: AuthorWriterRecipe, items: Items, scores: Tensor) -> float:
+    """What `AuthorWriterRecipe.loss` has to return for a pack of `items` with these scores, from the definition."""
+    rows, config = recipe.rows, recipe.config
+    total = held = 0.0
+    for (i, _), row in zip(items, scores.double().view(len(items), -1).numpy(), strict=True):
+        own = 0 if config.beta is None else int(rows.correct_slot[i])
+        value = -config.alpha * row[own] / len(rows.target(i))
+        if config.beta is not None:
+            value += np.logaddexp.reduce(recipe.beta * row) - recipe.beta * row[own]
+        weight = float(rows.row_weight[i]) / float(rows.row_weight.sum(dtype=np.float64))
+        total, held = total + weight * value, held + weight
+    return float(total * recipe.pack_count if config.weighting == "pass" else total / max(held, 1e-30))
+
+
+def _loss_error(recipe: AuthorWriterRecipe, items: Items, scores: Tensor, reference: Tensor) -> float:
+    """Relative error of the recipe's loss on one pack of `items` against the reference scores' loss. What the
+    packed scores' own distance from the reference explains is not part of it: the limits on nats judge that."""
+    lengths = recipe.unit_lengths()[[i for i, _ in items]]
+    pack = plan_packs(lengths, recipe.config.max_tokens).packs[0].tolist()
+    part = [items[u] for u in pack]
+    got = float(recipe.loss(part)[0])  # With a graph, so that it takes the way the packed scores came.
+    want, packed = (weighted_loss(recipe, part, s.view(len(items), -1)[pack]) for s in (reference, scores))
+    return max(0.0, abs(got - want) - abs(packed - want)) / max(abs(want), 1e-6) if math.isfinite(got) else math.inf
+
+
 def _agreement(g: Tensor, r: Tensor) -> tuple[float, float]:
     """Cosine, and relative error of g against r."""
     g, r = g.double(), r.double()
@@ -609,6 +643,7 @@ def check_parity(recipe: AuthorWriterRecipe, items: Items, reference: tuple[Tens
             ids = alone.input_ids.clone()
             ids[0, cut:] = (ids[0, cut:] + 7) % 97
             future = float((hidden(ids)[:cut] - before[:cut]).abs().max()) if cut else 0.0
+        loss_error = _loss_error(recipe, items, scores, reference[0])
     ref_scores, ref_grad = reference
     sizes = torch.tensor([len(rows.target(i)) for i, authors in items for _ in authors])
     delta = (scores - ref_scores).abs() / sizes
@@ -620,6 +655,8 @@ def check_parity(recipe: AuthorWriterRecipe, items: Items, reference: tuple[Tens
         grad_error=error,
         leak_across=across,
         leak_from_future=future,
+        loss_error=loss_error,
+        grad_rows=len(items),
         limits=recipe.limits,
     )
 
@@ -693,8 +730,15 @@ class AuthorWriterRecipe:
         checkpointed_layers: int | None = None,
         plan: str | Path | None = None,
         watch: Sequence[Watch] = (),
+        checkpoint: str | Path | None = None,
+        gradient_rows: int | None = None,
     ) -> None:
-        """`plan` is a `load_plan` file to follow in every epoch. `watch`: rows to score on the way, see `on_step`."""
+        """`plan` is a `load_plan` file to follow in every epoch. `watch`: rows to score on the way, see `on_step`.
+
+        `checkpoint` is the runner's `trainer_state.pt` that the run will resume, if there is one. The gate then
+        measures its adapter. `gradient_rows` compares the gradient on that many rows, drawn at random and the same in
+        every run. Without it the gradient comes from the gate's four rows, as the scores and the leaks always do.
+        """
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
         self.world_size, self.watch = world_size, tuple(watch)
         self.eval_rows = dict(eval_rows or {})
@@ -714,8 +758,18 @@ class AuthorWriterRecipe:
         self.weights = rows.row_weight / rows.row_weight.sum(dtype=np.float64)
         if config.weighting == "step":
             self.loss_item_count = self._weight
+        self.model_identity = self._model_identity()
+        if checkpoint is not None and Path(checkpoint).exists():
+            self._load_adapter(Path(checkpoint))
         self.probe = [(i, self.branches(i)) for i in probe_rows(rows)]
         self.reference = reference_pass(self, self.probe)
+        self.gradient_probe: list[tuple[int, tuple[int, ...]]] = []
+        if gradient_rows is not None:
+            if gradient_rows < 1:
+                raise ValueError("gradient_rows must be positive")
+            drawn = np.random.default_rng(0).permutation(len(rows))[:gradient_rows]
+            self.gradient_probe = [(int(i), self.branches(int(i))) for i in drawn]
+            self.gradient_reference = reference_pass(self, self.gradient_probe)
         self.parity: WriterParity | None = None
         if fp8_backward is None:  # The contrast's gradient is too small a difference for FP8.
             fp8_backward = config.beta is None and fp8_backward_supported(wrapped.trunk)
@@ -724,11 +778,29 @@ class AuthorWriterRecipe:
             raise ValueError("fp32 sums are a mode of the fused layers")
         self.fp32_sums = fp32_sums
         self.fused_layers = fuse_decoder_layers(wrapped.trunk, self.fp8_backward, fp32_sums) if fuse else 0
+        self.fp8_backward = self.fp8_backward and self.fused_layers > 0
         self.checkpointed_layers = self._fit_checkpointing(checkpointed_layers)
 
     @property
     def beta(self) -> float | None:
         return math.exp(getattr(self.wrapped.model, LOG_BETA).item()) if self.config.learn_beta else self.config.beta
+
+    def _model_identity(self) -> dict[str, Any]:
+        """The base model, every adapter's place, rank and scaling, and a digest of the values the run starts from."""
+        start = hashlib.sha256()
+        for p in _adapters(self.wrapped.model):
+            start.update(p.detach().float().cpu().contiguous().numpy().tobytes())
+        lora = {n: (m.rank, m.scaling) for n, m in self.wrapped.model.named_modules() if isinstance(m, LoRALinear)}
+        return {"base_model": self.wrapped.base_model_id, "lora": lora, "start": start.hexdigest()}
+
+    def _load_adapter(self, checkpoint: Path) -> None:
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=False)["model"]
+        live = {n: p for n, p in self.wrapped.model.named_parameters() if p.requires_grad}
+        if any(n not in saved or saved[n].shape != p.shape for n, p in live.items()):
+            raise ValueError(f"Cannot resume: {checkpoint} has other adapters than this run")
+        with torch.no_grad():
+            for name, p in live.items():
+                p.copy_(saved[name])
 
     def unit_lengths(self) -> np.ndarray:
         """Tokens that every row puts into its pack."""
@@ -766,8 +838,7 @@ class AuthorWriterRecipe:
         beta = getattr(self.wrapped.model, LOG_BETA).exp() if self.config.learn_beta else self.config.beta
         contrast = torch.nn.functional.cross_entropy(beta * table, slot, reduction="none")
         nll = -true / sizes
-        named = (table.argmax(1) == slot).float()
-        return contrast + self.config.alpha * nll, {"nll": nll, "contrast": contrast, "named": named}
+        return contrast + self.config.alpha * nll, {"nll": nll, "contrast": contrast, "named": named_share(table, slot)}
 
     def _weight(self, state: Any, items: Items) -> float:
         return float(sum(self.weights[i] for i, _ in items))
@@ -811,7 +882,14 @@ class AuthorWriterRecipe:
         return _Stream(self), {name: [rows] for name, rows in self.eval_rows.items()}
 
     def parity_gate(self, state: TorchTrainState) -> ParityReport:
-        self.parity = got = check_parity(self, self.probe, self.reference)
+        got = check_parity(self, self.probe, self.reference)
+        if self.gradient_probe:
+            with _RandomAdapters(self.wrapped.model):
+                grad = packed_pass(self, self.gradient_probe)[1]
+            cosine, error = _agreement(grad, self.gradient_reference[1])
+            got = replace(got, grad_cosine=cosine, grad_error=error, grad_rows=len(self.gradient_probe),
+                          four_rows_grad_error=got.grad_error)
+        self.parity = got
         return ParityReport(
             passed=got.passed,
             max_state_abs_err=max(got.leak_across, got.leak_from_future),
@@ -845,6 +923,8 @@ class AuthorWriterRecipe:
             if self.world_size > 1:
                 parts = [None] * self.world_size
                 dist.all_gather_object(parts, mine)
+            if not all(math.isfinite(s) for part in parts for table in part.values() for row in table for s in row):
+                raise FloatingPointError(f"scores of the {watch.kind} rows are not finite after step {step}")
             if rank:
                 continue
             every = {r: scores for part in parts for r, scores in part.items()}
@@ -880,6 +960,8 @@ class AuthorWriterRecipe:
         contrast = self.config.beta is not None
         authors = rows.candidate_id if contrast else rows.authors[:, None]
         scores = score_authors(self.wrapped, rows, authors, self.config.max_tokens, share=self.config.share_prefix)
+        if not np.isfinite(scores).all():
+            raise FloatingPointError(f"scores of the {slice_name} rows are not finite")
         items = [(i, tuple(a)) for i, a in enumerate(authors.tolist())]
         losses, parts = self.row_losses(torch.from_numpy(scores).to(self.device), items, rows)
         w = torch.from_numpy(rows.row_weight / rows.row_weight.sum()).to(self.device)
@@ -888,15 +970,22 @@ class AuthorWriterRecipe:
         )
 
     def resume_identity(self) -> str:
-        """Binds a checkpoint to the rows, their packing and the loss."""
+        """Binds a checkpoint to the rows, their packing, the loss, the base model and the adapters it started from."""
         packs = hashlib.sha256()
         for plan in self.plans:
             for pack in plan.packs:
                 packs.update(np.r_[len(pack), pack].astype(np.int64).tobytes())
-        return json.dumps({"rows": self.rows.sha256(), "packs": packs.hexdigest(), **asdict(self.config)})
+        return json.dumps({"rows": self.rows.sha256(), "packs": packs.hexdigest(), **self.model_identity,
+                           **asdict(self.config)})
 
 
 # --- Reading ---------------------------------------------------------------------------------------------------------
+
+
+def named_share(scores: Tensor, slot: Tensor) -> Tensor:
+    """1 where `slot` alone has the best score of its row, 1/n where it shares it with n - 1 others, else 0."""
+    best = scores == scores.max(1, keepdim=True).values
+    return best.gather(1, slot[:, None])[:, 0].float() / best.sum(1).clamp(min=1)
 
 
 def branch_tokens(rows: AuthorRows, authors: np.ndarray, share: bool = True) -> np.ndarray:
@@ -920,7 +1009,8 @@ def score_authors(
     """S, the summed log-probability of the target, of every row under each of `authors` [rows, any], fp32.
 
     `authors` defaults to the rows' candidates. `share` keeps one copy of the prefix for all authors of a row. With
-    `world_size` a rank scores its share and leaves NaN for the rest.
+    `world_size` a rank scores its share and leaves 0 for the rest, so that the ranks' tables add up. A broken model
+    gives NaN, and the caller has to look for it.
     """
     authors = rows.candidate_id if authors is None else np.asarray(authors)
     count = authors.shape[1]
@@ -944,7 +1034,7 @@ def score_authors(
         batch = collate(rows, items, wrapped.lm_head_weight.device, share)
         pending.append((members, torch.stack([lp.sum() for lp in target_logprobs(wrapped, batch)])))
     wrapped.model.train(training)
-    out = np.full(authors.shape, np.nan, np.float32)
+    out = np.zeros(authors.shape, np.float32)
     for members, scores in pending:
         values, at = scores.cpu().numpy(), 0
         for i, p, n in members:

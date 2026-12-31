@@ -114,6 +114,9 @@ def test_plan_is_even_complete_and_seeded():
     tight = plan_packs([7, 5, 5, 3], 10, group=1)
     assert len(tight.packs) == 2 and tight.unused_capacity == 0
     assert len(plan_packs([5, 5, 5], 100, group=3).packs) == 3
+    assert all(len(p) for p in plan_packs([10] * 9, 10, group=3).packs)
+    with pytest.raises(ValueError, match="16 packs"):  # Nine full packs, and two groups of eight hold sixteen.
+        plan_packs([10] * 9, 10, group=8)
 
 
 def test_authors_weigh_the_same_and_companions_stop_at_the_budget():
@@ -259,6 +262,148 @@ def test_fp32_sums_bring_bf16_closer_to_fp32(monkeypatch, share_prefix):
         assert got.leak_across == got.leak_from_future == 0.0
     assert errors[True].mean_nats < 0.7 * errors[False].mean_nats
     assert errors[True].grad_error < errors[False].grad_error
+
+
+def test_named_does_not_favour_the_first_slot_and_broken_scores_raise(tmp_path, monkeypatch):
+    rows = encode_author_rows(make_records(), Words(), FORMAT)  # The true author is in slot 0 of every row.
+    recipe = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700, beta=0.5))
+    items = [(i, recipe.branches(i)) for i in range(4)]
+    even = torch.zeros(4, 3)
+    assert recipe.row_losses(even, items)[1]["named"].tolist() == pytest.approx([1 / 3] * 4)
+    even[:, 1] = 1.0
+    assert recipe.row_losses(even, items)[1]["named"].tolist() == [0.0] * 4
+
+    with torch.no_grad():
+        next(p for n, p in recipe.wrapped.model.named_parameters() if n.endswith("lora_b")).fill_(float("nan"))
+    with pytest.raises(FloatingPointError, match="not finite"):
+        recipe.evaluate_slice(None, "held", [rows])
+    recipe.watch = (author_writer.Watch("held", "", frozenset({0}), rows, (((0, 1),),)),)
+    recipe.run_dir, recipe.peak = tmp_path, 0.0
+    monkeypatch.setattr(author_writer, "_adapters", lambda _model: [])  # Only the scores can tell.
+    with pytest.raises(FloatingPointError, match="not finite"):
+        recipe.on_step(type("State", (), {"optimizer": torch.optim.AdamW([torch.zeros(1)])}), 0)
+    assert not (tmp_path / "watch").exists()
+
+
+@pytest.fixture
+def small_run(tmp_path, monkeypatch, capsys):
+    """A base model and rows on disk, and the command on them."""
+    import transformers
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    tiny()
+    for name in ("base", "other"):
+        transformers.AutoModelForCausalLM.from_config(tiny().model.config).save_pretrained(tmp_path / name)
+    encode_author_rows(make_records(), Words(), FORMAT).save(tmp_path / "rows.npz")
+
+    def run(command, *argv, model="base"):
+        common = ("--model", tmp_path / model, "--rows", tmp_path / "rows.npz")
+        if command == "train":
+            common += ("--max-tokens", 512, "--lr", 5e-3, "--rank", 4)
+        capsys.readouterr()
+        assert cli([command, *(str(a) for a in (*common, *argv))]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    return run
+
+
+def test_read_refuses_a_broken_adapter(tmp_path, small_run):
+    from safetensors.torch import load_file, save_file
+
+    adapter = small_run("train", "--run-dir", tmp_path / "run")["adapters"][0]
+    small_run("read", "--adapter", adapter, "--out", tmp_path / "good.npz")
+    weights = Path(adapter) / "adapter_model.safetensors"
+    tensors = load_file(weights)
+    next(t for n, t in tensors.items() if "lora_B" in n).fill_(float("nan"))
+    save_file(tensors, weights)
+    with pytest.raises(FloatingPointError, match="not finite"):
+        small_run("read", "--adapter", adapter, "--out", tmp_path / "bad.npz")
+    assert not (tmp_path / "bad.npz").exists()
+
+
+def test_ranks_score_disjoint_shares_that_add_up():
+    rows, wrapped = make_rows(), tiny()
+    shares = [score_authors(wrapped, rows, max_tokens=120, rank=r, world_size=2) for r in range(2)]
+    assert not ((shares[0] != 0) & (shares[1] != 0)).any()
+    np.testing.assert_allclose(shares[0] + shares[1], score_authors(wrapped, rows, max_tokens=120), atol=1e-5)
+    with torch.no_grad():
+        next(p for n, p in wrapped.model.named_parameters() if n.endswith("lora_b")).fill_(float("nan"))
+    broken = [score_authors(wrapped, rows, max_tokens=120, rank=r, world_size=2) for r in range(2)]
+    assert np.isnan(broken[0] + broken[1]).all()
+
+
+@pytest.mark.parametrize("change", ("alpha", "base", "adapter", "nothing"))
+def test_resume_refuses_another_model(tmp_path, small_run, change):
+    starts = [small_run("train", "--run-dir", tmp_path / f"start{s}", "--seed", s)["adapters"][0] for s in (0, 1)]
+    own = ("--run-dir", tmp_path / "run", "--ckpt-every", 1)
+    small_run("train", *own, "--lora-alpha", 8, "--stop-at-step", 1)
+    if change == "nothing":
+        assert small_run("train", *own, "--lora-alpha", 8)["completed_steps"] > 1
+        return
+    if change == "adapter":
+        own = ("--run-dir", tmp_path / "warm", "--ckpt-every", 1)
+        small_run("train", *own, "--init-adapter", starts[0], "--stop-at-step", 1)
+    other = {"alpha": ("--lora-alpha", 16), "base": ("--lora-alpha", 8), "adapter": ("--init-adapter", starts[1])}[change]
+    with pytest.raises(ValueError, match="Cannot resume"):
+        small_run("train", *own, *other, model="other" if change == "base" else "base")
+
+
+def test_a_resumed_run_gates_the_adapter_it_resumes(tmp_path, small_run, monkeypatch):
+    own = ("--run-dir", tmp_path / "run", "--lora-alpha", 8)
+    small_run("train", *own, "--stop-at-step", 1)
+    saved = torch.load(tmp_path / "run" / "ckpt" / "latest" / "trainer_state.pt", weights_only=False)["model"]
+    seen, real = [], (author_writer.reference_pass, author_writer.check_parity)
+
+    def look(recipe):
+        now = dict(recipe.wrapped.model.named_parameters())
+        seen.append(all(torch.equal(now[k], v) for k, v in saved.items() if "lora" in k))
+
+    monkeypatch.setattr(author_writer, "reference_pass", lambda r, *a: (look(r), real[0](r, *a))[1])
+    monkeypatch.setattr(author_writer, "check_parity", lambda r, *a: (look(r), real[1](r, *a))[1])
+    small_run("train", *own)
+    assert seen and all(seen)
+
+
+@pytest.mark.parametrize("weighting", ("step", "pass"))
+def test_the_gate_checks_the_loss_that_trains(tmp_path, monkeypatch, weighting):
+    real = AuthorWriterRecipe.loss
+    for loss in (dict(), dict(beta=0.5, alpha=0.1)):
+        recipe = AuthorWriterRecipe(tiny(), make_rows(), WriterConfig(max_tokens=700, weighting=weighting, **loss))
+        assert recipe.parity_gate(None).passed
+        for wrong in (lambda x: 7 * x, lambda x: 1.01 * x, lambda x: x * float("nan")):
+            monkeypatch.setattr(AuthorWriterRecipe, "loss", lambda s, i, f=wrong: (f(real(s, i)[0]), real(s, i)[1]))
+            assert not recipe.parity_gate(None).passed
+        monkeypatch.setattr(AuthorWriterRecipe, "loss", real)
+
+
+def test_eval_scores_the_end_of_a_run_by_default(tmp_path, small_run):
+    make_rows().take(range(6)).save(tmp_path / "held.npz")
+    steps = small_run("train", "--run-dir", tmp_path / "run", "--eval", f"held={tmp_path / 'held.npz'}")["completed_steps"]
+    log = [json.loads(line) for line in (tmp_path / "run" / "log.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in log if r["event"] == "eval"] == [0, steps]
+
+
+def test_fp8_is_not_reported_without_a_fused_layer(monkeypatch):
+    monkeypatch.setattr(author_writer, "fp8_backward_supported", lambda _trunk: True)
+    monkeypatch.setattr(author_writer, "fuse_decoder_layers", lambda *_a: 0)
+    assert AuthorWriterRecipe(tiny("olmo2"), make_rows(), WriterConfig(max_tokens=700)).fp8_backward is False
+
+
+def test_the_gradient_check_can_take_more_rows():
+    rows = make_rows()
+    recipe = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700), gradient_rows=16)
+    again = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700), gradient_rows=16)
+    picked = [i for i, _ in recipe.gradient_probe]
+    assert len(set(picked)) == 16 and picked == [i for i, _ in again.gradient_probe]
+    assert recipe.parity_gate(None).passed and recipe.parity.grad_rows == 16
+    assert recipe.parity.four_rows_grad_error < 1e-4
+    # An error in the 16 rows' gradient alone fails it. One in the four rows' gradient is on record and does not.
+    scores, grad = recipe.gradient_reference
+    recipe.gradient_reference = scores, 2 * grad
+    assert not recipe.parity_gate(None).passed
+    recipe.gradient_reference = scores, grad
+    recipe.reference = recipe.reference[0], 2 * recipe.reference[1]
+    assert recipe.parity_gate(None).passed and recipe.parity.four_rows_grad_error == pytest.approx(0.5, abs=1e-3)
 
 
 RANK_PROGRAM = """
