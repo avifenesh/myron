@@ -2486,11 +2486,11 @@
       tag: "5-Hook Seam",
       summary: "Minimal typed protocol decoupling the outer distributed loop from CausalLM input assumptions.",
       code: `class TaskRecipe(Protocol[StateT, BatchT]):
-    def build_state(self, cfg: RunConfig, backend: Backend) -> StateT: ...
-    def build_data(self, cfg: RunConfig) -> tuple[DataStream[BatchT], dict[str, DataStream[BatchT]]]: ...
+    def build_state(self, cfg: RunConfig) -> StateT: ...
+    def build_data(self, cfg: RunConfig) -> tuple[Iterable[BatchT], Mapping[str, Iterable[BatchT]]]: ...
     def parity_gate(self, state: StateT) -> ParityReport: ...
-    def forward_and_loss(self, state: StateT, batch: BatchT) -> tuple[Tensor, dict[str, float]]: ...
-    def evaluate_slice(self, state: StateT, name: str, stream: DataStream[BatchT]) -> dict[str, float]: ...`,
+    def forward_and_loss(self, state: StateT, batch: BatchT) -> tuple[Any, Mapping[str, float]]: ...
+    def evaluate_slice(self, state: StateT, slice_name: str, batches: Iterable[BatchT]) -> SliceMetric: ...`,
       invariants: "Zero AutoModelForCausalLM inheritance; identical lifecycle for tokens, cached hidden shards, or streaming audio.",
       provenance: "Distilled from mini-train/train/run.py + train_qwen4_tether_vllm.py.",
     },
@@ -2517,7 +2517,7 @@ class AuditReceipt:
       summary: "Thinking-format & EPHEMERAL-DISTILL marking, NEVER-TRAIN inheritance, explicit-file row guards, bidirectional rclone Drive sealing, sibling-staged restore, and disk-ceiling cleanup.",
       code: `# CLI: myron data inspect | mark | verify | seal --remote drive:ml-library --purge-local | restore | clean
 assert_trainable_input(path)        # Scans explicit regular files (.jsonl/.rows/.json/.txt/no-ext) & ancestor markers
-seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 1-way + 2-way check -> METADATA.tar.zst`,
+seal_asset(version_dir, remote_root="drive:ml-library", purge_local_payload=True)  # 1-way + 2-way check -> METADATA.tar.zst`,
       invariants: "84/84 export/rclone/collision checks + 12/12 + 63/63 filename-form checks; failed restore preserves intact stub.",
       provenance: "Hardened across Layby & speech dogfood audits on real training-library nested MANIFEST exports.",
     },
@@ -2527,11 +2527,11 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       tag: "Unified I/O",
       summary: "Safetensors shard contract for packed tokens, bit-packed Top-K teacher logprobs, and multi-layer/GDN states.",
       code: `# Offline Top-K Teacher Logit Shard (~0.50 KB/token vs 496.6 KB/token dense fp16):
-#   tokens:      int32[T]
-#   asst_mask:   uint8[T]
-#   topk_ids:    uint8[T, K, 3]   # uint24 vocab index (supports V up to 16.7M)
-#   topk_qlogp:  int8[T, K]       # error-diffused quantized logprob delta
-#   tail_mass:   float16[T, 2]    # (top1_logprob, residual_tail_logmass)`,
+#   tokens:           int32[T]
+#   asst_mask:        uint8[T]         # 1 where the next token is supervised
+#   topk_ids_u24:     uint8[T, K, 3]   # uint24 vocab index (supports V up to 16.7M)
+#   topk_qdelta:      uint8[T, K]      # 0 to 255 is 0 to 18 nats below the top-1 logprob
+#   anchor_and_tail:  float16[T, 2]    # (top1_logprob, residual_tail_prob)`,
       invariants: "Zero-copy mmap / OS page-cache readable in both PyTorch and MLX.",
       provenance: "Unifies mini-train safetensors capture + train_dual_state_cached_ddp.py + DistillKit bit-packing.",
     },
@@ -2540,14 +2540,12 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "contracts/val_delta.py",
       tag: "Pareto Gate",
       summary: "Sample-size-aware multi-slice non-regression gate separating pareto best/ from unconstrained best_raw/.",
-      code: `def check_promotion(step0: SliceScores, cur: SliceScores, best_primary: float) -> GateDecision:
-    breaches = []
-    for name, m in cur.slices.items():
-        tol = -0.020 if m.count < 75 else -0.012
-        if (m.score - step0.slices[name].score) < tol:
-            breaches.append((name, m.score - step0.slices[name].score))
-    promote = (cur.primary >= best_primary) and (len(breaches) == 0)
-    return GateDecision(promote_best=promote, save_raw=(cur.primary >= best_primary), breaches=breaches)`,
+      code: `gate = ValDeltaGate(large_slice_tol=-0.012, small_slice_tol=-0.020, small_slice_cutoff=75)  # the defaults
+gate.evaluate(step0)        # SliceScores of step 0, which every later score is compared with
+decision = gate.evaluate(current)
+decision.promote_best       # the best primary score so far, and no slice below its tolerance
+decision.save_best_raw      # the best primary score so far, whatever the slices say
+decision.breaches           # ((slice, delta, tolerance), ...)`,
       invariants: "Rank-0 decision broadcast via NCCL all_reduce so all ranks agree on early-stop / best state.",
       provenance: "Extracted directly from train_qwen4_tether_vllm.py [VAL-DELTA] gate.",
     },
@@ -2556,9 +2554,9 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "contracts/parity.py",
       tag: "Serve Gate",
       summary: "Verifies training forward numerically matches the target serving engine (vLLM, SGLang, oMLX) before step 1.",
-      code: `def verify_serving_parity(train_out: ParityProbe, serve_out: ParityProbe) -> ParityReport:
-    # Checks hidden/recurrent GDN state L_inf <= 1e-4, top-5 logprob margin <= 0.02 nats,
-    # and greedy token agreement >= 99% (divergences permitted only on < 0.05-nat near-ties).`,
+      code: `def verify_serving_parity(train_probe: ParityProbe, serve_probe: ParityProbe) -> ParityReport:
+    # Checks hidden/recurrent GDN state L_inf <= 1e-3, top-5 logprob error <= 0.05 nats,
+    # and greedy token agreement >= 98% (divergences permitted only on near-ties of <= 0.08 nats).`,
       invariants: "Catches chat-template drift, uint32 packed weight cast bugs, and RoPE/KV cache mismatches pre-training.",
       provenance: "Consolidates mini-train/eval/parity.py + test_mlx_tether_parity.py + parity_probe.py.",
     },
@@ -2567,10 +2565,10 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "backends/torch_cuda/runner.py",
       tag: "CUDA Loop",
       summary: "Time-boxed DDP outer loop with atomic fsync+replace checkpoints, resume_identity(), opt-in Fp32Master, strict optimizer/partial-base/mode/finite/per-rank-RNG/stream-exhaustion guards, and probe_backward.",
-      code: `def run_cuda_stage(cfg: RunConfig, recipe: TaskRecipe) -> StageReceipt:
-    # 1. Atomic per-file fsync + os.replace checkpoints + optional recipe.resume_identity() cursor hash
-    # 2. Opt-in torch_strict_optimizer_resume, torch_strict_partial_resume, preserve_modes, finite & rank RNG
-    # 3. 1-indexed cosine + 0.356 ms device FP32 lerp_ EMA (ema_start_step) + 4-rank stream exhaustion guard`,
+      code: `receipt = CudaEngineRunner(cfg).run(recipe)   # RunConfig, TaskRecipe -> StageReceipt
+# 1. Atomic per-file fsync + os.replace checkpoints + optional recipe.resume_identity() cursor hash
+# 2. Opt-in torch_strict_optimizer_resume, torch_strict_partial_resume, preserve_modes, finite & rank RNG
+# 3. 1-indexed cosine + 0.356 ms device FP32 lerp_ EMA (ema_start_step) + 4-rank stream exhaustion guard`,
       invariants: "Preserves prior checkpoint bytes on ENOSPC/fault; rejects shuffled streams, rank drift & nonfinite norms before step.",
       provenance: "Combines train_qwen4_tether_vllm.py + GB10/Gloo multi-worker fault-injection dogfooding.",
     },
@@ -2635,11 +2633,11 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       group: "Native Execution Backends",
       path: "backends/mlx_metal/runner.py",
       tag: "Apple Silicon",
-      summary: "Native MLX fp32-master trainer borrowing oMLX quantized targets with lockf GPU mutex, memguard, and warm A/B bench.",
-      code: `def run_mlx_stage(cfg: MlxRunConfig, recipe: TaskRecipe) -> StageReceipt:
-    # Acquires lockf /tmp/benchq.lock + memguard; keeps trainable weights in fp32
-    # so LR ~ 1e-5 updates never round away in bf16; borrows frozen 4-bit/8-bit oMLX head;
-    # exports server-loadable weights and runs warm-SSD-cache alternating A/B eval.`,
+      summary: "Native MLX trainer for the same recipes, with an optional GPU lock file and a checkpoint that is one atomic file.",
+      code: `receipt = MlxEngineRunner(cfg, lock_path=lock_path).run(recipe)   # RunConfig, TaskRecipe -> StageReceipt
+# lock_path is optional: an flock on that file keeps a second run off the GPU
+# ckpt/latest/trainer_state.safetensors holds the trainable weights, optimizer, gate, data cursor and
+# random generators, so a run resumes where it stopped, or refuses when the model or optimizer differs`,
       invariants: "Shares identical RunConfig, ParityReport, and ValDeltaGate semantics with CudaEngineRunner.",
       provenance: "Generalizes mini-train/train/run.py + custom Metal kernels from tether.py.",
     },
@@ -2659,7 +2657,7 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "weight_ops/wise_ft.py",
       tag: "Soup + WiSE-FT",
       summary: "Builds uniform SWA soup across top checkpoints, then sweeps decoupled trunk Layer-Wise WiSE-FT and exact linear lora_wise_ft.",
-      code: `def lora_wise_ft(lora_sd: StateDict, group_alphas: Mapping[str, float], classifier):
+      code: `def lora_wise_ft(lora_sd: Mapping[str, Tensor], group_alphas: Mapping[str, float], group_classifier):
     # Scales ONLY lora_b by alpha_g (keeping lora_a intact) so W_0 + s*(alpha_g*B)@A
     # equals exact linear (1 - alpha_g)*W_0 + alpha_g*W_ft (avoiding quadratic alpha^2 damping).`,
       invariants: "Recovered over-stepped RL in Slice 8 (dev MC 0.0% -> 12.50%, unlocking 8.33% raw-hex synthesis pass@1).",
@@ -2670,11 +2668,12 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "recipes/distill_nudge.py",
       tag: "Mid-CoT KD",
       summary: "Closed-loop deterministic verifier + surgical mid-reasoning nudge injector over raw /v1/completions.",
-      code: `def harvest_surgical_repairs(pool: RolloutPool, prompt_batch: list[Item]) -> RepairBatch:
-    # Pass on try 1 -> first_pass_correct.jsonl
-    # Fail on try 1 -> locate exact CoT drift -> splice 1-3 sentence nudge inside open
-    #   to=self / <think> prefix via raw /v1/completions -> student finishes ON-POLICY
-    # Re-verify -> emit paired SFT shard + contrastive (repaired, failed) SMPO shard.`,
+      code: `harvester = SurgicalNudgeHarvester(engine, verifier_fn, nudger_fn, max_repairs=2)
+summary = harvester.harvest(items)   # list[NudgePromptItem] -> NudgeHarvestSummary
+# Pass on try 1 -> summary.first_pass_correct
+# Fail on try 1 -> nudger_fn keeps the good part of the CoT and adds a 1-3 sentence nudge inside the open
+#   <think> prefix via raw /v1/completions -> student finishes ON-POLICY
+# Re-verify -> summary.repaired_traces -> encode_repaired_traces_to_batches: SFT + (repaired, failed) SMPO`,
       invariants: "Preserves exact reasoning/tool special tokens; zero off-policy teacher prose contamination.",
       provenance: "Generalizes halo-hq/self_distill/run_eval_and_distill.py.",
     },
@@ -2683,7 +2682,7 @@ seal_asset(version_dir, remote="drive:ml-library", purge_local_payload=True)  # 
       path: "recipes/rl_grpo.py",
       tag: "GRPO / GSPO",
       summary: "Unified Online RLVR TaskRecipe supporting GRPO, DAPO Clip-Higher, Dr.GRPO, and Qwen3 GSPO sequence ratios.",
-      code: `def compute_rl_policy_loss(new_logp, old_logp, ref_logp, valid_mask, advantages, mode="gspo"):
+      code: `def compute_rl_policy_loss(new_token_logprobs, old_token_logprobs, ref_token_logprobs, valid_mask, advantages, mode, ...):
     # Supports grpo, dapo (eps_low=0.20, eps_high=0.28 + active-token norm + zero-std filter),
     # dr_grpo (constant max-len norm), and gspo (length-normalized geometric sequence ratio).`,
       invariants: "0 GiB extra reference model VRAM via disable_adapters(); 2.37 GiB @ 40k tok/s on 248K vocab.",
@@ -2753,7 +2752,7 @@ cands = asr_transducer_beam_search(frames, scorer, blank_id=0, beam_size=4, max_
       code: `class VerifiedDistillHarvester:
     # 1. Couples http_max_tokens = max_tokens + thinking_budget_tokens for api.qwen.ai
     # 2. 3-constraint Roofline ceiling estimator (stream_concurrency vs sliding RPM vs TPM)
-    # 3. Polls control.json every 0.45s for live concurrency/budget/model mutations & <0.5s stop.`,
+    # 3. Polls control.json every 0.45s for live concurrency/budget/model changes. A stop takes about a second.`,
       invariants: "24/24 Turn-1 qwen4-max silicon passes in 38.36s (62.4% ceiling, 4.41x faster, 3.53x less token waste); 249/252 full pool.",
       provenance: "Built and dogfooded in Slice 8 over Qwen Pro subscription (qwen4-max + qwen3.8-flash).",
     },
@@ -2788,7 +2787,7 @@ wrapped.save_peft_pretrained("runs/peft_adapter")  # Loadable directly by peft.P
       summary: "Turnkey JSONL chat tokenization, exact token-budget </think> truncation, ValDelta slice grouping, and 1-call Top-K shard capture.",
       code: `# Normalizes OpenAI messages / prompt-response / instruction-output with multi-turn -100 masks
 capture_topk_shards("Qwen/Qwen3-4B", tok, "train.jsonl", "shards/", top_k=128)
-batches = load_offline_topk_batches("shards/", tok, payload_weight=4.5, target_think_alpha=0.05)`,
+batches = load_offline_topk_batches("shards/", tokenizer=tok, payload_weight=4.5, target_think_alpha=0.05)`,
       invariants: "582.74× shard compression in 6.15 s; binary-searched token budget preserves </think> across all tokenizers.",
       provenance: "Replaces ~350 lines of per-campaign collation, replay, and Top-K shard capture boilerplate.",
     },
