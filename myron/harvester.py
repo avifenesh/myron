@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import functools
 import hashlib
 import inspect
 import json
@@ -29,7 +30,11 @@ _CALL_ERROR_RE = re.compile(r"(turn_\d+|guided)_error:")
 # Attempts that no verifier can admit, and what the verifier, the diagnostic or the hint function raised.
 _INADMISSIBLE_RE = re.compile(r"(turn_\d+|guided)_\w+_(cutoff|error):|guided_short_derivation:")
 _STEP_ERROR_RE = re.compile(r"(?:(?:turn_\d+|guided)_)?(verifier|diagnostic|hint|compaction)_error:")
+_DIAGNOSTIC_ERROR_RE = re.compile(r"turn_(\d+)_diagnostic_error:")
+_CUT_REPLY_RE = re.compile(r"turn_\d+_(\w+_cutoff):")
 _DEFERRED = "deferred_by_control_or_deadline"
+# How long a call that was cut may still take to come back by itself. A reply that is there by then is paid for and kept.
+_CUT_GRACE_S = 0.5
 # A server that enforces thinking_budget ends reasoning at the budget and still finishes with "stop".
 # Reasoning that reaches this fraction of the budget is treated as cut by it.
 _BUDGET_REACHED_FRACTION = 0.95
@@ -567,6 +572,7 @@ class OpenAICompatibleHarvestClient:
                     else self.timeout_s
                 )
                 t0 = time.perf_counter()
+                est_stream_toks = 0
                 with self._lock:
                     self._stats[model_id].in_flight += 1
                 if progress_hook is not None:
@@ -789,6 +795,8 @@ class OpenAICompatibleHarvestClient:
                         break
                     _back_off((1.3 ** attempt) + random.uniform(0.05, 0.25), cancel_event)
                 finally:
+                    if progress_hook is not None and est_stream_toks:  # what a call that was cut has cost
+                        progress_hook(model_id, est_stream_toks)
                     with self._lock:
                         self._stats[model_id].in_flight = max(0, self._stats[model_id].in_flight - 1)
 
@@ -981,7 +989,9 @@ class HarvestTelemetryReceipt:
     # latencies, the traces per second, the ceiling and the pace are those of this call of harvest(), and so are these three:
     session_items: int = 0  # items that got their result in this call
     cached_items: int = 0  # items that the cache answered
-    session_api_calls: int = 0  # teacher calls that came back in this call, compactions of cached traces included
+    session_api_calls: int = 0  # teacher calls, compactions of cached traces included
+    # A call that was cut, by a hedge that won, a timeout or a stop, counts when it had streamed something. Its tokens are
+    # the prompt and the text so far, at four characters each.
     # Items whose "verifier", "diagnostic", "hint" or "compaction" raised. failed_attempts has the reason.
     step_errors: Mapping[str, int] = field(default_factory=dict)
 
@@ -1041,14 +1051,22 @@ def _read_cache(path: Path) -> list[HarvestedTrace]:
 
     A killed run can leave half a trace at the end. It is moved out, so that the next trace starts on a line of its own.
     """
-    *lines, last = path.read_bytes().split(b"\n")
+    data = path.read_bytes()
+    while data and not data.endswith(b"\n"):  # half a trace, or one that another run is writing now
+        time.sleep(0.2)
+        before, data = data, path.read_bytes()
+        if data == before:
+            break
+    *lines, last = data.split(b"\n")
     if last.strip():
         try:
             json.loads(last)
         except ValueError:
             half = path.with_name(path.name + ".half")
             _append_line(half, last + b"\n")
-            os.truncate(path, path.stat().st_size - len(last))
+            if path.stat().st_size != len(data):  # it was written to after all
+                return _read_cache(path)
+            os.truncate(path, len(data) - len(last))
             warnings.warn(f"{path}: the last line is half a trace. It is now in {half.name}, and its item is asked again", stacklevel=3)
         else:
             lines.append(last)
@@ -1080,11 +1098,16 @@ def _append_line(path: Path, line: bytes) -> None:
 def _ending_signals_raise() -> Iterator[None]:
     """Make SIGTERM and SIGHUP end the block with an exception, as Ctrl-C does. A second one ends the process at once.
 
-    Only where the default action would kill it: nohup ignores SIGHUP, and a caller may have its own handler.
+    Only where the default action would kill it: nohup ignores SIGHUP, and a caller may have its own handler. A process
+    that a verifier forks inherits the handler, and dies of the signal as it would without it.
     """
+    owner = os.getpid()
 
     def unwind(signum: int, frame: Any) -> None:
         signal.signal(signum, signal.SIG_DFL)
+        if os.getpid() != owner:
+            os.kill(os.getpid(), signum)
+            return
         raise SystemExit(128 + signum)
 
     caught = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
@@ -1112,25 +1135,57 @@ class _InFlightSlot:
 
 
 @dataclass
+class _Call:
+    """One request. Its tokens are an estimate until the reply is back with its usage."""
+
+    prompt_tokens: int
+    completion_tokens: int = 0
+    latency_ms: float | None = None  # None until the reply is back
+
+
+@dataclass
+class _Cost:
+    """Of the calls that came back, and of the ones that were cut after they had streamed something."""
+
+    api_calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    latencies_ms: list[float]  # one per call that came back
+
+
+@dataclass
 class _ItemLog:
     """What one item has cost and tried so far. Kept outside its steps, so that an item that ends early still reports it."""
 
     turns: list[tuple[bool, int | None, tuple[str, ...]]] = field(default_factory=list)  # settings of each turn
     attempts: list[str] = field(default_factory=list)  # one per failed turn, then the guided call
     step_errors: list[str] = field(default_factory=list)
-    latencies_ms: list[float] = field(default_factory=list)  # one per call that came back
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    calls: list[_Call] = field(default_factory=list)
     length_cutoffs: int = 0
     solution_tokens: int = 0  # reasoning, at most, of the reply that solved the item
     # Hedged and parallel calls come back in threads of their own.
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def paid(self, res: ChatCompletionResult) -> None:
+    def sent(self, prompt_tokens: int) -> _Call:
+        call = _Call(prompt_tokens)
         with self.lock:
-            self.latencies_ms.append(res.latency_ms)
-            self.prompt_tokens += res.prompt_tokens
-            self.completion_tokens += res.completion_tokens
+            self.calls.append(call)
+        return call
+
+    def came_back(self, call: _Call, res: ChatCompletionResult) -> None:
+        with self.lock:
+            call.prompt_tokens, call.completion_tokens = res.prompt_tokens, res.completion_tokens
+            call.latency_ms = res.latency_ms
+
+    def cost(self) -> _Cost:
+        with self.lock:
+            counted = [c for c in self.calls if c.latency_ms is not None or c.completion_tokens]
+            return _Cost(
+                api_calls=len(counted),
+                prompt_tokens=sum(c.prompt_tokens for c in counted),
+                completion_tokens=sum(c.completion_tokens for c in counted),
+                latencies_ms=[c.latency_ms for c in counted if c.latency_ms is not None],
+            )
 
     def step_error(self, step: str, exc: Exception) -> None:
         self.step_errors.append(f"{step}_error:{type(exc).__name__}: {exc}")
@@ -1145,25 +1200,25 @@ class _ItemLog:
         solved_at_turn: int | None = None,
         **more: Any,
     ) -> HarvestedTrace:
-        with self.lock:
-            return HarvestedTrace(
-                task_id=item.task_id,
-                task_type=item.task_type,
-                prompt=item.user_prompt,
-                response=response,
-                verified=verified,
-                solved_at_turn=solved_at_turn,
-                provenance=provenance,
-                cot_word_count=_cot_word_count(response),
-                api_calls=len(self.latencies_ms),
-                prompt_tokens=self.prompt_tokens,
-                completion_tokens=self.completion_tokens,
-                total_latency_ms=round(sum(self.latencies_ms), 2),
-                failed_attempts=(*self.attempts, *self.step_errors),
-                length_cutoffs=self.length_cutoffs,
-                thinking_budgets=tuple(budget for _, budget, _ in self.turns),
-                **more,
-            )
+        cost = self.cost()
+        return HarvestedTrace(
+            task_id=item.task_id,
+            task_type=item.task_type,
+            prompt=item.user_prompt,
+            response=response,
+            verified=verified,
+            solved_at_turn=solved_at_turn,
+            provenance=provenance,
+            cot_word_count=_cot_word_count(response),
+            api_calls=cost.api_calls,
+            prompt_tokens=cost.prompt_tokens,
+            completion_tokens=cost.completion_tokens,
+            total_latency_ms=round(sum(cost.latencies_ms), 2),
+            failed_attempts=(*self.attempts, *self.step_errors),
+            length_cutoffs=self.length_cutoffs,
+            thinking_budgets=tuple(budget for _, budget, _ in self.turns),
+            **more,
+        )
 
 
 @dataclass
@@ -1176,8 +1231,32 @@ class _HarvestRun:
     new: dict[str, HarvestedTrace] = field(default_factory=dict)  # the ones of this call
     cut: dict[str, HarvestedTrace] = field(default_factory=dict)  # items that were stopped, with what they had cost
     pending: int = 0  # items that the cache does not answer
+    api_calls: int = 0
     latencies_ms: list[float] = field(default_factory=list)  # one per call that came back
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _until_cut(call: Callable[[], ChatCompletionResult], cut: threading.Event | None) -> ChatCompletionResult:
+    """What a blocking call returns, or InterruptedError soon after the event is set.
+
+    A client looks at the event when its server sends something. A server that stays silent, or a client that never looks,
+    would hold up the end of a harvest. So the call has a daemon thread of its own, which is left behind if need be.
+    """
+    if cut is None:
+        return call()
+    done: concurrent.futures.Future[ChatCompletionResult] = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            done.set_result(call())
+        except BaseException as exc:
+            done.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    while not concurrent.futures.wait([done], timeout=0.1).done:
+        if cut.is_set() and not concurrent.futures.wait([done], timeout=_CUT_GRACE_S).done:
+            raise InterruptedError("harvest_call_cut_without_an_answer")
+    return done.result()
 
 
 class VerifiedDistillHarvester:
@@ -1194,6 +1273,11 @@ class VerifiedDistillHarvester:
     ) -> None:
         if policy.fallback_policy not in ("strict_teacher_only", "oracle_guided_teacher"):
             raise ValueError(f"Unsupported fallback_policy: {policy.fallback_policy}")
+        served = getattr(client, "model_cascade", ())
+        for tier in ("fast_tier_models", "heavy_tier_models"):
+            unknown = [m for m in getattr(policy, tier) if m not in served]
+            if served and unknown:
+                warnings.warn(f"{tier}: the client serves {list(served)}, so no call goes to {unknown}", stacklevel=2)
         self.client = client
         self.verifier_fn = verifier_fn
         self.diagnostic_fn = diagnostic_fn
@@ -1395,21 +1479,13 @@ class VerifiedDistillHarvester:
         slot_task_id: str | None = None,
         ignore_disabled_for_preferred: bool = False,
     ) -> ChatCompletionResult:
-        if not self._client_accepts_extended:
-            res = self.client.complete(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                enable_thinking=enable_thinking,
-                top_logprobs=self.policy.top_logprobs if not enable_thinking else None,
-            )
-            log.paid(res)
-            return res
-
-        with self._rt_lock:
-            max_s = self._effective_max_stream_s
+        prompt_tokens = sum(len(m.get("content", "")) for m in messages) // 4
+        sent: list[_Call] = []  # one per request that the client makes: after a failure it tries again, or the next model
 
         def _hook(m_used: str, stream_toks: int) -> None:
+            if not sent or not stream_toks:
+                sent.append(log.sent(prompt_tokens))
+            sent[-1].completion_tokens = stream_toks
             if slot_task_id is None:
                 return
             with self._rt_lock:
@@ -1418,22 +1494,30 @@ class VerifiedDistillHarvester:
                     sl.model = m_used
                     sl.streamed_tokens = stream_toks
 
-        res = self.client.complete(  # type: ignore[call-arg]
+        call = functools.partial(
+            self.client.complete,
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
             enable_thinking=enable_thinking,
             top_logprobs=self.policy.top_logprobs if not enable_thinking else None,
-            thinking_budget_tokens=thinking_budget if enable_thinking else None,
-            max_stream_seconds=max_s if max_s > 0 else None,
-            min_tok_per_s=self.policy.min_tok_per_s,
-            cancel_event=cancel_event,
-            preferred_models=preferred_models,
-            exclude_models=exclude_models,
-            ignore_disabled_for_preferred=ignore_disabled_for_preferred,
-            progress_hook=_hook,
         )
-        log.paid(res)
+        if self._client_accepts_extended:
+            with self._rt_lock:
+                max_s = self._effective_max_stream_s
+            call = functools.partial(
+                call,
+                thinking_budget_tokens=thinking_budget if enable_thinking else None,
+                max_stream_seconds=max_s if max_s > 0 else None,
+                min_tok_per_s=self.policy.min_tok_per_s,
+                cancel_event=cancel_event,
+                preferred_models=preferred_models,
+                exclude_models=exclude_models,
+                ignore_disabled_for_preferred=ignore_disabled_for_preferred,
+                progress_hook=_hook,
+            )
+        res = _until_cut(call, cancel_event)
+        log.came_back(sent[-1] if sent else log.sent(prompt_tokens), res)
         return res
 
     def _complete_with_optional_hedge(
@@ -1716,10 +1800,10 @@ class VerifiedDistillHarvester:
 
     def _record_token_accounting_and_yield_governor(self, log: _ItemLog, kept_resp: str | None) -> None:
         """Count what an item cost against the text that is kept of it, if any."""
-        floor = self.policy.min_token_yield_floor
+        floor, cost = self.policy.min_token_yield_floor, log.cost()
         with self._rt_lock:
-            self._cum_tokens += log.prompt_tokens + log.completion_tokens
-            self._cum_comp_tokens_new += log.completion_tokens
+            self._cum_tokens += cost.prompt_tokens + cost.completion_tokens
+            self._cum_comp_tokens_new += cost.completion_tokens
             if kept_resp is not None:
                 self._cum_kept_tokens += max(1, len(kept_resp) // 4)
                 self._new_admitted_cnt += 1
@@ -1737,7 +1821,7 @@ class VerifiedDistillHarvester:
                 )
 
     def _process_one_managed(self, item: HarvestItemSpec) -> tuple[HarvestedTrace, list[float]] | None:
-        """The trace of an item and the latency of each call it took. None when the harvest ended before it started."""
+        """The trace of an item and the latency of each call that came back. None when the harvest ended before it started."""
         cancel_ev = self._acquire_concurrency_slot(item.task_id)
         if cancel_ev is None:
             return None
@@ -1755,7 +1839,7 @@ class VerifiedDistillHarvester:
             self._record_token_accounting_and_yield_governor(log, tr.response if tr.verified else None)
         finally:
             self._release_concurrency_slot(item.task_id)
-        return tr, log.latencies_ms[: tr.api_calls]
+        return tr, log.cost().latencies_ms
 
     def _process_one(self, item: HarvestItemSpec, cancel_ev: threading.Event, log: _ItemLog) -> HarvestedTrace:
         msgs: list[dict[str, str]] = [
@@ -1813,11 +1897,7 @@ class VerifiedDistillHarvester:
             if res.cutoff_reason:
                 # A truncated answer or budget-cut reasoning is never admitted, whatever the verifier says.
                 log.length_cutoffs += 1
-                ok, v_meta = False, {
-                    "reason": f"{res.cutoff_reason}_cutoff",
-                    "max_tokens": self.policy.max_solve_tokens,
-                    "thinking_budget": turn_budget,
-                }
+                ok, v_meta = False, self._cut_details(f"{res.cutoff_reason}_cutoff", turn_budget)
             else:
                 ok, v_meta, v_exc = self._judge(item, combined)
                 if v_exc is not None:
@@ -1961,7 +2041,7 @@ class VerifiedDistillHarvester:
         """Whether a cached trace answers `item` under the current verifier, answer key and solve settings.
 
         A verifier that raises on a trace it once passed is broken: the error stops the harvest before it pays for
-        that answer again.
+        that answer again. A rejection whose diagnostic raised stands until the diagnostic works.
         """
         if tr.prompt != item.user_prompt:
             return False
@@ -1979,14 +2059,34 @@ class VerifiedDistillHarvester:
                 guided = None  # as when it raised for this trace
             if tr.solve_settings != self._solve_settings(item, turns, guided):
                 return False
+        for note in map(_DIAGNOSTIC_ERROR_RE.match, tr.failed_attempts):
+            if note and self._diagnostic_works(item, tr, int(note[1]) - 1):
+                return False
         return not any(self._judge(item, a)[0] for a in tr.failed_attempts if not _INADMISSIBLE_RE.match(a))
+
+    def _diagnostic_works(self, item: HarvestItemSpec, tr: HarvestedTrace, turn: int) -> bool:
+        """Whether the diagnostic function, which raised on a failed turn of a cached trace, has an answer to it now."""
+        reply = tr.failed_attempts[turn]
+        cut = _CUT_REPLY_RE.match(reply)
+        try:
+            if cut:
+                self.diagnostic_fn(item, reply[cut.end() :], self._cut_details(cut[1], tr.thinking_budgets[turn]))
+            else:
+                self.diagnostic_fn(item, reply, self._judge(item, reply)[1])
+        except Exception:
+            return False
+        return True
+
+    def _cut_details(self, reason: str, thinking_budget: int | None) -> dict[str, Any]:
+        """What the diagnostic function gets on a reply that was cut, which no verifier sees."""
+        return {"reason": reason, "max_tokens": self.policy.max_solve_tokens, "thinking_budget": thinking_budget}
 
     def _recompact_cached_managed(
         self,
         item: HarvestItemSpec,
         tr: HarvestedTrace,
     ) -> tuple[HarvestedTrace, list[float]] | None:
-        """A cached trace after one more try to compact it, and the latency of the call if it came back."""
+        """A cached trace after one more try to compact it, and the latency of the calls that came back."""
         cancel_ev = self._acquire_concurrency_slot(item.task_id)
         if cancel_ev is None:
             return None
@@ -1996,7 +2096,8 @@ class VerifiedDistillHarvester:
             self._record_token_accounting_and_yield_governor(log, text if compacted else None)
         finally:
             self._release_concurrency_slot(item.task_id)
-        if not log.latencies_ms and not log.step_errors:
+        cost = log.cost()
+        if not cost.api_calls and not log.step_errors:
             return None
         earlier = [a for a in tr.failed_attempts if not a.startswith("compaction_error:")]
         return replace(
@@ -2004,12 +2105,12 @@ class VerifiedDistillHarvester:
             response=text,
             cot_compacted=tr.cot_compacted or compacted,
             cot_word_count=_cot_word_count(text),
-            api_calls=tr.api_calls + len(log.latencies_ms),
-            prompt_tokens=tr.prompt_tokens + log.prompt_tokens,
-            completion_tokens=tr.completion_tokens + log.completion_tokens,
-            total_latency_ms=round(tr.total_latency_ms + sum(log.latencies_ms), 2),
+            api_calls=tr.api_calls + cost.api_calls,
+            prompt_tokens=tr.prompt_tokens + cost.prompt_tokens,
+            completion_tokens=tr.completion_tokens + cost.completion_tokens,
+            total_latency_ms=round(tr.total_latency_ms + sum(cost.latencies_ms), 2),
             failed_attempts=(*earlier, *log.step_errors),
-        ), log.latencies_ms
+        ), cost.latencies_ms
 
     def _build_live_status_snapshot(self, run: _HarvestRun, state_label: str) -> dict[str, Any]:
         now = time.perf_counter()
@@ -2103,7 +2204,7 @@ class VerifiedDistillHarvester:
             "call_failed": failed,
             "session_items": len(run.new),
             "cached_items": len(run.traces) - len(run.new),
-            "session_api_calls": len(run.latencies_ms),
+            "session_api_calls": run.api_calls,
             "in_flight_count": len(inflight_list),
             "active_concurrency_limit": cap,
             "effective_thinking_budget_tokens": cur_budget,
@@ -2145,11 +2246,11 @@ class VerifiedDistillHarvester:
             self._stopped_reason = "completed"
             c_init = self.policy.control_path
             if c_init is not None:
-                # A stop or drain from an earlier run does not end this one.
+                # A stop or drain from an earlier run does not end this one. The same text, written again, does.
                 with contextlib.suppress(OSError, ValueError):
-                    mtime, document = c_init.stat().st_mtime, c_init.read_bytes().strip()
-                    if HarvestRuntimeControl.read(document)[0].action in ("stop", "drain"):
-                        self._last_control_mtime, self._last_control_raw = mtime, document
+                    mtime = c_init.stat().st_mtime
+                    if HarvestRuntimeControl.read(c_init.read_bytes().strip())[0].action in ("stop", "drain"):
+                        self._last_control_mtime, self._last_control_raw = mtime, b""
 
         # The control file may set the thinking budget, which cached rejections are compared under.
         self._poll_control_and_budgets(run.t0)
@@ -2200,6 +2301,7 @@ class VerifiedDistillHarvester:
                 return False
             tr, latencies = done
             with run.lock:
+                run.api_calls += tr.api_calls
                 run.latencies_ms += latencies
                 if tr.provenance == _DEFERRED:
                     run.cut[tr.task_id] = tr
@@ -2214,8 +2316,10 @@ class VerifiedDistillHarvester:
                 return False
             tr, latencies = done
             with run.lock:
+                calls = tr.api_calls - run.traces[tr.task_id].api_calls
+                run.api_calls += calls
                 run.latencies_ms += latencies
-                if latencies:
+                if calls:
                     _store(tr)
                 run.traces[tr.task_id] = tr
             return True
@@ -2264,11 +2368,13 @@ class VerifiedDistillHarvester:
                     raise
                 finally:
                     heartbeat_stop.set()
-                    pool.shutdown(cancel_futures=True)  # each worker stores its trace before it ends
-                    hb_thread.join(timeout=1.5)
-                    if ended_by and self.policy.live_status_path is not None:
-                        with contextlib.suppress(OSError):
-                            _atomic_write_json(self.policy.live_status_path, self._build_live_status_snapshot(run, ended_by))
+                    try:
+                        pool.shutdown(cancel_futures=True)  # each worker stores its trace before it ends
+                        hb_thread.join(timeout=1.5)
+                    finally:  # a second Ctrl-C does not wait for the workers
+                        if ended_by and self.policy.live_status_path is not None:
+                            with contextlib.suppress(OSError):
+                                _atomic_write_json(self.policy.live_status_path, self._build_live_status_snapshot(run, ended_by))
 
         ordered: list[HarvestedTrace] = []
         for it in items:
@@ -2358,7 +2464,7 @@ class VerifiedDistillHarvester:
             },
             session_items=len(run.new),
             cached_items=len(run.traces) - len(run.new),
-            session_api_calls=len(run.latencies_ms),
+            session_api_calls=run.api_calls,
             step_errors=dict(sorted(step_errors.items())),
         )
         return ordered, receipt

@@ -11,12 +11,13 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -133,6 +134,34 @@ def test_l6_3_the_ladder_goes_on_after_a_diagnostic_that_raises(tmp_path):
     assert (r.deferred_by_deadline_or_budget, r.total_api_calls, r.total_completion_tokens) == (0, 4, 400)
     assert r.step_errors == {"diagnostic": 2}
     assert _harvest(reply, 2, cache=cache, diagnostic=diagnostic).calls == []
+
+
+@pytest.mark.parametrize("reply", ["wrong", "cut"])
+def test_a_rejection_stands_only_while_the_diagnostic_is_broken(tmp_path, reply):
+    class Client(Teacher):
+        def complete(self, messages, **kw):
+            res = super().complete(messages, **kw)
+            return replace(res, cutoff_reason="length") if reply == "cut" and res.content == "5" else res
+
+    def run(diagnostic):
+        client = Client(lambda messages, cancel: SOLVED if "try 17*23" in messages[-1]["content"] else "5")
+        policy = hv.HarvestPolicyConfig(max_concurrency=1, temperature_ladder=(0.0, 0.25))
+        harvester = hv.VerifiedDistillHarvester(client, lambda spec, text: (text == SOLVED, {"got": text}), diagnostic, policy=policy)
+        (trace,), _ = harvester.harvest(_items(1), cache_jsonl=tmp_path / "cache.jsonl")
+        return trace, len(client.calls)
+
+    def broken(spec, text, meta):
+        raise FileNotFoundError("objdump")
+
+    def working(spec, text, meta):
+        assert text == "5"
+        return f"try 17*23 {meta['max_tokens'] if reply == 'cut' else meta['got']}"
+
+    trace, calls = run(broken)
+    assert trace.provenance == "rejected_unsolved" and calls == 2
+    assert run(broken) == (trace, 0)
+    trace, calls = run(working)
+    assert trace.verified and trace.solved_at_turn == 2 and calls == 2
 
 
 def test_l6_3_a_hint_that_raises_is_a_failed_attempt(tmp_path):
@@ -273,17 +302,17 @@ def test_l6_8_an_interrupt_stops_the_calls_and_keeps_what_finished(tmp_path):
 
 @pytest.fixture
 def server():
-    """An API on localhost. Solve calls answer at once. Compaction calls stream for up to 8 s, as a slow model does, unless
-    `compacted` has an answer for them."""
-    state = SimpleNamespace(solved=[], compacting=0, deltas=[SOLVED], compacted=None, asked=[])
+    """An API on localhost. Solve calls stream their thoughts, if any, and answer at once. Compaction calls stream for up to
+    8 s, as a slow model does, unless `compacted` has an answer for them."""
+    state = SimpleNamespace(solved=[], compacting=0, thoughts=[], deltas=[SOLVED], compacted=None, asked=[])
     lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def _send(self, delta):
-            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": delta}}]}).encode() + b"\n\n")
+        def _send(self, delta, kind="content"):
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {kind: delta}}]}).encode() + b"\n\n")
             self.wfile.flush()
 
         def do_POST(self):
@@ -303,6 +332,8 @@ def server():
                         self._send("word ")
                         time.sleep(0.05)
                 else:
+                    for thought in state.thoughts:
+                        self._send(thought, "reasoning_content")
                     for delta in state.deltas:
                         self._send(delta)
                     with lock:
@@ -345,6 +376,101 @@ def test_l6_8_the_command_keeps_verified_answers_when_it_is_stopped(tmp_path, se
     kept = [(d["prompt"], d["verified"], d["response"]) for d in _cached(tmp_path / "out.cache.jsonl")]
     assert len(solved) == 2 and sorted(kept) == [(p, True, SOLVED) for p in sorted(solved)]
     assert server.solved == solved and process.returncode in codes
+
+
+@pytest.fixture
+def silent_server():
+    """A server that takes a request and never answers, as one with a long queue does."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(90)
+        yield SimpleNamespace(url=f"http://127.0.0.1:{listener.getsockname()[1]}/v1", accept=listener.accept)
+
+
+@pytest.mark.parametrize("client", ["silent server", "client that never looks"])
+def test_the_end_of_a_harvest_does_not_wait_for_a_call(silent_server, client):
+    if client == "silent server":
+        teacher = hv.OpenAICompatibleHarvestClient(silent_server.url, "key", "teacher")
+    else:
+        teacher = Teacher(lambda *a: time.sleep(20))
+    policy = hv.HarvestPolicyConfig(max_concurrency=2, deadline_seconds=0.5)
+    start = time.monotonic()
+    traces, receipt = hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(4))
+    assert time.monotonic() - start < 8 and receipt.stopped_reason == "deadline"
+    assert receipt.deferred_by_deadline_or_budget == 4 and receipt.total_api_calls == 0
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_the_command_ends_soon_after_a_signal_when_the_server_is_silent(tmp_path, silent_server, signum):
+    rows = _jsonl(tmp_path / "in.jsonl", [{"id": f"t{i}", "prompt": f"question {i}?"} for i in range(4)])
+    command = [
+        "harvest", "--input-jsonl", str(rows), "--output-jsonl", str(tmp_path / "out.jsonl"), "--api-key-env", "AUDIT_KEY",
+        "--base-url", silent_server.url, "--concurrency", "2", "--status-file", str(tmp_path / "status.json"),
+    ]
+    env = os.environ | {"AUDIT_KEY": "x", "PYTHONPATH": str(README.parent)}
+    process = subprocess.Popen([sys.executable, "-m", "myron.cli", *command], env=env, cwd=README.parent, stderr=subprocess.DEVNULL)
+    try:
+        connections = [silent_server.accept() for _ in range(2)]
+        process.send_signal(signum)
+        process.wait(timeout=12)
+    finally:
+        process.kill()
+        process.wait()
+    assert process.returncode in (128 + signum, -signum) and len(connections) == 2
+    assert json.loads((tmp_path / "status.json").read_text())["state"] == "interrupted"
+
+
+def test_a_process_that_a_verifier_forks_dies_of_sigterm():
+    """Process.terminate() is how a grader ends an endless reply, and the reply may have a bare except."""
+    before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with hv._ending_signals_raise():
+            read, write = os.pipe()
+            child = os.fork()
+            if child == 0:
+                try:
+                    os.write(write, b"x")
+                    time.sleep(60)
+                except BaseException:
+                    pass
+                os._exit(0)
+            os.read(read, 1)
+            os.kill(child, signal.SIGTERM)
+            assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGTERM
+            os.close(read)
+            os.close(write)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+@pytest.mark.parametrize("policy", [{"hedge_after_s": 0.2}, {"parallel_turn1_samples": 2}], ids=["hedge", "best of two"])
+def test_a_call_that_lost_counts_with_what_it_had_streamed(policy):
+    class Streaming(Teacher):
+        def complete(self, messages, *, cancel_event=None, progress_hook=None, **_):
+            self.calls.append(messages[1]["content"])
+            first = len(self.calls) == 1
+            progress_hook("teacher", 0)
+            if first:
+                progress_hook("teacher", 120)
+                assert cancel_event.wait(20)
+                raise InterruptedError("cancelled")
+            time.sleep(0.2)
+            return hv.ChatCompletionResult(content=SOLVED, model_used="teacher", prompt_tokens=10, completion_tokens=100)
+
+    settings = hv.HarvestPolicyConfig(max_concurrency=1, **policy)
+    run = hv.VerifiedDistillHarvester(Streaming(None), _ends_with_391, lambda *a: "retry", policy=settings)
+    (trace,), receipt = run.harvest(_items(1))
+    asked = (len("sys") + len("question 0?")) // 4
+    assert trace.verified and (trace.api_calls, trace.completion_tokens, trace.prompt_tokens) == (2, 220, 10 + asked)
+    assert (receipt.total_api_calls, receipt.session_api_calls, receipt.total_completion_tokens) == (2, 2, 220)
+
+
+def test_replies_that_the_client_cuts_count_towards_the_token_limit(server):
+    server.thoughts = ["a few words "] * 100  # 300 tokens, and the client cuts at 1.35 times the budget
+    client = hv.OpenAICompatibleHarvestClient(server.url, "key", "teacher")
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, temperature_ladder=(0.0,), thinking_budget_tokens=100, max_total_tokens=400)
+    traces, receipt = hv.VerifiedDistillHarvester(client, _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(8))
+    assert receipt.stopped_reason == "token_budget" and receipt.total_api_calls == receipt.session_api_calls == len(server.asked) < 8
+    assert 135 < receipt.total_completion_tokens / receipt.total_api_calls < 150 and receipt.p95_call_latency_ms == 0
 
 
 def test_l6_8_the_signal_handlers_of_the_caller_stay():
@@ -402,6 +528,22 @@ def test_l6_8_a_cache_that_cannot_be_written_stops_the_calls(tmp_path, monkeypat
     with pytest.raises(OSError, match="No space left on device"):
         run.harvest(_items(40), cache_jsonl=cache)
     assert len(teacher.calls) <= 4 + 2 * 2
+
+
+def test_a_trace_that_another_run_is_writing_is_waited_for(tmp_path, recwarn):
+    cache = tmp_path / "cache.jsonl"
+    assert _harvest(lambda *a: SOLVED, 3, cache=cache).receipt.verified_admitted == 3
+    whole = cache.read_bytes()
+    cache.write_bytes(whole[:-40])
+
+    def finish():
+        with cache.open("ab") as f:
+            f.write(whole[-40:])
+
+    threading.Timer(0.1, finish).start()
+    run = _harvest(lambda *a: SOLVED, 3, cache=cache)
+    assert run.calls == [] and cache.read_bytes() == whole and [p.name for p in tmp_path.iterdir()] == ["cache.jsonl"]
+    assert not [w for w in recwarn if "half" in str(w.message)]
 
 
 @pytest.mark.parametrize("last", ["half a line", "no line feed"])
@@ -774,6 +916,8 @@ def test_l7_5_the_readme_shows_the_real_control_file(tmp_path):
     assert run.receipt.verified_admitted == 2 and "ignored" not in events
     # Every setting in it does something. straggler_cutoff_s goes with its action.
     settings = json.loads(example)
+    options = dict(re.findall(r"--(model|compaction-models) (\S+)", section))
+    assert set(settings["disabled_models"]) < set(options["model"].split(",")) - set(options["compaction-models"].split(","))
     assert [k for k in schema[1:-1] if f"{k}=" not in events] == [] and settings["action"] == "run"
     governor = run.teacher.governor
     assert (governor.rpm_limit, governor.tpm_limit) == (settings["rpm_limit"], settings["tpm_limit"])
@@ -806,6 +950,32 @@ def test_l7_5_each_change_is_reported_and_valid_keys_still_count(tmp_path):
     assert [("skip_task_ids" in e, "abort" in e) for e in events if "ignored" in e] == [(True, False), (False, True)]
     assert any("thinking_budget_tokens=400" in e for e in events) and any("thinking_budget_tokens=500" in e for e in events)
     assert run.receipt.effective_thinking_budget_final == 500
+
+
+def test_each_run_can_be_stopped_with_the_same_text(tmp_path):
+    control = tmp_path / "control.json"
+
+    def reply(messages, cancel):
+        if len(teacher.calls) % 2 == 0:
+            control.write_text('{"action": "stop"}')
+            cancel.wait(20)
+        return SOLVED
+
+    teacher = Teacher(reply)
+    run = hv.VerifiedDistillHarvester(
+        teacher, _ends_with_391, lambda *a: "retry", policy=hv.HarvestPolicyConfig(max_concurrency=1, control_path=control)
+    )
+    for calls in (2, 4):  # the second run finds the file of the first one, and writes the same text again
+        receipt = run.harvest(_items(6))[1]
+        assert receipt.stopped_reason == "control_stop" and "action=stop" in " ".join(receipt.control_events_applied)
+        assert len(teacher.calls) == calls
+
+
+@pytest.mark.parametrize("tier", ["fast_tier_models", "heavy_tier_models"])
+def test_a_tier_model_that_the_client_does_not_serve_is_named(tier, recwarn):
+    policy = hv.HarvestPolicyConfig(**{tier: ("teacher", "mini")})
+    hv.VerifiedDistillHarvester(Teacher(None), _ends_with_391, lambda *a: "retry", policy=policy)
+    assert [str(w.message) for w in recwarn] == [f"{tier}: the client serves ['teacher'], so no call goes to ['mini']"]
 
 
 def test_l7_5_a_mistake_does_not_resume_a_paused_harvest(tmp_path):

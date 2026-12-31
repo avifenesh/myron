@@ -485,7 +485,7 @@ class _NoTemplateTokenizer(_CharTokenizer):
 
 def test_r10_8_the_error_does_not_blame_the_rows_alone(tmp_path):
     with pytest.warns(UserWarning, match="first: row_00000: .*chat_template is not set"):
-        with pytest.raises(ValueError, match="dev_math, dev_mc.* the warning before this names the first reason"):
+        with pytest.raises(ValueError, match="dev_math, dev_mc.* the warning before this says which it is"):
             _train(tmp_path / "run", tokenizer=_NoTemplateTokenizer())
     with pytest.raises(ValueError, match="eval_jsonl has no rows"):
         _train(tmp_path / "run", eval_jsonl=_jsonl(tmp_path / "empty.jsonl", []))

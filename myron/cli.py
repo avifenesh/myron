@@ -331,7 +331,7 @@ def _dropped_eval_rows(
         raise ValueError(
             f"eval_jsonl has no row to score in {', '.join(lost)}, so the gate would not cover it. A row is skipped when it "
             f"has no assistant turn that starts within max_length={max_length} tokens, or when the chat template cannot "
-            "render it: the warning before this names the first reason. Raise max_length, or fix or remove these rows"
+            "render it: the warning before this says which it is. Raise max_length, or fix or remove these rows"
         )
     return {name: n - scored[name] for name, n in sorted(rows.items()) if n > scored[name]}
 
