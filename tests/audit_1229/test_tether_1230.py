@@ -16,6 +16,7 @@ import pickle
 import random
 import runpy
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -369,27 +370,46 @@ def test_bases_packed_before_the_change_decode_as_before(tmp_path):
 # L6-10: the ranks that wait for rank 0's token cache
 # ---------------------------------------------------------------------------
 
-# One rank: the real main() up to the teacher load, with a stand-in tokenizer. argv: a JSON object, see _Ranks.start.
+# One rank: the real main() up to the teacher load, with a stand-in tokenizer. Its process group has a real TCP store,
+# like the one of vLLM. argv: a JSON object, see _Ranks.start.
 RANK = """
 import json, os, pickle, sys, time, types
+from datetime import timedelta
 opt = json.loads(sys.argv[1])
 import myron.tether.train as T
+from torch.distributed import TCPStore
 
 class Tok:
     chat_template, special_tokens_map = "x", {}
     def get_vocab(self):
         return {"a": 0}
 
+class Group:
+    @classmethod
+    def create(cls, host, port, rank, world_size):
+        cls.one = self = cls()
+        self.rank, self.size = rank, world_size
+        self.store = TCPStore(host, port, world_size, rank == 0, timedelta(seconds=60), use_libuv=False)
+        return self
+
+    def all_gather_obj(self, obj, key="gather"):
+        self.store.set(f"{key}/{self.rank}", pickle.dumps(obj))
+        return [pickle.loads(self.store.get(f"{key}/{rank}")) for rank in range(self.size)]
+
 class LLM:
     def __init__(self, **kw):
         print("TEACHER", flush=True)
+        if opt.get("ranks", 2) > 1 and hasattr(Group, "one"):
+            Group.one.all_gather_obj(0, "teacher")  # the store ends with rank 0
+            time.sleep(0 if opt["rank"] else 1)
         os._exit(0)
 
 def until(name):
     while not os.path.exists(name):
         time.sleep(0.05)
 
-def worker(*args):
+def worker(*args, real=T._init_mp_tok_worker):
+    real(*args)
     print("WORKER", os.getpid(), flush=True)
     if opt.get("build") == "endless":
         time.sleep(600)
@@ -398,7 +418,7 @@ def key(*args):
     print("READY", flush=True)
     if opt.get("after"):
         until(opt["after"])
-    return "k"
+    return opt.get("key", "k")
 
 def broken(*args, **kw):
     raise OSError(28, "No space left on device")
@@ -409,9 +429,10 @@ def dump(obj, f, real=pickle.dump, **kw):
     until(opt["replace"])
 
 sys.modules["vllm"] = types.SimpleNamespace(LLM=LLM)
+sys.modules["vllm.distributed.utils"] = types.SimpleNamespace(StatelessProcessGroup=Group)
 T.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: Tok())
 T.torch.cuda.get_device_properties = lambda i: types.SimpleNamespace(total_memory=2**36)
-T.TOK_WAIT_LOG_S, T.TOK_GONE_S = 0.5, opt.get("gone", 4)
+T.TOK_WAIT_LOG_S, T.TOK_VISIBLE_S = 0.5, 2
 T.tok_cache_key, T._init_mp_tok_worker = key, worker
 T.tokenize_conversation_with_assistant_mask = lambda tok, rec, n: ([7] * 40, [True] * 40)
 if opt.get("build") == "broken":
@@ -419,7 +440,8 @@ if opt.get("build") == "broken":
 if opt.get("replace"):
     pickle.dump = dump
 sys.argv = ["train", "--model-path", "m", "--harvest-glob", opt["harvest"], "--cache-dir", opt["cache"],
-            "--feedback-from-slot0", "--dp-rank", str(opt["rank"]), "--dp-world-size", str(opt.get("ranks", 2))]
+            "--feedback-from-slot0", "--dp-rank", str(opt["rank"]), "--dp-world-size", str(opt.get("ranks", 2)),
+            "--dp-port", str(opt["port"]), *opt.get("flags", [])]
 T.main()
 """
 
@@ -431,15 +453,18 @@ class _Ranks:
         self.tmp, self.running = tmp_path, []
         self.cache = tmp_path / "cache"
         self.cache.mkdir()
-        self.file = self.cache / "tok_cache_k_n1_L2048"
-        (tmp_path / "rows.jsonl").write_text('{"id": "a"}\n')
+        (tmp_path / "rows.jsonl").write_text("".join(json.dumps({"id": n, "turns": [{"user": n}]}) + "\n" for n in range(100)))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
 
-    def start(self, rank, **opt):
-        opt = dict(rank=rank, harvest=str(self.tmp / "rows.jsonl"), cache=str(self.cache), **opt)
+    def start(self, rank, workers=1, **opt):
+        opt = {"rank": rank, "harvest": str(self.tmp / "rows.jsonl"), "cache": str(self.cache), "port": self.port, **opt}
         log = open(self.tmp / f"log{len(self.running)}.txt", "w+")
         proc = subprocess.Popen([sys.executable, "-c", RANK, json.dumps(opt)], stdout=log, stderr=subprocess.STDOUT,
-                                env={**os.environ, "TETHER_TOK_WORKERS": "1"}, start_new_session=True)
-        rank = SimpleNamespace(proc=proc, said=lambda: Path(log.name).read_text())
+                                env={**os.environ, "TETHER_TOK_WORKERS": str(workers)}, start_new_session=True)
+        rank = SimpleNamespace(proc=proc, said=lambda: Path(log.name).read_text(),
+                               workers=lambda: [int(line.split()[1]) for line in rank.said().splitlines() if "WORKER" in line])
         self.running.append(rank)
         return rank
 
@@ -451,6 +476,9 @@ class _Ranks:
                 return True
             time.sleep(0.05)
         return False
+
+    def ended(self, *ranks, seconds=60):
+        return self.until(lambda: all(rank.proc.poll() is not None for rank in ranks), seconds)
 
     def stop(self):
         for rank in self.running:
@@ -466,102 +494,109 @@ def ranks(tmp_path):
     started.stop()
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_a_waiting_rank_notices_that_rank_0_was_killed(ranks, tmp_path, late):
-    """late: rank 0 is gone before rank 1, still reading its corpus, looks for the first time."""
-    one = ranks.start(1, gone=1, after=str(tmp_path / "go") if late else "")
-    assert ranks.until(lambda: "READY" in one.said()), one.said()
-    zero = ranks.start(0, build="endless")
-    assert ranks.until(lambda: "WORKER" in zero.said()), zero.said()
-    time.sleep(1.5)
-    zero.proc.kill()  # not its tokenizer worker, as the OOM killer does
+@pytest.mark.parametrize("when", ["at work", "reading"])
+def test_a_waiting_rank_notices_that_rank_0_was_killed(ranks, tmp_path, when):
+    """Whether rank 1 waits already, or still reads its rows. The tokenizer processes of rank 0 do not stay either."""
+    one, zero = ranks.start(1, after=str(tmp_path / "go")), ranks.start(0, workers=3, build="endless")
+    if when == "at work":
+        (tmp_path / "go").touch()
+        assert ranks.until(lambda: "for rank 0" in one.said()), one.said()
+    assert ranks.until(lambda: len(zero.workers()) == 3 and "READY" in one.said()), zero.said()
+    zero.proc.kill()  # not its workers, as the OOM killer does
     zero.proc.wait()
     (tmp_path / "go").touch()
-    assert ranks.until(lambda: one.proc.poll() is not None, 20), f"rank 1 still waits: {one.said()}"
-    assert one.proc.returncode != 0
-    assert "rank 0" in one.said().splitlines()[-1] and str(ranks.file) in one.said().splitlines()[-1]
+    assert ranks.ended(one, seconds=20), f"rank 1 still waits: {one.said()}"
+    assert one.proc.returncode and "rank 0 stopped" in one.said().splitlines()[-1]
+    alive = lambda: subprocess.run(["ps", "-o", "pid=", "-p", ",".join(map(str, zero.workers()))], capture_output=True,
+                                   check=False).stdout
+    assert ranks.until(lambda: not alive(), 10), "tokenizer processes stay without their parent"
 
 
-def test_a_rank_that_comes_first_waits_through_the_traces_of_an_earlier_run(ranks):
-    hour_ago = time.time() - 3600
-    for suffix, text in ((".failed", "OSError: the disk was full\n"), (".lock", "4242\n")):
-        ranks.file.with_suffix(suffix).write_text(text)
-        os.utime(ranks.file.with_suffix(suffix), (hour_ago, hour_ago))
-    one = ranks.start(1, gone=1)
-    waits = lambda: [line for line in one.said().splitlines() if "waiting for rank 0" in line]
-    assert ranks.until(lambda: len(waits()) >= 3 or one.proc.poll() is not None)
-    time.sleep(3)
-    assert one.proc.poll() is None, one.said()
-    assert str(ranks.file) in waits()[0] and "the disk was full" in waits()[0]
-
-    zero = ranks.start(0)
-    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
-    assert "TEACHER" in zero.said() and "TEACHER" in one.said()
-    assert not ranks.file.with_suffix(".failed").exists()
+@pytest.mark.parametrize("first", [0, 1])
+def test_ranks_go_on_together_whichever_comes_first(ranks, first):
+    order = [first, 1 - first]
+    one = ranks.start(order[0])
+    time.sleep(2)
+    other = ranks.start(order[1])
+    assert ranks.ended(one, other), one.said() + other.said()
+    for rank in (one, other):
+        assert rank.proc.returncode == 0 and "TEACHER" in rank.said(), rank.said()
+    assert [p.suffix for p in ranks.cache.iterdir()] == [".pkl"]
 
 
-def test_a_waiting_rank_reports_the_error_of_rank_0(ranks):
-    one = ranks.start(1)
+def test_a_waiting_rank_reports_the_error_of_rank_0(ranks, tmp_path):
+    """Also when it comes to its rows only after rank 0 has failed."""
+    one = ranks.start(1, after=str(tmp_path / "go"))
     zero = ranks.start(0, build="broken")
-    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
+    assert ranks.until(lambda: "READY" in one.said() and "READY" in zero.said())
+    time.sleep(2)
+    (tmp_path / "go").touch()
+    assert ranks.ended(zero, one)
     assert zero.proc.returncode and one.proc.returncode
-    assert "No space left on device" in one.said().splitlines()[-1]
+    for rank in (zero, one):
+        assert "No space left on device" in rank.said().splitlines()[-1]
 
 
 def test_a_killed_tokenizer_worker_stops_every_rank(ranks):
     one, zero = ranks.start(1), ranks.start(0, build="endless")
-    assert ranks.until(lambda: "WORKER" in zero.said()), zero.said()
-    os.kill(int(zero.said().split("WORKER ")[1].split()[0]), signal.SIGKILL)
-    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None, 20), zero.said()
+    assert ranks.until(zero.workers), zero.said()
+    os.kill(zero.workers()[0], signal.SIGKILL)
+    assert ranks.ended(zero, one, seconds=20), zero.said()
     assert zero.proc.returncode and one.proc.returncode
     assert "BrokenProcessPool" in one.said().splitlines()[-1]
+
+
+@pytest.mark.parametrize("option, message", [
+    ({"key": "other"}, "needs tok_rows_other"),
+    ({"cache": "elsewhere"}, "--cache-dir"),
+    ({"flags": ["--val-size", "3"]}, "hold out different rows"),
+])
+def test_a_rank_with_other_options_is_refused_before_the_teacher_loads(ranks, tmp_path, option, message):
+    if "cache" in option:
+        option = {"cache": str(tmp_path / "elsewhere")}
+    zero, one = ranks.start(0), ranks.start(1, **option)
+    assert ranks.ended(one), one.said()
+    assert one.proc.returncode and message in one.said().splitlines()[-1]
+    assert "TEACHER" not in one.said()
+    if message == "hold out different rows":
+        assert ranks.ended(zero) and "TEACHER" not in zero.said()
 
 
 def test_two_single_gpu_runs_can_write_the_same_cache_at_once(ranks, tmp_path):
     first = ranks.start(0, ranks=1, replace=str(tmp_path / "go"))
     assert ranks.until(lambda: "DUMPED" in first.said()), first.said()
     second = ranks.start(0, ranks=1)
-    assert ranks.until(lambda: second.proc.poll() is not None)
+    assert ranks.ended(second)
     (tmp_path / "go").touch()
-    assert ranks.until(lambda: first.proc.poll() is not None)
+    assert ranks.ended(first)
     for run in (first, second):
         assert "Saved tokenized cache" in run.said() and "TEACHER" in run.said(), run.said()
-    assert [p.name for p in ranks.cache.iterdir()] == [ranks.file.name + ".pkl"]
+    assert [p.suffix for p in ranks.cache.iterdir()] == [".pkl"]
+    third = ranks.start(0, ranks=1)
+    assert ranks.ended(third) and "TEACHER" in third.said() and not third.workers()
 
 
-def test_ranks_load_a_cache_from_before_the_change(ranks):
-    ranks.file.with_suffix(".pkl").write_bytes(pickle.dumps([([7] * 40, [True] * 40, "math")]))
+def test_a_cache_from_before_the_change_is_built_again(ranks):
+    """It does not say which conversations its rows belong to."""
+    (ranks.cache / "tok_cache_k_n100_L2048.pkl").write_bytes(pickle.dumps([([7] * 40, [True] * 40, "math")]))
     both = [ranks.start(1), ranks.start(0)]
-    assert ranks.until(lambda: all(rank.proc.poll() is not None for rank in both))
-    for rank in both:
-        assert "TEACHER" in rank.said() and "WORKER" not in rank.said() and "waiting" not in rank.said()
+    assert ranks.ended(*both)
+    assert all("TEACHER" in rank.said() for rank in both) and len(both[1].workers()) == 1
 
 
 def test_one_gpu_trains_without_a_writable_cache_directory(ranks):
     ranks.cache.chmod(0o555)
     only, failing = ranks.start(0, ranks=1), ranks.start(0, ranks=1, build="broken")
     try:
-        assert ranks.until(lambda: only.proc.poll() is not None and failing.proc.poll() is not None)
+        assert ranks.ended(only, failing)
     finally:
         ranks.cache.chmod(0o755)
     assert "TEACHER" in only.said() and "could not write tok_cache" in only.said()
     assert "No space left on device" in failing.said().splitlines()[-1]  # its own error, not one about the directory
 
 
-def test_two_runs_that_need_the_same_cache_build_it_once(ranks):
-    first = ranks.start(0, build="endless")
-    assert ranks.until(lambda: "WORKER" in first.said()), first.said()
-    one, zero = ranks.start(1), ranks.start(0)
-    assert ranks.until(lambda: "READY" in one.said() and "READY" in zero.said())
-    time.sleep(2)
-    assert "WORKER" not in zero.said()
-    first.proc.kill()  # the second run takes over, and its other rank does not mistake that for its own rank 0
-    assert ranks.until(lambda: zero.proc.poll() is not None and one.proc.poll() is not None)
-    assert "TEACHER" in zero.said() and "TEACHER" in one.said()
-
-
 # ---------------------------------------------------------------------------
-# L4-3: which rows are held out depends on the rows, and a start checkpoint is not validated on what it has seen
+# L4-3: which rows a run holds out, and what a checkpoint says about the rows it has seen
 # ---------------------------------------------------------------------------
 
 
@@ -609,7 +644,7 @@ class _Drafter(torch.nn.Module):
 class _Tether:
     """Runs "myron tether train" on rows known by a number, with stand-ins for vLLM, the teacher and the model.
 
-    The rows come from a token cache in the format of earlier versions. Row n starts with token 1000 + n.
+    The rows come from a token cache. Row n asks question n and starts with token 1000 + n.
     """
 
     def __init__(self, monkeypatch, tmp_path, capsys):
@@ -636,7 +671,9 @@ class _Tether:
             self.now.validated = [self.number(r) for r in rows]
             if not rows:
                 return evaluate_validation(model, llm, capturer, rows, **kw)
-            return {"overall_expected_tokens_per_cycle": 2.0, "by_domain": {}}
+            counts = collections.Counter(r[2] for r in rows)
+            return {"overall_expected_tokens_per_cycle": 2.0,
+                    "by_domain": {d: {"count": n, "expected_tokens_per_cycle": 2.0} for d, n in counts.items()}}
 
         monkeypatch.setenv("TETHER_STUDENT_DEVICE", "cpu")
         monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=self.llm))
@@ -666,13 +703,23 @@ class _Tether:
 
     @staticmethod
     def number(row):
-        return row[0][0] - 1000
+        return row[0][0] % 10_000_000 - 1000
 
-    def __call__(self, numbers, out, *flags, cap=64, size=lambda n: None, stop_after=-1):
-        raw = [{"id": f"{place}-{n}"} for place, n in enumerate(numbers)]
+    def __call__(self, numbers, out, *flags, cap=64, size=lambda n: None, domain=lambda n: "prose", stop_after=-1,
+                 vocabulary=0, records=True):
+        """vocabulary: another number gives every row other tokens. records: whether checkpoints name their rows."""
+        raw = [{"id": f"{place}-{n}", "domain": domain(n), "turns": [{"user": f"question {n}"}]}
+               for place, n in enumerate(numbers)]
         (self.tmp / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in raw))
-        cache = f"tok_cache_{self.mod.tok_cache_key(self.tok, raw, cap)}_n{len(raw)}_L{cap}.pkl"
-        (self.tmp / cache).write_bytes(pickle.dumps([(*self.row(n, cap, size(n)), "prose", 1) for n in numbers]))
+        rows = []
+        for n in numbers:
+            ids, mask = self.row(n, cap, size(n))
+            rows.append(([i + 10_000_000 * vocabulary for i in ids], mask, domain(n), 1))
+        name = f"{self.mod.tok_cache_key(self.tok, raw, cap)}_n{len(raw)}_L{cap}.pkl"
+        (self.tmp / f"tok_cache_{name}").write_bytes(pickle.dumps(rows))  # the cache of versions before 2026-12-31
+        if hasattr(self.mod, "conversation_digest"):
+            rows = [(*row, self.mod.conversation_digest(rec)) for row, rec in zip(rows, raw)]
+            (self.tmp / f"tok_rows_{name}").write_bytes(pickle.dumps(rows))
         self.monkeypatch.setattr(sys, "argv", [
             "train", "--model-path", "m", "--harvest-glob", str(self.tmp / "rows.jsonl"), "--cache-dir", str(self.tmp),
             "--output-dir", str(self.tmp / out), "--max-seq-len", str(cap), "--batch-size", "8", "--epochs", "1",
@@ -682,7 +729,20 @@ class _Tether:
         with contextlib.suppress(KeyboardInterrupt):
             self.mod.main()
         self.now.said = self.capsys.readouterr().out
+        self.now.warnings = [line for line in self.now.said.splitlines() if "Warning" in line]
+        if not records:
+            for path in (self.tmp / out).glob("*/row_split.npz"):
+                path.unlink()
         return self.now
+
+    def before(self, numbers, out, val_size=360, **options):
+        """A run of the version before 2026-12-31, which held rows out by position and kept no record of them."""
+        split = self.mod.split_corpus
+        self.monkeypatch.setattr(self.mod, "split_corpus", lambda rows, *args, **kw: (
+            *_split_by_position(rows, val_size), split(rows, *args, **kw)[2]))
+        run = self(numbers, out, records=False, **options)
+        self.monkeypatch.setattr(self.mod, "split_corpus", split)
+        return run
 
 
 @pytest.fixture
@@ -690,72 +750,143 @@ def tether(monkeypatch, tmp_path, capsys):
     return _Tether(monkeypatch, tmp_path, capsys)
 
 
-def test_rows_added_to_a_corpus_never_turn_training_rows_into_validation_rows(tether):
-    small = tether(range(600), "small", "--val-size", 24)
-    grown = tether([*range(600, 700), *range(600)], "grown", "--val-size", 24)
-    for run, rows in ((small, 600), (grown, 700)):
-        assert len(run.validated) == 24 and len(run.trained) == rows - 24
-        assert not set(run.validated) & set(run.trained)
-    assert not set(grown.validated) & set(small.trained)
-    assert set(grown.validated) & set(small.validated)
-
-
 @pytest.mark.parametrize("flag", ["--warm-start-v2", "--resume-from"])
-@pytest.mark.parametrize("change", ["more rows", "larger validation", "longer rows", "shorter rows"])
+@pytest.mark.parametrize("change", ["more rows", "more rows in front", "larger validation", "longer rows", "shorter rows",
+                                    "another tokenizer"])
 def test_a_start_checkpoint_is_not_validated_on_rows_it_was_trained_on(tether, tmp_path, flag, change):
     first = tether(range(600), "first", "--val-size", 24, cap=128)
-    start = (flag, tmp_path / "first" / "best")
-    second = {
-        "more rows": lambda: tether(range(1200), "second", *start, cap=128),
-        "larger validation": lambda: tether(range(620), "second", "--val-size", 31, *start, cap=128),
-        "longer rows": lambda: tether(range(620), "second", "--val-size", 24, *start, cap=256),
-        "shorter rows": lambda: tether(range(620), "second", "--val-size", 24, *start, cap=64),
-    }[change]()
-    assert first.trained and second.trained and second.validated
-    assert not set(second.validated) & set(first.trained)
-    assert not set(second.validated) & set(second.trained)
-    assert "Warning" not in second.said
+    assert len(first.validated) == 24 and len(first.trained) == 576
+    numbers, size, options = range(620), 24, {"cap": 128}
+    if change == "more rows in front":
+        numbers = [*range(600, 1200), *range(600)]
+    elif change == "more rows":
+        numbers, size = range(1200), 24 + 30  # 5% of the new ones
+    elif change == "larger validation":
+        size = 31
+    elif change == "another tokenizer":
+        tether.tok.chat_template, options["vocabulary"] = "y", 1
+    else:
+        options["cap"] = 256 if change == "longer rows" else 64
+    wanted = 360 if change in ("more rows", "larger validation") else 24
+    second = tether(numbers, "second", "--val-size", wanted, flag, tmp_path / "first" / "best", **options)
+    assert not set(second.validated) & {*first.trained, *second.trained}
+    assert set(first.validated) <= set(second.validated) and len(second.validated) == size
+    assert sorted(second.trained + second.validated) == sorted(numbers) and not second.warnings
 
 
 def test_rows_of_every_earlier_checkpoint_stay_out_of_validation(tether, tmp_path):
     first = tether(range(500), "first")
     second = tether(range(500, 1000), "second", "--warm-start-v2", tmp_path / "first" / "best")
     third = tether(range(1500), "third", "--warm-start-v2", tmp_path / "second" / "best_raw")
-    assert len(third.validated) == 75
     assert not set(third.validated) & {*first.trained, *second.trained}
+    assert set(second.validated) <= set(third.validated)
 
 
-def test_a_start_checkpoint_without_a_record_gives_a_warning(tether, tmp_path):
-    from safetensors.torch import save_file
-
-    (tmp_path / "old").mkdir()
-    save_file({"w": torch.ones(1)}, tmp_path / "old" / "model.safetensors")
-    first = tether(range(600), "first", "--warm-start-v2", tmp_path / "old")
-    second = tether(range(600), "second", "--resume-from", tmp_path / "first" / "best")
-    for run in (first, second):  # what the older checkpoint has seen stays unknown for the ones after it
-        assert run.trained and run.validated
-        warning, = (line for line in run.said.splitlines() if "Warning" in line)
-        assert "validation" in warning and str(tmp_path / "old") in warning
+def test_every_domain_has_its_share_of_validation(tether, tmp_path):
+    """Also when a later corpus has more rows in some domains only."""
+    domain = lambda n: f"old{n % 5}" if n < 1000 else "prose" if n < 1600 else "multilingual"
+    count = lambda run: collections.Counter(map(domain, run.validated))
+    first = tether(range(1000), "first", domain=domain)
+    assert count(first) == {f"old{i}": 10 for i in range(5)} and not first.warnings
+    second = tether(range(1700), "second", "--warm-start-v2", tmp_path / "first" / "best", domain=domain)
+    assert count(second) == {**{f"old{i}": 10 for i in range(5)}, "prose": 30, "multilingual": 5} and not second.warnings
+    assert set(first.validated) <= set(second.validated) and not set(first.trained) & set(second.validated)
 
 
-def test_a_start_checkpoint_with_another_chat_template_gives_a_warning(tether, tmp_path):
-    """Its rows have other token ids, so the digests cannot say which of them it was trained on."""
-    tether(range(300), "first")
-    tether.tok.chat_template = "y"
-    second = tether(range(300), "second", "--warm-start-v2", tmp_path / "first" / "best")
-    assert second.trained and any("Warning" in line and "template" in line for line in second.said.splitlines())
+def test_a_domain_without_validation_rows_is_named(tether, tmp_path):
+    domain = lambda n: "math" if n < 300 else "prose"
+    tether(range(300), "first", "--val-size", 0, domain=domain)
+    second = tether(range(600), "second", "--warm-start-v2", tmp_path / "first" / "latest", domain=domain)
+    assert second.validated and min(second.validated) >= 300
+    assert len(second.warnings) == 1 and "math" in second.warnings[0] and "prose" not in second.warnings[0]
 
 
-def test_copies_of_a_row_stay_on_one_side(tether):
+def test_new_rows_are_mostly_for_training(tether, tmp_path):
+    """A checkpoint that has seen the whole old corpus is to learn from what was added."""
+    tether(range(6000), "first", "--val-size", 0)
+    second = tether(range(6100), "second", "--warm-start-v2", tmp_path / "first" / "latest")
+    assert len(second.validated) == 24 and min(second.validated) >= 6000 and len(second.trained) == 6076
+    assert "24 rows instead of 305" in second.said
+
+
+@pytest.mark.parametrize("start", [False, True])
+def test_long_rows_keep_their_share_of_validation(tether, tmp_path, start):
+    options = {"cap": 4096, "size": lambda n: 3800 + n % 9 if n % 7 < 2 else None}
+    flags = []
+    if start:
+        first = tether(range(700), "first", **options)
+        assert len(first.validated) == 35 and sum(n % 7 < 2 for n in first.validated) == 7
+        flags = ["--warm-start-v2", tmp_path / "first" / "best"]
+    run = tether(range(1400), "out", *flags, **options)
+    assert len(run.validated) == 70 and sum(n % 7 < 2 for n in run.validated) == 14
+    assert not set(run.validated) & set(run.trained)
+    if start:
+        assert not set(run.validated) & set(first.trained)
+
+
+def test_rows_of_one_conversation_stay_on_one_side(tether):
     run = tether([n for n in range(300) for _ in range(2)], "out")
     assert len(run.validated) == 30 and len(run.trained) == 570
     assert not set(run.validated) & set(run.trained)
 
 
-def test_long_rows_keep_their_share_of_validation(tether):
-    run = tether(range(700), "out", cap=4096, size=lambda n: 3800 + n % 9 if n < 200 else None)
-    assert len(run.validated) == 35 and sum(n < 200 for n in run.validated) == 7
-    assert not set(run.validated) & set(run.trained)
+def test_what_makes_rows_one_conversation():
+    from myron.tether.train import conversation_digest
+
+    row = {"id": 1, "system": None, "effort": "low", "domain": "math", "turns": [{"user": "a", "token_ids": [1]}, {"user": "b"}]}
+    same = [{"system": ""}, {"id": 2, "effort": "high", "domain": "code"}, {"turns": [{"user": "a", "assistant_raw": "x"}]},
+            {"turns": [{"user": "a"}, {"user": "c"}]}]
+    other = [{"system": "s"}, {"turns": [{"user": "b"}]}, {"turns": [{"user": ["a"]}]}, {"system": "a", "turns": [{"user": None}]},
+             {"turns": []}]
+    first = conversation_digest(row)
+    assert all(conversation_digest(row | change) == first for change in same)
+    assert len({first, *(conversation_digest(row | change) for change in other)}) == 1 + len(other)
+
+
+@pytest.mark.parametrize("flag", ["--warm-start-v2", "--resume-from"])
+@pytest.mark.parametrize("long", [0, 100])
+def test_a_start_from_before_the_change_keeps_its_validation_rows(tether, tmp_path, flag, long):
+    options = {"cap": 4096, "size": lambda n: 3800 + n % 9 if n < long else None}
+    old = tether.before(range(700), "old", **options)
+    second = tether(range(700), "second", flag, tmp_path / "old" / "best", **options)
+    third = tether(range(900), "third", flag, tmp_path / "second" / "best", **options)
+    assert second.validated == old.validated and not set(third.validated) & {*old.trained, *second.trained}
+    for run in (second, third):  # what the old checkpoint had seen before its own run stays unknown
+        warning, = run.warnings
+        assert str(tmp_path / "old") in warning and "--record-split" in warning
+
+
+def test_the_split_of_an_earlier_run_can_be_recorded(tether, tmp_path):
+    domain = lambda n: "math" if n % 3 else "prose"
+    old = tether.before(range(700), "old", domain=domain)
+    tether.llm.reset_mock()
+    assert "Tokenized valid=700 (train=665, val=35" in tether(range(700), "old", "--record-split", domain=domain).said
+    assert not tether.llm.called and all((d / "row_split.npz").is_file() for d in (tmp_path / "old").iterdir())
+    again = tether(range(700), "again", "--warm-start-v2", tmp_path / "old" / "best", domain=domain)
+    assert set(again.validated) == set(old.validated) and not again.warnings
+    second = tether(range(1400), "second", "--warm-start-v2", tmp_path / "old" / "best", domain=domain)
+    assert set(old.validated) <= set(second.validated) and not set(second.validated) & set(old.trained)
+    assert len(second.validated) == 70 and not second.warnings
+
+    records = {p: p.read_bytes() for p in (tmp_path / "second").glob("*/row_split.npz")}
+    tether(range(1400), "second", "--record-split", domain=domain)
+    assert len(records) == 3 and all(p.read_bytes() == record for p, record in records.items())
+
+
+@pytest.mark.parametrize("change", ["rows", "options", "directory"])
+def test_a_command_that_is_not_that_of_the_earlier_run_writes_no_record(tether, tmp_path, change):
+    domain = lambda n: "math" if n % 3 else "prose"
+    tether.before(range(700), "old", domain=domain)
+    numbers, flags, error = range(700), [], ValueError
+    if change == "rows":
+        numbers = range(720)
+    elif change == "options":
+        flags = ["--val-size", 30]
+    else:
+        error = FileNotFoundError
+    with pytest.raises(error, match="old"):
+        tether(numbers, "older" if change == "directory" else "old", "--record-split", *flags, domain=domain)
+    assert not list(tmp_path.glob("*/*/row_split.npz")) and not (tmp_path / "older").exists()
 
 
 @pytest.mark.parametrize("parent", [False, True])
@@ -773,6 +904,7 @@ def test_an_interrupted_run_continues_with_its_split(tether, tmp_path, parent):
     assert part.validated == rest.validated == whole.validated
     third = tether(range(1200), "third", "--warm-start-v2", tmp_path / "part" / "best")
     assert not set(third.validated) & set(whole.trained)
+    assert set(third.validated) >= set(whole.validated)
 
 
 @pytest.mark.parametrize("start", ["nothing", "a v2 drafter", "its own kind"])
@@ -804,7 +936,7 @@ def test_an_interrupted_run_ends_with_the_weights_of_an_uninterrupted_one(tether
 
 
 def _split_by_position(rows, val_size):
-    """The split of runs before 2026-12-30: (training rows, validation rows)."""
+    """The split of runs before 2026-12-31: (training rows, validation rows)."""
     rows, rng = list(rows), random.Random(20261210)
     rng.shuffle(rows)
     n = min(val_size, max(24, len(rows) // 20))
@@ -884,7 +1016,7 @@ def test_a_corpus_without_an_unseen_row_is_refused_before_the_teacher_loads(teth
 
 @pytest.mark.parametrize("same", [True, False])
 def test_ranks_that_split_the_corpus_differently_stop(tether, monkeypatch, same):
-    group = SimpleNamespace(all_gather_obj=lambda mine: [mine, mine if same else 0])
+    group = SimpleNamespace(store=mock.MagicMock(), all_gather_obj=lambda mine: [mine, mine if same else 0])
     for name, stand_in in {
         "utils": SimpleNamespace(StatelessProcessGroup=SimpleNamespace(create=lambda **kw: group)),
         "device_communicators.pynccl": SimpleNamespace(PyNcclCommunicator=lambda *a, **k: mock.MagicMock()),
@@ -945,15 +1077,35 @@ class _DFlash2:
                    "response_ids": [9] * 20, **({"session": tag} if tag else {})}
 
     def __call__(self, rows, init, out, *flags):
-        (self.tmp / "shard.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        """rows: a list, or a list for every shard."""
+        shards = rows if rows and isinstance(rows[0], list) else [rows]
+        for path in self.tmp.glob("shard*.jsonl"):
+            path.unlink()
+        for i, shard in enumerate(shards):
+            (self.tmp / f"shard{i}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in shard))
         self.monkeypatch.setattr(sys, "argv", [
-            "train", "--target", "t", "--init", str(self.tmp / init), "--data", str(self.tmp / "shard.jsonl"),
+            "train", "--target", "t", "--init", str(self.tmp / init), "--data", str(self.tmp / "shard*.jsonl"),
             "--out", str(self.tmp / out), "--budget", "200", *map(str, flags)])
         self.now = []
         self.capsys.readouterr()
         self.mod.main()
-        validated, trained = self.now
-        return SimpleNamespace(validated=validated, trained=trained, said=self.capsys.readouterr().out)
+        validated, trained = self.now or ([], [])
+        said = self.capsys.readouterr().out
+        return SimpleNamespace(validated=validated, trained=trained, said=said,
+                               warnings=[line for line in said.splitlines() if "Warning" in line])
+
+    def before(self, rows, out, n=160, seed=20261220):
+        """What a run before 2026-12-30 validated and trained on. It shuffled the rows and held out the first n."""
+        from safetensors.torch import save_file
+
+        rows = list(rows)
+        random.Random(seed).shuffle(rows)
+        for name in ("best", "last"):
+            (self.tmp / out / name).mkdir(parents=True)
+            (self.tmp / out / name / "config.json").write_text("{}")
+            save_file({"w": torch.ones(1)}, self.tmp / out / name / "model.safetensors")
+        numbers = [r["prompt_ids"][2] - 1000 for r in rows]
+        return SimpleNamespace(validated=numbers[:n], trained=numbers[n:])
 
     def singles(self, numbers):
         return [row for n in numbers for row in self.rows(n)]
@@ -975,9 +1127,28 @@ def test_dflash2_holds_out_the_same_conversations_for_every_seed_and_corpus_size
 def test_dflash2_does_not_validate_on_conversations_its_start_was_trained_on(dflash2, kept):
     first = dflash2(dflash2.singles(range(300)), "old", "first", "--eval-rows", 20)
     second = dflash2(dflash2.singles(range(300, 600)), f"first/{kept}", "second", "--eval-rows", 20)
-    third = dflash2(dflash2.singles(range(700)), f"second/{kept}", "third", "--eval-rows", 60)
-    assert len(third.validated) == 60 and len(third.trained) == 640
-    assert not set(third.validated) & {*first.trained, *second.trained}
+    third = dflash2(dflash2.singles(range(1200)), f"second/{kept}", "third", "--eval-rows", 60)
+    assert set(second.validated) <= set(third.validated) and not set(third.validated) & {*first.trained, *second.trained}
+    # Its own 20 rows and a share of the 620 others that are new to it.
+    assert len(third.validated) == 51 and len(third.trained) == 1149 and "51 held-out rows instead of 60" in third.said
+
+
+def test_dflash2_gives_every_domain_its_share_of_the_held_out_rows(dflash2):
+    """A domain that the start has seen in full has none to give, and is named."""
+    domains = {"math": range(300), "code": range(300, 600), "prose": range(600, 700)}
+    rows = lambda *names: [row for name in names for n in domains[name] for row in dflash2.rows(n, domain=name)]
+    count = lambda run: collections.Counter(name for n in run.validated for name in domains if n in domains[name])
+    whole = dflash2(rows("math", "code", "prose"), "old", "whole", "--eval-rows", 70)
+    assert count(whole) == {"math": 30, "code": 30, "prose": 10}
+    first = dflash2(rows("math", "code"), "old", "first", "--eval-rows", 60)
+    second = dflash2(rows("math", "code", "prose"), "first/best", "second", "--eval-rows", 70)
+    assert count(second) == {"math": 30, "code": 30, "prose": 10} and len(second.warnings) == 1  # about "old"
+    assert set(first.validated) <= set(second.validated)
+    dflash2(rows("math"), "old", "all", "--eval-rows", 0)
+    third = dflash2(rows("math", "code"), "all/last", "third", "--eval-rows", 60)
+    assert count(third) == {"code": 30}
+    named, = (line for line in third.warnings if "math" in line)
+    assert "code" not in named
 
 
 def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
@@ -985,20 +1156,66 @@ def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
     second = dflash2(dflash2.singles(range(100)), "first/best", "second", "--eval-rows", 10)
     for run in (first, second):
         assert run.trained and run.validated
-        warning, = (line for line in run.said.splitlines() if "Warning" in line)
-        assert str(tmp_path / "old") in warning
+        warning, = run.warnings
+        assert str(tmp_path / "old") in warning and "--record-split" in warning
 
 
-def test_dflash2_does_not_take_a_new_session_for_an_old_one_with_the_same_tag(dflash2):
-    """Every agent run numbers its sessions from s0000."""
-    sessions = lambda numbers: [r for i, n in enumerate(numbers) for r in dflash2.rows(n, 5, "agent", f"s{i:04d}")]
-    first = dflash2(sessions(range(40)), "old", "first", "--eval-rows", 20)
-    second = dflash2(sessions(range(40, 80)), "first/best", "second", "--eval-rows", 20)
-    same = dflash2(sessions(range(40)), "first/best", "same", "--eval-rows", 20)
-    for run in (first, second, same):
-        assert len(run.validated) == 20 and len(run.trained) == 180
-        assert not set(run.validated) & set(run.trained)
-    assert not set(same.validated) & set(first.trained)
+def test_dflash2_records_the_split_of_an_earlier_run(dflash2, tmp_path):
+    dflash2.before(dflash2.singles(range(2000)), "run")
+    dflash2.monkeypatch.delattr(dflash2.mod, "Teacher")
+    said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split").said
+    assert "trained on 1840 conversations, validated on 160" in said
+    assert sorted(p.name for p in (tmp_path / "run").iterdir()) == ["best", "last"]
+    dflash2.monkeypatch.undo()
+
+
+def test_dflash2_goes_on_from_an_earlier_run_that_was_recorded(dflash2, tmp_path):
+    old = dflash2.before(dflash2.singles(range(2000)), "run")
+    dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split")
+    record = (tmp_path / "run" / "best" / "row_split.npz").read_bytes()
+    second = dflash2(dflash2.singles(range(3000)), "run/best", "second")
+    assert set(old.validated) <= set(second.validated) and not set(second.validated) & set(old.trained)
+    dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", "--seed", 5)
+    assert (tmp_path / "run" / "best" / "row_split.npz").read_bytes() == record
+    with pytest.raises(FileNotFoundError, match="nothing-here"):
+        dflash2(dflash2.singles(range(2000)), "old", "nothing-here", "--record-split")
+    assert not (tmp_path / "nothing-here").exists()
+
+
+def _sessions(dflash2, numbers, side_call=None):
+    """Agent sessions s0000, s0001 and so on, as every agent run numbers its own: five calls each, and one more with a
+    prompt that all sessions share."""
+    for i, n in enumerate(numbers):
+        yield from dflash2.rows(n, 5, "agent", f"s{i:04d}")
+        if side_call:
+            yield from dflash2.rows(side_call, 1, "agent", f"s{i:04d}")
+
+
+@pytest.mark.parametrize("side_call", [None, 999])
+@pytest.mark.parametrize("held", [0, 20])
+def test_dflash2_does_not_take_a_new_session_for_an_old_one_with_the_same_tag(dflash2, held, side_call):
+    old, new = (list(_sessions(dflash2, numbers, side_call)) for numbers in (range(40), range(40, 80)))
+    first = dflash2(old, "old", "first", "--eval-rows", held)
+    second = dflash2([old, new], "first/last", "second", "--eval-rows", 40)
+    main = lambda numbers: {n for n in numbers if n != side_call}
+    assert set(first.validated) <= set(second.validated)
+    assert any(n >= 40 for n in main(second.validated)) and not main(second.validated) & main(first.trained)
+    for run in (first, second):
+        assert not main(run.validated) & main(run.trained)
+    if held:
+        same = dflash2(old, "first/last", "same", "--eval-rows", held)
+        assert same.validated == first.validated and not same.warnings[1:]
+
+
+def test_dflash2_knows_a_session_whose_main_conversation_no_longer_fits(dflash2):
+    """A session with a sub-agent. With a smaller --max-len only the calls of the sub-agent are left."""
+    rows = [r for i in range(20) for r in [*dflash2.rows(i, 9, "agent", f"s{i:04d}"), *dflash2.rows(100 + i, 2, "agent", f"s{i:04d}")]]
+    for r in rows:
+        if r["prompt_ids"][2] < 1100:
+            r["prompt_ids"] = [*r["prompt_ids"][:-2], *[7] * 100, *r["prompt_ids"][-2:]]
+    first = dflash2(rows, "old", "first", "--eval-rows", 20)
+    second = dflash2(rows, "first/best", "second", "--eval-rows", 4, "--max-len", 64)
+    assert min(second.validated) >= 100 and not set(second.validated) & set(first.trained)
 
 
 def test_dflash2_holds_out_the_only_conversation_that_is_new(dflash2):

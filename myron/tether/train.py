@@ -13,10 +13,13 @@ Key v3 upgrades (`--tether-v3`):
   - Unassisted validation (`inject_missing_gt=False`) reporting exact autoregressive Top-16 block
     acceptance length (`expected_tokens_per_cycle == true_al`).
 
-A digest of its tokens decides whether a row is held out for validation, not its place in the corpus. So rows that are
-added later turn no training row into a validation row, unless there are more rows to hold out. Every checkpoint keeps
-the digests of its rows in `row_split.npz`, and a run that starts from a checkpoint does not validate on rows that the
-checkpoint was trained on.
+Every domain gives its share of the validation rows, and all rows of a conversation stay on one side. Every checkpoint
+keeps digests of its conversations in `row_split.npz`. A run that starts from it keeps its validation rows, and is not
+validated on conversations that it was trained on.
+
+A checkpoint from before 2026-12-31 has no such file. A run that starts from one holds rows out by position, as the run
+that made it did: with the same corpus and options these are the same rows. Before a run on another corpus, repeat the
+command that made the checkpoint with `--record-split`, which writes the file.
 """
 
 from __future__ import annotations
@@ -24,16 +27,20 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-import fcntl
 import glob
 import json
 import math
+import multiprocessing
 import os
+import pickle
 import random
 import sys
+import threading
 import time
+from collections import Counter
+from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
@@ -45,7 +52,7 @@ from transformers import AutoTokenizer
 
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
-from myron.contracts.row_split import SPLIT_FILE, RowSplit, hold_out, row_digest
+from myron.contracts.row_split import SPLIT_FILE, RowSplit, digest, hold_out, shares
 from myron.tether.model import (
     Qwen4TetherConfig,
     Qwen4TetherModel,
@@ -240,8 +247,15 @@ _MP_TOK_INSTANCE: Any = None
 _MP_MAX_SEQ_LEN: int = 3072
 
 
+def _end_with_parent() -> None:
+    multiprocessing.parent_process().join()
+    os._exit(1)
+
+
 def _init_mp_tok_worker(model_path: str, max_seq_len: int) -> None:
     global _MP_TOK_INSTANCE, _MP_MAX_SEQ_LEN
+    # The workers of a killed process would stay, and with them its memory, its output pipe and its connections.
+    threading.Thread(target=_end_with_parent, daemon=True).start()
     _MP_TOK_INSTANCE = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
     _MP_MAX_SEQ_LEN = int(max_seq_len)
 
@@ -287,12 +301,13 @@ def tok_cache_key(tok: Any, raw_rows: list[dict[str, Any]], max_seq_len: int) ->
     return h.hexdigest()[:16]
 
 
-def tokenization_id(tok: Any) -> str:
-    """Names what decides a row's token ids besides the row: the code version, the tokenizer and the chat template."""
-    import hashlib
+def conversation_digest(rec: dict[str, Any]) -> int:
+    """Digest of how a conversation starts: its system prompt and its first user turn.
 
-    template = str(getattr(tok, "chat_template", "") or "").encode()
-    return hashlib.sha256(TOK_CACHE_VERSION.encode() + _tokenizer_fingerprint(tok) + template).hexdigest()[:16]
+    Rows that go on in another way, or differ in the effort or the id, are the same conversation.
+    """
+    turns = rec.get("turns") or [{}]
+    return digest(*(json.dumps(text or "").encode() for text in (rec.get("system"), turns[0].get("user"))))
 
 
 def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[Any, ...] | None:
@@ -303,7 +318,7 @@ def _run_mp_tok_worker(rec: dict[str, Any]) -> tuple[Any, ...] | None:
         return ("__error__", str(rec.get("id", "")), f"{type(exc).__name__}: {exc}")
     if res is None:
         return None
-    return (res[0], res[1], rec.get("domain", "prose"), len(rec.get("turns") or []))
+    return (res[0], res[1], rec.get("domain", "prose"), len(rec.get("turns") or []), conversation_digest(rec))
 
 
 def collect_tokenized(items: Any, total: int, log: Callable[[str], None] = print) -> tuple[list[tuple[Any, ...]], list[tuple[str, str]]]:
@@ -325,141 +340,104 @@ def collect_tokenized(items: Any, total: int, log: Callable[[str], None] = print
     return tokenized, errors
 
 
+Row = tuple[list[int], list[bool], str, int, int]  # token ids, assistant mask, domain, turns, conversation digest
+
+
+def tokenized_corpus(cache: Path, raw_rows: list[dict[str, Any]], model_path: str, max_seq_len: int, shared: bool) -> list[Row]:
+    """The rows as token ids: read from `cache`, or tokenized by a process per core and written there.
+
+    A cache that cannot be written is an error only when `shared`, because the other ranks read their rows from it.
+    """
+    if cache.is_file():
+        with open(cache, "rb") as f:
+            rows = pickle.load(f)
+        print(f"[train] Loaded cached tokenized corpus from {cache} ({len(rows)} rows)", flush=True)
+        return rows
+    n_workers = int(os.environ.get("TETHER_TOK_WORKERS", "0")) or min(32, max(1, (os.cpu_count() or 8) - 2))
+    print(f"[train] Building tokenized cache with {n_workers} CPU workers (max_seq_len={max_seq_len})...", flush=True)
+    methods = multiprocessing.get_all_start_methods()
+    # Not a multiprocessing.Pool: that one waits forever for the rows of a worker that was killed.
+    pool = concurrent.futures.ProcessPoolExecutor(
+        max_workers=n_workers,
+        mp_context=multiprocessing.get_context("fork" if "fork" in methods else None),
+        initializer=_init_mp_tok_worker,
+        initargs=(model_path, max_seq_len),
+    )
+    try:
+        rows, _errors = collect_tokenized(
+            pool.map(_run_mp_tok_worker, raw_rows, chunksize=256), len(raw_rows), log=lambda m: print(m, flush=True)
+        )
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+    def dump(path: str) -> None:
+        with open(path, "wb") as f:
+            pickle.dump(rows, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(cache, dump)
+        print(f"[train] Saved tokenized cache to {cache} ({len(rows)} rows)", flush=True)
+    except Exception as exc:
+        if shared:
+            raise
+        print(f"[train] Warning: could not write tok_cache ({exc})", flush=True)
+    return rows
+
+
+TOK_CACHE_DONE = "tether_tok_cache"  # rank 0 sets it to [name of the token cache, error or ""]
 TOK_WAIT_LOG_S = 60.0
-# How long rank 0 may be away before the other ranks give up. NFS can hide a new file for a minute.
-TOK_GONE_S = 90.0
+TOK_VISIBLE_S = 90.0  # NFS can hide a new file for a minute
 
 
-@contextlib.contextmanager
-def _tok_build_lock(cache: Path) -> Iterator[None]:
-    """Rank 0 holds `<cache>.lock` while it builds the token cache, so that the other ranks see whether it is alive.
-
-    A record lock belongs to the process and ends with it. An flock would pass to the forked tokenizer workers, and
-    those can outlive a rank 0 that was killed.
-    """
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    with open(cache.with_suffix(".lock"), "a+", encoding="utf-8") as f:
-        next_log = 0.0
-        while True:
-            try:
-                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except (BlockingIOError, PermissionError):
-                if time.monotonic() >= next_log:
-                    next_log = time.monotonic() + TOK_WAIT_LOG_S
-                    f.seek(0)
-                    print(f"[train] another run ({f.read().strip()}) is building {cache}, waiting for it", flush=True)
-                time.sleep(1.0)
-            except OSError as exc:
-                print(f"[train] Warning: no locks in {cache.parent} ({exc}), other ranks cannot see rank 0 die", flush=True)
-                break
-        f.truncate(0)
-        f.write(f"{os.uname().nodename} pid {os.getpid()}\n")
-        f.flush()
-        yield
+def tell_ranks(store: Any, world_size: int, cache: Path, error: str = "") -> None:
+    """Rank 0 tells the ranks in `wait_for_rank_0` that `cache` is there, or why it is not."""
+    store.set(TOK_CACHE_DONE, json.dumps([cache.name, error]))
+    if error:
+        # The store ends with this process, and another rank may still be reading its rows.
+        with contextlib.suppress(RuntimeError):
+            store.wait([f"{TOK_CACHE_DONE}/{rank}" for rank in range(1, world_size)], timedelta(seconds=30))
 
 
-def _lock_is_held(path: Path) -> bool | None:
-    """Whether a process holds the lock on `path`. None: there is no such file, or it cannot be locked."""
+def wait_for_rank_0(store: Any, rank: int, cache: Path) -> None:
+    """Wait until rank 0 has written `cache`. Raises when it could not, or when it is gone."""
+    begin = said = time.monotonic()
     try:
-        f = open(path, "rb")
-    except OSError:
-        return None
-    with f:
-        try:
-            fcntl.lockf(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except (BlockingIOError, PermissionError):
-            return True
-        except OSError:
-            return None
-    return False
-
-
-def _text_since(path: Path, t: float = 0.0) -> str:
-    """The text of a file written at time `t` or later, else ''."""
-    try:
-        return path.read_text(encoding="utf-8").strip() if path.stat().st_mtime >= t else ""
-    except OSError:
-        return ""
-
-
-def _wait_for_tok_cache(cache: Path, rank: int, started: float) -> None:
-    """Wait until rank 0 has written `cache`. Raises when rank 0 failed, or began to build it and is gone.
-
-    `started` is the time this rank started. A .lock or .failed file from before belongs to an earlier run, so a rank
-    that comes before rank 0 goes on waiting.
-    """
-    lock, failed = cache.with_suffix(".lock"), cache.with_suffix(".failed")
-    begin, next_log, away, seen = time.monotonic(), 0.0, None, False
+        while not store.check([TOK_CACHE_DONE]):
+            time.sleep(1.0)
+            if time.monotonic() - said >= TOK_WAIT_LOG_S:
+                said = time.monotonic()
+                print(f"[train] rank {rank} has waited {said - begin:.0f} s for rank 0 to write {cache}", flush=True)
+        name, error = json.loads(store.get(TOK_CACHE_DONE))
+        store.set(f"{TOK_CACHE_DONE}/{rank}", "read")
+    except RuntimeError as exc:  # rank 0 holds the store, so the connection ends with it
+        raise RuntimeError(f"rank 0 stopped before it had written {cache}") from exc
+    if error:
+        raise RuntimeError(f"rank 0 could not build {cache}: {error}")
+    if name != cache.name:
+        raise RuntimeError(
+            f"rank 0 has written {name}, and rank {rank} needs {cache.name}: every rank needs the same rows, tokenizer "
+            "and --max-seq-len"
+        )
+    begin = time.monotonic()
     while not cache.is_file():
-        now, held = time.monotonic(), _lock_is_held(lock)
-        seen = seen or held is True
-        begun, error = _text_since(lock, started), _text_since(failed, 0.0 if seen else started)
-        # Some shared filesystems show a lock on its own machine only. There, a lock that looks free proves nothing.
-        gone = held is False and (seen or begun.startswith(f"{os.uname().nodename} pid "))
-        if held or not (error or gone):
-            away = None
-        elif away is None:
-            away = now
-        elif now - away >= (3.0 if error else TOK_GONE_S):  # time for another run that needs the same cache to take over
-            if error:
-                raise RuntimeError(f"rank 0 failed to build {cache}: {error}")
-            raise RuntimeError(f"rank 0 ({_text_since(lock)}) was killed or crashed before it had written {cache}")
-        if now >= next_log:
-            next_log = now + TOK_WAIT_LOG_S
-            if held:
-                state = "it is at work"
-            elif away is not None:
-                state = "it has stopped"
-            elif begun:
-                state = "it has begun"
-            else:
-                older = _text_since(failed)
-                state = "it has not begun" + (f", an earlier run failed: {older}" if older else "")
-            print(f"[train] rank {rank} is waiting for rank 0 to write {cache} ({(now - begin) / 60:.0f} min): {state}", flush=True)
+        if time.monotonic() - begin >= TOK_VISIBLE_S:
+            raise FileNotFoundError(f"rank 0 has written {cache}, and rank {rank} does not see it: the ranks share one --cache-dir")
         time.sleep(1.0)
 
 
-Row = tuple[list[int], list[bool], str, int]  # token ids, assistant mask, domain, number of turns
-
-
-def _seen_rows(rows: list[Row], digests: list[int], start: RowSplit, max_seq_len: int) -> set[int]:
-    """Digests of the rows that the weights behind `start` were trained on.
-
-    Another run may have cut its rows at another length, so they are compared at that length. A row that is cut shorter
-    here cannot be compared, and counts as seen.
-    """
-    seen: set[int] = set()
-    for limit in start.trained:
-        known = start.seen(limit)
-        for (ids, mask, *_), d in zip(rows, digests):
-            if len(ids) == max_seq_len < limit:
-                seen.add(d)
-            elif (row_digest(ids[:limit], mask[:limit]) if len(ids) > limit else d) in known:
-                seen.add(d)
-    return seen
-
-
 def split_corpus(
-    rows: list[Row],
-    val_size: int,
-    max_seq_len: int,
-    start: RowSplit,
-    *,
-    resume: bool = False,
-    tokenization: str = "",
-    log: Callable[[str], None] = print,
+    rows: list[Row], val_size: int, start: RowSplit, *, resume: bool = False, log: Callable[[str], None] = print
 ) -> tuple[list[Row], list[Row], RowSplit]:
     """(training rows, validation rows, record) of a run, the same on every rank.
 
-    Validation takes the rows with the smallest digests. Rows of 3,800 tokens and more have a share of their own once
-    there are 64 of them. `start` is the record of the weights the run starts from: a row they were trained on is not
-    validated on. With `resume` the run goes on with the split that `start` describes.
+    Rows of 3,800 tokens and more have a share of the validation rows once there are 64 of them, and every domain has
+    its share of both parts. `start` is the record of the weights the run starts from, see `RowSplit` and `hold_out`.
+    With `resume` the run goes on with the split that `start` describes.
     """
     rng = random.Random(20261210)
     rows = list(rows)
     rng.shuffle(rows)
-    digests = [row_digest(x[0], x[1]) for x in rows]
     val_n = min(val_size, max(24, len(rows) // 20))
     parts: list[tuple[list[int], int]] = [(list(range(len(rows))), val_n)]
     long_rows = [i for i, x in enumerate(rows) if len(x[0]) >= 3800]
@@ -467,34 +445,57 @@ def split_corpus(
         val_long_n = min(48, len(long_rows) // 10, val_n // 5)
         short_rows = [i for i, x in enumerate(rows) if len(x[0]) < 3800]
         parts = [(short_rows, val_n - val_long_n), (long_rows, val_long_n)]
-    by_position = resume and start.by_position
-    if by_position:
+    if start.by_position:
         val = [i for part, n in parts for i in part[:n]]
-        train = [i for part, n in parts for i in part[n:]]
     else:
-        seen: set[int] = set()
-        if resume:
-            held = set(start.validation.tolist())
-        else:
-            seen = _seen_rows(rows, digests, start, max_seq_len)
-            held = set().union(*(hold_out([digests[i] for i in part], n, seen) for part, n in parts))
-        val = sorted((i for i, d in enumerate(digests) if d in held), key=lambda i: digests[i])
-        train = [i for part, _ in parts for i in part if digests[i] not in held]
-        if seen and val_n and not val:
-            raise ValueError(
-                f"none of the {len(rows)} rows is left to validate on: the weights this run starts from were trained "
-                "on them, or on longer versions of them. Add rows they have not seen, or pass --val-size 0"
-            )
-        if seen and len(val) < val_n:
-            log(
-                f"[train] Validation has {len(val)} rows instead of {val_n}: the weights this run starts from were "
-                "trained on the other rows, or on longer versions of them"
-            )
+        held = set(start.validation.tolist())
+        if not resume:
+            stratum = {i: (part_no, rows[i][2]) for part_no, (part, _) in enumerate(parts) for i in part}
+            want: dict[tuple[int, str], int] = {}
+            for part, n in parts:
+                want |= shares(n, Counter(stratum[i] for i in part))
+            seen = set(start.trained.tolist())
+            held = hold_out([(x[4], stratum[i]) for i, x in enumerate(rows)], want, held, seen)
+            n_seen = sum(x[4] in seen for x in rows)
+            if n_seen and val_n and not held:
+                raise ValueError(
+                    f"none of the {len(rows)} rows can be held out for validation: the weights this run starts from were "
+                    f"trained on {n_seen} of them. Add conversations they have not seen, or pass --val-size 0"
+                )
+            if n_seen and (n_held := sum(x[4] in held for x in rows)) < val_n:
+                log(
+                    f"[train] Validation has {n_held} rows instead of {val_n}: the start weights were trained on {n_seen} "
+                    f"of the {len(rows)} rows, and most of the new ones are for training"
+                )
+        val = sorted((i for i, x in enumerate(rows) if x[4] in held), key=lambda i: rows[i][4])
+    in_val = set(val)
+    train = [i for part, _ in parts for i in part if i not in in_val]
     if len(parts) > 1:
         rng.shuffle(train)
-    val_digests, train_digests = [digests[i] for i in val], [digests[i] for i in train]
-    record = start.with_run(val_digests, train_digests, max_seq_len, tokenization, by_position)
+    if val and (missing := {rows[i][2] for i in train} - {rows[i][2] for i in val}):
+        log(f"[train] Warning: no validation rows from {', '.join(sorted(missing))}, so best/ is chosen without them")
+    record = start.with_run((rows[i][4] for i in val), (rows[i][4] for i in train))
     return [rows[i] for i in train], [rows[i] for i in val], record
+
+
+def record_split(split: RowSplit, out_dir: Path, val_rows: list[Row]) -> None:
+    """Write `split` into the checkpoints that an earlier run left in `out_dir`.
+
+    The scores in a checkpoint name the number of its validation rows by domain. Raises when `val_rows` differ, because
+    `split` is then not that of the run.
+    """
+    counts = dict(Counter(x[2] for x in val_rows))
+    for path in sorted({*out_dir.glob("training_meta.json"), *out_dir.glob("*/training_meta.json")}):
+        if path.with_name(SPLIT_FILE).is_file():
+            continue
+        summary = json.loads(path.read_text(encoding="utf-8")).get("val_summary") or {}
+        was = {domain: score["count"] for domain, score in summary.get("by_domain", {}).items()}
+        if was and was != counts:
+            raise ValueError(
+                f"{path.parent} was validated on {was} rows, and this command holds out {counts}: it needs the rows and "
+                "the options of the run that made the checkpoint"
+            )
+    split.save_to_earlier_run(out_dir)
 
 
 class TeacherFeatureCapture:
@@ -1706,8 +1707,10 @@ def main() -> None:
     ap.add_argument("--dp-world-size", type=int, default=1, help="Number of data-parallel GPUs")
     ap.add_argument("--dp-port", type=int, default=29541, help="Localhost port for StatelessProcessGroup NCCL gradient sync")
     ap.add_argument("--compile-student", action="store_true", help="torch.compile static-shape student submodules (.forward) for Blackwell SM120 fusion")
+    ap.add_argument("--record-split", action="store_true", help=f"Repeat the command of a run from before 2026-12-31 with this flag to write {SPLIT_FILE} into the checkpoints in its --output-dir. Nothing is trained")
     args = ap.parse_args()
-    started = time.time()
+    if args.record_split:
+        args.dp_rank, args.dp_world_size = 0, 1
 
     is_master = args.dp_rank == 0
 
@@ -1746,6 +1749,18 @@ def main() -> None:
 
     from vllm import LLM
 
+    dp_pg = None
+    if args.dp_world_size > 1:
+        from vllm.distributed.utils import StatelessProcessGroup
+
+        # Before the corpus is read, because the ranks wait for rank 0 at the store of this group.
+        dp_pg = StatelessProcessGroup.create(
+            host=args.dp_host,
+            port=args.dp_port,
+            rank=args.dp_rank,
+            world_size=args.dp_world_size,
+        )
+
     snap_candidates = (
         glob.glob("/data/hf_cache/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
         + glob.glob("/mnt/Data/cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/*")
@@ -1775,82 +1790,32 @@ def main() -> None:
 
     if is_master:
         print(f"[train] Loaded {len(raw_rows)} unique harvested conversations from {args.harvest_glob}", flush=True)
-    import pickle
     tok_cache_id = tok_cache_key(tok, raw_rows, args.max_seq_len)
-    tok_cache_path = Path(args.cache_dir) / f"tok_cache_{tok_cache_id}_n{len(raw_rows)}_L{args.max_seq_len}.pkl"
-    tok_fail_path = tok_cache_path.with_suffix(".failed")
-    if not is_master:
-        _wait_for_tok_cache(tok_cache_path, args.dp_rank, started)
-    # A single rank has nobody waiting for it, and may be unable to write to the cache directory.
-    with_lock = args.dp_world_size > 1 and not tok_cache_path.is_file()
-    with _tok_build_lock(tok_cache_path) if with_lock else contextlib.nullcontext():
-        if tok_cache_path.is_file():
-            with open(tok_cache_path, "rb") as cf:
-                tokenized = pickle.load(cf)
-            if is_master:
-                print(f"[train] Loaded cached tokenized corpus from {tok_cache_path} ({len(tokenized)} rows)", flush=True)
-        else:
-            # Rank 0 builds and atomically writes the tokenized cache using multi-core Pool (before CUDA init!)
-            import multiprocessing as mp
+    cache = Path(args.cache_dir) / f"tok_rows_{tok_cache_id}_n{len(raw_rows)}_L{args.max_seq_len}.pkl"
+    if dp_pg is not None and not is_master:
+        wait_for_rank_0(dp_pg.store, args.dp_rank, cache)
+    try:
+        # Rank 0 forks the tokenizer processes here, before CUDA is initialized.
+        tokenized = tokenized_corpus(cache, raw_rows, model_path, args.max_seq_len, shared=dp_pg is not None)
+    except Exception as exc:
+        if dp_pg is not None and is_master:
+            tell_ranks(dp_pg.store, args.dp_world_size, cache, f"{type(exc).__name__}: {exc}")
+        raise
+    if dp_pg is not None and is_master:
+        tell_ranks(dp_pg.store, args.dp_world_size, cache)
 
-            n_workers = int(os.environ.get("TETHER_TOK_WORKERS", "0")) or min(32, max(1, (os.cpu_count() or 8) - 2))
-            print(f"[train] Building tokenized cache with {n_workers} CPU workers (max_seq_len={args.max_seq_len})...", flush=True)
-            ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
-            others_wait = args.dp_world_size > 1
-            if others_wait:
-                tok_fail_path.unlink(missing_ok=True)
-            try:
-                # Not a multiprocessing.Pool: that one waits forever for the rows of a worker that was killed.
-                pool = concurrent.futures.ProcessPoolExecutor(
-                    max_workers=n_workers,
-                    mp_context=ctx,
-                    initializer=_init_mp_tok_worker,
-                    initargs=(model_path, args.max_seq_len),
-                )
-                try:
-                    tokenized, _tok_errors = collect_tokenized(
-                        pool.map(_run_mp_tok_worker, raw_rows, chunksize=256),
-                        len(raw_rows),
-                        log=lambda m: print(m, flush=True),
-                    )
-                finally:
-                    pool.shutdown(cancel_futures=True)
-            except BaseException as exc:
-                if others_wait:
-                    # Tell the waiting ranks instead of leaving them polling for a cache that never comes.
-                    tok_fail_path.parent.mkdir(parents=True, exist_ok=True)
-                    tok_fail_path.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
-                raise
-            def dump(path: str) -> None:
-                with open(path, "wb") as cf:
-                    pickle.dump(tokenized, cf, protocol=pickle.HIGHEST_PROTOCOL)
-
-            try:
-                tok_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write(tok_cache_path, dump)
-                print(f"[train] Saved tokenized cache to {tok_cache_path} ({len(tokenized)} rows)", flush=True)
-            except Exception as exc:
-                if not others_wait:
-                    print(f"[train] Warning: could not write tok_cache ({exc})", flush=True)
-                else:
-                    # The other ranks read the corpus from this file only.
-                    tok_fail_path.write_text(f"cache write failed: {exc}\n", encoding="utf-8")
-                    raise
-
-    # Normalize 3-tuples from older caches to 4-tuples `(ids, mask, domain, n_turns)`
-    tokenized_4: list[tuple[list[int], list[bool], str, int]] = [
-        (x[0], x[1], x[2], x[3] if len(x) > 3 else 1) for x in tokenized
-    ]
-    tokenization, start_dir = tokenization_id(tok), args.resume_from or args.warm_start_v2
+    start_dir = args.resume_from or args.warm_start_v2
     resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
     if resume:
         start, was_warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
     else:
-        start = RowSplit.of_checkpoint(start_dir, tokenization) if start_dir else RowSplit()
-    if is_master and start.gap and not resume:
+        start = RowSplit.of_checkpoint(start_dir) if start_dir else RowSplit()
+    if args.record_split:
+        start.by_position = True
+    elif is_master and start.gap and not resume:
         print(
-            f"[train] Warning: validation may contain rows that the start weights were trained on, and the baseline of "
-            f"step 0 is then too high: {start.gap}",
+            f"[train] Warning: validation can have rows that the start weights were trained on, and scores are then too "
+            f"high: {start.gap}. To avoid that, repeat the command that made it with --record-split",
             flush=True,
         )
     elif is_master and resume and start.by_position:
@@ -1858,16 +1823,18 @@ def main() -> None:
             f"[train] Keeping the validation rows of {args.resume_from}, an older run that chose them by position",
             flush=True,
         )
-    train_data_4, val_raw_4, split_record = split_corpus(
-        tokenized_4,
-        args.val_size,
-        args.max_seq_len,
-        start,
-        resume=resume,
-        tokenization=tokenization,
-        log=lambda m: print(m, flush=True) if is_master else None,
+    train_rows, val_rows, split_record = split_corpus(
+        tokenized, args.val_size, start, resume=resume, log=lambda m: print(m, flush=True) if is_master else None
     )
-    val_data = [(x[0], x[1], x[2]) for x in val_raw_4]
+    if dp_pg is not None:
+        splits = dp_pg.all_gather_obj((len(train_rows), split_record.validation.tolist()))
+        if any(s != splits[0] for s in splits):
+            raise RuntimeError(
+                "the ranks hold out different rows: every rank needs the same options, and all files of the checkpoint "
+                f"that the run starts from, {SPLIT_FILE} included"
+            )
+    train_data_4 = [x[:4] for x in train_rows]
+    val_data = [x[:3] for x in val_rows]
     tot_train_toks = sum(len(x[0]) for x in train_data_4)
     tot_asst_toks = sum(sum(x[1]) for x in train_data_4)
     if is_master:
@@ -1881,12 +1848,15 @@ def main() -> None:
             if len(x[0]) >= 3800:
                 long4k_c += 1
         print(
-            f"[train] Tokenized valid={len(tokenized_4)} (train={len(train_data_4)}, val={len(val_data)}, deep_or_multiturn={deep_c}, long_4k_plus={long4k_c}) "
+            f"[train] Tokenized valid={len(tokenized)} (train={len(train_data_4)}, val={len(val_data)}, deep_or_multiturn={deep_c}, long_4k_plus={long4k_c}) "
             f"domains={dom_c} train_toks={tot_train_toks:,} assistant_toks={tot_asst_toks:,}",
             flush=True,
         )
         if not val_data:
             print("[train] No validation rows: latest/ gets the weights, and no step is saved as best/", flush=True)
+    if args.record_split:
+        record_split(split_record, Path(args.output_dir), val_rows)
+        return
 
     if args.max_batch_tokens > 0:
         max_batched = max(16384, args.max_seq_len + 256, args.max_batch_tokens + 1024)
@@ -1988,22 +1958,9 @@ def main() -> None:
         print("[train] Bound factorized PCA-256 target embed/lm_head basis to CandidateSelector", flush=True)
 
     dp_nccl = None
-    if args.dp_world_size > 1:
+    if dp_pg is not None:
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-        from vllm.distributed.utils import StatelessProcessGroup
 
-        dp_pg = StatelessProcessGroup.create(
-            host=args.dp_host,
-            port=args.dp_port,
-            rank=args.dp_rank,
-            world_size=args.dp_world_size,
-        )
-        splits = dp_pg.all_gather_obj((len(train_data_4), split_record.validation.tolist()))
-        if any(s != splits[0] for s in splits):
-            raise RuntimeError(
-                "the ranks hold out different rows: every rank needs the same options, and all files of the checkpoint "
-                f"that the run starts from, {SPLIT_FILE} included"
-            )
         dp_nccl = PyNcclCommunicator(dp_pg, device=device)
         with torch.no_grad():
             for p in model.parameters():

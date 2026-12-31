@@ -16,10 +16,12 @@ Each step:
   4. Held-out metric: alpha_i = sum_c min(p_serve, q_serve) with q_serve the selector
      softmax at T and the 0.9 proposal nucleus (memra's MEMRA_Q4E_PROPOSAL_TOP_P), and the
      expected tokens per round tau, the mean over blocks of 1 + sum_k prod_{i<=k} alpha_i.
-     The held-out rows are whole conversations (agent sessions, where the shard names them), in
-     the data's proportion of domains. A digest of the conversation decides, so they stay held out
-     when shards are added, and none is a conversation that the --init weights were trained on, as
-     far as --init has the row_split.npz that every checkpoint keeps.
+     The held-out rows are whole conversations (agent sessions, where the shard names them), and
+     every domain gives its share. Each checkpoint keeps digests of its conversations in
+     row_split.npz. A run that starts from it keeps its held-out rows and holds out none that it was
+     trained on. A checkpoint from before 2026-12-31 has no such file: repeat the command that made
+     it with --record-split to write one. That does not work for one that was trained with the code
+     of 2026-12-30, which drew the held-out rows in another way.
 """
 
 from __future__ import annotations
@@ -31,16 +33,17 @@ import math
 import os
 import random
 import time
-from collections.abc import Set
+from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
-from myron.contracts.row_split import RowSplit, digest, hold_out, row_digest
+from myron.contracts.row_split import SPLIT_FILE, RowSplit, digest, hold_out, shares
 
 from .model import D2Config, DFlash2, export_state_dict, load_export, param_count
 from .regen import SAMPLING
@@ -49,7 +52,7 @@ MIN_RESPONSE_TOKENS = 16
 
 
 def conversation(prompt: list[int]) -> int:
-    """Key of the conversation a prompt belongs to: its user turn before the first assistant turn.
+    """Digest of the conversation a prompt belongs to: of its user turn before the first assistant turn.
 
     Each further call of an agent re-sends that turn as it was. The rest of the prompt is no safe key: the system
     prompt can carry a per-request value, and the history is rendered without its reasoning or with old tool results
@@ -60,13 +63,13 @@ def conversation(prompt: list[int]) -> int:
     turns = [i for i, t in enumerate(prompt) if t == prompt[0]]
     header = prompt[turns[-1]:turns[-1] + 2]
     k = next(k for k, i in enumerate(turns) if prompt[i:i + 2] == header)
-    return row_digest(prompt[turns[k - 1]:turns[k]] if k else prompt)
+    return digest(np.array(prompt[turns[k - 1]:turns[k]] if k else prompt, dtype=np.int64).tobytes())
 
 
 def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tuple[list[dict], dict[str, int]]:
     """Load regen shards. Returns (rows, counts) where counts says what was cut or dropped and why.
-    A row's "group" is its agent session when the shard names one, else its conversation. Its "conversation" is the key
-    that checkpoints keep. It joins the two, because every agent run numbers its sessions from s0000.
+    A row's "group" is its conversation. All calls of an agent session, where the shard names it, get the conversation
+    that most of them belong to. The name itself says little: every agent run numbers its sessions from s0000.
 
     Rows longer than max_len keep the whole prompt and lose the end of the response. The teacher is
     causal, so every kept position has the same features and next-token target as in the full row,
@@ -80,6 +83,7 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
     A shard below a NEVER-TRAIN marker, or a row marked as held out, raises PermissionError.
     """
     rows = []
+    sessions: dict[tuple, Counter] = {}  # how many calls of a session belong to each conversation
     counts = {"read": 0, "kept": 0, "truncated": 0, "finish_length": 0, "dropped_length_cut": 0,
               "dropped_prompt_too_long": 0, "dropped_short": 0, "finish_missing": 0}
     for f in sorted(glob.glob(pattern)):
@@ -93,6 +97,11 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
                 if row_is_held_out(r):
                     raise PermissionError(f"Training on {f} refused: it has a row marked as held out or never-train")
                 counts["read"] += 1
+                group = conversation(r["prompt_ids"])
+                if r.get("session"):
+                    calls = sessions.setdefault((f, r["session"]), Counter())
+                    calls[group] += 1
+                    group = (f, r["session"])
                 finish = r.get("finish")
                 if finish is None:
                     counts["finish_missing"] += 1
@@ -113,12 +122,11 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
                 if truncated:
                     resp = resp[: max_len - p0]
                     counts["truncated"] += 1
-                group = key = conversation(r["prompt_ids"])
-                if r.get("session"):
-                    tag = str(r["session"]).encode()
-                    group, key = digest(tag), digest(tag, key.to_bytes(8, "big"))
                 rows.append({"ids": r["prompt_ids"] + resp, "p0": p0, "thinking": bool(r["thinking"]),
-                             "domain": r.get("domain"), "group": group, "conversation": key})
+                             "domain": r.get("domain"), "group": group})
+    for r in rows:
+        if calls := sessions.get(r["group"]):
+            r["group"] = max(calls, key=lambda c: (calls[c], c))
     counts["kept"] = len(rows)
     counts["conversations"] = len({r["group"] for r in rows})
     if counts["read"] == 0:
@@ -126,29 +134,20 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
     return rows, counts
 
 
-def split_held(rows: list[dict], n: int, rng: random.Random,
-               trained: Set[int] = frozenset()) -> tuple[list[dict], list[dict]]:
-    """(held, train): each domain holds out whole groups until it has given its share of n rows.
+def split_held(rows: list[dict], n: int, rng: random.Random, start: RowSplit) -> tuple[list[dict], list[dict]]:
+    """(held, train): whole conversations, from each domain its share of n rows. See `hold_out` for what the record of
+    the start weights changes.
 
-    By domain, because a draw over all groups often misses the few agent sessions among thousands of single prompts.
-    The digests of the groups decide which ones. A group with a conversation in `trained` is not held out, and at least
-    one group of each domain trains.
+    By domain, because a draw over all conversations often misses the few agent sessions among thousands of single
+    prompts.
     """
-    domain: dict = {}  # of a group: that of its first row
-    for r in rows:
-        domain.setdefault(r["group"], r["domain"])
-    domains: dict = {}  # the groups of a domain, one entry per row
-    for r in rows:
-        domains.setdefault(domain[r["group"]], []).append(r["group"])
-    seen = {r["group"] for r in rows if r["conversation"] in trained}
-    held: set[int] = set()
-    for groups in domains.values():
-        train_on = seen.intersection(groups) or {max(groups)}
-        held |= hold_out(groups, n * len(groups) / len(rows), train_on)
+    seen = set(start.trained.tolist())
+    held = hold_out([(r["group"], r["domain"]) for r in rows], shares(n, Counter(r["domain"] for r in rows)),
+                    set(start.validation.tolist()), seen)
     if n and not held:
-        raise ValueError(f"--eval-rows {n}: none of the {len(rows)} rows can be held out; there are {len(domain)} "
-                         f"conversations in {len(domains)} domains, each domain needs one to train on, and the --init "
-                         f"weights were trained on {len(seen)}. Add rows, or pass --eval-rows 0")
+        raise ValueError(f"--eval-rows {n}: none of the {len(rows)} rows can be held out: a domain needs a conversation to "
+                         f"train on, and the --init weights were trained on {sum(r['group'] in seen for r in rows)} rows. "
+                         "Add conversations, or pass --eval-rows 0")
     train = [r for r in rows if r["group"] not in held]
     rng.shuffle(train)
     return sorted((r for r in rows if r["group"] in held), key=lambda r: r["group"]), train
@@ -524,12 +523,16 @@ def main() -> None:
     ap.add_argument("--memra-ckpt", default="")
     ap.add_argument("--memra-env", default="", help="space-separated KEY=VALUE serving env for the teacher")
     ap.add_argument("--memra-dir", default="/dev/shm/d2teacher")
+    ap.add_argument("--record-split", action="store_true",
+                    help=f"repeat the command of a run from before 2026-12-30 with this flag to write {SPLIT_FILE} "
+                         "into the checkpoints in its --out; nothing is trained")
     args = ap.parse_args()
 
     from safetensors.torch import load_file, save_file
 
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    if not args.record_split:
+        out.mkdir(parents=True, exist_ok=True)
     cfg = D2Config.from_json(Path(args.init) / "config.json")
     if not getattr(cfg, "causal", True):
         raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
@@ -538,14 +541,21 @@ def main() -> None:
           flush=True)
     rng = random.Random(args.seed)
     start = RowSplit.of_checkpoint(args.init)
+    if args.record_split:
+        rng.shuffle(rows)
+        n = args.eval_rows
+        start.with_run((r["group"] for r in rows[:n]), (r["group"] for r in rows[n:])).save_to_earlier_run(out)
+        return
     if start.gap:
-        print(f"[d2] Warning: the held-out rows may contain rows that the --init weights were trained on, and the "
-              f"baseline tau is then too high: {start.gap}", flush=True)
-    held, rows = split_held(rows, args.eval_rows, rng, start.seen())
-    if start.trained and len(held) < args.eval_rows:
-        print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: the --init weights were trained on the "
-              "others", flush=True)
-    split = start.with_run((r["conversation"] for r in held), (r["conversation"] for r in rows))
+        print(f"[d2] Warning: the held-out rows can be rows that the --init weights were trained on, and tau is then too "
+              f"high: {start.gap}. If this trainer made it, repeat its command with --record-split first", flush=True)
+    held, rows = split_held(rows, args.eval_rows, rng, start)
+    if len(start.trained) and len(held) < args.eval_rows:
+        print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: the --init weights were trained on others, "
+              "and most of the new ones are for training", flush=True)
+    if held and (missing := {str(r["domain"]) for r in rows} - {str(r["domain"]) for r in held}):
+        print(f"[d2] Warning: no held-out rows from {', '.join(sorted(missing))}", flush=True)
+    split = start.with_run((r["group"] for r in held), (r["group"] for r in rows))
     eval_batches = pack(held, args.budget)
     if args.memra_bin:
         env = dict(kv.split("=", 1) for kv in args.memra_env.split())
