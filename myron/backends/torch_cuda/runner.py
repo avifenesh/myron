@@ -89,6 +89,28 @@ def _atomic_torch_save(value: Any, path: Path) -> None:
         cleanup.pop_all()
 
 
+def _drop_replayed_steps(path: Path, step: int) -> None:
+    """Take the step records after `step` out of a log. A run that resumes there logs those steps again."""
+
+    def replayed(line: str) -> bool:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return False
+        return isinstance(record, dict) and record.get("event") == "step" and record.get("step", 0) > step
+
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    kept = [line for line in lines if not replayed(line)]
+    if len(kept) == len(lines):
+        return
+    part = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    with part.open("w", encoding="utf-8") as stream:
+        stream.writelines(line + "\n" for line in kept)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(part, path)
+
+
 def _resume_signature(
     recipe: TaskRecipe[Any, Any],
     cfg: RunConfig,
@@ -874,6 +896,8 @@ class CudaEngineRunner:
                     torch.cuda.reset_peak_memory_stats()
                 eval_seconds_total += time.perf_counter() - t_ev0
 
+            if dctx.is_main and step > 0:
+                _drop_replayed_steps(log_path, step)
             # Line by line on disk, so that a healthy run does not look hung.
             log_ctx = log_path.open("a", encoding="utf-8", buffering=1) if dctx.is_main else contextlib.nullcontext(None)
             with log_ctx as log_f:

@@ -92,7 +92,7 @@ FP8 moves the loss no more than another random start does, and the held-out loss
 
 The curves cover rank 16 without a contrast. With a contrast FP8 stays off, because it failed on 24 rows too.
 
-**The training log is on disk after every step.** It was buffered before, and three healthy runs looked hung for 10 to 14 minutes.
+**The training log is on disk after every step.** It was buffered before, and three healthy runs looked hung for 10 to 14 minutes. A killed run now leaves step records past its last checkpoint. The run that resumes there takes them out and logs those steps again.
 
 ## 2026-12-31 20:00 Jerusalem · Slice 21 · A review finds eight holes around the training loop
 

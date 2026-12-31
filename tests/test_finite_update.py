@@ -121,6 +121,22 @@ def test_every_step_is_on_disk_before_the_next_begins(tmp_path):
     assert [s for s in seen if s[0]] == [(1, [1]), (2, [1, 2]), (3, [1, 2, 3])]
 
 
+def test_a_resume_replaces_only_the_steps_it_runs_again(tmp_path):
+    cfg = config(tmp_path)
+    run(replace(cfg, stop_at_step=1), Trial())
+    log = tmp_path / "log.jsonl"
+    first = log.read_text()
+    log.write_text(first + '{"event": "step", "step": 2, "loss": 9.0}\n{"event": "eval", "step": 2}\ncut off')
+    run(cfg, Trial())
+    lines = log.read_text().splitlines()
+    assert lines[:3] == [*first.splitlines(), '{"event": "eval", "step": 2}', "cut off"]
+    assert [json.loads(line)["step"] for line in lines[3:]] == [2, 3]
+    whole = log.read_text()
+    (tmp_path / "ckpt/latest/trainer_state.pt").unlink()
+    run(cfg, Trial())  # Without a checkpoint nothing says that the old records are replayed.
+    assert log.read_text().startswith(whole)
+
+
 @pytest.mark.parametrize("fault", ["derivative", "loss", "nan", "norm"])
 @pytest.mark.parametrize("clip", [0.0, 1.0])
 @pytest.mark.parametrize("microbatch", [1, 2])
