@@ -932,9 +932,43 @@
    "rms_error_on_the_first_token": 1.142
   }
  },
+ "gate_with_the_final_start": {
+  "what": "Pairs that are not public, LoRA rank 64, texts of at most 288 tokens, FP8 backward, all drawn units, none left out. The largest figure over the splits tried: five at 0.6B, two at 1.7B and 4B.",
+  "ce": {
+   "0.6B": {
+    "max_nats": 0.0074,
+    "grad_error": 0.061
+   },
+   "1.7B": {
+    "max_nats": 0.0141,
+    "grad_error": 0.06
+   },
+   "4B": {
+    "max_nats": 0.0075,
+    "grad_error": 0.065
+   }
+  },
+  "dpo": {
+   "0.6B": {
+    "max_nats": 0.0075,
+    "grad_error": 0.115
+   },
+   "1.7B": {
+    "max_nats": 0.0056,
+    "grad_error": 0.092
+   },
+   "4B": {
+    "max_nats": 0.0053,
+    "grad_error": 0.076
+   }
+  },
+  "peak_gib": {
+   "1.7B": 17.9,
+   "4B": 36.2
+  }
+ },
  "open": [
   "speed and gate with the final start on public text",
-  "ce and dpo at 1.7B and 4B on a card",
   "full fine-tuning with fp32 weights on a card"
  ]
 }

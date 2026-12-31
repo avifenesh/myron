@@ -1056,8 +1056,8 @@
               <td><a href="#slice21-author-writer"><code>pair_specialist_pro6000.json</code></a></td>
               <td class="col-ours">RTX PRO 6000 Blackwell</td>
               <td>96 GB</td>
-              <td>Small models that tell two authors apart, in progress. On 308 pairs of public text the classifier trains at up to 73,917 tokens/s at 0.6B and 13,768 at 4B. The gate refused the models of single authors at 1.7B and 4B. The cause is fixed and has not run again on a card with public text.</td>
-              <td><code>1fc13c6bb34c...</code></td>
+              <td>Small models that tell two authors apart, in progress. On 308 pairs of public text the classifier trains at up to 73,917 tokens/s at 0.6B and 13,768 at 4B. The gate refused the models of single authors at 1.7B and 4B. With the cause fixed they pass on pairs that are not public. The speed after the fix is still open.</td>
+              <td><code>21c584b9a144...</code></td>
             </tr>
             <tr>
               <td><a href="#glimmer-dflash2-q24"><code>glimmer_dflash2_q24_cuda.json</code></a></td>
@@ -1984,8 +1984,8 @@
           <p>Then the gate refused it from another adapter, with an error of 0.475. One row of 32 held 94% of that. The gradients of its six candidates largely cancel, and noise as small as bf16 rounding turns what is left, even in plain fp32. Such a row cannot judge the fast path. When the gate fails on all rows, it now finds these rows on the fp32 reference alone and judges the rest. Three draws of 32 rows then passed at 0.111 or less. Runs with planted wrong positions were still refused.</p>
           <p>For a fresh adapter, start the search for a learning rate at 1.5e-4. For one that is already trained, start ten times lower. Choose with rows that were held back from training. This comes from one search and has no receipt.</p>
           <p>Four cards train at up to 19,075 tokens per second without a contrast and 10.87 rows per second with one. After ten updates with a contrast, their adapter was 20% of the distance moved away from that of one card. The same command run twice on one card ended 21% apart, so this is rounding.</p>
-          <p>A second command, <code>myron pair-specialist</code>, trains small models on pairs of texts by two authors: one model per author, preference training from there, and a classifier. The gate refused the models of single authors at 1.7B and 4B. The error sat on the first token of short texts, which was predicted from the very first position. A line break after the start token fixes it at 0.6B on a CPU: the worst error fell from 0.158 nats to 0.022.</p>
-          <p>Open: loss curves with a contrast, the final gate and the new start on a GPU with public text, and full fine-tuning of the small models. Copied prefixes stay the default until those curves are in.</p>
+          <p>A second command, <code>myron pair-specialist</code>, trains small models on pairs of texts by two authors: one model per author, preference training from there, and a classifier. The gate refused the models of single authors at 1.7B and 4B. The error sat on the first token of short texts, which was predicted from the very first position. A line break after the start token fixes it at 0.6B on a CPU: the worst error fell from 0.158 nats to 0.022. On a GPU, all three sizes then passed with FP8 on pairs that are not public.</p>
+          <p>Open: loss curves with a contrast, the final gate on a GPU, the speed with the new start, and full fine-tuning of the small models. Copied prefixes stay the default until those curves are in.</p>
         </article>
         <article class="journal-entry" id="slice17-flash-checks">
           <div class="journal-meta">
