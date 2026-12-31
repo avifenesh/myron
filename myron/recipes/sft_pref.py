@@ -150,8 +150,8 @@ def token_mean_logprob_slice(
 
     Score: mean log-probability over every supervised target token of the slice (total NLL over
     total tokens, so batches weigh by their tokens). Count: the number of examples, the unit
-    ValDeltaGate's small-slice cutoff is in. A slice with no supervised token scores NaN, which
-    the gate treats as a breach.
+    ValDeltaGate's small-slice cutoff is in, or 0 when the slice has no supervised token. Such a slice
+    scores NaN, which stops a run at step 0 (`check_slices_measured`).
     """
     dev = lm_head_weight.device
     total_nll = 0.0
@@ -178,7 +178,7 @@ def token_mean_logprob_slice(
         n_tokens += n_valid
     # Negate NLL so higher_is_better=True (-NLL == mean token log-probability) works uniformly
     mean_logp = -(total_nll / n_tokens) if n_tokens > 0 else float("nan")
-    return SliceMetric(score=mean_logp, count=n_examples)
+    return SliceMetric(score=mean_logp, count=n_examples if n_tokens else 0)
 
 
 def compute_smpo_loss(
@@ -439,8 +439,7 @@ class SftPreferenceRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
-        """Token-weighted mean log-probability of supervised targets; count is the number of
-        examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
+        """Token-weighted mean log-probability of supervised targets, see `token_mean_logprob_slice`."""
         if self.slice_evaluator is not None:
             return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None

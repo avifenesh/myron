@@ -240,8 +240,7 @@ class OfflineTopKDistillRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
-        """Token-weighted mean log-probability of supervised targets; count is the number of
-        examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
+        """Token-weighted mean log-probability of supervised targets, see `token_mean_logprob_slice`."""
         if self.slice_evaluator is not None:
             return self.slice_evaluator(state.model, slice_name, batches)
         assert state.extra is not None

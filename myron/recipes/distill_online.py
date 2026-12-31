@@ -494,8 +494,7 @@ class OnlineOnPolicyDistillRecipe:
     def evaluate_slice(
         self, state: TorchTrainState, slice_name: str, batches: Iterable[SftBatch]
     ) -> SliceMetric:
-        """Token-weighted mean log-probability of supervised targets; count is the number of
-        examples. A slice with no supervised token scores NaN, which the gate treats as a breach."""
+        """Token-weighted mean log-probability of supervised targets, see `token_mean_logprob_slice`."""
         assert state.extra is not None
         return token_mean_logprob_slice(
             state.extra["backbone_fn"],

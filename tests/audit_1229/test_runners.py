@@ -1020,3 +1020,29 @@ def test_lora_merge_names_the_tensor_that_is_not_finite(key, bad):
         uniform_swa_soup([pair, broken])
     with pytest.raises(ValueError, match=f"{key}.*NaN"):
         layerwise_wise_ft(pair, broken, {"g": 0.5}, lambda k: "g")
+
+
+@needs_torch
+@pytest.mark.parametrize("name", ["SFT", "GRPO", "offline distillation", "online distillation"])
+def test_a_slice_in_which_no_token_counts_has_nothing_to_score(name):
+    """Its rows were counted, so the run went on, and the gate held every checkpoint of it."""
+    from types import SimpleNamespace
+
+    from myron.contracts.val_delta import check_slices_measured
+    from myron.recipes.distill_offline import OfflineTopKDistillRecipe
+    from myron.recipes.distill_online import OnlineOnPolicyDistillRecipe
+    from myron.recipes.rl_grpo import OnlineGrpoRecipe
+    from myron.recipes.sft_pref import SftBatch, SftPreferenceRecipe
+
+    recipe = {"SFT": SftPreferenceRecipe, "GRPO": OnlineGrpoRecipe, "offline distillation": OfflineTopKDistillRecipe,
+              "online distillation": OnlineOnPolicyDistillRecipe}[name]
+    embed, head = nn.Embedding(8, 4), torch.ones(8, 4)
+    state = SimpleNamespace(model=None, extra={"backbone_fn": embed, "lm_head_weight": head})
+    ids = torch.arange(8).view(2, 4)
+    batch = lambda supervised: SftBatch(input_ids=ids, labels=ids if supervised else torch.full_like(ids, -100))
+    score = lambda *batches: recipe.evaluate_slice(SimpleNamespace(slice_evaluator=None, chunk_size=8), state, "a", batches)
+    whole = score(batch(True), batch(False))
+    assert whole.count == 4 and whole.score == score(batch(True)).score
+    check_slices_measured({"whole": whole})
+    with pytest.raises(ValueError, match="nothing to score in prompts,"):
+        check_slices_measured({"whole": whole, "prompts": score(batch(False), batch(False))})
