@@ -65,8 +65,8 @@ class MultiDepthSpanReadout(nn.Module):
         self.depths = tuple(int(d) for d in depths)
         self.drop_first_token = bool(drop_first_token)
         # Which token drop_first_token leaves out. Until 31 December 2026 it was the one in column 0, so that a row padded
-        # on the left lost none. False keeps that for a head trained on such rows: load_signature_pretrained sets it.
-        self.first_token_of_row = True
+        # on the left lost none. A state dict from then does not have this buffer, and a head keeps the older rule with it.
+        self.register_buffer("first_token_of_row", torch.tensor(True))
         self.include_cadence_std = bool(include_cadence_std)
         self.include_discourse_pool = bool(include_discourse_pool)
 
@@ -98,6 +98,11 @@ class MultiDepthSpanReadout(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.out_dim = hidden_size * (len(self.depths) + 4 + extra_blocks)
 
+    def _load_from_state_dict(self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> None:
+        if f"{prefix}attn_scorer.weight" in state_dict:
+            state_dict.setdefault(f"{prefix}first_token_of_row", torch.tensor(False))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def forward(
         self,
         hidden_states: Sequence[Tensor],
@@ -117,10 +122,11 @@ class MultiDepthSpanReadout(nn.Module):
         if self.drop_first_token and mask.shape[1] >= 4:
             lengths = mask.sum(dim=1)
             can_drop = (lengths >= 3.0).unsqueeze(1)
-            if self.first_token_of_row:
-                first = (mask > 0.0) & (mask.cumsum(dim=1) == 1.0)
-            else:
-                first = torch.arange(mask.shape[1], device=mask.device) == 0
+            first = torch.where(
+                self.first_token_of_row,
+                (mask > 0.0) & (mask.cumsum(dim=1) == 1.0),
+                torch.arange(mask.shape[1], device=mask.device) == 0,
+            )
             content_mask = mask.masked_fill(first & can_drop, 0.0)
         else:
             content_mask = mask

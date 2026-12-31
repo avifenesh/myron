@@ -867,7 +867,7 @@ def test_reload_restores_the_exported_expert_adapter(tmp_path: Path, olmoe_dir: 
     fresh = _classifier(olmoe_dir, **{"lora_r": 4, "lora_alpha": 8.0, **rebuilt})
     n = load_signature_pretrained(fresh, save_signature_pretrained(clf, tmp_path / "out"))
 
-    assert n == sum(p.requires_grad for p in clf.parameters())
+    assert n == sum(p.requires_grad for p in clf.parameters()) + 1  # and which first token the readout leaves out
     for got, want in zip(_experts_of(fresh), _experts_of(clf), strict=True):
         for setting in ("rank", "alpha", "use_rslora", "scaling"):
             assert getattr(got, setting) == getattr(want, setting), setting
@@ -992,7 +992,9 @@ def test_an_export_keeps_the_rule_its_head_was_trained_with(tmp_path: Path, olmo
     head = out / "signature_head.safetensors"
     new = _classifier(olmoe_dir, lora_r=4)
     load_signature_pretrained(new, out)
-    save_file(load_file(head), head)  # as it was written before
+    before = load_file(head)
+    del before["readout.first_token_of_row"]
+    save_file(before, head)
     old = _classifier(olmoe_dir, lora_r=4)
     load_signature_pretrained(old, out)
     assert _same(_outputs(old), _outputs(new))
@@ -1007,6 +1009,22 @@ def test_an_export_keeps_the_rule_its_head_was_trained_with(tmp_path: Path, olmo
         again = _classifier(olmoe_dir, lora_r=4)
         load_signature_pretrained(again, save_signature_pretrained(clf, tmp_path / "again"))
         assert torch.equal(_on_left_padded_rows(again), _on_left_padded_rows(clf))
+
+
+def test_an_export_keeps_the_sub_centre_temperature_of_its_head(tmp_path: Path, olmoe_dir: Path) -> None:
+    """The scores depend on it. A classifier built with one of its own keeps that, and an older export does not name it."""
+    built = lambda temp: _classifier(olmoe_dir, lora_r=0, sub_centers=3, subcenter_temp=temp)
+    clf = built(0.12)
+    out = save_signature_pretrained(clf, tmp_path / "out")
+    fresh, other = built(0.0), built(0.2)
+    for model in (fresh, other):
+        load_signature_pretrained(model, out)
+    assert _same(_outputs(fresh), _outputs(clf)) and (fresh.head.subcenter_temp, other.head.subcenter_temp) == (0.12, 0.2)
+    head = out / "signature_head.safetensors"
+    save_file(load_file(head), head)
+    older = built(0.0)
+    load_signature_pretrained(older, out)
+    assert older.head.subcenter_temp == 0.0 and not _same(_outputs(older), _outputs(clf))
 
 
 def test_the_loader_builds_the_parts_of_the_head_that_the_loss_weights_need(olmoe_dir: Path) -> None:

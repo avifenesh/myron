@@ -1486,8 +1486,8 @@ _EXPORT_FILES = (
 _COMMITTED = ".signature_export"
 # safetensors metadata key: the settings of every expert bank's LoRA, as JSON by module name.
 _EXPERT_LORA_SETTINGS = "myron_moe_lora"
-# safetensors metadata key: MultiDepthSpanReadout.first_token_of_row, "true" or "false". Older exports do not have it.
-_FIRST_TOKEN_OF_ROW = "myron_first_token_of_row"
+# safetensors metadata key: OrthogonalSignatureHead.subcenter_temp, which the scores depend on. Older exports do not have it.
+_SUBCENTER_TEMP = "myron_subcenter_temp"
 
 
 def save_signature_pretrained(
@@ -1562,8 +1562,9 @@ def _write_signature_export(
     head_tensors: dict[str, Tensor] = {}
     for prefix, sub in (("readout", classifier.readout), ("head", classifier.head)):
         for k, v in sub.state_dict().items():
-            head_tensors[f"{prefix}.{k}"] = v.detach().cpu().float().contiguous()
-    metadata = {"format": "pt", _FIRST_TOKEN_OF_ROW: json.dumps(classifier.readout.first_token_of_row)}
+            v = v.detach().cpu()
+            head_tensors[f"{prefix}.{k}"] = (v.float() if v.is_floating_point() else v).contiguous()
+    metadata = {"format": "pt", _SUBCENTER_TEMP: json.dumps(classifier.head.subcenter_temp)}
     save_file(head_tensors, str(out / _HEAD_FILE), metadata=metadata)
 
 
@@ -1649,8 +1650,8 @@ def load_signature_pretrained(
 
     The adapters come back as they were exported: rank, alpha, rsLoRA setting and dropout are the export's, whatever
     the classifier was built with (an older export that does not say takes the classifier's for the experts, with a
-    warning). LoRA that the export does not cover may stay only while it is untrained. An export from before
-    31 December 2026 also brings the rule its head was trained with, `readout.first_token_of_row = False`.
+    warning). LoRA that the export does not cover may stay only while it is untrained. A classifier built without
+    `subcenter_temp` takes that of the export.
     """
     from myron.hf import load_peft_pretrained
 
@@ -1713,6 +1714,7 @@ def load_signature_pretrained(
     classifier.readout.load_state_dict(readout_sd, strict=True)
     classifier.head.load_state_dict(ortho_sd, strict=True)
     with safe_open(str(head_path), framework="pt", device="cpu") as f:
-        classifier.readout.first_token_of_row = json.loads((f.metadata() or {}).get(_FIRST_TOKEN_OF_ROW, "false"))
+        temp = json.loads((f.metadata() or {}).get(_SUBCENTER_TEMP, "0.0"))
+    classifier.head.subcenter_temp = classifier.head.subcenter_temp or temp
     loaded += len(readout_sd) + len(ortho_sd)
     return loaded
