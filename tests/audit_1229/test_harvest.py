@@ -5,6 +5,7 @@ The real harvester, client, readers and myron harvest, with a small teacher in p
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import io
 import itertools
@@ -493,6 +494,82 @@ def test_a_call_that_is_cut_counts_with_a_few_words_too(silent_server, chunks):
     assert receipt.stopped_reason == "deadline" and receipt.total_api_calls == 1 and receipt.total_completion_tokens >= 1
 
 
+TOKEN = b"data: " + json.dumps({"choices": [{"delta": {"content": "391"}}]}).encode() + b"\n\n"
+
+
+@pytest.mark.parametrize("line", [b": keep-alive\n\n", TOKEN], ids=["a comment", "its first token"])
+def test_a_call_counts_when_the_first_line_after_the_cut_ends_it(silent_server, line):
+    """The server had the prompt. Some send comments while a request is in the queue."""
+
+    def serve():
+        connection, _ = silent_server.accept()
+        connection.recv(65536)
+        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        run._stop_now_event.wait(30)
+        with contextlib.suppress(OSError):
+            connection.sendall(line)
+        connection.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    teacher = hv.OpenAICompatibleHarvestClient(silent_server.url, "key", "teacher")
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, deadline_seconds=0.6)
+    run = hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=policy)
+    receipt = run.harvest(_items(1))[1]
+    asked = (len("sys") + len("question 0?")) // 4
+    assert (receipt.stopped_reason, receipt.total_api_calls, receipt.total_prompt_tokens) == ("deadline", 1, asked)
+
+
+@pytest.mark.parametrize("answer, counts", [
+    (b"", 1),
+    (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n", 1),
+    (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", 0),
+    (None, 0),
+], ids=["silence", "headers only", "an error", "no server"])
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "one piece"])
+def test_a_call_that_its_own_timeout_ends_counts_once_the_server_has_it(silent_server, answer, counts, streams):
+    def serve():
+        connection, _ = silent_server.accept()
+        connection.recv(65536)
+        connection.sendall(answer)
+        ended.wait(30)
+        connection.close()
+
+    ended = threading.Event()
+    if answer is not None:
+        threading.Thread(target=serve, daemon=True).start()
+    else:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            silent_server.url = f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
+    teacher = hv.OpenAICompatibleHarvestClient(silent_server.url, "key", "teacher", timeout_s=0.5, max_http_retries=1, use_streaming=streams)
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, temperature_ladder=(0.0,))
+    receipt = hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(1))[1]
+    ended.set()
+    asked = (len("sys") + len("question 0?")) // 4
+    assert (receipt.call_failed, receipt.total_api_calls, receipt.total_prompt_tokens) == (1, counts, counts * asked)
+
+
+@pytest.mark.parametrize("hedge_after_s", [0.0, 0.2])
+def test_a_straggler_is_cut_when_its_answer_comes_in_one_piece(tmp_path, hedge_after_s):
+    """A stop waits for such an answer, but here somebody asked for the worker."""
+
+    class Whole(Teacher):
+        use_streaming = False
+
+    def reply(messages, cancel):
+        time.sleep(20 if messages[1]["content"] == "question 0?" else 0.05)
+        return SOLVED
+
+    control = tmp_path / "control.json"
+    threading.Timer(1.0, lambda: control.write_text('{"action": "cancel_stragglers", "straggler_cutoff_s": 0.5}')).start()
+    policy = hv.HarvestPolicyConfig(max_concurrency=2, control_path=control, hedge_after_s=hedge_after_s)
+    run = hv.VerifiedDistillHarvester(Whole(reply), _ends_with_391, lambda *a: "retry", policy=policy)
+    start = time.monotonic()
+    receipt = run.harvest(_items(4))[1]
+    assert time.monotonic() - start < 8
+    assert (receipt.verified_admitted, receipt.deferred_by_deadline_or_budget, receipt.stopped_reason) == (3, 1, "completed")
+    assert receipt.total_api_calls == 4 + (hedge_after_s > 0) and "n=1" in " ".join(receipt.control_events_applied)
+
+
 def test_a_heartbeat_that_fails_once_does_not_switch_off_the_deadline():
     beats = itertools.count(1)
 
@@ -619,6 +696,22 @@ def test_a_call_that_lost_and_does_not_stream_counts_with_its_prompt(policy, sen
     asked = (len("sys") + len("question 0?")) // 4 * sent
     assert trace.verified and (trace.api_calls, trace.completion_tokens, trace.prompt_tokens) == (1 + sent, 100, 10 + asked)
     assert time.monotonic() - start < 8
+
+
+def test_a_call_that_lost_and_comes_back_later_counts_once():
+    """The client does not say when it sends a request. The first answer comes while the second one is compacted."""
+
+    class Whole(Teacher):
+        use_streaming = False
+
+        def complete(self, messages, *, cancel_event=None, **_):
+            self.calls.append(messages[1]["content"])
+            time.sleep((0.9, 0.1, 1.2)[len(self.calls) - 1])
+            return hv.ChatCompletionResult(content=SOLVED, model_used="teacher", prompt_tokens=10, completion_tokens=100)
+
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, hedge_after_s=0.3, cot_max_words=5)
+    (trace,), _ = hv.VerifiedDistillHarvester(Whole(None), _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(1))
+    assert trace.verified and (trace.api_calls, trace.prompt_tokens, trace.completion_tokens) == (3, 30, 300)
 
 
 def test_replies_that_the_client_cuts_count_towards_the_token_limit(server):

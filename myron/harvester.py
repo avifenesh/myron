@@ -93,6 +93,13 @@ class ThinkingBudgetExceeded(RuntimeError):
 
 
 class ChatCompletionClient(Protocol):
+    """What the harvester calls.
+
+    A client whose `complete` also has a `cancel_event` gets the other arguments of OpenAICompatibleHarvestClient.complete
+    too. If it names `progress_hook`, it has to call it with 0 each time that a request goes out, and with the tokens so
+    far, at least 1, once the server has the request. The receipt counts a call that was cut by what the hook has heard.
+    """
+
     def complete(
         self,
         messages: Sequence[Mapping[str, str]],
@@ -598,6 +605,7 @@ class OpenAICompatibleHarvestClient:
                         finish_reason = ""
                         sse_usage: dict[str, Any] = {}
                         with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+                            est_stream_toks = 1  # the server has the prompt, so the call counts from here on
                             for raw_ln in resp:
                                 if cancel_event is not None and cancel_event.is_set():
                                     raise InterruptedError("harvest_stream_cancelled")
@@ -791,7 +799,8 @@ class OpenAICompatibleHarvestClient:
                     with self._lock:
                         self._stats[model_id].timeouts_or_cutoffs += 1
                     # Fail over immediately to next model in cascade on stream cutoff or socket timeout!
-                    if isinstance(e, TimeoutError):
+                    if isinstance(e, TimeoutError):  # after the request went out: a connection that fails is a URLError
+                        est_stream_toks = est_stream_toks or 1
                         break
                     _back_off((1.3 ** attempt) + random.uniform(0.05, 0.25), cancel_event)
                 finally:
@@ -990,8 +999,8 @@ class HarvestTelemetryReceipt:
     session_items: int = 0  # items that got their result in this call
     cached_items: int = 0  # items that the cache answered
     session_api_calls: int = 0  # teacher calls, compactions of cached traces included
-    # A call that was cut, by a hedge that won, a timeout or a stop, counts when it had streamed something. Its tokens are
-    # the prompt and the text so far, at four characters each.
+    # A call that was cut, by a hedge that won, a timeout or a stop, counts once the server has it. Its tokens are the
+    # prompt and the text so far, at four characters each.
     # Items whose "verifier", "diagnostic", "hint" or "compaction" raised. failed_attempts has the reason.
     step_errors: Mapping[str, int] = field(default_factory=dict)
 
@@ -1137,6 +1146,7 @@ class _InFlightSlot:
     model: str = "dispatching"
     streamed_tokens: int = 0
     hedged: bool = False
+    leave: threading.Event = field(default_factory=threading.Event)  # do not even wait for an answer that cannot be cut
 
 
 @dataclass
@@ -1169,6 +1179,7 @@ class _ItemLog:
     calls: list[_Call] = field(default_factory=list)
     length_cutoffs: int = 0
     solution_tokens: int = 0  # reasoning, at most, of the reply that solved the item
+    leave: threading.Event = field(default_factory=threading.Event)  # that of its slot
     # Hedged and parallel calls come back in threads of their own.
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -1247,20 +1258,19 @@ class _LiveCall(concurrent.futures.Future[ChatCompletionResult]):
 
     A client looks at `cut` when its server sends something. A server that stays silent, or a client that never looks,
     would hold up the end of the harvest, so the call is given up _CUT_GRACE_S after it was cut. An answer that comes in
-    one piece cannot be cut, and it is paid for. That one is waited for, until `leave` is set.
+    one piece cannot be cut, and it is paid for. Such a call has events in `leave`, and is waited for until one is set.
     """
 
     def __init__(
         self,
         call: Callable[[], ChatCompletionResult],
         cut: threading.Event,
-        leave: threading.Event,
-        one_piece: bool,
+        leave: Sequence[threading.Event],
         count: Callable[[], None],
     ) -> None:
         super().__init__()
         self.cut, self.count = cut, count
-        self._ends_wait = leave if one_piece else cut
+        self._ends_wait = leave or (cut,)
         self._give_up_at: float | None = None
         threading.Thread(target=self._run, args=(call,), daemon=True).start()
 
@@ -1285,7 +1295,7 @@ class _LiveCall(concurrent.futures.Future[ChatCompletionResult]):
         """The calls that are done and the others, once one is done or after `timeout` seconds."""
         done, out = concurrent.futures.wait(calls, timeout, concurrent.futures.FIRST_COMPLETED)
         for call in out:
-            if call.cut.is_set() and call._ends_wait.is_set():
+            if call.cut.is_set() and any(event.is_set() for event in call._ends_wait):
                 call._give_up_at = call._give_up_at or time.monotonic() + _CUT_GRACE_S
                 if time.monotonic() >= call._give_up_at:
                     call.give_up()
@@ -1368,10 +1378,10 @@ class VerifiedDistillHarvester:
             self._busy_worker_integral_s += dt * len(self._in_flight)
         self._last_integral_ts = now
 
-    def _acquire_concurrency_slot(self, task_id: str) -> threading.Event | None:
+    def _acquire_concurrency_slot(self, task_id: str) -> _InFlightSlot | None:
         """Gate task start on dynamic max_concurrency, pause state, deadline, and token budget.
 
-        Returns the event that cancels the task, or None when the harvest ends before the task may start.
+        Returns None when the harvest ends before the task may start.
         """
         while True:
             if self._stop_now_event.is_set() or self._drain_event.is_set():
@@ -1380,14 +1390,9 @@ class VerifiedDistillHarvester:
                 if not self._paused and len(self._in_flight) < self._active_concurrency_cap:
                     now = time.perf_counter()
                     self._update_busy_integral_locked(now)
-                    cancel_event = threading.Event()
-                    self._in_flight[task_id] = _InFlightSlot(
-                        task_id=task_id,
-                        turn=1,
-                        started_at=now,
-                        cancel_event=cancel_event,
-                    )
-                    return cancel_event
+                    slot = _InFlightSlot(task_id=task_id, turn=1, started_at=now, cancel_event=threading.Event())
+                    self._in_flight[task_id] = slot
+                    return slot
             time.sleep(0.03)
 
     def _release_concurrency_slot(self, task_id: str) -> None:
@@ -1478,6 +1483,7 @@ class VerifiedDistillHarvester:
                 stragglers = [sl for sl in self._in_flight.values() if now - sl.started_at >= ctl.straggler_cutoff_s]
                 for sl in stragglers:
                     sl.cancel_event.set()
+                    sl.leave.set()
                 applied.append(f"action=cancel_stragglers(n={len(stragglers)})")
             elif ctl.action == "drain":
                 self._stopped_reason = "control_drain"
@@ -1528,7 +1534,9 @@ class VerifiedDistillHarvester:
     ) -> _LiveCall:
         prompt_tokens = sum(len(m.get("content", "")) for m in messages) // 4
         top_logprobs = self.policy.top_logprobs if not enable_thinking else None
-        sent: list[_Call] = []  # one per request that the client makes: after a failure it tries again, or the next model
+        # One per request that the client makes: after a failure it tries again, or the next model. A client that does not
+        # say when it sends one is taken to send it at once.
+        sent: list[_Call] = [] if self._client_reports else [log.sent(prompt_tokens)]
 
         def _hook(m_used: str, stream_toks: int) -> None:
             if not sent or not stream_toks:
@@ -1571,11 +1579,11 @@ class VerifiedDistillHarvester:
             return res
 
         def _count_given_up() -> None:
-            if sent or not self._client_reports:  # else it still waited for the rate governor
-                (sent[-1] if sent else log.sent(prompt_tokens)).given_up = True
+            if sent:  # else it still waited for the rate governor
+                sent[-1].given_up = True
 
         streams = self._client_accepts_extended and getattr(self.client, "use_streaming", True) and not top_logprobs
-        return _LiveCall(_complete, cancel_event, self._leave_event, one_piece=not streams, count=_count_given_up)
+        return _LiveCall(_complete, cancel_event, () if streams else (self._leave_event, log.leave), _count_given_up)
 
     def _call_client_once(self, messages: Sequence[Mapping[str, str]], **settings: Any) -> ChatCompletionResult:
         return self._start_call(messages, **settings).answer()
@@ -1872,13 +1880,13 @@ class VerifiedDistillHarvester:
 
     def _process_one_managed(self, item: HarvestItemSpec) -> tuple[HarvestedTrace, list[float]] | None:
         """The trace of an item and the latency of each call that came back. None when the harvest ended before it started."""
-        cancel_ev = self._acquire_concurrency_slot(item.task_id)
-        if cancel_ev is None:
+        slot = self._acquire_concurrency_slot(item.task_id)
+        if slot is None:
             return None
-        log = _ItemLog()
+        log = _ItemLog(leave=slot.leave)
         try:
             try:
-                tr = self._process_one(item, cancel_ev, log)
+                tr = self._process_one(item, slot.cancel_event, log)
             except InterruptedError:
                 tr = log.trace(item, _DEFERRED)
             except Exception as exc:  # no verdict, so the next run asks again
@@ -2137,12 +2145,12 @@ class VerifiedDistillHarvester:
         tr: HarvestedTrace,
     ) -> tuple[HarvestedTrace, list[float]] | None:
         """A cached trace after one more try to compact it, and the latency of the calls that came back."""
-        cancel_ev = self._acquire_concurrency_slot(item.task_id)
-        if cancel_ev is None:
+        slot = self._acquire_concurrency_slot(item.task_id)
+        if slot is None:
             return None
-        log = _ItemLog()
+        log = _ItemLog(leave=slot.leave)
         try:
-            text, compacted = self._maybe_compact_verified_cot(item, tr.response, cancel_ev, log)
+            text, compacted = self._maybe_compact_verified_cot(item, tr.response, slot.cancel_event, log)
             self._record_token_accounting_and_yield_governor(log, text if compacted else None)
         finally:
             self._release_concurrency_slot(item.task_id)
