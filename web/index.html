@@ -1050,7 +1050,7 @@
               <td class="col-ours">RTX PRO 6000 Blackwell</td>
               <td>96 GB</td>
               <td>Author writer on Qwen3-14B-Base, in progress. Fused layers with FP8 backward train 2.08x faster than the unfused baseline and pass the gate on public text. On real rows it has also failed at rank 16, so the gate decides at the start of each run. With a contrast, FP8 backward fails it and fused bf16 passes, also with a shared prefix from a trained adapter.</td>
-              <td><code>6088f3ade70a...</code></td>
+              <td><code>47ccfb0e9980...</code></td>
             </tr>
             <tr>
               <td><a href="#glimmer-dflash2-q24"><code>glimmer_dflash2_q24_cuda.json</code></a></td>
@@ -1968,13 +1968,15 @@
             </table>
           </div>
           <p>With one card at work and 300 W, FP8 backward reached up to 4,935 tokens per second, against 2,398 for the baseline. Rank 64 trains at 4,676. Packs of 16,384 and 32,768 tokens were slower, because layers then have to be checkpointed.</p>
-          <p>The gate compares the loss gradient with fp32 and allows an error of 0.15. It runs at the start of every training, and it decides whether FP8 backward may be used. On one set of real rows FP8 failed from a fresh adapter at rank 16, with an error of 0.151 and a cosine of 0.989. There bf16 passed narrowly, at 0.141. Rank 64 passed with 0.081.</p>
-          <p>The cause is mostly bf16 and not FP8. The gate looks at four rows, and the shortest one gave 73% of their mean gradient. Its error changes from 0.03 to 0.30 with the random start of the adapter.</p>
+          <p>The gate compares the loss gradient with fp32 and allows an error of 0.15. It runs at the start of every training, and it decides whether FP8 backward may be used. On one set of real rows FP8 failed from a fresh adapter at rank 16, with an error of 0.151 and a cosine of 0.989. There bf16 passed narrowly, at 0.141. Rank 64 passed with 0.081. That gate looked at four rows.</p>
+          <p>The cause is mostly bf16 and not FP8. The shortest of the four rows gave 73% of their mean gradient. Its error changes from 0.03 to 0.30 with the random start of the adapter.</p>
+          <p>So I trained the refused case for 200 updates, from two random starts. FP8 changed the loss of an update by 0.0005 on average, and another start changed it by 0.0006. The held-out loss with FP8 was once 0.0013 higher and once 0.0005 lower. Two bf16 starts were 0.0020 apart. The gate now compares the gradient on 32 random rows, where FP8 had an error of 0.063 and 0.067. The limits did not change.</p>
+          <p>It can still refuse a start. On public text one set of 24 random rows failed with bf16 too, while 96 rows always passed.</p>
           <p>A loss that also compares candidate authors is harder, because its gradient is a small difference of large ones. From a trained adapter, fused bf16 passed on all three sets of rows, unfused bf16 on one and FP8 backward on none. Such runs use fused bf16.</p>
           <p>The candidates of a row can also share one copy of its prefix. From the trained adapter, that passed on all three sets of rows. A pass over 24 rows took 8.2 seconds instead of 19.1. Adding up in fp32 cut the gradient error on the 24 rows from 0.123 to 0.079 and took 9.5 seconds. From fresh adapters with FP8 backward the shared prefix failed.</p>
           <p>For a fresh adapter, start the search for a learning rate at 1.5e-4. For one that is already trained, start ten times lower. Choose with rows that were held back from training. This comes from one search and has no receipt.</p>
           <p>Four cards gave the losses of one card within 0.0007 over five updates without a contrast. With one, the adapters drift apart, and I have not shown yet that rounding explains it.</p>
-          <p>Open: that check, the throughput of four cards, 200-step loss curves and torch.compile. Copied prefixes stay the default until the loss curves are in.</p>
+          <p>Open: that check, the throughput of four cards, loss curves with a contrast and torch.compile. Copied prefixes stay the default until those curves are in.</p>
         </article>
         <article class="journal-entry" id="slice17-flash-checks">
           <div class="journal-meta">

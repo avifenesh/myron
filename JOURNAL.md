@@ -66,6 +66,34 @@ These ten fixes cover 11 of the 18 outstanding Flash findings. Seven findings re
 
 All 38 new tests failed on `c1eace8` and passed with the fixes. I also restored 18 errors one at a time. Each failed the intended check. The final Flash suite passed all 95 tests on the GPU. [GPU and tokenizer receipt](benchmarks/receipts/quant/flash-v2/pack-eval-checks.json).
 
+## 2026-12-31 21:10 Jerusalem · Slice 21 · FP8 learns like bf16, and the gate takes 32 rows
+
+I trained the case that the four-row gate refused, with FP8 backward and with bf16, both fused. Rank 16, a learning rate of 1.5e-4, 200 updates of four packs, two random starts of the adapter, no contrast. The rows are real and not public, so the [receipt](benchmarks/receipts/author_writer_pro6000.json) has differences only.
+
+| Start | Backward | Gradient error, 32 rows | Gradient error, four rows |
+|---|---|---:|---:|
+| first | bf16 | .025 | .141 |
+| first | FP8 | .063 | .151, refused |
+| second | bf16 | .034 | .121 |
+| second | FP8 | .067 | .134 |
+
+| Compared | Step loss, mean difference | Step loss, mean size of the difference | Held-out loss |
+|---|---:|---:|---:|
+| FP8 minus bf16, first start | -.00005 | .00047 | +.0013 |
+| FP8 minus bf16, second start | -.00024 | .00045 | -.0005 |
+| Second start minus first, bf16 | +.00004 | .00055 | +.0020 |
+| Second start minus first, FP8 | -.00015 | .00064 | +.0001 |
+
+FP8 moves the loss no more than another random start does, and the held-out loss goes once up and once down. So the four-row gradient refused a run that learns like bf16.
+
+**The gate now takes the gradient of 32 rows by default.** The limits are the same. The four rows still judge the token errors and the leaks, and their gradient error stays on record. `--gradient-rows 0` gives the old gate.
+
+**32 rows can still refuse a start.** On public text of six synthetic authors, one random set of 24 rows failed at rank 16 and at rank 64, with FP8 (.180 and .163) and with bf16 alone (.164, and a cosine of .989). Another set of 24 passed, and 96 rows passed everywhere, at .088 or less. If a start is refused, try `--fp32-sums`: with bf16 it brought the failing set to .098 and .075.
+
+The curves cover rank 16 without a contrast. With a contrast FP8 stays off, because it failed on 24 rows too.
+
+**The training log is on disk after every step.** It was buffered before, and three healthy runs looked hung for 10 to 14 minutes.
+
 ## 2026-12-31 20:00 Jerusalem · Slice 21 · A review finds eight holes around the training loop
 
 An independent review read the author writer. It found no error in the gradients, the loss or the hand-written backward. It did find eight holes around them. Each fix has a test that fails without it, on the CPU. None of it has run on a GPU yet.

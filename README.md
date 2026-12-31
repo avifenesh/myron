@@ -18,7 +18,7 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 ## Train a model that names the author
 
-`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. That speed needs `--fp8-backward`, the default without a contrast. Every run first compares its gradient with fp32 and stops if the error is too large. If that happens, use `--no-fp8-backward`.
+`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. That speed needs `--fp8-backward`, the default without a contrast. Every run first compares its gradient with fp32 on 32 random rows (`--gradient-rows`) and stops if the error is too large. If that happens, use `--no-fp8-backward`. In 200 updates from two starts, FP8 changed the loss no more than another random start did.
 
 Always search for the learning rate, and choose it with rows held back from training (`--held`). Start at 1.5e-4 for a fresh adapter and ten times lower for one that is already trained (`--init-adapter`). These values come from one search of 200 updates on Qwen3-14B-Base, where 5e-5 was too low for a fresh adapter of rank 16 and rank 64 at 1.5e-4 did best. That is an observation without a receipt.
 
