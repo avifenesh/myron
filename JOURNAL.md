@@ -4,11 +4,15 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-31 05:07 Jerusalem · Identifying each update and turn
+
+A log from a different arm passed the cursor check. The trainer now hashes the exact bytes it writes, and comparison verifies that digest. For the three original CUDA arms it verified the original manifest against both the metrics and training log. The serving check now catches copying even one follow-up into another run. It reports the paired wall change separately from the difference of the two medians. I reran both checks on the saved data. The counts in the [M6 receipt](benchmarks/receipts/glimmer_dflash2_q24_m6.json) stand.
+
 ## 2026-12-31 05:01 Jerusalem · Serving the trained Glimmer assistant
 
-I kept the stock DFlash2 assistant. On an Instabox Apple M6 virtual Mac with 24 GiB, macOS 26.6.2 and MLX 0.33.0, I alternated stock and joint on the same ordered oMLX build based on `8cf635def`. The tests used the RTX PRO 6000 export below. The [48 turn pairs](benchmarks/receipts/glimmer_dflash2_q24_m6.json) covered four conversations repeated three times plus one pass carrying actual answers into follow-ups. Every pair matched the prompt, full answer, token counts and prefix hits. No pressure event or reclaim occurred.
+I kept the stock DFlash2 assistant. On an Instabox Apple M6 virtual Mac with 24 GiB, macOS 26.6.2 and MLX 0.33.0, I varied the order of stock and joint on the same ordered oMLX build based on `8cf635def`. The tests used the RTX PRO 6000 export below. The [48 turn pairs](benchmarks/receipts/glimmer_dflash2_q24_m6.json) covered four conversations repeated three times plus one pass carrying actual answers into follow-ups. Every pair matched the prompt, full answer, token counts and prefix hits. No pressure event or reclaim occurred.
 
-The [DFlash paper](https://arxiv.org/abs/2602.06036) motivates drafting a block in one pass. The live cost also depends on how many rows the verifier uses. At 33K, joint saved nine cycles on Python (29.81 to 30.08 tok/s) and 12 on prose (15.83 to 15.90). The median wall changes were -1.1 and +0.3 seconds respectively. Short Python needed seven more cycles. The new `serving` command checks the turn logs and separates cycle count, time per cycle and first-event wait. It reproduced the independent [timing comparison](docs/glimmer-dflash2.md#serving-result-on-the-24-gib-m6).
+The [DFlash paper](https://arxiv.org/abs/2602.06036) motivates drafting a block in one pass. The live cost also depends on how many rows the verifier uses. At 33K, joint saved nine cycles on Python (29.81 to 30.08 tok/s) and 12 on prose (15.83 to 15.90). The differences between unrounded wall medians were -1.10 and +0.24 seconds respectively. The medians of the paired wall changes were -1.10 and -0.96 seconds. Short Python needed seven more cycles. The new `serving` command checks the turn logs and separates cycle count, time per cycle and first-event wait. It reproduced the independent [timing comparison](docs/glimmer-dflash2.md#serving-result-on-the-24-gib-m6).
 
 I checked the target's stop IDs against the assistant settings and the original run. Both used 200001 and 200008. All segment plans admitted at least 140,994 rows. The MLX capture used ordered candidates. The CPU recheck reproduced the original CUDA receipt including its failed full recomputation check. A fresh wheel reproduced the archive audit and the comparison of all three arms.
 

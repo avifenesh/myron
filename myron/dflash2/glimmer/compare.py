@@ -98,7 +98,27 @@ def _check(rows, stage, width, block):
                 )
 
 
-def training_exposure(log, run):
+def _training_digest(directory, run, raw):
+    if "training_log_sha256" in run:
+        return run["training_log_sha256"]
+    # The original pilot stored the two file hashes together, before the
+    # trainer wrote the digest directly into metrics.json. Validate the
+    # exact bytes we parsed and never follow a path from the manifest.
+    manifest = directory / "SHA256SUMS"
+    if manifest.is_file():
+        found = {}
+        for line in manifest.read_text().splitlines():
+            digest, _, name = line.partition("  ")
+            if name in ("metrics.json", "train.jsonl"):
+                if name in found:
+                    raise ValueError("ambiguous legacy training log digest")
+                found[name] = digest
+        if found.get("metrics.json") == hashlib.sha256(raw).hexdigest():
+            return found.get("train.jsonl")
+    raise ValueError("missing training log digest or unverified legacy metrics")
+
+
+def training_exposure(log, run, expected):
     """Count anchors once and actual loss weight at each width in this segment.
 
     A resumed log starts after its checkpoint. Sampled prefixes have fractional
@@ -163,6 +183,8 @@ def training_exposure(log, run):
             anchors += n
             rows += step["rows"]
             tokens += step["tokens"]
+    if digest.hexdigest() != expected:
+        raise ValueError("training log digest mismatch")
     if (
         updates == 0
         or updates + first != run["step"]
@@ -187,7 +209,8 @@ def compare(directories, primary):
     reference = None
     arms = {}
     for directory in directories:
-        run = json.loads((directory / "metrics.json").read_bytes())
+        raw = (directory / "metrics.json").read_bytes()
+        run = json.loads(raw)
         recipe = run["contract"]["recipe"]
         mode = run["contract"]["mode"]
         if mode in arms:
@@ -217,7 +240,9 @@ def compare(directories, primary):
 
         summary = {
             "trainable": run["trainable"],
-            "training": training_exposure(directory / "train.jsonl", run),
+            "training": training_exposure(
+                directory / "train.jsonl", run, _training_digest(directory, run, raw)
+            ),
             "bf16_changed": sum(x["changed"] for x in run["export_changes"].values()),
             "paired": stats,
         }

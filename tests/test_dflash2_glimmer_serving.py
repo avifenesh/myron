@@ -49,13 +49,13 @@ def test_measured_sessions_pool_decode_and_explain_a_wall_regression(
             "--pair",
             session(
                 tmp_path / f"a{i}",
-                first=[3 + i, 1],
+                first=[3 + i / 4, 1 + 3 * i / 4],
                 decode=[2, 10 + i],
                 cycles=[10, 50],
             ),
             session(
                 tmp_path / f"b{i}",
-                first=[4 + i, 1],
+                first=[4 + i / 4, 1 + 3 * i / 4],
                 decode=[2, 9.5 + i],
                 cycles=[10, 40],
             ),
@@ -74,6 +74,37 @@ def test_measured_sessions_pool_decode_and_explain_a_wall_regression(
     assert result["median"]["candidate"]["wall_s"] == 18.5
     assert result["decode_wins"] == 3 and result["wall_wins"] == 0
     assert args[-1] not in json.dumps(result)
+
+
+def test_serving_rejects_copying_only_the_followup(args, tmp_path):
+    copied = tmp_path / "test"
+    # The first turns and whole-file digests differ. Restore the stock
+    # follow-up verbatim, but reorder its keys and change its whitespace.
+    first = copied.read_text().splitlines()[0]
+    follow = json.loads((tmp_path / "control").read_text().splitlines()[1])
+    copied.write_text(
+        first + "\n" + json.dumps(follow, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    with pytest.raises(ValueError, match="reused.*turn 2"):
+        main(args)
+
+
+def test_different_wall_summaries_can_disagree(tmp_path, capsys):
+    args = ["glimmer", "serving", "--turns", "1"]
+    # The control and candidate medians come from different launches.
+    for i, (a, b) in enumerate(((10, 9), (11, 13), (15, 12))):
+        args += [
+            "--pair",
+            session(tmp_path / f"a{i}", first=[1], decode=[a - 1], cycles=[6]),
+            session(tmp_path / f"b{i}", first=[1], decode=[b - 1], cycles=[5]),
+        ]
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["wall_delta_s"] == {
+        "difference_of_medians": 1,
+        "median_of_differences": -1,
+    }
+    assert "follow_tps" not in result["median"]["candidate"]
 
 
 @pytest.mark.parametrize(

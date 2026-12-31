@@ -90,7 +90,9 @@ uv run myron dflash2 glimmer compare --primary 8 \
 
 Myron checks the run contracts, training cursors, held-out groups, original predictions and per-slot counts. It recomputes intervals from paired observations. It favors improvements at all tested widths, then the largest gain at the primary width. The chosen export is a candidate for a serving test even if no arm improves on stock.
 
-Keep `train.jsonl` beside `metrics.json`. Each arm's `training` section counts anchors once across widths and reports the valid, reached and accepted positions separately at each width. Myron checks the sum of reached positions against every update's loss denominator. Greedy training includes the first rejected position. Sampled training weights positions by the probability of reaching them. After a restart, these counters cover only the new segment. The top-level step, row and token counts still include earlier segments.
+Keep `train.jsonl` beside `metrics.json`. The trainer records the SHA-256 of its log in the final metrics. Comparison checks it before it attributes the counts to an arm. The first pilot used a separate `SHA256SUMS` manifest. Keep the original manifest with both files if the metrics lack the digest.
+
+Each arm's `training` section counts anchors once across widths and reports the valid, reached and accepted positions separately at each width. Myron checks the sum of reached positions against every update's loss denominator. Greedy training includes the first rejected position. Sampled training weights positions by the probability of reaching them. After a restart, these counters cover only the new segment. The top-level step, row and token counts still include earlier segments.
 
 For greedy runs, `first_misses` assigns one reason to the first rejected position in each observed prefix. The draft vocabulary can filter out the token. An eligible token can miss the unary top 16. The selector can rank it below the first three children in a tree or below first place in a chain. A remaining tree candidate can lose the last verification slot to a different branch. A history that ends before rejection contributes no failure.
 
@@ -117,7 +119,7 @@ Use one JSON object per measured turn, in order. Exclude the warmup.
 
 Each invocation covers repeats of one conversation. Myron checks that requests, replies, token counts and restored prefixes match across launches. It refuses repeated timing records. Verify the model and runtime separately. The turn files cannot attest to which weights the server loaded.
 
-Decode speed divides total timed tokens by total decode time. Follow-up speed excludes turn one. For each pair, Myron prices the change in cycle count at the stock cost per cycle. The remaining decode difference and the change in wait time explain the rest of the wall time. A negative time difference favors the candidate. Each median uses the individual launches. Repeats of the same prompt measure timing variation only.
+Decode speed divides total timed tokens by total decode time. Follow-up speed excludes turn one. For each pair, Myron prices the change in cycle count at the stock cost per cycle. The remaining decode difference and the change in wait time explain the rest of the wall time. A negative time difference favors the candidate. The `wall_delta_s` section reports both the difference between the two launch medians and the median of the paired changes. They can disagree. Repeats of the same prompt measure timing variation only.
 
 ## Q24 pilot
 
@@ -155,7 +157,7 @@ Each row reports medians of three fresh launches per assistant. I varied which a
 | 33K Python | 29.81 | 30.08 | 791 → 782 | 592.9 → 591.8 |
 | 33K prose | 15.83 | 15.90 | 1,527 → 1,515 | 694.0 → 694.3 |
 
-Joint won 8 of 12 paired decode timings and 6 of 12 wall timings. On 33K Python it saved nine cycles each time. The median wall time fell by 1.1 seconds. On 33K prose it saved 12 cycles but the median session took 0.3 seconds longer. The repeated launches quantify variation on the same prompts.
+Joint won 8 of 12 paired decode timings and 6 of 12 wall timings. On 33K Python it saved nine cycles each time. The median wall time fell by 1.10 seconds. On 33K prose it saved 12 cycles. Subtracting the unrounded wall medians gives +0.24 seconds. Taking the median of the three paired differences gives -0.96 seconds. Neither supports a consistent saving on prose.
 
 I then used each actual answer and its reasoning in the next turn. All 12 turn pairs matched in this separate pass, which shares the four initial prompts with the fixed test. The 33K Python result changed from 30.43 to 30.38 tok/s and 33K prose from 15.93 to 16.06. Long prose gained decode speed in both tests. Its rolling test also finished 3.9 seconds sooner, while the fixed test took slightly longer.
 

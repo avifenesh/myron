@@ -1,5 +1,6 @@
 """A real, tiny Glimmer forward and actual CLI. No network or accelerator."""
 
+import hashlib
 import json
 
 import pytest
@@ -269,6 +270,38 @@ def test_comparison_reuses_teacher_without_sharing_draft_or_optimizer(tmp_path, 
             s["reached"] - s["accepted"] for s in slots
         )
     saved = out / "joint/metrics.json"
+    # Both arms saw exactly the same examples and training cursor. A log
+    # copied from another arm must still fail even if every slot is valid.
+    log.write_bytes((out / "projection/train.jsonl").read_bytes())
+    with pytest.raises(ValueError, match="training log digest"):
+        main(compare)
+    log.write_text(original)
+    assert b["training_log_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert training["log_sha256"] == b["training_log_sha256"]
+    # Original pilot directories have independently recorded hashes of
+    # both files in SHA256SUMS. Never silently accept an unbound old log.
+    legacy = b.copy()
+    del legacy["training_log_sha256"]
+    saved.write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="training log digest"):
+        main(compare)
+    sums = saved.parent / "SHA256SUMS"
+    sums.write_text(
+        "".join(
+            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
+            for f in (log, saved)
+        )
+    )
+    assert main(compare) == 0
+    assert json.loads(capsys.readouterr().out)["arms"]["joint"]["training"] == training
+    saved.write_text(json.dumps(legacy, indent=2))
+    with pytest.raises(ValueError, match="training log digest"):
+        main(compare)
+    saved.write_text(json.dumps(legacy))
+    log.write_bytes((out / "projection/train.jsonl").read_bytes())
+    with pytest.raises(ValueError, match="training log digest"):
+        main(compare)
+    log.write_text(original)
     for metric in ("fixed_first", "fixed_top3", "fixed_hit"):
         altered = json.loads(json.dumps(b))
         altered["paired"][0]["after"]["8"][metric][1] += 1

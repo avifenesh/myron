@@ -339,7 +339,8 @@ def run(args, data, initial, target, teacher, model, recipe, vocabulary):
     training_start = time.perf_counter()
     start_tokens, start_rows = tokens, rows
     epoch = None
-    with (args.out / "train.jsonl").open("x") as fp:
+    log_digest = hashlib.sha256()
+    with (args.out / "train.jsonl").open("xb") as fp:
         while step < args.steps:
             current, index = divmod(step, batches)
             if current != epoch:
@@ -363,8 +364,10 @@ def run(args, data, initial, target, teacher, model, recipe, vocabulary):
             tokens += metrics["tokens"]
             rows += len(batch)
             record = {"step": step, "elapsed": time.perf_counter() - tick, **metrics}
-            fp.write(json.dumps(record, allow_nan=False) + "\n")
+            line = (json.dumps(record, allow_nan=False) + "\n").encode()
+            fp.write(line)
             fp.flush()
+            log_digest.update(line)
             print(
                 json.dumps({k: v for k, v in record.items() if k != "blocks"}),
                 flush=True,
@@ -427,6 +430,7 @@ def run(args, data, initial, target, teacher, model, recipe, vocabulary):
         "paired": paired,
         "paired_summary": paired_summary(paired, seed=args.seed),
         "training_seconds_with_saves": training_elapsed,
+        "training_log_sha256": log_digest.hexdigest(),
         "training_sequence_tokens": tokens - start_tokens,
         "training_rows": rows - start_rows,
         "reuse": dict(getattr(teacher, "stats", {})),

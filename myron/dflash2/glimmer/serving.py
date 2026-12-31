@@ -60,10 +60,11 @@ def _measure(path, n, seen):
     for turn, row in enumerate(rows, 1):
         _check(row, turn)
     work = tuple(tuple(r[k] for k in _WORK) for r in rows)
-    evidence = (work, tuple((r["first"], r["decode"], r["cycles"]) for r in rows))
-    if evidence in seen:
-        raise ValueError("reused measurements in serving logs")
-    seen.add(evidence)
+    for request, row in zip(work, rows, strict=True):
+        evidence = (request, row["first"], row["decode"], row["cycles"])
+        if evidence in seen:
+            raise ValueError(f"reused measurements at turn {row['turn']}")
+        seen.add(evidence)
 
     def total(k, start=0):
         return sum(row[k] for row in rows[start:])
@@ -111,19 +112,25 @@ def compare_sessions(pairs, turns):
             raise ValueError("repeat changed work")
         reference = x
         trials.append({"stock": a, "candidate": b, "delta_s": _difference(a, b)})
+    medians = {
+        arm: {
+            k: median(t[arm][k] for t in trials)
+            for k in ("tps", "follow_tps", "wall_s", "cycles")
+            if trials[0][arm][k] is not None
+        }
+        for arm in ("stock", "candidate")
+    }
     return {
         "paired_turns": len(trials) * turns,
         "decode_wins": sum(t["candidate"]["tps"] > t["stock"]["tps"] for t in trials),
         "wall_wins": sum(
             t["candidate"]["wall_s"] < t["stock"]["wall_s"] for t in trials
         ),
-        "median": {
-            arm: {
-                k: median(t[arm][k] for t in trials)
-                for k in ("tps", "follow_tps", "wall_s", "cycles")
-                if trials[0][arm][k] is not None
-            }
-            for arm in ("stock", "candidate")
+        "median": medians,
+        "wall_delta_s": {
+            "difference_of_medians": medians["candidate"]["wall_s"]
+            - medians["stock"]["wall_s"],
+            "median_of_differences": median(t["delta_s"]["wall"] for t in trials),
         },
         "trials": trials,
     }
