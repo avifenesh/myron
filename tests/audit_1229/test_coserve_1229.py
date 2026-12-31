@@ -842,12 +842,13 @@ def test_a_chain_says_that_no_mix_can_pass_a_slice_without_a_score(tmp_path):
     from myron.fleet import AutonomousStageChainer
     from myron.protocol import SliceMetric, SliceScores
 
-    scores = SliceScores(1, 1.0, {"g": SliceMetric(1.0, 4), "empty": SliceMetric(float("nan"), 0)})
+    scores, scored = SliceScores(1, 1.0, {"g": SliceMetric(1.0, 4), "empty": SliceMetric(float("nan"), 0)}), []
     with pytest.warns(UserWarning, match="no score on empty, so no mix can pass"):
         receipt = AutonomousStageChainer("p", tmp_path / "out").execute(
             [_chain_stage(tmp_path, "s1")], lambda: torch.load(tmp_path / "s1/best/weights.pt", weights_only=True),
-            [{"g": 0.5}], lambda key: "g", lambda sd: scores)
+            [{"g": 0.5}, {"g": 0.7}], lambda key: "g", lambda sd: scored.append(sd) or scores)
     assert receipt.wise_ft_winner_alphas is None and Path(receipt.sealed_manifest_path).is_file()
+    assert len(scored) == 1, "it scored mixes that cannot pass"
 
 
 class _BestOnlyRunner:

@@ -302,6 +302,8 @@ def test_states_from_before_and_after_the_change_can_be_averaged():
         model = classifier()
         model.load_state_dict(mixed)
         assert torch.equal(model(*left_padded())[0], next_stage(*left_padded())[0])
+    with pytest.warns(UserWarning, match="two rules for rows that are padded on the left"):  # base has that of today
+        uniform_swa_soup([old, base])
     del new["head.sig_proj.weight"]
     with pytest.raises(ValueError, match="keys do not match"):
         uniform_swa_soup([old, new])

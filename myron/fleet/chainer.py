@@ -127,10 +127,7 @@ class AutonomousStageChainer:
             and group_classifier is not None
             and slice_evaluator_fn is not None
         ):
-            base_sd = base_state_dict_fn()
-            soup_sd = uniform_swa_soup(collected_best_sds)
-            # The sweep scores candidates with the final stage's metric, so it uses that direction.
-            wf_gate = ValDeltaGate(higher_is_better=stages[-1].config.higher_is_better)
+            base_sd = base_state_dict_fn()  # first, because the evaluator may load weights into the same model
             # Anchor step0 baseline at the raw base checkpoint or final stage checkpoint
             baseline = slice_evaluator_fn(final_sd)
             if unmeasured := sorted(name for name, metric in baseline.slices.items() if math.isnan(metric.score)):
@@ -139,18 +136,21 @@ class AutonomousStageChainer:
                     "the gate, and these weights are sealed",
                     stacklevel=2,
                 )
-            wf_gate.evaluate(baseline)
-            w_alphas, w_sd, _ = sweep_layerwise_wise_ft(
-                base_sd=base_sd,
-                soup_sd=soup_sd,
-                candidate_grids=wise_ft_grid,
-                group_classifier=group_classifier,
-                evaluator=slice_evaluator_fn,
-                gate=wf_gate,
-            )
-            if w_sd is not None:
-                final_sd = w_sd
-                winner_alphas = w_alphas
+            else:
+                # The sweep scores candidates with the final stage's metric, so it uses that direction.
+                wf_gate = ValDeltaGate(higher_is_better=stages[-1].config.higher_is_better)
+                wf_gate.evaluate(baseline)
+                w_alphas, w_sd, _ = sweep_layerwise_wise_ft(
+                    base_sd=base_sd,
+                    soup_sd=uniform_swa_soup(collected_best_sds),
+                    candidate_grids=wise_ft_grid,
+                    group_classifier=group_classifier,
+                    evaluator=slice_evaluator_fn,
+                    gate=wf_gate,
+                )
+                if w_sd is not None:
+                    final_sd = w_sd
+                    winner_alphas = w_alphas
 
         # 4. Final Serving-Engine Parity Certification
         parity_passed: bool | None = None
