@@ -1,5 +1,7 @@
 """DFlash2 training model: batched anchors must equal one-anchor forwards (the serving shape)."""
 
+import json
+
 import torch
 
 from myron.dflash2.model import D2Config, DFlash2
@@ -14,6 +16,20 @@ def tiny():
     for p in m.parameters():
         p.data.normal_(0, 0.2)
     return cfg, m
+
+
+def test_the_config_of_the_published_qwen4_drafter_loads(tmp_path):
+    """RadixArk/Qwen4-35B-A3B-Dflash2 at 162f0a5. It does not say how many layers its target has."""
+    (tmp_path / "config.json").write_text(json.dumps({
+        "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144,
+        "rms_norm_eps": 1e-06, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "is_causal": True,
+        "layer_types": ["sliding_attention"] * 5, "sliding_window": 2048, "rope_theta": 10000000,
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 1.0, "rope_type": "default", "use_fope": False},
+        "num_target_layers": None,
+        "dflash_config": {"block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35], "num_target_layers": None,
+                          "mask_token_id": 248077, "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256,
+                          "selector_top_k": 16}}))
+    assert D2Config.from_json(tmp_path / "config.json") == D2Config()
 
 
 def test_batched_anchors_match_single_anchor_forwards():

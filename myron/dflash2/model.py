@@ -59,9 +59,9 @@ class D2Config:
             raise ValueError("only sliding layers supported")
         if not isinstance(c.get("is_causal"), bool):
             raise ValueError("is_causal must be explicit")
-        taps = d["target_layer_ids"]
+        taps, depth = d["target_layer_ids"], c.get("num_target_layers")  # null in the Qwen4 drafter
         if (not taps or taps != sorted(set(taps)) or min(taps) < 0
-                or ("num_target_layers" in c and max(taps) >= c["num_target_layers"])):
+                or (depth is not None and max(taps) >= depth)):
             raise ValueError("target layer indices must be unique, increasing and in range")
         rope = c.get("rope_parameters") or {}
         theta = rope.get("rope_theta", c.get("rope_theta"))
