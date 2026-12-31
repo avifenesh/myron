@@ -484,19 +484,20 @@ class WriterParity:
 
 
 class _RandomAdapters:
-    """Add random values to B, so that A has gradients to compare, and put the adapters back afterwards."""
+    """Give fresh adapters, whose B is all zero, random values in B, so that A has gradients to compare. Put them back
+    afterwards. Adapters with a B of their own stay as they are."""
 
     def __init__(self, model: nn.Module, std: float = 1e-3) -> None:
-        self.params = {n: p for n, p in model.named_parameters() if p.requires_grad}
+        b = {n: p for n, p in model.named_parameters() if p.requires_grad and n.endswith("lora_b")}
+        self.params = {} if any(bool(p.any()) for p in b.values()) else b
         self.std = std
 
     def __enter__(self) -> None:
         self.saved = {n: p.detach().clone() for n, p in self.params.items()}
         gen = torch.Generator().manual_seed(0)
         with torch.no_grad():
-            for name, p in self.params.items():
-                if name.endswith("lora_b"):
-                    p.add_(torch.randn(p.shape, generator=gen).to(p) * self.std)
+            for p in self.params.values():
+                p.copy_(torch.randn(p.shape, generator=gen).to(p) * self.std)
 
     def __exit__(self, *_: Any) -> None:
         with torch.no_grad():

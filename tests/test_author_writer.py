@@ -16,7 +16,7 @@ pytest.importorskip("transformers")
 from myron.backends.torch_cuda.runner import CudaEngineRunner  # noqa: E402
 from myron.hf import wrap_hf_causal_lm  # noqa: E402
 from myron.protocol import RunConfig  # noqa: E402
-from myron.recipes import signature_varlen  # noqa: E402
+from myron.recipes import author_writer, signature_varlen  # noqa: E402
 from myron.recipes.author_writer import (  # noqa: E402
     AuthorFormat,
     AuthorRows,
@@ -221,6 +221,19 @@ def test_cli_trains_from_an_adapter_and_reads(tmp_path, monkeypatch, capsys):
     everyone = run("read", "--model", base, "--adapter", second["adapters"][0], "--rows", rows,
                    "--out", tmp_path / "s3.npz", "--all-authors")
     assert everyone["candidates"] == 4
+
+
+def test_the_gate_moves_only_fresh_adapters():
+    wrapped = tiny()
+    b = [p for n, p in wrapped.model.named_parameters() if n.endswith("lora_b")]
+    with author_writer._RandomAdapters(wrapped.model):
+        assert all(p.any() for p in b)
+    assert not any(p.any() for p in b)
+    with torch.no_grad():
+        b[0][0, 0] = 0.05
+    before = [p.clone() for p in b]
+    with author_writer._RandomAdapters(wrapped.model):
+        assert all(torch.equal(p, q) for p, q in zip(b, before, strict=True))
 
 
 RANK_PROGRAM = """
