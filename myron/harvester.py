@@ -21,7 +21,7 @@ import warnings
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
 _ANSWER_TAG_MARKERS = ("<hex>", "<code>", "\\boxed{")
@@ -637,7 +637,7 @@ class OpenAICompatibleHarvestClient:
 
                                 chunk_idx += 1
                                 est_stream_toks = max(1, (reason_chars + content_chars) // 4)
-                                if progress_hook is not None and (chunk_idx % 12 == 0):
+                                if progress_hook is not None and chunk_idx % 12 == 1:
                                     progress_hook(model_id, est_stream_toks)
 
                                 # Hard client-side SSE thinking-budget cutoff when server ignores thinking_budget!
@@ -1094,33 +1094,38 @@ def _append_line(path: Path, line: bytes) -> None:
         os.fsync(f.fileno())
 
 
+def _unwind(signum: int, frame: Any) -> None:
+    signal.signal(signum, signal.SIG_DFL)
+    raise SystemExit(128 + signum)
+
+
+def _default_ending_signals() -> None:
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) is _unwind:
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
+
+
+# A process that a verifier forks dies of these signals, as it would without the handler. A handler would have to wait for
+# the next line of Python, which a loop in C never reaches.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_default_ending_signals)
+
+
 @contextlib.contextmanager
 def _ending_signals_raise() -> Iterator[None]:
     """Make SIGTERM and SIGHUP end the block with an exception, as Ctrl-C does. A second one ends the process at once.
 
-    Only where the default action would kill it: nohup ignores SIGHUP, and a caller may have its own handler. A process
-    that a verifier forks inherits the handler, and dies of the signal as it would without it.
+    Only where the default action would kill it: nohup ignores SIGHUP, and a caller may have its own handler.
     """
-    owner = os.getpid()
-
-    def unwind(signum: int, frame: Any) -> None:
-        signal.signal(signum, signal.SIG_DFL)
-        if os.getpid() != owner:
-            os.kill(os.getpid(), signum)
-            return
-        raise SystemExit(128 + signum)
-
-    caught = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
-    if threading.current_thread() is not threading.main_thread():  # only the main thread may set a handler
-        caught = []
-    caught = [s for s in caught if signal.getsignal(s) == signal.SIG_DFL]
-    for s in caught:
-        signal.signal(s, unwind)
+    if threading.current_thread() is threading.main_thread():  # no other thread may set a handler
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) == signal.SIG_DFL:
+                signal.signal(getattr(signal, name), _unwind)
     try:
         yield
     finally:
-        for s in caught:
-            signal.signal(s, signal.SIG_DFL)
+        if threading.current_thread() is threading.main_thread():
+            _default_ending_signals()
 
 
 @dataclass
@@ -1141,11 +1146,12 @@ class _Call:
     prompt_tokens: int
     completion_tokens: int = 0
     latency_ms: float | None = None  # None until the reply is back
+    given_up: bool = False  # it was out when the harvest went on without it
 
 
 @dataclass
 class _Cost:
-    """Of the calls that came back, and of the ones that were cut after they had streamed something."""
+    """Of the calls that came back, and of the ones that were cut after the server had got them."""
 
     api_calls: int
     prompt_tokens: int
@@ -1179,7 +1185,7 @@ class _ItemLog:
 
     def cost(self) -> _Cost:
         with self.lock:
-            counted = [c for c in self.calls if c.latency_ms is not None or c.completion_tokens]
+            counted = [c for c in self.calls if c.latency_ms is not None or c.completion_tokens or c.given_up]
             return _Cost(
                 api_calls=len(counted),
                 prompt_tokens=sum(c.prompt_tokens for c in counted),
@@ -1236,27 +1242,67 @@ class _HarvestRun:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-def _until_cut(call: Callable[[], ChatCompletionResult], cut: threading.Event | None) -> ChatCompletionResult:
-    """What a blocking call returns, or InterruptedError soon after the event is set.
+class _LiveCall(concurrent.futures.Future[ChatCompletionResult]):
+    """The answer of a call that runs in a daemon thread, which a harvest that ends can leave behind.
 
-    A client looks at the event when its server sends something. A server that stays silent, or a client that never looks,
-    would hold up the end of a harvest. So the call has a daemon thread of its own, which is left behind if need be.
+    A client looks at `cut` when its server sends something. A server that stays silent, or a client that never looks,
+    would hold up the end of the harvest, so the call is given up _CUT_GRACE_S after it was cut. An answer that comes in
+    one piece cannot be cut, and it is paid for. That one is waited for, until `leave` is set.
     """
-    if cut is None:
-        return call()
-    done: concurrent.futures.Future[ChatCompletionResult] = concurrent.futures.Future()
 
-    def run() -> None:
+    def __init__(
+        self,
+        call: Callable[[], ChatCompletionResult],
+        cut: threading.Event,
+        leave: threading.Event,
+        one_piece: bool,
+        count: Callable[[], None],
+    ) -> None:
+        super().__init__()
+        self.cut, self.count = cut, count
+        self._ends_wait = leave if one_piece else cut
+        self._give_up_at: float | None = None
+        threading.Thread(target=self._run, args=(call,), daemon=True).start()
+
+    def _run(self, call: Callable[[], ChatCompletionResult]) -> None:
+        answer: ChatCompletionResult | None = None
+        error: BaseException | None = None
         try:
-            done.set_result(call())
+            answer = call()
         except BaseException as exc:
-            done.set_exception(exc)
+            error = exc
+        with contextlib.suppress(concurrent.futures.InvalidStateError):  # given up already
+            self.set_exception(error) if error is not None else self.set_result(answer)
 
-    threading.Thread(target=run, daemon=True).start()
-    while not concurrent.futures.wait([done], timeout=0.1).done:
-        if cut.is_set() and not concurrent.futures.wait([done], timeout=_CUT_GRACE_S).done:
-            raise InterruptedError("harvest_call_cut_without_an_answer")
-    return done.result()
+    def give_up(self) -> None:
+        """Go on without the answer. The call counts with its prompt and what it has streamed."""
+        self.count()
+        with contextlib.suppress(concurrent.futures.InvalidStateError):  # the answer is back after all
+            self.set_exception(InterruptedError("harvest_call_cut_without_an_answer"))
+
+    @staticmethod
+    def first_back(calls: Iterable[_LiveCall], timeout: float) -> tuple[set[_LiveCall], set[_LiveCall]]:
+        """The calls that are done and the others, once one is done or after `timeout` seconds."""
+        done, out = concurrent.futures.wait(calls, timeout, concurrent.futures.FIRST_COMPLETED)
+        for call in out:
+            if call.cut.is_set() and call._ends_wait.is_set():
+                call._give_up_at = call._give_up_at or time.monotonic() + _CUT_GRACE_S
+                if time.monotonic() >= call._give_up_at:
+                    call.give_up()
+        return done, out
+
+    def answer(self) -> ChatCompletionResult:
+        while not self.done():
+            self.first_back([self], timeout=0.2)
+        return self.result()
+
+    @staticmethod
+    def drop(calls: Sequence[_LiveCall]) -> None:
+        """End a race. A call that is still out a moment after it was cut was sent, so it is paid for."""
+        for call in calls:
+            call.cut.set()
+        for call in concurrent.futures.wait(calls, timeout=0.05).not_done:
+            call.give_up()
 
 
 class VerifiedDistillHarvester:
@@ -1284,9 +1330,9 @@ class VerifiedDistillHarvester:
         self.policy = policy
         self.oracle_hint_fn = oracle_hint_fn
         self.progress_callback = progress_callback
-        self._client_accepts_extended = (
-            "cancel_event" in inspect.signature(self.client.complete).parameters
-        )
+        parameters = inspect.signature(self.client.complete).parameters
+        self._client_accepts_extended = "cancel_event" in parameters
+        self._client_reports = "progress_hook" in parameters
 
         # Dynamic runtime state mutated safely by control.json or yield governor
         self._rt_lock = threading.Lock()
@@ -1299,6 +1345,7 @@ class VerifiedDistillHarvester:
         self._paused = False
         self._drain_event = threading.Event()
         self._stop_now_event = threading.Event()
+        self._leave_event = threading.Event()  # do not even wait for the answers that cannot be cut
         self._stopped_reason = "completed"
         self._control_events: list[str] = []
         self._last_control_mtime: float = -1.0
@@ -1464,7 +1511,7 @@ class VerifiedDistillHarvester:
             if unusable:
                 self._control_events.append(f"t={now - t0:.1f}s:control_keys_ignored({'; '.join(unusable)})")
 
-    def _call_client_once(
+    def _start_call(
         self,
         messages: Sequence[Mapping[str, str]],
         *,
@@ -1474,12 +1521,13 @@ class VerifiedDistillHarvester:
         thinking_budget: int | None,
         preferred_models: Sequence[str] | None,
         exclude_models: Sequence[str] | None,
-        cancel_event: threading.Event | None,
+        cancel_event: threading.Event,
         log: _ItemLog,
         slot_task_id: str | None = None,
         ignore_disabled_for_preferred: bool = False,
-    ) -> ChatCompletionResult:
+    ) -> _LiveCall:
         prompt_tokens = sum(len(m.get("content", "")) for m in messages) // 4
+        top_logprobs = self.policy.top_logprobs if not enable_thinking else None
         sent: list[_Call] = []  # one per request that the client makes: after a failure it tries again, or the next model
 
         def _hook(m_used: str, stream_toks: int) -> None:
@@ -1500,7 +1548,7 @@ class VerifiedDistillHarvester:
             temperature=temperature,
             max_tokens=max_tokens,
             enable_thinking=enable_thinking,
-            top_logprobs=self.policy.top_logprobs if not enable_thinking else None,
+            top_logprobs=top_logprobs,
         )
         if self._client_accepts_extended:
             with self._rt_lock:
@@ -1516,9 +1564,21 @@ class VerifiedDistillHarvester:
                 ignore_disabled_for_preferred=ignore_disabled_for_preferred,
                 progress_hook=_hook,
             )
-        res = _until_cut(call, cancel_event)
-        log.came_back(sent[-1] if sent else log.sent(prompt_tokens), res)
-        return res
+
+        def _complete() -> ChatCompletionResult:
+            res = call()
+            log.came_back(sent[-1] if sent else log.sent(prompt_tokens), res)
+            return res
+
+        def _count_given_up() -> None:
+            if sent or not self._client_reports:  # else it still waited for the rate governor
+                (sent[-1] if sent else log.sent(prompt_tokens)).given_up = True
+
+        streams = self._client_accepts_extended and getattr(self.client, "use_streaming", True) and not top_logprobs
+        return _LiveCall(_complete, cancel_event, self._leave_event, one_piece=not streams, count=_count_given_up)
+
+    def _call_client_once(self, messages: Sequence[Mapping[str, str]], **settings: Any) -> ChatCompletionResult:
+        return self._start_call(messages, **settings).answer()
 
     def _complete_with_optional_hedge(
         self,
@@ -1542,9 +1602,8 @@ class VerifiedDistillHarvester:
             # Best-of-K parallel speculation: launch K streams simultaneously; first VERIFIED pass cancels siblings!
             k = min(4, int(parallel_samples))
             cancels = [threading.Event() for _ in range(k)]
-            pool_k = concurrent.futures.ThreadPoolExecutor(max_workers=k)
+            futs: dict[_LiveCall, int] = {}
             try:
-                futs: dict[concurrent.futures.Future[ChatCompletionResult], int] = {}
                 for idx in range(k):
                     t_k = temperature if idx == 0 else min(0.55, max(0.20, temperature + 0.22 * idx))
                     # Diversify across preferred_models if >= 2 models exist
@@ -1553,8 +1612,7 @@ class VerifiedDistillHarvester:
                         if (preferred_models and len(preferred_models) > 1)
                         else preferred_models
                     )
-                    f = pool_k.submit(
-                        self._call_client_once,
+                    f = self._start_call(
                         messages,
                         temperature=t_k,
                         max_tokens=max_tokens,
@@ -1577,9 +1635,7 @@ class VerifiedDistillHarvester:
                     if slot_cancel.is_set() or self._stop_now_event.is_set():
                         for ev in cancels:
                             ev.set()
-                    done_k, active_k = concurrent.futures.wait(
-                        active_k, timeout=0.20, return_when=concurrent.futures.FIRST_COMPLETED
-                    )
+                    done_k, active_k = _LiveCall.first_back(active_k, timeout=0.20)
                     for f in done_k:
                         try:
                             res_k = f.result()
@@ -1601,9 +1657,7 @@ class VerifiedDistillHarvester:
                 assert last_exc_k is not None
                 raise last_exc_k
             finally:
-                for ev in cancels:
-                    ev.set()
-                pool_k.shutdown(wait=False)
+                _LiveCall.drop(list(futs))
 
         if not self._client_accepts_extended or hedge_s <= 0.0:
             return self._call_client_once(
@@ -1629,10 +1683,9 @@ class VerifiedDistillHarvester:
                 return True
             return False
 
-        race_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        race: list[_LiveCall] = []
         try:
-            f_pri = race_pool.submit(
-                self._call_client_once,
+            f_pri = self._start_call(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -1644,6 +1697,7 @@ class VerifiedDistillHarvester:
                 log=log,
                 slot_task_id=item_id,
             )
+            race.append(f_pri)
             deadline_h = time.perf_counter() + hedge_s
             while time.perf_counter() < deadline_h:
                 if _link_parent_cancel():
@@ -1655,7 +1709,7 @@ class VerifiedDistillHarvester:
             if _link_parent_cancel() or self._drain_event.is_set():
                 while not f_pri.done():  # a stop can follow the drain
                     _link_parent_cancel()
-                    concurrent.futures.wait([f_pri], timeout=0.20)
+                    _LiveCall.first_back(race, timeout=0.20)
             if f_pri.done():
                 return f_pri.result()
 
@@ -1671,8 +1725,7 @@ class VerifiedDistillHarvester:
 
             excl = (slow_model,) if slow_model else None
             hedge_pref = self.policy.fast_tier_models or preferred_models
-            f_hdg = race_pool.submit(
-                self._call_client_once,
+            f_hdg = self._start_call(
                 messages,
                 temperature=min(0.4, temperature + 0.1),
                 max_tokens=max_tokens,
@@ -1684,15 +1737,14 @@ class VerifiedDistillHarvester:
                 log=log,
                 slot_task_id=None,
             )
+            race.append(f_hdg)
 
-            active = {f_pri, f_hdg}
+            active = set(race)
             last_exc: BaseException | None = None
             fallback_unverified: ChatCompletionResult | None = None
             while active:
                 _link_parent_cancel()
-                done, active = concurrent.futures.wait(
-                    active, timeout=0.20, return_when=concurrent.futures.FIRST_COMPLETED
-                )
+                done, active = _LiveCall.first_back(active, timeout=0.20)
                 for f in done:
                     try:
                         cand_res = f.result()
@@ -1714,9 +1766,7 @@ class VerifiedDistillHarvester:
             assert last_exc is not None
             raise last_exc
         finally:
-            pri_cancel.set()
-            hdg_cancel.set()
-            race_pool.shutdown(wait=False)
+            _LiveCall.drop(race)
 
     def _maybe_compact_verified_cot(
         self,
@@ -2235,7 +2285,8 @@ class VerifiedDistillHarvester:
         """Run concurrent verified harvest with live telemetry, hot-control plane, hedging, & atomic JSONL resume.
 
         Each finished trace goes to cache_jsonl at once. Ctrl-C, SIGTERM or an error in the harvester cuts the calls in
-        flight, stores what finished and is raised again. The next call with the same cache goes on from there.
+        flight, stores what finished and is raised again. The next call with the same cache goes on from there. An answer
+        that does not come as a stream cannot be cut, so the harvest waits for it, unless a second Ctrl-C comes.
         """
         run = _HarvestRun(t0=time.perf_counter(), total_items=len(items))
         with self._rt_lock:
@@ -2243,6 +2294,7 @@ class VerifiedDistillHarvester:
             self._busy_worker_integral_s = 0.0
             self._drain_event.clear()
             self._stop_now_event.clear()
+            self._leave_event.clear()
             self._stopped_reason = "completed"
             c_init = self.policy.control_path
             if c_init is not None:
@@ -2336,9 +2388,11 @@ class VerifiedDistillHarvester:
 
         def _heartbeat_loop() -> None:
             while not heartbeat_stop.wait(timeout=0.45):
-                self._poll_control_and_budgets(run.t0)
-                lbl = "draining" if self._drain_event.is_set() else "running"
-                _emit_live_status(lbl)
+                try:
+                    self._poll_control_and_budgets(run.t0)
+                    _emit_live_status("draining" if self._drain_event.is_set() else "running")
+                except Exception as exc:  # without this thread neither a stop nor the deadline would come through
+                    warnings.warn(f"a heartbeat of the harvest raised {type(exc).__name__}: {exc}", stacklevel=2)
 
         if cache_jsonl is not None:
             cache_jsonl.parent.mkdir(parents=True, exist_ok=True)
@@ -2372,6 +2426,7 @@ class VerifiedDistillHarvester:
                         pool.shutdown(cancel_futures=True)  # each worker stores its trace before it ends
                         hb_thread.join(timeout=1.5)
                     finally:  # a second Ctrl-C does not wait for the workers
+                        self._leave_event.set()
                         if ended_by and self.policy.live_status_path is not None:
                             with contextlib.suppress(OSError):
                                 _atomic_write_json(self.policy.live_status_path, self._build_live_status_snapshot(run, ended_by))

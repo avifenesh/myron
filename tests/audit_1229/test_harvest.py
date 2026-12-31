@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.server
 import io
+import itertools
 import json
 import os
 import re
@@ -303,8 +304,8 @@ def test_l6_8_an_interrupt_stops_the_calls_and_keeps_what_finished(tmp_path):
 @pytest.fixture
 def server():
     """An API on localhost. Solve calls stream their thoughts, if any, and answer at once. Compaction calls stream for up to
-    8 s, as a slow model does, unless `compacted` has an answer for them."""
-    state = SimpleNamespace(solved=[], compacting=0, thoughts=[], deltas=[SOLVED], compacted=None, asked=[])
+    8 s, as a slow model does, unless `compacted` has an answer for them. A call that wants no stream takes `seconds`."""
+    state = SimpleNamespace(solved=[], compacting=0, thoughts=[], deltas=[SOLVED], compacted=None, asked=[], seconds=0.0)
     lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -319,6 +320,16 @@ def server():
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             messages = request["messages"]
             state.asked.append(("compact" if _is_compaction(messages) else "solve", request["model"]))
+            if not request.get("stream"):
+                time.sleep(state.seconds)
+                reply = {"choices": [{"message": {"content": SOLVED}, "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 10, "completion_tokens": 100}}
+                body = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -396,7 +407,122 @@ def test_the_end_of_a_harvest_does_not_wait_for_a_call(silent_server, client):
     start = time.monotonic()
     traces, receipt = hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(4))
     assert time.monotonic() - start < 8 and receipt.stopped_reason == "deadline"
-    assert receipt.deferred_by_deadline_or_budget == 4 and receipt.total_api_calls == 0
+    # The two calls that were out count, with their prompts.
+    asked = (len("sys") + len("question 0?")) // 4
+    assert receipt.deferred_by_deadline_or_budget == 4
+    assert (receipt.total_api_calls, receipt.total_prompt_tokens, receipt.total_completion_tokens) == (2, 2 * asked, 0)
+
+
+class _Plain(Teacher):
+    """A client with the arguments that every client has, and no others."""
+
+    def complete(self, messages, *, temperature, max_tokens, enable_thinking, top_logprobs=None):
+        return super().complete(messages)
+
+
+@pytest.mark.parametrize("end", ["deadline", "stop", "interrupt"])
+@pytest.mark.parametrize("client", ["no cancel_event", "no streaming", "log-probabilities"])
+def test_an_answer_that_comes_in_one_piece_is_waited_for(tmp_path, server, client, end):
+    """It cannot be cut, and it is paid for."""
+    server.seconds = 1.8
+    control, cache, policy = tmp_path / "control.json", tmp_path / "cache.jsonl", {"max_concurrency": 2, "hedge_after_s": 0.0}
+    if client == "no cancel_event":
+        teacher = _Plain(lambda *a: time.sleep(server.seconds) or SOLVED)
+        asked = teacher.calls
+    else:
+        teacher = hv.OpenAICompatibleHarvestClient(server.url, "key", "teacher", use_streaming=client != "no streaming")
+        asked = server.asked
+        policy |= {"top_logprobs": 5, "enable_teacher_thinking": False} if client == "log-probabilities" else {}
+    if end == "deadline":
+        policy["deadline_seconds"] = 0.4
+    else:
+        interrupt = lambda: signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        threading.Timer(0.4, interrupt if end == "interrupt" else lambda: control.write_text('{"action": "stop"}')).start()
+
+    def harvest(**policy):
+        settings = hv.HarvestPolicyConfig(**policy)
+        return hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=settings).harvest(_items(6), cache)[1]
+
+    if end == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            harvest(**policy, control_path=control)
+    else:
+        receipt = harvest(**policy, control_path=control)
+        assert (receipt.verified_admitted, receipt.total_api_calls, receipt.total_completion_tokens) == (2, 2, 200)
+    assert len(asked) == len(_cached(cache)) == 2
+    server.seconds = 0.0
+    assert harvest(**policy | {"deadline_seconds": 0.0}).verified_admitted == len(asked) == 6
+
+
+def test_a_second_interrupt_leaves_such_an_answer(tmp_path):
+    main, before = threading.main_thread().ident, set(threading.enumerate())
+    for seconds in (0.4, 1.4):
+        threading.Timer(seconds, signal.pthread_kill, (main, signal.SIGINT)).start()
+    run = hv.VerifiedDistillHarvester(_Plain(lambda *a: time.sleep(25)), _ends_with_391, lambda *a: "retry",
+                                      policy=hv.HarvestPolicyConfig(max_concurrency=2))
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        run.harvest(_items(4), tmp_path / "cache.jsonl")
+    assert 1.2 < time.monotonic() - start < 8
+    # Python waits for the threads of a pool when it ends, so none of them may wait for the answer either.
+    until = time.monotonic() + 8
+    while any(not t.daemon for t in set(threading.enumerate()) - before) and time.monotonic() < until:
+        time.sleep(0.05)
+    assert time.monotonic() < until
+
+
+@pytest.mark.parametrize("chunks", [1, 5])
+def test_a_call_that_is_cut_counts_with_a_few_words_too(silent_server, chunks):
+    """The server goes silent after them."""
+
+    def serve():
+        connection, _ = silent_server.accept()
+        connection.recv(65536)
+        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        for _ in range(chunks):
+            connection.sendall(b"data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "four"}}]}).encode() + b"\n\n")
+            time.sleep(0.02)
+        until.wait(30)
+
+    until = threading.Event()
+    threading.Thread(target=serve, daemon=True).start()
+    teacher = hv.OpenAICompatibleHarvestClient(silent_server.url, "key", "teacher")
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, deadline_seconds=0.8)
+    _, receipt = hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(1))
+    until.set()
+    assert receipt.stopped_reason == "deadline" and receipt.total_api_calls == 1 and receipt.total_completion_tokens >= 1
+
+
+def test_a_heartbeat_that_fails_once_does_not_switch_off_the_deadline():
+    beats = itertools.count(1)
+
+    def dashboard(status):
+        if next(beats) == 2:
+            raise ConnectionError("the dashboard is gone")
+
+    def reply(messages, cancel):
+        assert cancel.wait(20), "the call was not cut"
+        raise InterruptedError("cancelled")
+
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, deadline_seconds=1.5)
+    run = hv.VerifiedDistillHarvester(Teacher(reply), _ends_with_391, lambda *a: "retry", policy=policy, progress_callback=dashboard)
+    start = time.monotonic()
+    with pytest.warns(UserWarning, match="heartbeat of the harvest raised ConnectionError: the dashboard is gone"):
+        _, receipt = run.harvest(_items(2))
+    assert receipt.stopped_reason == "deadline" and time.monotonic() - start < 8
+
+
+def test_a_hedged_harvest_has_no_more_threads_than_calls_and_workers():
+    """200 workers have to fit into the 1,024 threads that a container may have."""
+    before, peak = threading.active_count(), []
+
+    def reply(messages, cancel):
+        time.sleep(0.6)
+        peak.append(threading.active_count())
+        return SOLVED
+
+    run = _harvest(reply, 8, max_concurrency=8, hedge_after_s=0.2)
+    assert run.receipt.hedged_calls_launched == 8 and max(peak) - before <= 2 * 8 + 2 * 8 + 1
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
@@ -419,7 +545,8 @@ def test_the_command_ends_soon_after_a_signal_when_the_server_is_silent(tmp_path
     assert json.loads((tmp_path / "status.json").read_text())["state"] == "interrupted"
 
 
-def test_a_process_that_a_verifier_forks_dies_of_sigterm():
+@pytest.mark.parametrize("endless", [lambda: time.sleep(60), lambda: sum(itertools.count())], ids=["sleep", "loop in C"])
+def test_a_process_that_a_verifier_forks_dies_of_sigterm(endless):
     """Process.terminate() is how a grader ends an endless reply, and the reply may have a bare except."""
     before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
     try:
@@ -429,13 +556,21 @@ def test_a_process_that_a_verifier_forks_dies_of_sigterm():
             if child == 0:
                 try:
                     os.write(write, b"x")
-                    time.sleep(60)
+                    endless()
                 except BaseException:
                     pass
                 os._exit(0)
             os.read(read, 1)
+            time.sleep(0.1)
             os.kill(child, signal.SIGTERM)
-            assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGTERM
+            until, ended = time.monotonic() + 10, (0, 0)
+            while not ended[0] and time.monotonic() < until:
+                ended = os.waitpid(child, os.WNOHANG)
+                time.sleep(0.02)
+            if not ended[0]:
+                os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+            assert ended[0] and os.waitstatus_to_exitcode(ended[1]) == -signal.SIGTERM
             os.close(read)
             os.close(write)
     finally:
@@ -462,6 +597,28 @@ def test_a_call_that_lost_counts_with_what_it_had_streamed(policy):
     asked = (len("sys") + len("question 0?")) // 4
     assert trace.verified and (trace.api_calls, trace.completion_tokens, trace.prompt_tokens) == (2, 220, 10 + asked)
     assert (receipt.total_api_calls, receipt.session_api_calls, receipt.total_completion_tokens) == (2, 2, 220)
+
+
+@pytest.mark.parametrize("policy", [{"hedge_after_s": 0.2}, {"parallel_turn1_samples": 2}], ids=["hedge", "best of two"])
+@pytest.mark.parametrize("sent", [True, False], ids=["sent", "waits for the rate limit"])
+def test_a_call_that_lost_and_does_not_stream_counts_with_its_prompt(policy, sent):
+    class Whole(Teacher):
+        use_streaming = False
+
+        def complete(self, messages, *, cancel_event=None, progress_hook=None, **_):
+            self.calls.append(messages[1]["content"])
+            first = len(self.calls) == 1
+            if sent or not first:
+                progress_hook("teacher", 0)
+            time.sleep(20 if first else 0.2)
+            return hv.ChatCompletionResult(content=SOLVED, model_used="teacher", prompt_tokens=10, completion_tokens=100)
+
+    settings = hv.HarvestPolicyConfig(max_concurrency=1, **policy)
+    start = time.monotonic()
+    (trace,), _ = hv.VerifiedDistillHarvester(Whole(None), _ends_with_391, lambda *a: "retry", policy=settings).harvest(_items(1))
+    asked = (len("sys") + len("question 0?")) // 4 * sent
+    assert trace.verified and (trace.api_calls, trace.completion_tokens, trace.prompt_tokens) == (1 + sent, 100, 10 + asked)
+    assert time.monotonic() - start < 8
 
 
 def test_replies_that_the_client_cuts_count_towards_the_token_limit(server):
