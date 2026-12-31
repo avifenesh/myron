@@ -798,17 +798,19 @@ def test_l6_8_a_cache_that_cannot_be_written_stops_the_calls(tmp_path, monkeypat
     assert len(teacher.calls) <= 4 + 2 * 2
 
 
-def test_a_trace_that_another_run_is_writing_is_waited_for(tmp_path, recwarn):
-    cache = tmp_path / "cache.jsonl"
+def test_a_trace_that_another_run_is_writing_is_waited_for(tmp_path, recwarn, monkeypatch):
+    cache, sleep = tmp_path / "cache.jsonl", time.sleep
     assert _harvest(lambda *a: SOLVED, 3, cache=cache).receipt.verified_admitted == 3
     whole = cache.read_bytes()
     cache.write_bytes(whole[:-40])
 
-    def finish():
-        with cache.open("ab") as f:
-            f.write(whole[-40:])
+    def meanwhile(seconds):
+        if cache.stat().st_size < len(whole):
+            with cache.open("ab") as f:
+                f.write(whole[-40:])
+        sleep(seconds)
 
-    threading.Timer(0.1, finish).start()
+    monkeypatch.setattr(time, "sleep", meanwhile)
     run = _harvest(lambda *a: SOLVED, 3, cache=cache)
     assert run.calls == [] and cache.read_bytes() == whole and [p.name for p in tmp_path.iterdir()] == ["cache.jsonl"]
     assert not [w for w in recwarn if "half" in str(w.message)]
