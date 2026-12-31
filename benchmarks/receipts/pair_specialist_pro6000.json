@@ -1,0 +1,940 @@
+{
+ "schema": 1,
+ "date": "2026-12-31",
+ "recipe": "myron pair-specialist",
+ "status": "in progress, see open",
+ "card": "RTX PRO 6000 Blackwell Max-Q, 300 W, one process per card",
+ "rows": "308 pairs of public text with a synthetic difference in style, 89,438 tokens. Steps of one pack. Three timed parts per figure.",
+ "gate_limits": {
+  "mean_nats": 0.015,
+  "max_nats": 0.03,
+  "grad_cosine": 0.99,
+  "grad_error": 0.15,
+  "leaks": 0,
+  "reference": "every text alone in fp32, unfused"
+ },
+ "code": {
+  "first": "pair_specialist.py d720e6dde791597e40c0999ac0944fde5407a4f39b5ec0ac5fa3639a7c9460d2 or a few minutes before it. It starts a text with one token.",
+  "final": "pair_specialist.py f94b821a631133fffbcefbe6c850ac9febab191ed41fc12bcb5a286154eb0acd. It starts a text with two, see start_of_a_text. The speed with it has no receipt on public text."
+ },
+ "speed": {
+  "Qwen3-0.6B-Base, LoRA rank 64": [
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "tokens_per_second": [
+     36908,
+     36871,
+     36652
+    ],
+    "ms_per_step": [
+     201.9,
+     202.1,
+     203.4
+    ],
+    "busy": [
+     90.7,
+     90.5,
+     95.6
+    ],
+    "watt": [
+     283,
+     292,
+     295
+    ],
+    "peak_gib": 10.8,
+    "gate": {
+     "mode": "fp32_sums",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.025625504553318024,
+       "max_error": 0.20752640068531036,
+       "grad_cosine": 0.9977528045236045,
+       "grad_error": 0.13349884721028174,
+       "leak": 0.0
+      },
+      "fused": {
+       "mean_error": 0.025625504553318024,
+       "max_error": 0.20752640068531036,
+       "grad_cosine": 0.998213793810599,
+       "grad_error": 0.12396665678269259,
+       "leak": 0.0
+      },
+      "fp32_sums": {
+       "mean_error": 0.003678757231682539,
+       "max_error": 0.0238938108086586,
+       "grad_cosine": 0.9995571873875432,
+       "grad_error": 0.04900483812308221,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "tokens_per_second": [
+     53985,
+     55600,
+     55351
+    ],
+    "ms_per_step": [
+     150.6,
+     146.2,
+     146.9
+    ],
+    "busy": [
+     98.6,
+     98.8,
+     98.4
+    ],
+    "watt": [
+     298,
+     298,
+     298
+    ],
+    "peak_gib": 10.9,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.0024389042519032955,
+       "max_error": 0.00866964552551508,
+       "grad_cosine": 0.9969477645634263,
+       "grad_error": 0.07920688312881323,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     73917,
+     73882,
+     70233
+    ],
+    "ms_per_step": [
+     110.0,
+     110.0,
+     115.8
+    ],
+    "busy": [
+     93.3,
+     98.7,
+     91.3
+    ],
+    "watt": [
+     273,
+     295,
+     288
+    ],
+    "peak_gib": 9.9,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.007812976837158203,
+       "max_error": 0.039314985275268555,
+       "grad_cosine": 0.999722291140489,
+       "grad_error": 0.023566252395615335,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "ce",
+    "pack": 16384,
+    "tokens_per_second": [
+     35544
+    ],
+    "ms_per_step": [
+     419.4
+    ],
+    "busy": [
+     96.7
+    ],
+    "watt": [
+     295
+    ],
+    "peak_gib": 18.8,
+    "gate": {
+     "mode": "fp32_sums",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.025625504553318024,
+       "max_error": 0.20752640068531036,
+       "grad_cosine": 0.9977523853499319,
+       "grad_error": 0.13351116889927644,
+       "leak": 0.0
+      },
+      "fused": {
+       "mean_error": 0.025625504553318024,
+       "max_error": 0.20752640068531036,
+       "grad_cosine": 0.998213956932238,
+       "grad_error": 0.12395703444843205,
+       "leak": 0.0
+      },
+      "fp32_sums": {
+       "mean_error": 0.003678757231682539,
+       "max_error": 0.0238938108086586,
+       "grad_cosine": 0.9995557324558219,
+       "grad_error": 0.049023363367987335,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "dpo",
+    "pack": 16384,
+    "tokens_per_second": [
+     53402
+    ],
+    "ms_per_step": [
+     279.1
+    ],
+    "busy": [
+     98.5
+    ],
+    "watt": [
+     298
+    ],
+    "peak_gib": 17.4,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.002326343674212694,
+       "max_error": 0.008708566427230835,
+       "grad_cosine": 0.9956750664201757,
+       "grad_error": 0.09386864343708214,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "classifier",
+    "pack": 16384,
+    "tokens_per_second": [
+     71091
+    ],
+    "ms_per_step": [
+     209.7
+    ],
+    "busy": [
+     97.5
+    ],
+    "watt": [
+     281
+    ],
+    "peak_gib": 16.3,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.007812976837158203,
+       "max_error": 0.039314985275268555,
+       "grad_cosine": 0.9997237973396909,
+       "grad_error": 0.023502252157754314,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "tokens_per_second": [
+     37310,
+     37382,
+     37236
+    ],
+    "ms_per_step": [
+     199.8,
+     199.4,
+     200.2
+    ],
+    "busy": [
+     94.0,
+     90.8,
+     93.4
+    ],
+    "watt": [
+     293,
+     295,
+     295
+    ],
+    "peak_gib": 11.2,
+    "gate": {
+     "mode": "fp8_sums",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.025625504553318024,
+       "max_error": 0.20752640068531036,
+       "grad_cosine": 0.9977506077340231,
+       "grad_error": 0.1335177894470944,
+       "leak": 0.0
+      },
+      "fused": {
+       "mean_error": 0.025625504553318024,
+       "max_error": 0.20752640068531036,
+       "grad_cosine": 0.9982132770398803,
+       "grad_error": 0.123966760068561,
+       "leak": 0.0
+      },
+      "fp8_sums": {
+       "mean_error": 0.003678757231682539,
+       "max_error": 0.0238938108086586,
+       "grad_cosine": 0.9993099524413182,
+       "grad_error": 0.05356086177645159,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "tokens_per_second": [
+     53021,
+     53054,
+     52973
+    ],
+    "ms_per_step": [
+     153.3,
+     153.3,
+     153.5
+    ],
+    "busy": [
+     98.5,
+     98.8,
+     99.1
+    ],
+    "watt": [
+     298,
+     298,
+     298
+    ],
+    "peak_gib": 10.9,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.004003876820206642,
+       "max_error": 0.013653709553182125,
+       "grad_cosine": 0.9909810843299423,
+       "grad_error": 0.14274692586299445,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     71194,
+     71318,
+     71388
+    ],
+    "ms_per_step": [
+     114.2,
+     114.0,
+     113.9
+    ],
+    "busy": [
+     94.5,
+     98.5,
+     93.5
+    ],
+    "watt": [
+     287,
+     297,
+     296
+    ],
+    "peak_gib": 9.9,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.007812976837158203,
+       "max_error": 0.039314985275268555,
+       "grad_cosine": 0.9997210873875891,
+       "grad_error": 0.02361726780364818,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   }
+  ],
+  "Qwen3-1.7B-Base, LoRA rank 64": [
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "refused": {
+     "fp8": {
+      "mean_error": 0.019412631168961525,
+      "max_error": 0.160481259226799,
+      "grad_cosine": 0.9849147597114547,
+      "grad_error": 0.18553850483523357,
+      "leak": 0.0
+     },
+     "fused": {
+      "mean_error": 0.019412631168961525,
+      "max_error": 0.160481259226799,
+      "grad_cosine": 0.9858613640850885,
+      "grad_error": 0.18529215968742693,
+      "leak": 0.0
+     },
+     "fp32_sums": {
+      "mean_error": 0.004843636881560087,
+      "max_error": 0.037934303283691406,
+      "grad_cosine": 0.9986563139842864,
+      "grad_error": 0.05507904675435501,
+      "leak": 0.0
+     },
+     "plain": {
+      "mean_error": 0.01833103969693184,
+      "max_error": 0.123260498046875,
+      "grad_cosine": 0.943605055936757,
+      "grad_error": 0.35359503469235976,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     32741,
+     32826,
+     32733
+    ],
+    "ms_per_step": [
+     248.3,
+     247.7,
+     248.4
+    ],
+    "busy": [
+     98.3,
+     97.8,
+     95.7
+    ],
+    "watt": [
+     297,
+     295,
+     294
+    ],
+    "peak_gib": 16.9,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.004688922315835953,
+       "max_error": 0.07505011558532715,
+       "grad_cosine": 0.9999979379326789,
+       "grad_error": 0.002040375597595092,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "ce",
+    "pack": 16384,
+    "refused": {
+     "fp8": {
+      "mean_error": 0.019412631168961525,
+      "max_error": 0.160481259226799,
+      "grad_cosine": 0.9848322936150535,
+      "grad_error": 0.1860214636768038,
+      "leak": 0.0
+     },
+     "fused": {
+      "mean_error": 0.019412631168961525,
+      "max_error": 0.160481259226799,
+      "grad_cosine": 0.9858863382309414,
+      "grad_error": 0.18516845068083537,
+      "leak": 0.0
+     },
+     "fp32_sums": {
+      "mean_error": 0.004843636881560087,
+      "max_error": 0.037934303283691406,
+      "grad_cosine": 0.99865665373569,
+      "grad_error": 0.05506989472110529,
+      "leak": 0.0
+     },
+     "plain": {
+      "mean_error": 0.01833103969693184,
+      "max_error": 0.123260498046875,
+      "grad_cosine": 0.9435957448276783,
+      "grad_error": 0.3536273164427008,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 16384,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 16384,
+    "tokens_per_second": [
+     34481
+    ],
+    "ms_per_step": [
+     432.3
+    ],
+    "busy": [
+     98.0
+    ],
+    "watt": [
+     297
+    ],
+    "peak_gib": 26.5,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.004688922315835953,
+       "max_error": 0.07505011558532715,
+       "grad_cosine": 0.9999979354989987,
+       "grad_error": 0.0020415452892917746,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "refused": {
+     "fp8": {
+      "mean_error": 0.019412631168961525,
+      "max_error": 0.160481259226799,
+      "grad_cosine": 0.9848869069678304,
+      "grad_error": 0.185734468757931,
+      "leak": 0.0
+     },
+     "fused": {
+      "mean_error": 0.019412631168961525,
+      "max_error": 0.160481259226799,
+      "grad_cosine": 0.9858851584906954,
+      "grad_error": 0.18516834924233253,
+      "leak": 0.0
+     },
+     "fp8_sums": {
+      "mean_error": 0.004843636881560087,
+      "max_error": 0.037934303283691406,
+      "grad_cosine": 0.9984725718737749,
+      "grad_error": 0.06359169153062699,
+      "leak": 0.0
+     },
+     "fp32_sums": {
+      "mean_error": 0.004843636881560087,
+      "max_error": 0.037934303283691406,
+      "grad_cosine": 0.9986578786876424,
+      "grad_error": 0.05504413946961113,
+      "leak": 0.0
+     },
+     "plain": {
+      "mean_error": 0.01833103969693184,
+      "max_error": 0.123260498046875,
+      "grad_cosine": 0.9435604811016635,
+      "grad_error": 0.353731748775089,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     31808,
+     31973,
+     31962
+    ],
+    "ms_per_step": [
+     255.6,
+     254.3,
+     254.4
+    ],
+    "busy": [
+     98.7,
+     96.7,
+     99.9
+    ],
+    "watt": [
+     296,
+     294,
+     295
+    ],
+    "peak_gib": 16.9,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.004688922315835953,
+       "max_error": 0.07505011558532715,
+       "grad_cosine": 0.9999979400354705,
+       "grad_error": 0.002039346445071681,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   }
+  ],
+  "Qwen3-4B-Base, LoRA rank 64": [
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "refused": {
+     "fp8": {
+      "mean_error": 0.00576565507799387,
+      "max_error": 0.0323697030544281,
+      "grad_cosine": 0.8362771759383993,
+      "grad_error": 0.6252794688797878,
+      "leak": 0.0
+     },
+     "fused": {
+      "mean_error": 0.00576565507799387,
+      "max_error": 0.0323697030544281,
+      "grad_cosine": 0.8391358938958334,
+      "grad_error": 0.6186928900429186,
+      "leak": 0.0
+     },
+     "fp8_sums": {
+      "mean_error": 0.0022426536306738853,
+      "max_error": 0.0161296296864748,
+      "grad_cosine": 0.9890489641922001,
+      "grad_error": 0.15305744630887042,
+      "leak": 0.0
+     },
+     "fp32_sums": {
+      "mean_error": 0.0022426536306738853,
+      "max_error": 0.0161296296864748,
+      "grad_cosine": 0.9852001258006824,
+      "grad_error": 0.1721164354611931,
+      "leak": 0.0
+     },
+     "plain": {
+      "mean_error": 0.008111568167805672,
+      "max_error": 0.08771441876888275,
+      "grad_cosine": 0.9504085749685294,
+      "grad_error": 0.407480532779719,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     13768,
+     13707,
+     13648
+    ],
+    "ms_per_step": [
+     590.5,
+     593.2,
+     595.8
+    ],
+    "busy": [
+     98.5,
+     97.8,
+     98.2
+    ],
+    "watt": [
+     296,
+     295,
+     295
+    ],
+    "peak_gib": 35.2,
+    "gate": {
+     "mode": "fp8",
+     "tried": {
+      "fp8": {
+       "mean_error": 0.005767069756984711,
+       "max_error": 0.0376054048538208,
+       "grad_cosine": 0.999989298709138,
+       "grad_error": 0.005399351339039002,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   }
+  ],
+  "Qwen3-0.6B-Base, all weights in bf16, dropped": [
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "refused": {
+     "plain": {
+      "mean_error": 0.02121463045477867,
+      "max_error": 0.13944701850414276,
+      "grad_cosine": 0.9990149309070824,
+      "grad_error": 0.10869993397134059,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     35170,
+     35234,
+     35198
+    ],
+    "ms_per_step": [
+     231.2,
+     230.8,
+     231.0
+    ],
+    "busy": [
+     91.2,
+     87.2,
+     89.4
+    ],
+    "watt": [
+     289,
+     274,
+     276
+    ],
+    "peak_gib": 23.2,
+    "gate": {
+     "mode": "plain",
+     "tried": {
+      "plain": {
+       "mean_error": 0.008591876365244389,
+       "max_error": 0.041692107915878296,
+       "grad_cosine": 0.9941585600179543,
+       "grad_error": 0.11037040035900873,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "ce",
+    "pack": 16384,
+    "refused": {
+     "plain": {
+      "mean_error": 0.02121463045477867,
+      "max_error": 0.13944701850414276,
+      "grad_cosine": 0.9990141241321433,
+      "grad_error": 0.10868465728857266,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 16384,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 16384,
+    "tokens_per_second": [
+     33842
+    ],
+    "ms_per_step": [
+     440.5
+    ],
+    "busy": [
+     92.8
+    ],
+    "watt": [
+     291
+    ],
+    "peak_gib": 36.1,
+    "gate": {
+     "mode": "plain",
+     "tried": {
+      "plain": {
+       "mean_error": 0.008591876365244389,
+       "max_error": 0.041692107915878296,
+       "grad_cosine": 0.994140048364236,
+       "grad_error": 0.11057050095922319,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   }
+  ],
+  "Qwen3-1.7B-Base, all weights in bf16, dropped": [
+   {
+    "arm": "ce",
+    "pack": 8192,
+    "refused": {
+     "plain": {
+      "mean_error": 0.02240081876516342,
+      "max_error": 0.16146621108055115,
+      "grad_cosine": 0.9832226116116686,
+      "grad_error": 0.24028925296920692,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 8192,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 8192,
+    "tokens_per_second": [
+     15623,
+     15588,
+     15563
+    ],
+    "ms_per_step": [
+     520.4,
+     521.6,
+     522.4
+    ],
+    "busy": [
+     82.9,
+     83.1,
+     82.7
+    ],
+    "watt": [
+     271,
+     262,
+     262
+    ],
+    "peak_gib": 46.7,
+    "gate": {
+     "mode": "plain",
+     "tried": {
+      "plain": {
+       "mean_error": 0.007815666496753693,
+       "max_error": 0.054169416427612305,
+       "grad_cosine": 0.9999013357263768,
+       "grad_error": 0.014485520822126554,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   },
+   {
+    "arm": "ce",
+    "pack": 16384,
+    "refused": {
+     "plain": {
+      "mean_error": 0.02240081876516342,
+      "max_error": 0.16146621108055115,
+      "grad_cosine": 0.9832226798457513,
+      "grad_error": 0.24026797180733897,
+      "leak": 0.0
+     }
+    }
+   },
+   {
+    "arm": "dpo",
+    "pack": 16384,
+    "not_run": "it needs the ce arm, which the gate refused"
+   },
+   {
+    "arm": "classifier",
+    "pack": 16384,
+    "tokens_per_second": [
+     15699
+    ],
+    "ms_per_step": [
+     949.5
+    ],
+    "busy": [
+     83.5
+    ],
+    "watt": [
+     273
+    ],
+    "peak_gib": 67.0,
+    "gate": {
+     "mode": "plain",
+     "tried": {
+      "plain": {
+       "mean_error": 0.007815666496753693,
+       "max_error": 0.054169416427612305,
+       "grad_cosine": 0.9999013050780284,
+       "grad_error": 0.014489284898519972,
+       "leak": 0.0
+      }
+     }
+    },
+    "checkpointed": 0
+   }
+  ]
+ },
+ "start_of_a_text": {
+  "what": "Plain bf16 against fp32 on a CPU, Qwen3-0.6B-Base, 48 texts of the same public pairs. The first token of a text was predicted from position 0, and bf16 rounds that state badly. A line break after the start token moves the prediction to position 1.",
+  "eos": {
+   "texts_over_the_limit": 5,
+   "max_nats": 0.1577,
+   "mean_nats": 0.0193,
+   "rms_error_on_the_first_token": 1.142
+  },
+  "eos_and_line_break": {
+   "texts_over_the_limit": 0,
+   "max_nats": 0.0217,
+   "mean_nats": 0.0047,
+   "rms_error_on_the_first_token": 0.068
+  },
+  "eos_twice": {
+   "texts_over_the_limit": 6,
+   "max_nats": 0.2,
+   "mean_nats": 0.0206,
+   "rms_error_on_the_first_token": 1.142
+  }
+ },
+ "open": [
+  "speed and gate with the final start on public text",
+  "ce and dpo at 1.7B and 4B on a card",
+  "full fine-tuning with fp32 weights on a card"
+ ]
+}

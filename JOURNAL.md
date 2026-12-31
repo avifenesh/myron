@@ -4,6 +4,39 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2027-01-01 00:30 Jerusalem · Slice 21 · One row held the error, and position 0 is a bad place to predict from
+
+**Why the gate refused the contrast.** With candidates in the loss, the 32-row gate refused every start of one trained adapter: a gradient error of .476 with one shared prefix and fp32 sums, .192 with copied prefixes in bf16. Neither the packing nor the positions were wrong. One row of 32 held 94% of the squared error with the shared prefix, and without it the same pass had .099. The gradients of its six candidates largely cancel, so what is left is a small difference of large ones. Noise of bf16 size in the plain fp32 pass, unpacked, already moves that row's gradient by 46 to 139%.
+
+So such a row says nothing about the packed pass. When the gate fails on all rows, it now measures every row's sensitivity on the fp32 reference alone and judges the others. The limits did not move, the error of all rows stays on record, and it refuses when more than half of the rows are out. I fixed the rule before I ran it:
+
+| Adapter, rows | Left out | Shared prefix, fp32 sums | All rows | With planted wrong positions |
+|---|---:|---:|---:|---:|
+| step 50, first 32 | 6 | .111 | .475 | .350, refused |
+| step 50, other 32 | 8 | .066 | .081 | .171, refused |
+| step 60, first 32 | 2 | .091 | .102 | .190, refused |
+
+Two of these three draws pass with all rows as well. The runs above tested every row before they judged, which took 20 minutes with six candidates. The final gate tests rows only after a refusal. That order has run on a CPU only.
+
+**This corrects the entry of 21:10.** It says to try `--fp32-sums` when a start is refused. Without a contrast that helped. With one it can make the gate's figure worse, as the .476 shows.
+
+**Four cards.** Up to 19,075 tok/s without a contrast and up to 10.87 rows/s with six candidates, on public text. The all-reduce takes about 17 ms of a step. I had left open why four cards end 15% of the distance moved away from one card. The same command twice on one card ends 21% apart with a contrast and 18% without. Four cards end 20% and 14% apart. So that distance is rounding, and not the all-reduce.
+
+**One card with a contrast.** Best of three, six candidates, packs of 8,192 tokens:
+
+| Prefix | Sums | Rows/s | Peak GiB | Gate on four rows |
+|---|---|---:|---:|---|
+| shared | bf16 | 2.90 | 72.2 | passes, .115 to .125 |
+| shared | fp32 | 2.48 | 78.5 | passes, .067 |
+| copied | bf16 | 1.29 | 68.1 | refused, one token error of .040 nats |
+| copied | fp32 | 1.10 | 74.4 | passes, .083 |
+
+**What lost.** Packs of 16,384 tokens are slower in all three cases tried. `torch.compile` on the unfused layers gives 2,439 tok/s, and a later token reaches an earlier state, so the gate refuses it.
+
+**`myron pair-specialist`.** Small models on matched pairs of texts by two authors: one model per author, preference training that goes on from those two with their own scores as the reference, and a classifier. The reference is read once and kept, so there is no second model on the card. The preference loss agrees with the formula that TRL uses, and its packed gradient with autograd in fp32. On 308 pairs of public text the classifier trains at up to 73,917 tok/s at 0.6B and 13,768 at 4B, and preference training at up to 55,600 at 0.6B. [Receipt](benchmarks/receipts/pair_specialist_pro6000.json).
+
+The gate refused the per-author models at 1.7B and 4B, and at 0.6B it asked for fp32 sums. The error sat on the first token of short texts. It was predicted from position 0, whose state is huge, and bf16 rounds what comes from there by 1.1 nats (root mean square, 0.6B). A text now starts with the end-of-text token and a line break. On 48 texts in plain bf16 on a CPU, 5 were over the limit before and none after, and the worst error fell from .158 nats to .022. The speeds above are from before that change. At 1.7B and 4B it has not run on a card.
+
 ## 2027-01-01 00:03 Jerusalem · Flash pack identity, long GDP rows and tool calls
 
 I reproduced a wrong key read in the last row of an eight-row batch on an NVIDIA RTX PRO 6000 Blackwell Server Edition. At 19,973 tokens, the row starts at element `7 × 19,973 × 40 × 3 × 128 = 2,147,496,960`. The stride fits in a signed 32-bit integer. The product overflows. I put zeroes before the key tensor so the old kernel could read the wrong location safely. At 20,000 tokens it read the zeroes.
@@ -92,7 +125,7 @@ FP8 moves the loss no more than another random start does, and the held-out loss
 
 **The gate now takes the gradient of 32 rows by default.** The limits are the same. The four rows still judge the token errors and the leaks, and their gradient error stays on record. `--gradient-rows 0` gives the old gate.
 
-**32 rows can still refuse a start.** On public text of six synthetic authors, one random set of 24 rows failed at rank 16 and at rank 64, with FP8 (.180 and .163) and with bf16 alone (.164, and a cosine of .989). Another set of 24 passed, and 96 rows passed everywhere, at .088 or less. If a start is refused, try `--fp32-sums`: with bf16 it brought the failing set to .098 and .075.
+**32 rows can still refuse a start.** On public text of six synthetic authors, one random set of 24 rows failed at rank 16 and at rank 64, with FP8 (.180 and .163) and with bf16 alone (.164, and a cosine of .989). Another set of 24 passed, and 96 rows passed everywhere, at .088 or less. If a start without a contrast is refused, try `--fp32-sums`: with bf16 it brought the failing set to .098 and .075. With a contrast it can do the opposite: see the entry of 1 January.
 
 The curves cover rank 16 without a contrast. With a contrast FP8 stays off, because it failed on 24 rows too.
 

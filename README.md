@@ -18,11 +18,19 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 ## Train a model that names the author
 
-`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. That speed needs `--fp8-backward`, the default without a contrast. Every run first compares its gradient with fp32 on 32 random rows (`--gradient-rows`) and stops if the error is too large. If that happens, use `--no-fp8-backward`. In 200 updates from two starts, FP8 changed the loss no more than another random start did.
+`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. That speed needs `--fp8-backward`, the default without a contrast. Every run first compares its gradient with fp32 on 32 random rows (`--gradient-rows`) and stops if the error is too large. If that happens, use `--no-fp8-backward`. In 200 updates from two starts, FP8 changed the loss no more than another random start did. On four cards it trains at up to 19,075 tok/s.
+
+With `--beta` the loss also compares candidate authors. Add `--share-prefix --fp32-sums` there: one copy of the prefix for all candidates, and sums in fp32. With six candidates, one card then trains up to 2.48 rows/s, against 1.10 with copied prefixes, and four cards up to 10.87. Loss curves against copied prefixes are still open.
 
 Always search for the learning rate, and choose it with rows held back from training (`--held`). Start at 1.5e-4 for a fresh adapter and ten times lower for one that is already trained (`--init-adapter`). These values come from one search of 200 updates on Qwen3-14B-Base, where 5e-5 was too low for a fresh adapter of rank 16 and rank 64 at 1.5e-4 did best. That is an observation without a receipt.
 
 The [journal entry](JOURNAL.md) has the quality gate and what is still open.
+
+## Train small models to tell two authors apart
+
+`myron pair-specialist` learns from pairs of texts, one by each author on the same question, and scores single texts. It trains three arms on the same folds: one model per author, preference training that goes on from those two, and a classifier. `run` works on one card, `grid` runs blocks of models, arms and shares of the data on every free card, and `score` reads new texts. The search for the learning rate stays inside the training folds.
+
+On 308 pairs of public text, Qwen3-0.6B-Base with LoRA of rank 64 trains the classifier at up to 73,917 tok/s on one 300 W RTX PRO 6000, and the classifier on Qwen3-4B-Base at up to 13,768. [Receipt](benchmarks/receipts/pair_specialist_pro6000.json). Full fine-tuning (`--train full`) has not run on a card with fp32 weights yet.
 
 ## Quantize
 
