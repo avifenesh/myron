@@ -1000,7 +1000,8 @@ def alive(pid):
 @pytest.mark.parametrize("end, status", [("exit 3", 3), ("sleep 1; exit 3", 3), ("kill -9 $$", 137)],
                          ids=["at once", "later", "killed"])
 def test_q3_4_the_launcher_stops_every_part_when_one_fails(launch, end, status):
-    code, output, calls = launch(f'*"--part 2/4"*) {end} ;;\n*pass1_sauce*) exec sleep 60 ;;')
+    begun = "until [ $(wc -l < calls) -ge 4 ]; do sleep 0.1; done"
+    code, output, calls = launch(f'*"--part 2/4"*) {begun}; {end} ;;\n*pass1_sauce*) exec sleep 60 ;;')
     assert code == status
     assert "full_pass1_p" in output  # where to read why
     assert len(calls) == 4 and all("pass1_sauce" in arguments for arguments in calls.values())
@@ -1013,6 +1014,17 @@ def test_q3_4_the_launcher_goes_on_when_all_parts_are_done(launch):
     assert sorted(re.search(r"--part (\S+)", a)[1] for a in calls.values() if "--part" in a) == [
         "0/4", "1/4", "2/4", "3/4"]
     assert "encode_drafter_1214" in list(calls.values())[-1]
+
+
+def test_q3_4_a_bash_without_wait_n_is_refused_before_anything_starts(tmp_path):
+    """Its `wait -n` fails at once, and the launcher would stop all parts."""
+    bash = "/bin/bash"  # 3.2 on macOS
+    if not os.path.exists(bash) or int(subprocess.check_output([bash, "-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"])) >= 403:
+        pytest.skip("needs a bash older than 4.3")
+    env = {**os.environ, "PYTHON": str(tmp_path / "none"), "DRINKME_DSV41_CKPT": "ckpt", "DRINKME_RUN_DIR": str(tmp_path / "run")}
+    done = subprocess.run([bash, str(LAUNCHER)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 2 and re.search(r"bash 4\.3 .*this is 3\.", done.stderr)
+    assert not list(tmp_path.iterdir())
 
 
 def test_q3_4_the_launcher_calls_modules_that_python_can_run():

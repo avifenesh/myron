@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 403 )); then
+  echo "$0 needs bash 4.3 or later for wait -n, and this is $BASH_VERSION" >&2
+  exit 2
+fi
 
 PY="${PYTHON:-python3}"
 CKPT="${DRINKME_DSV41_CKPT:?Set DRINKME_DSV41_CKPT to native DeepSeek-V4.1-Flash-1214 directory}"
