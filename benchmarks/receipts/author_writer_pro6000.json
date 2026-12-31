@@ -5312,8 +5312,8 @@
   "distance_over_distance_moved": 0.2698
  },
  "rows_that_rounding_turns": {
-  "what": "The contrast gate on 32 random rows of public text, two trained adapters. A row is left out of the gradient when noise of bf16 size, added to every layer of the fp32 reference, moves the row's own gradient by more than the limit of .15 (root mean square of three draws). The rule was fixed before these runs. The planted error shifts the positions of a pack. all_rows_grad_error is with every row.",
-  "code": "v8. The final version applies the rule only when the gate fails on all rows. That order has run on a CPU only.",
+  "what": "The contrast gate on 32 random rows of public text, two trained adapters. A row is left out of the gradient when noise of bf16 size, added to every layer of the fp32 reference, moves the row's own gradient by more than the limit of .15 (root mean square of three draws). The rule was fixed before these runs. The planted error shifts the positions of every row. all_rows_grad_error is with every row.",
+  "code": "v8. The final version applies the rule only when the gate fails on all rows. It also compares the scores of all 32 rows and the likelihood gradient of every row left out, and refuses more than a quarter left out. That has run on a CPU only.",
   "all_rows_before_the_rule": {
    "shared_sums": {
     "gate_packed": 0.4760282635688782,
@@ -5734,9 +5734,66 @@
    }
   }
  },
+ "left_out_row_check_on_a_cpu": {
+  "what": "Error of the likelihood gradient of single rows of public text from the packed pass, against fp32. Qwen3-0.6B-Base, fresh adapters of rank 16, fused bf16 with a shared prefix and fp32 sums, six candidates, 10 rows, one at a time with its positions after the fifth moved by the shift given. The products ran in fp32 and were rounded once to bf16. The limit is .15.",
+  "token_error_of_the_clean_rows": {
+   "mean_nats": 0.0016,
+   "max_nats": 0.0059
+  },
+  "grad_error_by_shift": {
+   "0": [
+    0.018,
+    0.02,
+    0.02,
+    0.021,
+    0.021,
+    0.022,
+    0.024,
+    0.032,
+    0.04,
+    0.041
+   ],
+   "1": [
+    0.048,
+    0.049,
+    0.05,
+    0.056,
+    0.058,
+    0.064,
+    0.071,
+    0.072,
+    0.075,
+    0.079
+   ],
+   "3": [
+    0.106,
+    0.113,
+    0.114,
+    0.114,
+    0.119,
+    0.121,
+    0.123,
+    0.128,
+    0.132,
+    0.134
+   ],
+   "40": [
+    0.183,
+    0.19,
+    0.19,
+    0.192,
+    0.195,
+    0.208,
+    0.21,
+    0.215,
+    0.237,
+    0.253
+   ]
+  }
+ },
  "open": [
   "loss curves with a contrast, shared against copied prefixes: the old gate refused all six runs at the start",
-  "the order of the final gate on a GPU: all rows first, then the rule",
+  "the final gate on a GPU: all rows first, then the rule, and its checks of the rows left out",
   "an exact resume with a contrast: a repeat of the whole run as control",
   "FP8 backward at 600 W",
   "reading speed on a 300 W card"

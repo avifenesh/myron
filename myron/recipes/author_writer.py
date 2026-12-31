@@ -840,8 +840,8 @@ class AuthorWriterRecipe:
         same in every run, and the scores and the leaks on four picked rows. With 0 the gradient comes from those four
         too. When a contrast's gradient fails on all of the rows, the gate looks again without those that
         `steady_reference` finds too sensitive to judge. Their scores still count, and each has to have the right
-        gradient of its likelihood. That finds large errors: a row whose positions are off by one can still pass
-        there. So the gate refuses the run when more than a quarter of the rows are out.
+        gradient of its likelihood. That finds large errors: a row whose positions are off by a few can still
+        pass there. So the gate refuses the run when more than a quarter of the rows are out.
         """
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
         self.world_size, self.watch = world_size, tuple(watch)

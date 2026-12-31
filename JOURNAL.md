@@ -4,6 +4,26 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2027-01-01 01:30 Jerusalem · Slice 21 · A broken pass could hide in the rows left out
+
+An independent review of the branch found that the gate of the last entry can pass a packed pass that is wrong. The gate dropped the rows that rounding turns from every comparison, their scores included. My planted errors were in all rows at once, so that test could not see it. On the tiny model of the tests I put an error into one left-out row at a time, four rows and two errors. The old gate passed all eight.
+
+| One left-out row has | Token error alone finds | Gradient of its likelihood finds |
+|---|---:|---:|
+| corrupted token ids | 2 of 4 | 4 of 4, error 1.37 to 1.76 |
+| positions moved by 40 | 0 of 4 | 4 of 4, error .16 to .43 |
+| nothing wrong | passes | passes, error at most .008 |
+
+- **Contrast.** The scores of all 32 rows now count, whether a row is in the gradient or not. A left-out row must also have the right gradient of its likelihood. The candidates' gradients do not cancel there, so rounding does not turn it. The limits are the same. At most a quarter of the rows can be out, before it was half. The three draws below had 6, 8 and 2 of 32.
+- **On a real model.** Ten rows of public text, Qwen3-0.6B in bf16 on a CPU, shared prefix and fp32 sums. That gradient was off by .018 to .041 when the row was right, and by .183 to .253 with its positions moved by 40. The limit is .15. [Receipt](benchmarks/receipts/author_writer_pro6000.json).
+- **What can still pass.** A small shift in a left-out row. One position gave .048 to .079 there, three gave .106 to .134.
+- **Pair specialists.** Scores count on all units, and at most a quarter can be out of the gradient. There is no second gradient there, so an error that only such a unit's gradient shows can pass. The grid's summary lists every gate that left units out.
+- **Not measured on a card.** The token error of 32 rows with six candidates is a stricter test than that of four, where fresh adapters came to .029 of the .030 allowed.
+
+**Batches hardly changed between epochs and seeds.** The lengths alone decided which texts share a pack, and the seed only ordered the packs. On 600 lognormal lengths 43% of the pairs in a pack stayed together from one seed to the next, on 300 pairs 74%, where chance gives 3%. Epoch 1 of seed 0 was also epoch 0 of seed 1. Lengths within a factor of e now trade places, and the plan comes from a hash of seed and epoch. The share is now 2.5% and 2.3%. Over 432 synthetic sets this took 0.45% more packs, at most 1.4% on average for one kind of set. A pass can have a pack more than the next, so a run now counts the steps of every pass. A spread over seeds that was measured before this is too small.
+
+**Also fixed.** Every arm is scored in the mode its own gate took, and the kept weights say which. Finished cells of a grid count only for the same start tokens and the same bytes of model weights. A learning rate that diverges loses only itself. A cell that cannot be combined no longer stops the others. A search whose first part covers all its steps no longer fails. `--save` on a finished run says that there are no weights. Columns of two blocks that differ only in their arms have names of their own.
+
 ## 2027-01-01 00:30 Jerusalem · Slice 21 · One row held the error, and position 0 is a bad place to predict from
 
 **Why the gate refused the contrast.** With candidates in the loss, the 32-row gate refused every start of one trained adapter: a gradient error of .476 with one shared prefix and fp32 sums, .192 with copied prefixes in bf16. Neither the packing nor the positions were wrong. One row of 32 held 94% of the squared error with the shared prefix, and without it the same pass had .099. The gradients of its six candidates largely cancel, so what is left is a small difference of large ones. Noise of bf16 size in the plain fp32 pass, unpacked, already moves that row's gradient by 46 to 139%.

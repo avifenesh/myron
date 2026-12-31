@@ -18,7 +18,7 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 ## Train a model that names the author
 
-`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. That speed needs `--fp8-backward`, the default without a contrast. Every run first compares its gradient with fp32 on 32 random rows (`--gradient-rows`) and stops if the error is too large. If that happens, use `--no-fp8-backward`. In 200 updates from two starts, FP8 changed the loss no more than another random start did. On four cards it trains at up to 19,075 tok/s.
+`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. That speed needs `--fp8-backward`, the default without a contrast. Every run first compares its gradient and its scores with fp32 on 32 random rows (`--gradient-rows`) and stops if an error is too large. If that happens, use `--no-fp8-backward`. In 200 updates from two starts, FP8 changed the loss no more than another random start did. On four cards it trains at up to 19,075 tok/s.
 
 With `--beta` the loss also compares candidate authors. Add `--share-prefix --fp32-sums` there: one copy of the prefix for all candidates, and sums in fp32. With six candidates, one card then trains up to 2.48 rows/s, against 1.10 with copied prefixes, and four cards up to 10.87. Loss curves against copied prefixes are still open.
 
