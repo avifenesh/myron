@@ -12,11 +12,15 @@ from test_author_writer import Words, cpu_attention, tiny  # noqa: E402, F401
 
 from myron.hf import wrap_hf_causal_lm  # noqa: E402
 from myron.recipes import pair_specialist as ps  # noqa: E402
+from myron.recipes import pair_specialist_cli  # noqa: E402
 from myron.recipes.pair_specialist_cli import main as cli  # noqa: E402
 
 
 class Tokenizer(Words):
     bos_token_id, eos_token_id = None, 96
+
+
+START = ps.start_tokens(Tokenizer())
 
 
 def make_pairs(n=36, seed=0):
@@ -43,7 +47,7 @@ def make(train="lora", tie=False, **kw):
         wrapped = wrap_hf_causal_lm(transformers.Qwen3ForCausalLM(base), lora_r=0, dtype=torch.float32, device="cpu",
                                     load_tokenizer=False)
     model = ps.PairModel(wrapped, config)
-    texts = ps.encode_pairs(make_pairs(), Tokenizer(), 96, config.max_text_tokens)
+    texts = ps.encode_pairs(make_pairs(), Tokenizer(), START, config.max_text_tokens)
     return model, texts
 
 
@@ -86,9 +90,9 @@ def test_packed_gradients_match_plain_fp32(monkeypatch, train, tie):
         model.use("plain")
         rows = []
         for i in units.reshape(-1):
-            ids = torch.tensor([[96, *texts.rows.target(i)]])
-            lp = model.wrapped.model(ids).logits[0, :-1].log_softmax(-1)
-            rows.append(lp.gather(1, ids[0, 1:, None]).sum())
+            ids = torch.tensor([[96, 10, *texts.rows.target(i)]])
+            lp = model.wrapped.model(ids).logits[0, 1:-1].log_softmax(-1)
+            rows.append(lp.gather(1, ids[0, 2:, None]).sum())
         plain = torch.stack(rows).view(-1, 2)
         want = trl_dpo(plain.flip(1), torch.from_numpy(ref[units]).float().flip(1), 0.1).mean()
         want = torch.cat([g.reshape(-1) for g in torch.autograd.grad(want, model.weights)])
@@ -108,7 +112,7 @@ def test_packed_gradients_match_plain_fp32(monkeypatch, train, tie):
         return batch
 
     monkeypatch.setattr(ps, "collate", shifted)
-    with pytest.raises(RuntimeError, match="gradient check"):
+    with pytest.raises(ps.GateRefused):
         model.gate(texts.rows, units[:, :1], ps.ce_loss(texts.tokens))
 
 
@@ -146,6 +150,104 @@ def test_the_search_goes_on_past_an_end_that_wins():
         assert len(lrs) >= 5 and max(lrs) / min(lrs) >= 30
 
 
+def test_units_that_rounding_turns_are_left_out_only_after_all_were_tried():
+    model, texts = make()
+    model.reset(0)
+    units, loss = ps.both_texts(np.arange(8))[:, :1], ps.ce_loss(texts.tokens)
+    assert model.gate(texts.rows, units, loss)["unsteady_units"] == 0
+    # A limit below what fp32 itself can keep: every mode fails on all, and noise of bf16 size is far above it.
+    model.limits = ps.GateLimits(grad_error=1e-9)
+    with pytest.raises(ps.GateRefused) as refusal:
+        model.gate(texts.rows, units, loss)
+    got = refusal.value.args[0]
+    assert got["mode"] is None and got["units"] == 0 and got["unsteady_units"] == 8 and got["tried_with_all_units"]
+    # Between the units' own noise levels some stay, with a reference of their own.
+    with ps._RandomAdapters(model.wrapped.model):
+        moves = []
+        for u in range(8):
+            base = model.reference(texts.rows, units[u : u + 1], loss)[1]
+            with ps._rounding_noise(model.wrapped.trunk, torch.bfloat16, 0):
+                moves.append(ps._agreement(model.reference(texts.rows, units[u : u + 1], loss)[1], base)[1])
+        model.limits = ps.GateLimits(grad_error=float(np.median(moves)))
+        steady, scores, grad = model._steady(texts.rows, units, loss, False, seeds=1)
+        assert 0 < steady.sum() < 8 and steady.tolist() == [m <= np.median(moves) for m in moves]
+        want = model.reference(texts.rows, units[steady], loss)
+    assert torch.allclose(scores, want[0]) and (grad - want[1]).norm() < 1e-4 * want[1].norm()
+
+
+def test_calibration_recovers_a_logit():
+    rng = np.random.default_rng(0)
+    s = rng.normal(0, 0.02, 20000)
+    slope, shift = ps.calibrate(s, rng.random(20000) < 1 / (1 + np.exp(-(90 * s + 0.4))))
+    assert slope == pytest.approx(90, rel=0.05) and shift == pytest.approx(0.4, abs=0.05)
+
+
+def test_a_refused_arm_does_not_stop_the_others(monkeypatch):
+    model, texts = make(epochs=1, lrs=(1e-2,), betas=(20.0,))
+    real = model.gate
+
+    def gate(rows, units, loss, pooled=False):
+        if units.shape[1] == 2:
+            raise ps.GateRefused({"mode": None})
+        return real(rows, units, loss, pooled)
+
+    monkeypatch.setattr(model, "gate", gate)
+    run, pairs = ps.PairRun(model, texts, 0), np.arange(24)
+    got = run.choose(pairs)
+    assert set(got["picks"]) == set(got["calibration"]) == {"ce", "classifier"}
+    assert got["refused"] == {"dpo": {"mode": None}}
+    states = ps.PairRun(model, texts, 1, run.gates).train(pairs, got["picks"])
+    assert set(ps.score_texts(model, texts.rows, np.arange(4), states)) == {"ce_a", "ce_b", "ce", "classifier"}
+
+
+def test_a_smaller_share_is_part_of_a_larger_one():
+    texts = ps.encode_pairs(make_pairs(), Tokenizer(), START, 30)
+    pairs = np.arange(24)
+    parts = [set(ps.take_share(texts, pairs, s).tolist()) for s in (0.25, 0.5, 1.0)]
+    assert parts[0] < parts[1] < parts[2] == set(range(24)) and [len(p) for p in parts] == [6, 12, 24]
+
+
+def test_the_grid_runs_on_free_cards_and_only_what_is_left(tmp_path, monkeypatch, capsys):
+    """A stand-in for 'run' writes scores. The grid deals the jobs out, stops on a failure and goes on from there."""
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import json, os, sys\n"
+        "a = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+        "out, fold = a['--out'], a['--folds']\n"
+        "open(out + '/cards', 'a').write(os.environ['CUDA_VISIBLE_DEVICES'])\n"
+        "if fold == '1' and not os.path.exists(out + '/again'):\n"
+        "    open(out + '/again', 'w').close(); sys.exit(3)\n"
+        "s = {'settings': {'share': a['--share']}}\n"
+        "json.dump({**s, 'refused': {'dpo': 1} if fold == '2' else {}}, open(f'{out}/fold_{fold}_search.json', 'w'))\n"
+        "for seed in a['--seeds'].split(','):\n"
+        "    json.dump(s, open(f'{out}/fold_{fold}_seed_{seed}.json', 'w'))\n"
+        "    f = open(f'{out}/fold_{fold}_seed_{seed}.scores.jsonl', 'w')\n"
+        "    for i in range(4):\n"
+        "        for side in 'ab':\n"
+        "            row = {'pair': f'{fold}-{i}', 'component': i, 'fold': fold, 'side': side, 'seed': int(seed)}\n"
+        "            f.write(json.dumps({**row, 'ce': float(side == 'a'), 'length': 0.0}) + '\\n')\n"
+    )
+    real = pair_specialist_cli.subprocess.Popen
+    monkeypatch.setattr(pair_specialist_cli.subprocess, "Popen",
+                        lambda command, **kw: real([command[0], str(worker), *command[5:]], **kw))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    (tmp_path / "pairs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in make_pairs()))
+    command = ["grid", "--models", "x/small,x/large", "--shares", "0.5,1", "--seeds", "17,29", "--pairs",
+               str(tmp_path / "pairs.jsonl"), "--out", str(tmp_path / "grid")]
+    assert cli([*command, "--dry-run"]) == 0
+    jobs = json.loads(capsys.readouterr().out)
+    assert jobs["jobs"] == 12 and [c[c.index("--share") + 1] for c in jobs["commands"]] == ["1.0"] * 6 + ["0.5"] * 6
+    with pytest.raises(RuntimeError, match="4 of 12"):
+        cli(command)
+    assert cli(command) == 0
+    assert {c for f in (tmp_path / "grid").glob("*/*/cards") for c in f.read_text()} == {"2", "3"}
+    grid = json.loads((tmp_path / "grid" / "grid.json").read_text())
+    assert set(grid["auc"]) == {f"{m}/{s}" for m in ("small", "large") for s in ("0.5", "1")}
+    rows = [json.loads(x) for x in (tmp_path / "grid" / "out_of_fold.jsonl").read_text().splitlines()]
+    assert len(grid["refused"]) == 4
+    assert len(rows) == 24 and rows[0]["small/1/ce"] == 1.0 and "large/0.5/length" in rows[0]
+
+
 def test_figures_and_splits():
     rng = np.random.default_rng(0)
     s, y = rng.integers(0, 6, 40).astype(float), rng.random(40) < 0.4
@@ -154,7 +256,7 @@ def test_figures_and_splits():
     n = np.r_[rng.integers(50, 100, 80), rng.integers(80, 160, 80)]
     is_a = np.arange(160) < 80
     assert ps.auc(ps.length_baseline(n, is_a, n), is_a) > 0.85
-    texts = ps.encode_pairs(make_pairs(), Tokenizer(), 96, 30)
+    texts = ps.encode_pairs(make_pairs(), Tokenizer(), START, 30)
     assert texts.tokens.max() == 30 < texts.full_tokens.max()
     train, held = ps.split_components(texts, np.arange(20), 0.25, 0)
     names = [{texts.records[p]["component"] for p in part} for part in (train, held)]
@@ -162,7 +264,7 @@ def test_figures_and_splits():
     broken = list(make_pairs())
     broken[1]["fold"] = 9
     with pytest.raises(ValueError, match="component"):
-        ps.encode_pairs(broken, Tokenizer(), 96, 30)
+        ps.encode_pairs(broken, Tokenizer(), START, 30)
 
 
 @pytest.mark.parametrize("train", ("lora", "full"))
@@ -177,17 +279,20 @@ def test_run_combine_and_score(tmp_path, monkeypatch, capsys, train):
     out = tmp_path / "out"
     command = ["run", "--model", str(tmp_path / "base"), "--pairs", str(tmp_path / "pairs.jsonl"), "--out", str(out),
                "--train", train, "--rank", "4", "--max-tokens", "200", "--max-text-tokens", "30", "--epochs", "2",
-               "--lrs", "0.003,0.01", "--betas", "20"]
-    for seed in ("0", "1"):
-        assert cli([*command, "--seeds", seed]) == 0
+               "--lrs", "0.003,0.01", "--betas", "20", "--screen-pairs", "9"]
+    assert cli([*command, "--seeds", "0,1"]) == 0
     lines = [json.loads(x) for x in (out / "fold_1_seed_0.scores.jsonl").read_text().splitlines()]
     assert {x["pair"] for x in lines} == {r["pair"] for r in records if r["fold"] == 1} and len(lines) == 24
     x = lines[0]
     assert {"known", "primary", "n_tokens", "component", "ce_a", "ce_b", "classifier", "length"} <= x.keys()
     assert "a" not in x and x["tokens_read"] <= 30
+    assert all(0 <= x[f"p_{arm}"] <= 1 for arm in ps.ARMS)
     assert x["dpo"] == pytest.approx(x["ce"] + x["residual_a"] - x["residual_b"])
     report = json.loads((out / "fold_1_seed_0.json").read_text())
-    assert set(report["search"]["picks"]) == set(report["gates"]) == set(report["timing"]) == set(ps.ARMS)
+    search = json.loads((out / "fold_1_search.json").read_text())
+    assert search["picks"] == report["picks"] == json.loads((out / "fold_1_seed_1.json").read_text())["picks"]
+    assert {r["pairs"] for r in search["table"]} == {10, search["train_pairs"]}  # A few pairs first, then all.
+    assert set(search["picks"]) == set(report["gates"]) == set(report["timing"]) == set(ps.ARMS)
     capsys.readouterr()
     assert cli(command) == 0 and json.loads(capsys.readouterr().out)["done"] == []  # Finished folds stay.
     with pytest.raises(ValueError, match="other settings"):
@@ -197,6 +302,9 @@ def test_run_combine_and_score(tmp_path, monkeypatch, capsys, train):
     assert got["ensemble"]["texts"] == 72 and got["ensemble_primary"]["texts"] == 54
     assert set(got["by_seed"]) == {"0", "1"}
     assert min(got["ensemble"][k]["auc"] for k in ps.ARMS) > 0.75 > got["ensemble"]["length"]["auc"]
+    with pytest.raises(ValueError, match="other settings"):
+        cli([*command, "--share", "0.5"])
+    assert all(got["ensemble"][k]["log_loss"] < 0.65 and got["ensemble"][k]["accuracy"] > 0.65 for k in ps.ARMS)
     # Kept weights give a single text the score that the run gave it.
     assert cli([*command, "--folds", "1", "--save", "--out", str(tmp_path / "kept")]) == 0
     (tmp_path / "texts.jsonl").write_text(json.dumps({"id": 7, "text": records[2]["a"]}) + "\n")

@@ -169,6 +169,9 @@ def _attention(
     ):
         raise ValueError("Unsupported packed varlen attention layout")
     q, k, v = (t.squeeze(0).transpose(0, 1) for t in (query, key, value))
+    dtype = q.dtype
+    if q.is_cuda and torch.is_autocast_enabled("cuda"):  # The kernel has no fp32, which is what rotary gives here.
+        q, k, v = (t.to(torch.get_autocast_dtype("cuda")) for t in (q, k, v))
     spans = rows.tail[1] if in_tail else rows
     if spans.keys is not None:
         k, v = (_ReadKeys.apply(t, spans.keys, *spans.key_parts) for t in (k, v))
@@ -177,7 +180,7 @@ def _attention(
     else:
         out = _kernel(q, k, v, spans.offsets, spans.maximum, scaling, spans.key_offsets, spans.key_maximum)
     rows.calls += 1
-    return out.unsqueeze(0), None
+    return out.to(dtype).unsqueeze(0), None
 
 
 class _EnterVarlen(torch.autograd.Function):
