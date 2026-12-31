@@ -10,13 +10,14 @@ import hashlib
 import io
 import os
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass, field
+from collections.abc import Hashable, Iterable, Mapping, Sequence, Set
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 import numpy as np
 
 SPLIT_FILE = "row_split.npz"
+UNKNOWN_START = "?"
 # A run may hold out this many of the rows that are new to its start checkpoint, however few there are.
 FEW_ROWS = 24
 
@@ -107,39 +108,59 @@ class RowSplit:
     validation: the conversations the run was validated on.
     trained: the conversations its weights have seen, in this run and in the runs before it.
     gap: why rows can be missing from `trained`, or "".
+    start: the last two names in the path of the checkpoint the run started from, "" for a run from scratch, or
+        UNKNOWN_START for a run that began before there was a record.
     by_position: Tether holds rows out by their place in the shuffled corpus, as in every run before 2026-12-31. That
         is for such a run when it is resumed, and for a run that starts from a checkpoint without a record: on the same
         corpus and with the same options it is then validated on the rows that the checkpoint was validated on.
+    both_sides: by position, a prompt can have one answer in the validation rows and others in the corpus. Runs before
+        2026-12-31 trained on those, and go on with them when they are resumed.
     """
 
     validation: np.ndarray = field(default_factory=lambda: _digests(()))
     trained: np.ndarray = field(default_factory=lambda: _digests(()))
     gap: str = ""
+    start: str = ""
     by_position: bool = False
+    both_sides: bool = False
+
+    @property
+    def origin(self) -> str:
+        return f"from {self.start}" if self.start else "from scratch"
 
     @classmethod
     def of_checkpoint(cls, directory: str | Path) -> RowSplit:
         """The record in a checkpoint directory, for a run that starts from its weights."""
         path = Path(directory) / SPLIT_FILE
+        start = "/".join(Path(os.path.abspath(directory)).parts[-2:])
         if not path.is_file():
-            return cls(gap=f"{directory} has no {SPLIT_FILE}", by_position=True)
-        split = cls.from_bytes(path.read_bytes())
-        split.by_position = False
-        return split
+            return cls(gap=f"{directory} has no {SPLIT_FILE}", start=start, by_position=True)
+        return replace(cls.from_bytes(path.read_bytes()), start=start, by_position=False, both_sides=False)
 
     def with_run(self, validation: Iterable[int], trained: Iterable[int]) -> RowSplit:
         """The record of a run that starts from these weights and trains on `trained`."""
-        return RowSplit(_digests(validation), _digests({*self.trained.tolist(), *trained}), self.gap, self.by_position)
+        return replace(self, validation=_digests(validation), trained=_digests({*self.trained.tolist(), *trained}))
+
+    def completed(self, directory: Path) -> RowSplit:
+        """This record from the training state of an interrupted run, or the one beside the state in `directory` when
+        --record-split has closed the gap since."""
+        path = directory / SPLIT_FILE
+        if self.gap and path.is_file():
+            recorded = RowSplit.from_bytes(path.read_bytes())
+            if not self.validation.size or np.array_equal(recorded.validation, self.validation):
+                return recorded
+        return self
 
     def to_bytes(self) -> bytes:
         out = io.BytesIO()
-        np.savez(out, validation=self.validation, trained=self.trained, gap=self.gap, by_position=self.by_position)
+        np.savez(out, **{f.name: getattr(self, f.name) for f in fields(self)})
         return out.getvalue()
 
     @classmethod
     def from_bytes(cls, raw: bytes) -> RowSplit:
         with np.load(io.BytesIO(raw)) as f:
-            return cls(f["validation"], f["trained"], str(f["gap"]), bool(f["by_position"]))
+            return cls(f["validation"], f["trained"], str(f["gap"]), str(f["start"]), bool(f["by_position"]),
+                       bool(f["both_sides"]))
 
     def save(self, directory: Path) -> None:
         tmp = directory / f".{SPLIT_FILE}.tmp-{os.getpid()}"
@@ -147,31 +168,38 @@ class RowSplit:
         os.replace(tmp, directory / SPLIT_FILE)
 
 
-def checkpoints_of(out: Path) -> list[Path]:
-    """The checkpoints that a run left in `out`."""
+def unfinished_records(out: Path) -> dict[Path, RowSplit | None]:
+    """The checkpoints that a run left in `out` without a record (None), or with one that has a gap."""
     found = [d for d in (out, *sorted(out.glob("*"))) if (d / "model.safetensors").is_file()]
     if not found:
         raise FileNotFoundError(f"{out} has no checkpoint (a directory with model.safetensors) to write {SPLIT_FILE} to")
-    return found
-
-
-def record_earlier_run(out: Path, start: RowSplit, split_of_run: Callable[[], RowSplit]) -> None:
-    """Write `split_of_run()` into the checkpoints of a finished run that have no record.
-
-    A checkpoint whose record has a gap keeps its record, and gets the rows in `start`, the record of the weights that
-    the run started from.
-    """
-    split = None
-    for d in checkpoints_of(out):
-        if (d / SPLIT_FILE).is_file():
-            old = RowSplit.from_bytes((d / SPLIT_FILE).read_bytes())
-            if not old.gap:
-                print(f"{d} has a {SPLIT_FILE} already")
-                continue
-            seen = _digests({*old.trained.tolist(), *start.trained.tolist()})
-            record = RowSplit(old.validation, seen, start.gap, old.by_position)
+    unfinished: dict[Path, RowSplit | None] = {}
+    for d in found:
+        old = RowSplit.from_bytes((d / SPLIT_FILE).read_bytes()) if (d / SPLIT_FILE).is_file() else None
+        if old is not None and not old.gap:
+            print(f"{d} has a {SPLIT_FILE} already")
         else:
-            record = split = split or split_of_run()
+            unfinished[d] = old
+    return unfinished
+
+
+def record_run(unfinished: Mapping[Path, RowSplit | None], split: RowSplit, trained: Set[int]) -> None:
+    """Write `split`, the record of a finished run that trained on `trained`, into its `unfinished_records`.
+
+    One that has a record already has to be from the same run: with these validation rows and training rows, and from
+    the same start checkpoint. Otherwise nothing is written.
+    """
+    for d, old in unfinished.items():
+        if old is None:
+            continue
+        if old.start not in (split.start, UNKNOWN_START):
+            raise ValueError(f"the run that made {d} began {old.origin}, and this command begins {split.origin}")
+        if not np.array_equal(old.validation, split.validation) or not trained <= set(old.trained.tolist()):
+            raise ValueError(f"the run that made {d} had other rows than this command, by its {SPLIT_FILE}")
+    for d, old in unfinished.items():
+        seen = split.trained if old is None else _digests({*old.trained.tolist(), *split.trained.tolist()})
+        record = replace(split, trained=seen)
         record.save(d)
-        print(f"wrote {d / SPLIT_FILE}: trained on {len(record.trained)} conversations, validated on "
-              f"{len(record.validation)}" + (f". There can be others, because {record.gap}" if record.gap else ""))
+        print(f"wrote {d / SPLIT_FILE} for a run that began {record.origin}: trained on {len(record.trained)} "
+              f"conversations, validated on {len(record.validation)}"
+              + (f". There can be others, because {record.gap}" if record.gap else ""))

@@ -21,6 +21,7 @@ A checkpoint from before 2026-12-31 has no such file. A run that starts from one
 that made it did: with the same corpus and options these are the same rows. Before a run on another corpus, repeat the
 first command of the run that made the checkpoint with `--record-split` and the number of training rows in its log, which
 writes the file. That is refused when the number, the training state or the scores of the run say that it had other rows.
+The same completes the record of a run whose start had no file then.
 """
 
 from __future__ import annotations
@@ -39,9 +40,11 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
@@ -55,10 +58,12 @@ from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
 from myron.contracts.row_split import (
     SPLIT_FILE,
+    UNKNOWN_START,
     RowSplit,
     digest,
     hold_out,
-    record_earlier_run,
+    record_run,
+    unfinished_records,
 )
 from myron.tether.model import (
     Qwen4TetherConfig,
@@ -433,6 +438,53 @@ def wait_for_rank_0(store: Any, rank: int, cache: Path) -> None:
         time.sleep(1.0)
 
 
+RANK_HERE = "tether_rank_here"
+RANK_ALIVE = "tether_rank_alive"
+ALIVE_EVERY_S = 10.0
+GONE_AFTER_S = 300.0
+
+
+def show_life(store: Any, rank: int) -> threading.Event:
+    """Count up a number in the store for `meet`, in a thread, until the event is set or this process ends."""
+    done = threading.Event()
+
+    def count() -> None:
+        with contextlib.suppress(RuntimeError):  # rank 0 holds the store, so the connection ends with it
+            while not done.wait(ALIVE_EVERY_S):
+                store.add(f"{RANK_ALIVE}/{rank}", 1)
+
+    threading.Thread(target=count, name="tether-alive", daemon=True).start()
+    return done
+
+
+def meet(store: Any, rank: int, world_size: int) -> None:
+    """Wait until every rank has loaded its teacher, which can take one host much longer than another.
+
+    NCCL would wait forever for a rank that has ended. Here a rank counts as gone when the number of its `show_life` has
+    stood still for GONE_AFTER_S.
+    """
+    begin = said = time.monotonic()
+    alive = {r: (-1, begin) for r in range(world_size)}  # its number, and when that was new
+    gone: list[int] = []
+    try:
+        store.set(f"{RANK_HERE}/{rank}", "")
+        while (missing := [r for r in alive if not store.check([f"{RANK_HERE}/{r}"])]) and not gone:
+            now = time.monotonic()
+            for r in missing:
+                number = store.add(f"{RANK_ALIVE}/{r}", 0)
+                if number != alive[r][0]:
+                    alive[r] = number, now
+            gone = [r for r in missing if now - alive[r][1] >= GONE_AFTER_S]
+            if now - said >= TOK_WAIT_LOG_S:
+                said = now
+                print(f"[train] rank {rank} has waited {now - begin:.0f} s for rank {missing[0]} to load its teacher", flush=True)
+            time.sleep(1.0)
+    except RuntimeError as exc:
+        raise RuntimeError(f"rank 0 has ended, and rank {rank} cannot train without it") from exc
+    if gone:
+        raise RuntimeError(f"rank {gone[0]} has ended before its teacher was loaded: no sign of life for {GONE_AFTER_S:.0f} s")
+
+
 def split_corpus(
     rows: list[Row], val_size: int, start: RowSplit, *, resume: bool = False, log: Callable[[str], None] = print
 ) -> tuple[list[Row], list[Row], RowSplit]:
@@ -440,7 +492,7 @@ def split_corpus(
 
     Rows of 3,800 tokens and more have a share of the validation rows once there are 64 of them, and every domain has
     its share of both parts. `start` is the record of the weights the run starts from, see `RowSplit` and `hold_out`.
-    With `resume` the run goes on with the split that `start` describes.
+    With `resume` it is the record of the run itself, which goes on with its split.
     """
     rng = random.Random(20261210)
     rows = list(rows)
@@ -452,28 +504,31 @@ def split_corpus(
         val_long_n = min(48, len(long_rows) // 10, val_n // 5)
         short_rows = [i for i, x in enumerate(rows) if len(x[0]) < 3800]
         parts = [(short_rows, val_n - val_long_n), (long_rows, val_long_n)]
-    held = set(start.validation.tolist())
     if start.by_position:
         val = [i for part, n in parts for i in part[:n]]
-        if not resume:
-            held = {rows[i][4] for i in val}
+        held = set() if start.both_sides else {rows[i][4] for i in val}
     else:
+        held = set(start.validation.tolist())
         if not resume:
             part_of = {i: part_no for part_no, (part, _) in enumerate(parts) for i in part}
-            seen = set(start.trained.tolist())
             held = hold_out([(x[4], part_of[i], x[2]) for i, x in enumerate(rows)],
-                            {part_no: n for part_no, (_, n) in enumerate(parts)}, held, seen)
-            n_seen, n_held = (sum(x[4] in some for x in rows) for some in (seen, held))
-            if n_seen and val_n and not held:
-                raise ValueError(
-                    f"none of the {len(rows)} rows can be held out for validation: the weights this run starts from were "
-                    f"trained on {n_seen} of them. Add conversations they have not seen, or pass --val-size 0"
-                )
-            if n_held < val_n:
-                why = (f"the start weights were trained on {n_seen} of the {len(rows)} rows, and most of the new ones are "
-                       "for training" if n_seen else "every domain keeps a conversation to train on")
-                log(f"[train] Validation has {n_held} rows instead of {val_n}: {why}")
+                            {part_no: n for part_no, (_, n) in enumerate(parts)}, held, set(start.trained.tolist()))
         val = sorted((i for i, x in enumerate(rows) if x[4] in held), key=lambda i: rows[i][4])
+    if len(val) < val_n and not resume:
+        seen = set(start.trained.tolist())
+        n_seen, (first, n_first) = sum(x[4] in seen for x in rows), parts[0]
+        if n_seen and not val:
+            raise ValueError(
+                f"none of the {len(rows)} rows can be held out for validation: the weights this run starts from were "
+                f"trained on {n_seen} of them. Add conversations they have not seen, or pass --val-size 0"
+            )
+        if n_seen:
+            why = f"the start weights were trained on {n_seen} of the {len(rows)} rows, and most of the new ones are for training"
+        elif len(parts) > 1 and len(first) < n_first:
+            why = f"only {len(first)} rows are shorter than 3,800 tokens, and the longer ones give at most {val_n - n_first}"
+        else:
+            why = "there are no more" if start.by_position else "every domain keeps a conversation to train on"
+        log(f"[train] Validation has {len(val)} rows instead of {val_n}: {why}")
     in_val = set(val)
     # By position, a prompt can have one answer in the validation rows and another one outside them.
     train = [i for part, _ in parts for i in part if i not in in_val and rows[i][4] not in held]
@@ -487,12 +542,16 @@ def split_corpus(
     return [rows[i] for i in train], [rows[i] for i in val], record
 
 
-def check_earlier_run(out_dir: Path, n_train: int, n_train_in_log: int, val_rows: list[Row], options: dict[str, Any]) -> None:
-    """Raise when a split into `n_train` training rows and `val_rows` is not that of the run that left its checkpoints
-    in `out_dir`. One row more or less changes the whole draw.
+def check_earlier_run(
+    out_dir: Path, unfinished: Iterable[Path], start: RowSplit, n_train: int, n_train_in_log: int, val_rows: list[Row],
+    options: dict[str, Any],
+) -> None:
+    """Raise when a run from `start` with `n_train` training rows and `val_rows` is not the one that left the
+    checkpoints `unfinished` in `out_dir`. One row more or less changes the whole draw.
 
     The log of a run has the number of its training rows. Its training state has the `options` that choose the split, the
-    rows included, and the scores in a checkpoint have the number of its validation rows by domain.
+    rows included, and says whether it began from a checkpoint. The scores in a checkpoint have the number of its
+    validation rows by domain.
     """
     needs = "This needs the command of the run, its data and the number of training rows in its log."
     if n_train != n_train_in_log:
@@ -503,14 +562,14 @@ def check_earlier_run(out_dir: Path, n_train: int, n_train_in_log: int, val_rows
         )
     state = out_dir / "latest" / TRAIN_STATE_FILE
     if state.is_file():
-        saved = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)["signature"]
-        if diffs := {k: (saved.get(k), v) for k, v in options.items() if saved.get(k) != v}:
+        saved = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)
+        if diffs := {k: (saved["signature"].get(k), v) for k, v in options.items() if saved["signature"].get(k) != v}:
             raise ValueError(f"the run in {out_dir} had other rows or options (its own, those of this command): {diffs}. {needs}")
+        if was_warm_started(saved) and not start.start:
+            raise ValueError(f"the run in {out_dir} began from a checkpoint, and this command does not name it. {needs}")
     counts = dict(Counter(x[2] for x in val_rows))
-    for path in sorted({*out_dir.glob("training_meta.json"), *out_dir.glob("*/training_meta.json")}):
-        if path.with_name(SPLIT_FILE).is_file():
-            continue
-        summary = json.loads(path.read_text(encoding="utf-8")).get("val_summary") or {}
+    for path in (d / "training_meta.json" for d in unfinished):
+        summary = (json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}).get("val_summary") or {}
         was = {domain: score["count"] for domain, score in summary.get("by_domain", {}).items()}
         if was and was != counts:
             raise ValueError(f"{path.parent} was validated on {was} rows, and this command holds out {counts}. {needs}")
@@ -1496,19 +1555,26 @@ def load_tether_train_state(
     return {k: st[k] for k in ("global_step", "epoch", "next_batch", "extra")}
 
 
+def was_warm_started(state: dict[str, Any]) -> bool:
+    """Whether the run with this training state began from the weights of a checkpoint.
+
+    Such a run measures a baseline before its first step, and no other run does.
+    """
+    return state["extra"].get("base_overall_exp") is not None
+
+
 def interrupted_run(ckpt_dir: Path) -> tuple[RowSplit, bool, bool]:
     """The split of the run whose training state is in `ckpt_dir`, whether it is a warm-started one, and whether its
     selector learns on top of the target's embeddings (`bind_target_basis`)."""
     path = str(ckpt_dir / TRAIN_STATE_FILE)
     state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    extra = state["extra"]
-    if "row_split" in extra:
-        split = RowSplit.from_bytes(extra["row_split"])
+    if "row_split" in state["extra"]:
+        split = RowSplit.from_bytes(state["extra"]["row_split"])
     else:
         gap = f"the run in {ckpt_dir} began before checkpoints named the rows behind them"
-        split = RowSplit(by_position=True, gap=gap)
-    # A warm-started run measures a baseline before its first step, and no other run does.
-    return split, extra.get("base_overall_exp") is not None, any("._pred_basis_" in name for name in state["model"])
+        split = RowSplit(gap=gap, start=UNKNOWN_START, by_position=True, both_sides=True)
+    on_target_basis = any("._pred_basis_" in name for name in state["model"])
+    return split.completed(ckpt_dir), was_warm_started(state), on_target_basis
 
 
 def tether_resume_signature(args: Any, *, grad_accum: int, total_steps: int, tok_cache_id: str) -> dict[str, Any]:
@@ -1731,11 +1797,14 @@ def main() -> None:
     ap.add_argument("--dp-world-size", type=int, default=1, help="Number of data-parallel GPUs")
     ap.add_argument("--dp-port", type=int, default=29541, help="Localhost port for StatelessProcessGroup NCCL gradient sync")
     ap.add_argument("--compile-student", action="store_true", help="torch.compile static-shape student submodules (.forward) for Blackwell SM120 fusion")
-    ap.add_argument("--record-split", type=int, metavar="ROWS", help=f"Repeat the first command of a run from before 2026-12-31 with this flag to write {SPLIT_FILE} into the checkpoints in its --output-dir. Nothing is trained. ROWS is the number of training rows in its log: 7640 for \"Tokenized valid=8000 (train=7640\"")
+    ap.add_argument("--record-split", type=int, metavar="ROWS", help=f"Repeat the first command of a run with this flag to write {SPLIT_FILE} into the checkpoints in its --output-dir that have none, or one with a gap. Nothing is trained. ROWS is the number of training rows in its log: 7640 for \"Tokenized valid=8000 (train=7640\"")
     args = ap.parse_args()
     recording = args.record_split is not None
     if recording:
         args.dp_rank, args.dp_world_size, args.grad_accum_steps = 0, 1, 1
+        unfinished = unfinished_records(Path(args.output_dir))
+        if not unfinished:
+            return
 
     is_master = args.dp_rank == 0
 
@@ -1833,12 +1902,14 @@ def main() -> None:
     start_dir = args.resume_from or args.warm_start_v2
     resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
     if resume:
-        start, was_warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
+        start, warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
     else:
         start = RowSplit.of_checkpoint(start_dir) if start_dir else RowSplit()
     if recording:
-        start.by_position, start.validation = True, start.validation[:0]
-        resume = True  # that run trained on all rows outside its validation rows
+        # The checkpoints with a record say how their run split its rows. One without any did it as all older runs did.
+        run = next(filter(None, unfinished.values()), RowSplit(by_position=True, both_sides=True))
+        start = replace(start, validation=run.validation, by_position=run.by_position, both_sides=run.both_sides)
+        resume = True
     elif is_master and start.gap and not resume:
         print(
             f"[train] Warning: validation can have rows that the start weights were trained on, and scores are then too "
@@ -1847,7 +1918,7 @@ def main() -> None:
         )
     elif is_master and resume and start.by_position:
         print(
-            f"[train] Keeping the validation rows of {args.resume_from}, an older run that chose them by position",
+            f"[train] Keeping the validation rows of {args.resume_from}, which were chosen by position",
             flush=True,
         )
     train_rows, val_rows, split_record = split_corpus(
@@ -1884,16 +1955,13 @@ def main() -> None:
         if not val_data:
             print("[train] No validation rows: latest/ gets the weights, and no step is saved as best/", flush=True)
     if recording:
-        out_dir = Path(args.output_dir)
         options = {"max_seq_len": args.max_seq_len, "val_size": args.val_size, "tok_cache_id": tok_cache_id}
-
-        def split_of_run() -> RowSplit:
-            check_earlier_run(out_dir, len(train_rows), args.record_split, val_rows, options)
-            return split_record
-
-        record_earlier_run(out_dir, start, split_of_run)
+        check_earlier_run(Path(args.output_dir), unfinished, start, len(train_rows), args.record_split, val_rows, options)
+        record_run(unfinished, split_record, {x[4] for x in train_rows})
         return
 
+    if dp_pg is not None:
+        loaded_all = show_life(dp_pg.store, args.dp_rank)
     if args.max_batch_tokens > 0:
         max_batched = max(16384, args.max_seq_len + 256, args.max_batch_tokens + 1024)
     else:
@@ -1971,7 +2039,7 @@ def main() -> None:
         if resume:
             # The interrupted run goes on with its optimizer groups, with its frozen trunk if it had one, and with the
             # target basis of its selector, which the inference weights have folded into the codebooks.
-            warm_started_v3 = was_warm_started
+            warm_started_v3 = warm_started
             if on_target_basis and model.candidate_selector is not None:
                 model.candidate_selector.bind_target_basis(
                     _sdev(capturer.embed_weight, device), _sdev(capturer.lm_head_weight, device)
@@ -1997,10 +2065,8 @@ def main() -> None:
     if dp_pg is not None:
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
-        try:
-            dp_pg.all_gather_obj("teacher loaded")  # NCCL has no time limit for a rank that has ended, the store has one
-        except RuntimeError as exc:
-            raise RuntimeError(f"rank {args.dp_rank} has waited in vain for another rank to load its teacher") from exc
+        meet(dp_pg.store, args.dp_rank, args.dp_world_size)
+        loaded_all.set()
         dp_nccl = PyNcclCommunicator(dp_pg, device=device)
         with torch.no_grad():
             for p in model.parameters():

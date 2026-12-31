@@ -22,6 +22,7 @@ Each step:
      trained on. A checkpoint from before 2026-12-31 has no such file. To write one, repeat the
      command that made it with --record-split and the number of training rows in its log. That works
      for a run from before 2026-12-30. The code of that day drew the held-out rows in another way.
+     The same completes the record of a later run whose --init had no file then.
 """
 
 from __future__ import annotations
@@ -50,7 +51,8 @@ from myron.contracts.row_split import (
     RowSplit,
     digest,
     hold_out,
-    record_earlier_run,
+    record_run,
+    unfinished_records,
 )
 
 from .model import D2Config, DFlash2, export_state_dict, load_export, param_count
@@ -161,13 +163,18 @@ def rows_of_earlier_run(rows: list[dict], trained: int, held: int, keep_length_c
     return later if len(later) == trained + held else earlier
 
 
-def drew_by_domain(log: Path) -> bool:
-    """Whether `log` is that of a run from 30 or 31 December 2026, which drew its held-out rows by domain.
+def drew_by_domain(out: Path) -> bool:
+    """Whether the run in `out` is from 30 or 31 December 2026, when the trainer drew the held-out rows by domain.
 
-    The tau in it is a mean over blocks. An older one follows from the mean acceptance of each slot.
+    The tau of such a run is a mean over blocks. An older one follows from the mean acceptance of each slot.
     """
-    scores = [r for r in map(json.loads, log.read_text().splitlines()) if "tau" in r] if log.is_file() else []
-    return any(not math.isclose(r["tau"], 1 + sum(accumulate(r["alpha"], mul)), rel_tol=1e-6) for r in scores[-1:])
+    files = [out / "train.jsonl", out / "receipt.json", *sorted(out.glob("*/receipt.json"))]
+    logs = [[r for r in map(json.loads, path.read_text().splitlines()) if "tau" in r] for path in files if path.is_file()]
+    scores = [r for log in logs for r in log[-1:]]
+    if not scores:
+        raise ValueError(f"{out} has no train.jsonl or receipt.json of the run. The tau in it tells in which way the run "
+                         "drew its held-out rows")
+    return any(not math.isclose(r["tau"], 1 + sum(accumulate(r["alpha"], mul)), rel_tol=1e-6) for r in scores)
 
 
 def split_held(rows: list[dict], n: int, rng: random.Random, start: RowSplit) -> tuple[list[dict], list[dict]]:
@@ -560,9 +567,9 @@ def main() -> None:
     ap.add_argument("--memra-env", default="", help="space-separated KEY=VALUE serving env for the teacher")
     ap.add_argument("--memra-dir", default="/dev/shm/d2teacher")
     ap.add_argument("--record-split", type=int, metavar="ROWS",
-                    help=f"repeat the command of a run from before 2026-12-30 with this flag to write {SPLIT_FILE} "
-                         "into the checkpoints in its --out; nothing is trained. ROWS is the number of training rows in "
-                         "its log: 1840 for \"[d2] rows 1840 held 160\"")
+                    help=f"repeat the command of a run with this flag to write {SPLIT_FILE} into the checkpoints in its "
+                         "--out that have none, or one with a gap; nothing is trained. ROWS is the number of training rows "
+                         "in its log: 1840 for \"[d2] rows 1840 held 160\"")
     args = ap.parse_args()
     recording = args.record_split is not None
 
@@ -571,6 +578,8 @@ def main() -> None:
     out = Path(args.out)
     if not recording:
         out.mkdir(parents=True, exist_ok=True)
+    elif not (unfinished := unfinished_records(out)):
+        return
     cfg = D2Config.from_json(Path(args.init) / "config.json")
     if not getattr(cfg, "causal", True):
         raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
@@ -580,23 +589,32 @@ def main() -> None:
     rng = random.Random(args.seed)
     start = RowSplit.of_checkpoint(args.init)
     if recording:
-        def split_of_run() -> RowSplit:
-            if drew_by_domain(out / "train.jsonl"):
+        if run := next(filter(None, unfinished.values()), None):  # a run of today, whose record has a gap
+            own = set(run.validation.tolist())
+            rows = [r for r in rows if args.keep_length_cut or not r["length_cut"]]
+            held, rows = [r for r in rows if r["group"] in own], [r for r in rows if r["group"] not in own]
+            if len(rows) != args.record_split:
+                raise ValueError(f"--record-split {args.record_split}: with this data and these options the run had "
+                                 f"{len(rows)} training rows. It needs the command of the run, its data and the number of "
+                                 "rows in its log")
+        else:
+            if drew_by_domain(out):
                 raise ValueError(f"{out} is from 30 or 31 December 2026, when the trainer drew the held-out rows in "
                                  "another way: nothing can be recorded")
-            n = args.eval_rows
-            drawn = rows_of_earlier_run(rows, args.record_split, n, args.keep_length_cut)
+            drawn = rows_of_earlier_run(rows, args.record_split, args.eval_rows, args.keep_length_cut)
             rng.shuffle(drawn)
-            return start.with_run((r["group"] for r in drawn[:n]), (r["group"] for r in drawn[n:]))
-
-        record_earlier_run(out, start, split_of_run)
+            held, rows = drawn[: args.eval_rows], drawn[args.eval_rows :]
+        trained = {r["group"] for r in rows}
+        record_run(unfinished, start.with_run((r["group"] for r in held), trained), trained)
         return
     if start.gap:
         print(f"[d2] Warning: the held-out rows can be rows that the --init weights were trained on, and tau is then too "
               f"high: {start.gap}. If this trainer made it, see --record-split", flush=True)
+    seen = set(start.trained.tolist())
+    n_seen = sum(r["group"] in seen for r in rows)
     held, rows = split_held(rows, args.eval_rows, rng, start)
     if len(held) < args.eval_rows:
-        why = ("the --init weights were trained on others, and most of the new ones are for training" if len(start.trained)
+        why = (f"the --init weights were trained on {n_seen} of the rows, and most of the new ones are for training" if n_seen
                else "every domain keeps a conversation to train on")
         print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: {why}", flush=True)
     if held and (missing := {str(r["domain"]) for r in rows} - {str(r["domain"]) for r in held}):

@@ -376,6 +376,7 @@ def test_bases_packed_before_the_change_decode_as_before(tmp_path):
 RANK = """
 import json, os, pickle, sys, time, types
 from datetime import timedelta
+from unittest import mock
 opt = json.loads(sys.argv[1])
 import myron.tether.train as T
 from torch.distributed import TCPStore
@@ -390,7 +391,7 @@ class Group:
     def create(cls, host, port, rank, world_size):
         cls.one = self = cls()
         self.rank, self.size, self.calls = rank, world_size, 0
-        self.store = TCPStore(host, port, world_size, rank == 0, timedelta(seconds=60), use_libuv=False)
+        self.store = TCPStore(host, port, world_size, rank == 0, timedelta(seconds=opt.get("limit", 60)), use_libuv=False)
         return self
 
     def all_gather_obj(self, obj):
@@ -403,13 +404,19 @@ class Group:
             out.append(pickle.loads(self.store.get(f"{self.calls}/{rank}")))
         return out
 
-class LLM:
-    def __init__(self, **kw):
-        print("TEACHER", flush=True)
-        if opt.get("ranks", 2) > 1 and hasattr(Group, "one"):
-            Group.one.all_gather_obj(0)  # the store ends with rank 0
-            time.sleep(0 if opt["rank"] else 1)
-        os._exit(0)
+def end(*args, **kw):
+    if opt.get("ranks", 2) > 1 and hasattr(Group, "one"):
+        Group.one.all_gather_obj(0)  # the store ends with rank 0
+        time.sleep(0 if opt["rank"] else 1)
+    print("END", flush=True)
+    os._exit(0)
+
+def teacher(**kw):
+    print("TEACHER", flush=True)
+    if "load" not in opt:
+        end()
+    time.sleep(opt["load"])
+    return mock.MagicMock()
 
 def until(name):
     while not os.path.exists(name):
@@ -435,11 +442,18 @@ def dump(obj, f, real=pickle.dump, **kw):
     print("DUMPED", flush=True)
     until(opt["replace"])
 
-sys.modules["vllm"] = types.SimpleNamespace(LLM=LLM)
+sys.modules["vllm"] = types.SimpleNamespace(LLM=teacher)
 sys.modules["vllm.distributed.utils"] = types.SimpleNamespace(StatelessProcessGroup=Group)
+sys.modules["vllm.distributed.device_communicators.pynccl"] = types.SimpleNamespace(PyNcclCommunicator=end)
+T.TeacherFeatureCapture = lambda *a, **k: mock.MagicMock()
+model = mock.MagicMock(candidate_selector=None)
+model.to.return_value = model
+T.Qwen4TetherModel = lambda cfg: model
+T.torch.cuda.set_device = lambda device: None
 T.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: Tok())
 T.torch.cuda.get_device_properties = lambda i: types.SimpleNamespace(total_memory=2**36)
 T.TOK_WAIT_LOG_S, T.TOK_VISIBLE_S = 0.5, 2
+T.ALIVE_EVERY_S, T.GONE_AFTER_S = 0.2, 3
 T.tok_cache_key, T._init_mp_tok_worker = key, worker
 T.tokenize_conversation_with_assistant_mask = lambda tok, rec, n: ([7] * 40, [True] * 40)
 if opt.get("build") == "broken":
@@ -469,7 +483,8 @@ class _Ranks:
         opt = {"rank": rank, "harvest": str(self.tmp / "rows.jsonl"), "cache": str(self.cache), "port": self.port, **opt}
         log = open(self.tmp / f"log{len(self.running)}.txt", "w+")
         proc = subprocess.Popen([sys.executable, "-c", RANK, json.dumps(opt)], stdout=log, stderr=subprocess.STDOUT,
-                                env={**os.environ, "TETHER_TOK_WORKERS": str(workers)}, start_new_session=True)
+                                env={**os.environ, "TETHER_TOK_WORKERS": str(workers), "TETHER_STUDENT_DEVICE": "cpu"},
+                                start_new_session=True)
         rank = SimpleNamespace(proc=proc, said=lambda: Path(log.name).read_text(),
                                workers=lambda: [int(line.split()[1]) for line in rank.said().splitlines() if "WORKER" in line])
         self.running.append(rank)
@@ -571,6 +586,26 @@ def test_every_rank_reports_that_one_of_them_holds_out_other_rows(ranks):
     for rank in all_three:
         assert rank.proc.returncode and "TEACHER" not in rank.said()
         assert "hold out different rows" in rank.said().splitlines()[-1], rank.said()
+
+
+@pytest.mark.parametrize("slow", [0, 1])
+def test_a_rank_waits_for_one_that_loads_its_teacher_for_longer(ranks, slow):
+    """However long that takes: the store has a time limit for a single wait, and it is not one for the load."""
+    both = [ranks.start(rank, limit=2, load=8 if rank == slow else 0) for rank in (0, 1)]
+    assert ranks.ended(*both), both[0].said() + both[1].said()
+    for rank in both:
+        assert rank.proc.returncode == 0 and "END" in rank.said(), rank.said()
+    assert f"for rank {slow} to load its teacher" in both[1 - slow].said()
+
+
+@pytest.mark.parametrize("killed", [0, 1])
+def test_a_rank_notices_that_another_one_ended_while_it_loaded_its_teacher(ranks, killed):
+    both = [ranks.start(rank, load=600 if rank == killed else 0) for rank in (0, 1)]
+    waits = both[1 - killed]
+    assert ranks.until(lambda: f"for rank {killed} to load" in waits.said()), waits.said()
+    both[killed].proc.kill()
+    assert ranks.ended(waits, seconds=20), f"still waits: {waits.said()}"
+    assert waits.proc.returncode and f"rank {killed} has ended" in waits.said().splitlines()[-1]
 
 
 def test_two_single_gpu_runs_can_write_the_same_cache_at_once(ranks, tmp_path):
@@ -818,10 +853,19 @@ def test_a_domain_of_one_conversation_takes_no_share_of_validation(tether):
     assert len(run.validated) == 25 and max(run.validated) < 460 and "instead of" not in run.said
 
 
-def test_a_run_says_that_it_validates_on_fewer_rows(tether):
-    run = tether(range(20), "out", domain=lambda n: f"d{n % 10}")
-    assert len(run.validated) == len({n % 10 for n in run.trained}) == 10
-    assert "10 rows instead of 24: every domain keeps a conversation to train on" in run.said
+@pytest.mark.parametrize("start", ["nothing", "other rows", "a checkpoint without a record"])
+def test_a_run_says_why_it_validates_on_fewer_rows(tether, tmp_path, start):
+    flags = [] if start == "nothing" else ["--warm-start-v2", tmp_path / "first" / "latest"]
+    if flags:
+        tether(range(5000, 5100), "first", records="without" not in start)
+    long = tether(range(1000), "out", *flags, cap=4096, size=lambda n: 3800 + n % 9)
+    assert len(long.validated) == 10
+    assert ("10 rows instead of 50: only 0 rows are shorter than 3,800 tokens, and the longer ones give at most 10"
+            in long.said)
+    if "without" not in start:
+        run = tether(range(20), "out", *flags, domain=lambda n: f"d{n % 10}")
+        assert len(run.validated) == len({n % 10 for n in run.trained}) == 10
+        assert "10 rows instead of 24: every domain keeps a conversation to train on" in run.said
 
 
 def test_a_domain_without_validation_rows_is_named(tether, tmp_path):
@@ -926,26 +970,74 @@ def test_a_command_that_is_not_that_of_the_earlier_run_writes_no_record(tether, 
     assert not list(tmp_path.glob("*/*/row_split.npz")) and not (tmp_path / "older").exists()
 
 
-@pytest.mark.parametrize("gap", ["a start without a record", "an interrupted run from before the change"])
-def test_a_record_with_a_gap_can_be_completed(tether, tmp_path, gap):
+@pytest.mark.parametrize("answers", [1, 2])
+@pytest.mark.parametrize("gap, trained", [("a start without a record", 950), ("an interrupted run from before the change", 1615)])
+def test_a_record_with_a_gap_can_be_completed(tether, tmp_path, gap, trained, answers):
     """By the first command of the run, when the start has a record by now, or when the run started from nothing."""
+    rows = lambda *numbers: [n for n in range(*numbers) for _ in range(answers)][:len(range(*numbers))]
+    old = tether.before(range(700), "old")
+    if "start" in gap:
+        first, numbers = ("--warm-start-v2", tmp_path / "old" / "best"), rows(700, 1700)
+        run = tether(numbers, "run", *first)
+        tether(range(700), "old", "--record-split", 665)
+        trained = len(run.trained)
+        assert trained == 950 - sum(n in run.validated for n in numbers) + 50
+    else:
+        first, numbers = (), rows(1700)
+        tether.before(numbers, "run", stop_after=10)
+        _as_from_before_the_change(tmp_path / "run" / "latest")
+        run = tether(numbers, "run", "--resume-from", tmp_path / "run" / "latest")
+        assert len(run.trained) == trained
+    start = ("--warm-start-v2", tmp_path / "run" / "latest")
+    assert len(tether(range(2000), "early", *start).warnings) == 1
+    said = tether(numbers, "run", "--record-split", trained, *first).said
+    assert said.count("wrote") == len(list((tmp_path / "run").glob("*/row_split.npz"))) and "can be others" not in said
+    third = tether(range(2000), "third", *start)
+    assert not third.warnings and set(run.validated) - set(run.trained) <= set(third.validated)
+    assert not set(third.validated) & {*run.trained, *(old.trained if "start" in gap else [])}
+
+
+@pytest.mark.parametrize("change, message", [
+    ("another number of rows", "has 950 training rows"), ("as many other rows", "tok_cache_id"),
+    ("as many other rows, no state", "had other rows"), ("no start", "began from a checkpoint"),
+    ("no start, no state", "began from old/best, and this command begins from scratch"),
+    ("another start", "began from old/best, and this command begins from old/latest"),
+])
+def test_a_command_that_is_not_that_of_the_run_completes_no_record(tether, tmp_path, change, message):
+    start = ("--warm-start-v2", tmp_path / "old" / "best")
+    tether.before(range(700), "old")
+    tether(range(700, 1700), "run", *start)
+    tether(range(700), "old", "--record-split", 665)
+    records = {path: path.read_bytes() for path in (tmp_path / "run").glob("*/row_split.npz")}
+    if "no state" in change:
+        (tmp_path / "run" / "latest" / "training_state.pt").unlink()
+    if "start" in change:
+        start = ("--warm-start-v2", tmp_path / "old" / "latest") if "another" in change else ()
+    numbers = range(5000, 6000) if "as many" in change else range(700, 1700)
+    with pytest.raises(ValueError, match=message):
+        tether(numbers, "run", "--record-split", 949 if "number" in change else 950, *start)
+    assert len(records) == 3 and all(path.read_bytes() == record for path, record in records.items())
+
+
+@pytest.mark.parametrize("gap", ["a start without a record", "an interrupted run from before the change"])
+def test_an_interrupted_run_goes_on_with_the_record_completed_since(tether, tmp_path, gap):
+    """The training state still has the one with the gap."""
+    first, latest = (), tmp_path / "run" / "latest"
     old = tether.before(range(700), "old")
     if "start" in gap:
         first = ("--warm-start-v2", tmp_path / "old" / "best")
-        run = tether(range(700, 1700), "run", *first)
+        tether(range(700, 1700), "run", *first, stop_after=30)
         tether(range(700), "old", "--record-split", 665)
     else:
-        first = ()
-        tether.before(range(1700), "run", stop_after=10)
-        _as_from_before_the_change(tmp_path / "run" / "latest")
-        run = tether(range(1700), "run", "--resume-from", tmp_path / "run" / "latest")
-    start = ("--warm-start-v2", tmp_path / "run" / "latest")
-    assert len(tether(range(2000), "early", *start).warnings) == 1
-    said = tether(range(2000) if "start" in gap else range(1700), "run", "--record-split", 1, *first).said
-    assert said.count("wrote") == len(list((tmp_path / "run").glob("*/row_split.npz"))) and "can be others" not in said
-    third = tether(range(2000), "third", *start)
+        tether.before(range(700, 1700), "run", stop_after=30)
+        _as_from_before_the_change(latest)
+    tether(range(700, 1700), "run", "--record-split", 950, *first)
+    for stop_after in (30, -1):  # a second time, too
+        run = tether(range(700, 1700), "run", "--resume-from", latest, stop_after=stop_after)
+        assert "Resumed exact training state" in run.said
+    third = tether(range(2000), "third", "--warm-start-v2", latest)
     assert not third.warnings and set(run.validated) <= set(third.validated)
-    assert not set(third.validated) & {*run.trained, *(old.trained if "start" in gap else [])}
+    assert not set(third.validated) & {*run.trained, *(old.trained if first else [])}
 
 
 @pytest.mark.parametrize("recorded", [False, True])
@@ -1041,9 +1133,9 @@ def _split_by_position(rows, val_size):
     return train, short[:n - long_n] + long[:long_n]
 
 
-def _batches_by_position(tether, n, size, val_size):
-    """Numbers of the rows that such a run on rows 0 to n - 1 trained on, by batch, and of those it validated on."""
-    rows = [(*tether.row(i, 4096, size(i)), "prose", 1) for i in range(n)]
+def _batches_by_position(tether, numbers, size, val_size):
+    """Numbers of the rows that such a run trained on, by batch, and of those it validated on."""
+    rows = [(*tether.row(i, 4096, size(i)), "prose", 1) for i in numbers]
     train, val = _split_by_position(rows, val_size)
     plan = tether.plan(train, 0, batch_size=8, max_batch_tokens=0, dp_world_size=1, grad_accum=1)
     return [[tether.number(r) for r in batch] for batch in plan], [tether.number(r) for r in val]
@@ -1057,26 +1149,30 @@ def _as_from_before_the_change(latest, **state):
     (latest / "row_split.npz").unlink(missing_ok=True)
 
 
+@pytest.mark.parametrize("answers", [1, 2])
 @pytest.mark.parametrize("long", [0, 100])
-def test_a_run_from_before_the_change_is_resumed_with_its_own_split(tether, tmp_path, long):
-    size = lambda n: 3800 + n % 9 if n < long else None
-    tether(range(700), "run", cap=4096, size=size)
-    latest = tmp_path / "run" / "latest"
+def test_a_run_from_before_the_change_is_resumed_with_its_own_split(tether, tmp_path, long, answers):
+    """More than once, and with the other answers to its validation prompts, which it trains on."""
+    size, latest = lambda n: 3800 + n % 9 if n < long else None, tmp_path / "run" / "latest"
+    numbers = [n for n in range(700 // answers) for _ in range(answers)]
+    batches, val = _batches_by_position(tether, numbers, size, 360)
+    assert bool(set(val) & {n for batch in batches for n in batch}) == (answers > 1)
+    tether.before(numbers, "run", cap=4096, size=size)
     _as_from_before_the_change(latest, global_step=4, next_batch=4)
     (latest / "training_meta.json").write_text(json.dumps({"step": 4}))
 
-    batches, val = _batches_by_position(tether, 700, size, 360)
-    once = tether(range(700), "run", "--resume-from", latest, cap=4096, size=size, stop_after=10)
-    again = tether(range(700), "run", "--resume-from", latest, cap=4096, size=size)  # from step 12 of the resumed run
+    once = tether(numbers, "run", "--resume-from", latest, cap=4096, size=size, stop_after=10)
+    again = tether(numbers, "run", "--resume-from", latest, cap=4096, size=size)  # from step 12 of the resumed run
     assert once.batches == batches[4:14] and again.batches == batches[12:]
     assert once.validated == again.validated == val
+    assert "chosen by position" in once.said and "chosen by position" in again.said
 
 
 @pytest.mark.parametrize("long", [0, 100])
 def test_a_run_without_validation_trains_as_it_did_before(tether, long):
     size = lambda n: 3800 + n % 9 if n < long else None
     run = tether(range(700), "run", "--val-size", 0, cap=4096, size=size)
-    assert (run.batches, run.validated) == _batches_by_position(tether, 700, size, 0)
+    assert (run.batches, run.validated) == _batches_by_position(tether, range(700), size, 0)
 
 
 @pytest.mark.parametrize("warm", [False, True])
@@ -1093,9 +1189,12 @@ def test_a_run_without_validation_saves_no_step_as_the_best(tether, tmp_path, wa
     assert json.loads((out / "latest" / "training_meta.json").read_text())["val_summary"] is None
 
 
-def test_a_step_that_cannot_be_split_is_refused_before_the_corpus_is_read(tether, capsys):
-    with pytest.raises(ValueError, match="cannot split a step"):
-        tether(range(100), "out", "--grad-accum-steps", 2)
+@pytest.mark.parametrize("flags, message", [
+    (["--grad-accum-steps", 2], "cannot split a step"), (["--record-split", 95], "out has no checkpoint"),
+])
+def test_what_needs_no_corpus_is_refused_before_it_is_read(tether, capsys, flags, message):
+    with pytest.raises((ValueError, FileNotFoundError), match=message):
+        tether(range(100), "out", *flags)
     assert "Loaded" not in capsys.readouterr().out
     tether.llm.assert_not_called()
 
@@ -1110,31 +1209,20 @@ def test_a_corpus_without_an_unseen_row_is_refused_before_the_teacher_loads(teth
     assert len(tether(range(100), "second", "--val-size", 0, *start).trained) == 100
 
 
-@pytest.mark.parametrize("other, message", [
-    ("holds out the same rows", ""), ("holds out different rows", "hold out different rows"),
-    ("ends while it loads its teacher", "another rank to load its teacher"),
-])
-def test_a_rank_does_not_go_on_without_the_other(tether, monkeypatch, other, message):
-    """NCCL would wait for it without a time limit. The store of the group has one."""
-    nccl, calls = mock.MagicMock(), []
-
-    def all_gather_obj(mine):
-        calls.append(mine)
-        if "ends" in other and len(calls) > 1:
-            raise torch.distributed.DistStoreError("wait timeout after 300000ms, keys: /broadcast_from/1/1")
-        return [mine, 0 if "different" in other else mine]
-
-    group = SimpleNamespace(store=mock.MagicMock(), all_gather_obj=all_gather_obj)
+@pytest.mark.parametrize("other", ["the same rows", "different rows"])
+def test_ranks_train_on_the_same_split(tether, monkeypatch, other):
+    nccl = mock.MagicMock()
+    group = SimpleNamespace(store=mock.MagicMock(), all_gather_obj=lambda mine: [mine, 0 if "different" in other else mine])
     for name, stand_in in {
         "utils": SimpleNamespace(StatelessProcessGroup=SimpleNamespace(create=lambda **kw: group)),
         "device_communicators.pynccl": SimpleNamespace(PyNcclCommunicator=nccl),
     }.items():
         monkeypatch.setitem(sys.modules, f"vllm.distributed.{name}", stand_in)
     ranks = ("--dp-world-size", 2, "--dp-rank", 0, "--feedback-from-slot0")
-    if not message:
+    if "same" in other:
         assert tether(range(300), "out", *ranks).batches and nccl.called
     else:
-        with pytest.raises(RuntimeError, match=message):
+        with pytest.raises(RuntimeError, match="hold out different rows"):
             tether(range(300), "out", *ranks)
         assert not tether.now.batches and not nccl.called
 
@@ -1268,9 +1356,11 @@ def test_dflash2_takes_no_share_from_a_domain_of_one_conversation(dflash2):
     run = dflash2(rows, "old", "out", "--eval-rows", 40)
     assert len(run.validated) == 40 and max(run.validated) < 400 and "instead of" not in run.said
     pairs = [row for n in range(20) for row in dflash2.rows(n, domain=f"d{n % 10}")]
-    run = dflash2(pairs, "old", "few", "--eval-rows", 24)
-    assert len(run.validated) == len({n % 10 for n in run.trained}) == 10
-    assert "10 held-out rows instead of 24: every domain keeps a conversation to train on" in run.said
+    dflash2(dflash2.singles(range(500, 600)), "old", "others", "--eval-rows", 10)
+    for init in ("old", "others/last"):  # one without a record, and one that has seen none of these rows
+        run = dflash2(pairs, init, "few", "--eval-rows", 24)
+        assert len(run.validated) == len({n % 10 for n in run.trained}) == 10
+        assert "10 held-out rows instead of 24: every domain keeps a conversation to train on" in run.said
 
 
 def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
@@ -1291,11 +1381,21 @@ def test_dflash2_records_the_split_of_an_earlier_run(dflash2, tmp_path):
     dflash2.monkeypatch.undo()
 
 
-def test_dflash2_does_not_record_a_run_that_drew_its_rows_by_domain(dflash2, tmp_path):
-    """It held out as many rows as a run before it, but others. Its log has a tau that is a mean over blocks."""
-    dflash2.before(dflash2.singles(range(2000)), "run", tau=1.75)
-    with pytest.raises(ValueError, match="30 or 31 December"):
-        dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840)
+@pytest.mark.parametrize("left", ["the log", "a receipt", "a receipt of the first kind", "nothing"])
+def test_dflash2_does_not_record_a_run_that_drew_its_rows_by_domain(dflash2, tmp_path, left):
+    """It held out as many rows as a run before it, but others. Its scores have a tau that is a mean over blocks."""
+    dflash2.before(dflash2.singles(range(2000)), "run", tau=1.75 if "first" not in left else 1.7)
+    if left != "the log":
+        score = (tmp_path / "run" / "train.jsonl").read_text().splitlines()[-1]
+        (tmp_path / "run" / "train.jsonl").unlink()
+        if left != "nothing":
+            (tmp_path / "run" / "best" / "receipt.json").write_text(score)
+    record = lambda: dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840)
+    if "first" in left:
+        assert record().said.count("wrote") == 2
+        return
+    with pytest.raises(ValueError, match="no train.jsonl or receipt.json" if left == "nothing" else "30 or 31 December"):
+        record()
     assert not list((tmp_path / "run").glob("*/row_split.npz"))
 
 
@@ -1304,7 +1404,17 @@ def test_dflash2_completes_the_record_of_a_later_run(dflash2, tmp_path):
     old = dflash2.before(dflash2.singles(range(2000)), "run")
     second = dflash2(dflash2.singles(range(3000, 4000)), "run/best", "second")
     dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840)
-    dflash2(dflash2.singles(range(3000, 4000)), "run/best", "second", "--record-split", 1)
+    records = [tmp_path / "second" / name / "row_split.npz" for name in ("best", "last")]
+    with_gap = [path.read_bytes() for path in records]
+    for numbers, init, trained, message in [
+        (range(3000, 4000), "run/best", 839, "840 training rows"), (range(3001, 4001), "run/best", 840, "other rows"),
+        (range(3000, 4000), "old", 840, "began from run/best, and this command begins from .*/old"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            dflash2(dflash2.singles(numbers), init, "second", "--record-split", trained)
+        assert [path.read_bytes() for path in records] == with_gap
+    said = dflash2(dflash2.singles(range(3000, 4000)), "run/best", "second", "--record-split", 840).said
+    assert said.count("wrote") == 2 and said.count(f"can be others, because {tmp_path / 'old'} has no row_split.npz") == 2
     third = dflash2(dflash2.singles(range(4000)), "second/last", "third")
     assert set(second.validated) <= set(third.validated) and not set(third.validated) & {*old.trained, *second.trained}
 
@@ -1319,7 +1429,7 @@ def test_dflash2_goes_on_from_an_earlier_run_that_was_recorded(dflash2, tmp_path
     assert (tmp_path / "run" / "best" / "row_split.npz").read_bytes() == record
     with pytest.raises(FileNotFoundError, match="nothing-here"):
         dflash2(dflash2.singles(range(2000)), "old", "nothing-here", "--record-split", 1840)
-    assert not (tmp_path / "nothing-here").exists()
+    assert not (tmp_path / "nothing-here").exists() and "data" not in dflash2.capsys.readouterr().out
 
 
 def _rows_of_every_length(dflash2, cut, long):
