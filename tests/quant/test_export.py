@@ -1,6 +1,8 @@
 """myron quant export: formats, calibration windows, gate parsing and receipts (CPU)."""
 
 import json
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -48,6 +50,22 @@ def test_texts_from_jsonl_and_plain_text(tmp_path):
     t = tmp_path / "c.txt"
     t.write_text("first para\n\nsecond para\n")
     assert calib.read_texts(t) == ["first para", "second para\n"]
+
+
+def test_hub_datasets_are_not_read_with_the_vulnerable_brotli_decoder(monkeypatch):
+    old = SimpleNamespace(__version__="25.0.1", cpp_version_info=(25, 0, 1))
+    monkeypatch.setitem(sys.modules, "pyarrow", old)
+    rows = SimpleNamespace(load_dataset=lambda *args, **kwargs: [{"text": "a row"}])
+    monkeypatch.setitem(sys.modules, "datasets", rows)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=None))
+    with pytest.raises(ImportError, match="pyarrow 25.0.1 .*CVE-2026-111497"):
+        calib.hub_texts("some/dataset", None, "train", 1, revision="main")
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    with pytest.raises(ImportError, match="pyarrow is not installed"):
+        calib.hub_texts("some/dataset", None, "train", 1, revision="main")
+    old.cpp_version_info = (26, 0, 1)
+    monkeypatch.setitem(sys.modules, "pyarrow", old)
+    assert calib.hub_texts("some/dataset", None, "train", 1, revision="main") == (["a row"], "main")
 
 
 class _Tok:

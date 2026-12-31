@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from myron.contracts.arrow import require_pyarrow
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
 
@@ -60,6 +61,7 @@ def _ids(batch, index, part, row, vocab):
 
 
 def _read(shard, vocab):
+    require_pyarrow()
     import pyarrow.parquet as pq
 
     if training_blocked(shard):

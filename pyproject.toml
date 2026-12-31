@@ -22,10 +22,11 @@ drinkme = "myron.quant.cli:main"
 cuda = ["torch>=2.4", "transformers>=4.45"]
 hf = ["torch>=2.4", "transformers>=4.45", "peft>=0.13"]
 mlx = ["mlx>=0.18"]
+# pyarrow before 26.0.1 has the Brotli flaw CVE-2026-111497, and 26.0.1 needs Python 3.11. datasets installs pyarrow.
 glimmer = [
   "torch>=2.14,<2.16; python_version >= '3.11'",
   "transformers>=5.27,<5.28; python_version >= '3.11'",
-  "pyarrow>=25",
+  "pyarrow>=26.0.1; python_version >= '3.11'",
   "safetensors>=0.8",
 ]
 # The W8 load path was measured on Python 3.12 and 3.13; transformers 5.27 needs 3.11+.
@@ -43,7 +44,8 @@ quant = [
 # The quality gate runs vLLM from a separate environment (--vllm-python), whose pins differ.
 export = [
   "llmcompressor>=0.16; python_version >= '3.11'",
-  "datasets>=3",
+  "datasets>=3; python_version >= '3.11'",
+  "pyarrow>=26.0.1; python_version >= '3.11'",
   "gguf>=0.19",
   "cmake>=3.28",
 ]

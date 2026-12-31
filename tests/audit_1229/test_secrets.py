@@ -614,6 +614,23 @@ def test_parquet_without_pyarrow_fails_the_scan(tmp_path: Path, monkeypatch: pyt
     assert hits[1].startswith("train.parquet:0:not_scanned:Parquet data, and pyarrow is not installed")
 
 
+def test_parquet_is_not_opened_with_the_vulnerable_brotli_decoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    pq.write_table(pa.table({"text": ["ok"]}), tmp_path / "train.parquet", compression="brotli")
+    with tarfile.open(tmp_path / "shards.tar", "w") as archive:
+        archive.add(tmp_path / "train.parquet", "train.parquet")
+    monkeypatch.setattr(pa, "cpp_version_info", (26, 0, 1))
+    assert scan_for_secrets(tmp_path, use_scrump=False) == (True, [])
+    monkeypatch.setattr(pa, "cpp_version_info", (26, 0, 0))
+    clean, hits = scan_for_secrets(tmp_path, use_scrump=False)
+    assert not clean and len(hits) == 2, hits
+    for hit, name in zip(sorted(hits), ("shards.tar", "train.parquet"), strict=True):
+        assert hit.startswith(f"{name}:0:not_scanned:Parquet data, and pyarrow ") and "CVE-2026-111497" in hit
+
+
 def test_parquet_rows_are_read(tmp_path: Path) -> None:
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")

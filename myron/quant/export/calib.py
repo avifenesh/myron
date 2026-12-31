@@ -53,6 +53,8 @@ def check_calibration(path):
 
 def hub_texts(name, config, split, limit, revision=None):
     """Texts from a Hugging Face dataset, with the revision the hub resolved."""
+    from myron.contracts.arrow import require_pyarrow
+    require_pyarrow()  # datasets opens the Parquet files of the Hub with it
     from datasets import load_dataset
     from huggingface_hub import HfApi
     sha = revision or HfApi().dataset_info(name).sha

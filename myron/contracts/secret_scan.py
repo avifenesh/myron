@@ -51,6 +51,8 @@ from typing import TYPE_CHECKING, BinaryIO
 
 import numpy as np
 
+from myron.contracts.arrow import require_pyarrow
+
 if TYPE_CHECKING:
     import pyarrow.parquet as pq
 
@@ -697,10 +699,10 @@ class _Scan:
 
     def _scan_parquet(self, file: BinaryIO, rel: str, member: str) -> None:
         try:
-            import pyarrow as pa
+            pa = require_pyarrow()
             import pyarrow.parquet as pq
-        except ImportError:
-            raise _Unreadable("Parquet data, and pyarrow is not installed") from None
+        except ImportError as exc:
+            raise _Unreadable(f"Parquet data, and {exc}") from None
         try:
             parquet = pq.ParquetFile(file)
             schema = parquet.schema_arrow.to_string(truncate_metadata=False)

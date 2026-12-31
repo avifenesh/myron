@@ -45,6 +45,13 @@ def write(directory, rows, name="part-000-base.parquet"):
     pq.write_table(pa.Table.from_pylist(rows), directory / name, row_group_size=1)
 
 
+def test_shards_are_not_read_with_the_vulnerable_brotli_decoder(tmp_path, monkeypatch):
+    write(tmp_path, [row("a", [1], [3]), row("b", [2], [4])])
+    monkeypatch.setattr(pa, "cpp_version_info", (26, 0, 0))
+    with pytest.raises(ImportError, match="CVE-2026-111497"):
+        Archive(tmp_path, vocab=10, holdout=1, seed=3)
+
+
 def test_replay_uses_exact_ids_and_groups_leakage_across_shards(tmp_path):
     x = row("a", [1], [3, 4])
     write(tmp_path, [x, row("b", [1], [2]), row("c", [4], [2, 1])])
