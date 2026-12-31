@@ -115,7 +115,7 @@ logits = decode_head(model.model.hyper_connection_mixer, model.lm_head, hidden)
 
 The view is opt-in. I checked one unpadded sequence, ordinary KV caches, FP32 GDN state and the pinned software, device and window lengths. For other configurations, compare against their own serial arithmetic before using these primitives to score quality.
 
-From the repo root or unpacked source distribution, replay the [receipts](../../tools/quant/report_qwen4_decode.py) with Python 3.10+ and no GPU:
+From the repository root, replay the [receipts](../../tools/quant/report_qwen4_decode.py) with Python 3.10+ and no GPU:
 
 ```bash
 python tools/quant/report_qwen4_decode.py benchmarks/receipts/quant

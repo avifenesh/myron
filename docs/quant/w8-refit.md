@@ -151,7 +151,7 @@ I followed both paths through [all 40 BF16 layers](qwen4-phase.md). With identic
 
 ## Replay the results
 
-From the repository root or an unpacked source distribution, use Python 3.10+ and NumPy. The [report](../../tools/quant/report_w8_refit.py) checks the [input hashes](../../benchmarks/receipts/quant/w8-refit-manifest.json), calibration and evaluation splits, frozen model identities, reload records and overlapping controls. It computes the paired differences from the per-window and per-question records. It does not require a GPU or download weights.
+From the repository root, use Python 3.10+ and NumPy. The [report](../../tools/quant/report_w8_refit.py) checks the [input hashes](../../benchmarks/receipts/quant/w8-refit-manifest.json), calibration and evaluation splits, frozen model identities, reload records and overlapping controls. It computes the paired differences from the per-window and per-question records. It does not require a GPU or download weights.
 
 ```bash
 python tools/quant/report_w8_refit.py benchmarks/receipts/quant --transfer --choices --qwen4 --readout \

@@ -61,7 +61,7 @@ I changed how MLX batches projections, dispatches experts and groups causal quer
 
 ## Replay on CPU
 
-From the repository or unpacked source distribution, use Python 3.10+ with NumPy:
+From the repository root, use Python 3.10+ with NumPy:
 
 ```bash
 python tools/quant/report_qwen4_phase.py benchmarks/receipts/quant > phase-report.json

@@ -77,7 +77,7 @@ For the [published 24 GB configuration](https://huggingface.co/Avifenesh/Qwen4-3
 
 ## Reproduce on CPU
 
-From the source tree or unpacked source distribution, using Python 3.10+:
+From the repository root, using Python 3.10+:
 
 ```bash
 python -m pip install -e '.[dev]'
