@@ -4,6 +4,9 @@ One process measures one variant, so that no variant inherits another's memory:
 
     python benchmarks/bench_author_writer.py --model Qwen/Qwen3-14B-Base --text wiki.txt --variant fused --out fused.json
 
+Under torchrun every card trains on packs of its own and the gradients are averaged as in training. The token rate is then
+that of all cards, energy and memory are those of rank 0.
+
 Variants:
     plain    HF layers, adapters added by autograd, an fp32 copy of the head, checkpointed logit chunks
     epilogue HF layers with Myron's fused adapter epilogue and frozen-head kernel
@@ -32,6 +35,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from myron.adapters.lora import LoRALinear
+from myron.backends.torch_cuda.dist import DistContext
 from myron.hf import wrap_hf_causal_lm
 from myron.protocol import RunConfig
 from myron.recipes import author_writer
@@ -155,6 +159,18 @@ class PlainHead:
         return torch.cat(parts).split(batch.counts)
 
 
+def whole_last_layer(wrapped: Any, batch: Any, chunk_size: int = 1024) -> tuple[torch.Tensor, ...]:
+    """The recipe's pass, but the last layer computes every token and not only those that are scored."""
+    batch.rows.calls = 0
+    states = packed_varlen_hidden(wrapped.trunk, batch.input_ids, batch.positions, batch.rows)
+    hidden = states[max(states)][0].index_select(0, batch.take)
+    lp = author_writer.chunked_frozen_head_logprobs(
+        hidden, wrapped.lm_head_weight, batch.targets, chunk_size=chunk_size, logit_softcap=wrapped.logit_softcap,
+        fp32_logits=True,
+    )
+    return lp.split(batch.counts)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -176,19 +192,31 @@ def main() -> None:
     ap.add_argument("--with-prefix", type=float, default=0.31, help="share of the rows that have a prefix")
     ap.add_argument("--held", type=int, default=0, help="score this many rows that were not trained on, at the end")
     ap.add_argument("--read", type=int, default=0, help="also time reading this many rows under every author")
+    ap.add_argument("--authors", type=int, default=18)
+    ap.add_argument("--style", type=float, default=0.04, help="share of an answer's tokens that are its author's words")
+    ap.add_argument("--fp32-sums", action="store_true")
+    ap.add_argument("--init-adapter", type=Path, help="PEFT directory to start from, instead of fresh adapters")
+    ap.add_argument("--whole-last-layer", action="store_true", help="compute the last layer for every token")
+    ap.add_argument("--compile", action="store_true", help="torch.compile every decoder layer (plain and epilogue only)")
     ap.add_argument("--profile", type=Path, help="write a table of one step's kernels here")
     args = ap.parse_args()
 
+    ctx = DistContext.detect_and_init()
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     wrapped = wrap_hf_causal_lm(args.model, lora_r=args.rank, lora_alpha=2.0 * args.rank, dtype=torch.bfloat16,
-                                device="cuda", attn_implementation="sdpa")
-    rows = make_rows(args.text, wrapped.tokenizer, args.rows + args.held, 18, 0, 1 if args.beta is None else args.candidates,
-                     args.with_prefix)
+                                device=ctx.device, attn_implementation="sdpa")
+    if args.init_adapter:
+        wrapped.load_peft_pretrained(args.init_adapter)
+    candidates = 1 if args.beta is None else args.candidates
+    rows = make_rows(args.text, wrapped.tokenizer, args.rows + args.held, args.authors, 0, candidates, args.with_prefix,
+                     args.style)
     held, rows = rows.take(np.arange(args.rows, len(rows))) if args.held else None, rows.take(np.arange(args.rows))
     layers = len(wrapped.trunk.layers)
     count = args.checkpointed_layers
     fuse = args.variant in ("fused", "fp8")
+    if args.whole_last_layer:
+        author_writer.target_logprobs = whole_last_layer
     if not fuse:
         if args.variant == "plain":
             LoRALinear.forward = plain_lora_forward
@@ -196,7 +224,11 @@ def main() -> None:
         count = math.ceil(layers / 3) if count is None else count
     recipe = AuthorWriterRecipe(wrapped, rows, WriterConfig(max_tokens=args.pack, seed=args.seed, beta=args.beta, alpha=args.alpha,
                                                               share_prefix=not args.copy_prefix),
-                                fuse=fuse, fp8_backward=args.variant == "fp8", checkpointed_layers=count)
+                                world_size=ctx.world_size, fuse=fuse, fp8_backward=args.variant == "fp8",
+                                fp32_sums=args.fp32_sums, checkpointed_layers=count)
+    if args.compile:
+        for layer in wrapped.trunk.layers:
+            layer.compile(dynamic=True)
     steps = args.warmup + args.steps
     cfg = RunConfig(run_dir=args.out.parent, total_steps=max(steps, 1), lr=args.lr, weight_decay=0.02)
     state = recipe.build_state(cfg)
@@ -206,6 +238,7 @@ def main() -> None:
     params = [p for g in state.optimizer.param_groups for p in g["params"]]
     stream = iter(recipe.build_data(cfg)[0])
     losses: list[float] = []
+    reduced: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
     ramp = max(1, round(0.05 * steps))
 
     # Every branch as a full sequence, whatever the variant saves of it.
@@ -221,6 +254,13 @@ def main() -> None:
             g["lr"] = args.lr * g["lr_mult"] * min(1.0, (k + 1) / ramp)
         loss, info = recipe.forward_and_loss(state, items)
         loss.backward()
+        if ctx.is_distributed:
+            marks = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            ctx.barrier()  # Waiting for the slowest card is not part of the reduction.
+            marks[0].record()
+            ctx.all_reduce_trainable_grads(params)
+            marks[1].record()
+            reduced.append(marks)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         state.optimizer.step()
         state.optimizer.zero_grad(set_to_none=True)
@@ -237,6 +277,7 @@ def main() -> None:
             kept.append(loss)
             done += n
     losses = torch.stack(kept).tolist()
+    done = np.asarray([ctx.all_reduce_sum(float(n), ctx.device) for n in done])
     tokens = done[0]
     result = {
         "variant": args.variant,
@@ -256,7 +297,16 @@ def main() -> None:
         "fused_layers": recipe.fused_layers,
         "tokens_per_second": tokens / meter.seconds,
         "ms_per_step": 1e3 * meter.seconds / args.steps,
-        "joules_per_token": meter.used / tokens,
+        "world_size": ctx.world_size,
+        "all_reduce_ms": [a.elapsed_time(b) for a, b in reduced[args.warmup :]],
+        "fp32_sums": args.fp32_sums,
+        "whole_last_layer": args.whole_last_layer,
+        "compiled": args.compile,
+        "with_prefix": args.with_prefix,
+        "authors": args.authors,
+        "style": args.style,
+        "trained_adapter": args.init_adapter is not None,
+        "joules_per_token": meter.used * ctx.world_size / tokens,
         "watts": meter.used / meter.seconds,
         "power_limit_watts": meter.limit(),
         "sm_clock_mhz": float(np.mean(meter.clocks)) if meter.clocks else None,
@@ -285,7 +335,7 @@ def main() -> None:
         result["held"] = {"score": metric.score, **metric.aux}
     if args.read:
         some = rows.take(np.arange(args.read))
-        everyone = np.tile(np.arange(18), (args.read, 1))
+        everyone = np.tile(np.arange(args.authors), (args.read, 1))
         for share in (True, False):
             score_authors(wrapped, some, everyone, share=share)
             with meter:
@@ -296,8 +346,10 @@ def main() -> None:
                 "named": float((got.argmax(1) == some.authors).mean()),
                 "scores": got[:8].tolist(),
             }
-    args.out.write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps({k: v for k, v in result.items() if k != "loss_per_answer"}))
+    if ctx.is_main:
+        args.out.write_text(json.dumps(result, indent=1) + "\n")
+        print(json.dumps({k: v for k, v in result.items() if k != "loss_per_answer"}))
+    ctx.cleanup()
 
 
 if __name__ == "__main__":
