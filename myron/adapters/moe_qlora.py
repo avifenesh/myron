@@ -1327,6 +1327,9 @@ def load_hf_signature_classifier(
     sub_centers: int = 3,
     drop_first_token: bool = True,
     head_dropout: float = 0.10,
+    subcenter_temp: float = 0.0,
+    n_routes: int = 0,
+    prompt_purity_weight: float = 0.0,
     gradient_checkpointing: bool = True,
     packed_varlen: bool | None = None,
     max_chunks: int = 3,
@@ -1457,6 +1460,9 @@ def load_hf_signature_classifier(
         sub_centers=sub_centers,
         drop_first_token=drop_first_token,
         dropout=head_dropout,
+        subcenter_temp=subcenter_temp,
+        n_routes=n_routes,
+        prompt_purity_weight=prompt_purity_weight,
         training_batching=batch_policy,
         selective_hidden_states=selective_hidden_states,
     )
@@ -1480,6 +1486,8 @@ _EXPORT_FILES = (
 _COMMITTED = ".signature_export"
 # safetensors metadata key: the settings of every expert bank's LoRA, as JSON by module name.
 _EXPERT_LORA_SETTINGS = "myron_moe_lora"
+# safetensors metadata key: MultiDepthSpanReadout.first_token_of_row, "true" or "false". Older exports do not have it.
+_FIRST_TOKEN_OF_ROW = "myron_first_token_of_row"
 
 
 def save_signature_pretrained(
@@ -1555,7 +1563,8 @@ def _write_signature_export(
     for prefix, sub in (("readout", classifier.readout), ("head", classifier.head)):
         for k, v in sub.state_dict().items():
             head_tensors[f"{prefix}.{k}"] = v.detach().cpu().float().contiguous()
-    save_file(head_tensors, str(out / _HEAD_FILE))
+    metadata = {"format": "pt", _FIRST_TOKEN_OF_ROW: json.dumps(classifier.readout.first_token_of_row)}
+    save_file(head_tensors, str(out / _HEAD_FILE), metadata=metadata)
 
 
 def _move_committed_export(dest: Path) -> None:
@@ -1640,7 +1649,8 @@ def load_signature_pretrained(
 
     The adapters come back as they were exported: rank, alpha, rsLoRA setting and dropout are the export's, whatever
     the classifier was built with (an older export that does not say takes the classifier's for the experts, with a
-    warning). LoRA that the export does not cover may stay only while it is untrained.
+    warning). LoRA that the export does not cover may stay only while it is untrained. An export from before
+    31 December 2026 also brings the rule its head was trained with, `readout.first_token_of_row = False`.
     """
     from myron.hf import load_peft_pretrained
 
@@ -1702,5 +1712,7 @@ def load_signature_pretrained(
     ortho_sd = {k.removeprefix("head."): v for k, v in head_sd.items() if k.startswith("head.")}
     classifier.readout.load_state_dict(readout_sd, strict=True)
     classifier.head.load_state_dict(ortho_sd, strict=True)
+    with safe_open(str(head_path), framework="pt", device="cpu") as f:
+        classifier.readout.first_token_of_row = json.loads((f.metadata() or {}).get(_FIRST_TOKEN_OF_ROW, "false"))
     loaded += len(readout_sd) + len(ortho_sd)
     return loaded

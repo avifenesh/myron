@@ -195,6 +195,15 @@ def _discover_block_list_and_embeddings(trunk: nn.Module) -> tuple[nn.ModuleList
     return layers, emb
 
 
+def _capture_input(layer: nn.Module, captured: dict[int, Tensor], depth: int) -> Any:
+    """Depth d is what layer d receives. A trunk may scale or normalize its embeddings before the first layer."""
+
+    def hook(_module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        captured[depth] = args[0] if args else kwargs["hidden_states"]
+
+    return layer.register_forward_pre_hook(hook, with_kwargs=True)
+
+
 def _is_checkpointing_enabled(trunk: nn.Module) -> bool:
     if hasattr(trunk, "is_activation_checkpointing"):
         return bool(trunk.is_activation_checkpointing)
@@ -240,14 +249,7 @@ def selective_trunk_states(
     handles: list[Any] = []
 
     for d in sorted(needed - {num_layers}):
-        handles.append(
-            layers[d].register_forward_pre_hook(
-                lambda _m, args, kwargs, idx=d: captured.__setitem__(
-                    idx, args[0] if args else kwargs["hidden_states"]
-                ),
-                with_kwargs=True,
-            )
-        )
+        handles.append(_capture_input(layers[d], captured, d))
 
     # Ensure frozen-embedding LoRA/QLoRA trunks propagate gradients under activation checkpointing.
     need_emb_grad = (
@@ -489,21 +491,13 @@ def packed_varlen_states(
     captured: dict[int, Tensor] = {}
     handles: list[Any] = []
     for d in needed:
-        if 1 <= d < num_layers:
-            handles.append(
-                active_layers[d - 1].register_forward_hook(
-                    lambda _m, _i, out, idx=d: captured.__setitem__(
-                        idx, out[0] if isinstance(out, tuple) else out
-                    )
-                )
-            )
+        if d < num_layers:
+            handles.append(_capture_input(active_layers[d], captured, d))
 
     checkpointed = _is_checkpointing_enabled(trunk) and torch.is_grad_enabled()
     activate()
     try:
         raw_embeds = emb_mod(packed_ids)
-        if 0 in needed:
-            captured[0] = raw_embeds
         if checkpointed:
             trigger = torch.zeros((), device=ids.device, dtype=raw_embeds.dtype, requires_grad=True)
             inputs_embeds = _EnterVarlen.apply(raw_embeds, trigger, cleanup)

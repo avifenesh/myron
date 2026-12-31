@@ -7,7 +7,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from myron.contracts import ValDeltaGate  # noqa: E402
-from myron.protocol import SliceScores  # noqa: E402
+from myron.contracts.val_delta import check_slices_measured  # noqa: E402
+from myron.protocol import SliceMetric, SliceScores  # noqa: E402
 from myron.recipes.orthogonal_signature import (  # noqa: E402
     MultiDepthSpanReadout,
     OrthogonalSignatureClassifier,
@@ -280,6 +281,14 @@ def test_selected_depths_equal_the_full_hidden_states(name, options, checkpointi
 def recipe_and_state(model, **options):
     state = type("State", (), {"model": model})()
     return OrthogonalSignatureRecipe(lambda _cfg: state, None, **options), state
+
+
+def test_a_score_that_is_nan_from_the_start_is_reported():
+    fine, broken = SliceMetric(0.5, 36), SliceMetric(float("nan"), 36)
+    with pytest.warns(UserWarning, match="score of dev is NaN at step 0"):
+        check_slices_measured({"dev": broken, "other": fine})
+    with pytest.raises(ValueError, match="nothing to score in none,"):
+        check_slices_measured({"dev": broken, "other": fine, "none": SliceMetric(float("nan"), 0)})
 
 
 def test_a_model_that_diverged_does_not_score_like_a_guess():

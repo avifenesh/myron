@@ -64,6 +64,9 @@ class MultiDepthSpanReadout(nn.Module):
         self.hidden_size = int(hidden_size)
         self.depths = tuple(int(d) for d in depths)
         self.drop_first_token = bool(drop_first_token)
+        # Which token drop_first_token leaves out. Until 31 December 2026 it was the one in column 0, so that a row padded
+        # on the left lost none. False keeps that for a head trained on such rows: load_signature_pretrained sets it.
+        self.first_token_of_row = True
         self.include_cadence_std = bool(include_cadence_std)
         self.include_discourse_pool = bool(include_discourse_pool)
 
@@ -114,8 +117,10 @@ class MultiDepthSpanReadout(nn.Module):
         if self.drop_first_token and mask.shape[1] >= 4:
             lengths = mask.sum(dim=1)
             can_drop = (lengths >= 3.0).unsqueeze(1)
-            # The first token of the row, which is not column 0 when the row is padded on the left.
-            first = (mask > 0.0) & (mask.cumsum(dim=1) == 1.0)
+            if self.first_token_of_row:
+                first = (mask > 0.0) & (mask.cumsum(dim=1) == 1.0)
+            else:
+                first = torch.arange(mask.shape[1], device=mask.device) == 0
             content_mask = mask.masked_fill(first & can_drop, 0.0)
         else:
             content_mask = mask

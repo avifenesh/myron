@@ -33,7 +33,7 @@ from myron.backends.torch_cuda.optimizer_identity import (
 )
 from myron.backends.torch_cuda.partial_resume import PartialResume
 from myron.backends.torch_cuda.rank_rng import RankRng
-from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, primary_score
+from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, check_slices_measured, primary_score
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 from myron.weight_ops.ema_swa import CpuEmaTracker, DeviceEmaTracker
 
@@ -502,6 +502,8 @@ class CudaEngineRunner:
                 for s_name, s_batches in eval_streams.items():
                     slice_results[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
 
+            if step == 0:
+                check_slices_measured(slice_results)
             primary = primary_score(slice_results, self.cfg.primary_metric)
             scores = SliceScores(step=step, primary=primary, slices=slice_results)
             decision = self.gate.evaluate(scores)

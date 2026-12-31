@@ -142,6 +142,19 @@ def test_mlx_resume_keeps_the_gate_and_the_best_checkpoint(mx, tmp_path):
     _assert_same(_best(tmp_path / "split"), _best(tmp_path / "whole"))
 
 
+def test_mlx_stops_before_it_trains_when_a_slice_is_empty(mx, tmp_path):
+    """The gate would hold every checkpoint of such a run, and best/ would never be written."""
+
+    class Recipe(_StepCounter):
+        def evaluate_slice(self, state, name, batches):
+            return SliceMetric(float("nan"), 0) if name == "b" else super().evaluate_slice(state, name, batches)
+
+    recipe = Recipe()
+    with pytest.raises(ValueError, match="nothing to score in b,"):
+        MlxEngineRunner(_counter_cfg(tmp_path)).run(recipe)
+    assert recipe.model.weight.item() == 0.0 and not (tmp_path / "best").exists()
+
+
 def test_mlx_checkpoint_holds_the_scores_a_recipe_reports(mx, tmp_path):
     """R4-2: a score may be a NumPy or MLX scalar, and an aux value that is no number stopped the first checkpoint."""
 

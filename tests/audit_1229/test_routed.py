@@ -182,12 +182,13 @@ def test_sibling_pair_win_is_the_share_of_rows_for_every_batching() -> None:
 
 
 # ---------------------------------------------------------------------------
-# RC5-6: an eval slice without rows scored 0.0, which passed the gate and promoted best/.
+# RC5-6: an eval slice without rows scored 0.0, which passed the gate and promoted best/. It has no score, which would
+# hold every checkpoint, so the run stops before it trains.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("held_out", ["no batches", "a batch without rows"])
-def test_empty_likelihood_slice_breaches_the_gate(tmp_path, held_out) -> None:
+def test_empty_likelihood_slice_stops_the_run_before_it_trains(tmp_path, held_out) -> None:
     ids = torch.randint(1, VOCAB, (4, 8), generator=torch.Generator().manual_seed(1))
     rows = (ids, torch.ones_like(ids), torch.tensor([0, 1, 2, 3]), torch.tensor([1, 2, 3, 0]))
     batches = [] if held_out == "no batches" else [RoutedLikelihoodBatch(*(x[:0] for x in rows))]
@@ -198,14 +199,11 @@ def test_empty_likelihood_slice_breaches_the_gate(tmp_path, held_out) -> None:
     cfg = RunConfig(
         run_dir=tmp_path, total_steps=2, warmup_steps=0, eval_every=1, ckpt_every=0, primary_metric="held_out"
     )
-    receipt = CudaEngineRunner(cfg).run(recipe)
-    events = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
-    evals = [e for e in events if e["event"] == "eval"]
-    assert [e["step"] for e in evals] == [0, 1, 2]
-    for event in evals:
-        assert math.isnan(event["slices"]["held_out"]["score"]) and event["slices"]["held_out"]["count"] == 0
-        assert "non_regression=HOLD" in event["log"] and not event["promote_best"]
-    assert receipt.best_primary is None and not (tmp_path / "best").exists()
+    with pytest.raises(ValueError, match="nothing to score in held_out,"):
+        CudaEngineRunner(cfg).run(recipe)
+    assert (tmp_path / "log.jsonl").read_text() == "" and not (tmp_path / "best").exists()
+    metric = recipe.evaluate_slice(recipe.build_state(cfg), "held_out", batches)
+    assert math.isnan(metric.score) and metric.count == 0
 
 
 def test_empty_signature_and_drafter_slices_have_no_score() -> None:

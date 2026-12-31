@@ -43,6 +43,7 @@ from myron.adapters import (  # noqa: E402
     wrap_hf_signature_backbone,
 )
 from myron.recipes import signature_varlen as sv  # noqa: E402
+from myron.recipes.orthogonal_signature import SignatureBatch, compute_orthogonal_signature_loss  # noqa: E402
 from myron.recipes.rl_grpo import make_hf_kv_rollout_generator  # noqa: E402
 
 DECODER = {
@@ -708,10 +709,11 @@ def test_auto_packed_trunk_matches_unpadded_rows(monkeypatch, model_type: str) -
     assert mq._supports_packed_varlen(trunk)
     ids, mask = _padded_batch()
     with torch.no_grad():
-        packed = sv.packed_varlen_states(trunk, ids, mask, (2,), 0.0)[-1]
+        packed = sv.packed_varlen_states(trunk, ids, mask, (0, 1, 2), 0.0)
         for i, n in enumerate(LENGTHS):
-            row = trunk(input_ids=ids[i : i + 1, :n]).last_hidden_state[0]
-            torch.testing.assert_close(packed[i, :n], row, atol=5e-6, rtol=1e-5)
+            row = trunk(input_ids=ids[i : i + 1, :n], output_hidden_states=True).hidden_states
+            for depth, state in enumerate(row):
+                torch.testing.assert_close(packed[depth][i, :n], state[0], atol=5e-6, rtol=1e-5)
 
 
 def test_every_auto_packed_trunk_is_covered_above() -> None:
@@ -977,6 +979,44 @@ def test_reload_never_mixes_an_export_with_other_trained_lora(tmp_path: Path, ol
     fresh = _classifier(olmoe_dir, lora_r=4)
     load_signature_pretrained(fresh, no_experts_dir)
     assert _same(_outputs(fresh), _outputs(no_experts))
+
+
+@torch.no_grad()
+def _on_left_padded_rows(clf: nn.Module) -> torch.Tensor:
+    return clf(_ids(3, 10), (torch.arange(10)[None] >= torch.tensor([0, 3, 6])[:, None]).long())[0]
+
+
+def test_an_export_keeps_the_rule_its_head_was_trained_with(tmp_path: Path, olmoe_dir: Path) -> None:
+    """Which token of a left-padded row the readout leaves out has changed. An export from before says nothing."""
+    out = save_signature_pretrained(_trained(olmoe_dir, 3), tmp_path / "out")
+    head = out / "signature_head.safetensors"
+    new = _classifier(olmoe_dir, lora_r=4)
+    load_signature_pretrained(new, out)
+    save_file(load_file(head), head)  # as it was written before
+    old = _classifier(olmoe_dir, lora_r=4)
+    load_signature_pretrained(old, out)
+    assert _same(_outputs(old), _outputs(new))
+    assert not torch.equal(_on_left_padded_rows(old), _on_left_padded_rows(new))
+    # Column 0 holds no token of the padded rows, so there the older rule leaves nothing out.
+    old_scores = _on_left_padded_rows(old)
+    old.readout.drop_first_token = False
+    torch.testing.assert_close(old_scores[1:], _on_left_padded_rows(old)[1:])
+    old.readout.drop_first_token = True
+
+    for clf in (old, new):
+        again = _classifier(olmoe_dir, lora_r=4)
+        load_signature_pretrained(again, save_signature_pretrained(clf, tmp_path / "again"))
+        assert torch.equal(_on_left_padded_rows(again), _on_left_padded_rows(clf))
+
+
+def test_the_loader_builds_the_parts_of_the_head_that_the_loss_weights_need(olmoe_dir: Path) -> None:
+    clf = _classifier(olmoe_dir, subcenter_temp=0.12, n_routes=3, prompt_purity_weight=0.1)
+    ids, labels = _ids(6, 10), torch.arange(6) % 3
+    batch = SignatureBatch(ids, torch.ones_like(ids), labels, labels, torch.arange(6), route_ids=labels)
+    weights = {"subcenter_diversity_weight": 0.1, "route_adv_weight": 0.1, "prompt_purity_weight": 0.1}
+    assert torch.isfinite(compute_orthogonal_signature_loss(clf, batch, **weights)[0])
+    with pytest.raises(ValueError, match="subcenter_temp"):
+        compute_orthogonal_signature_loss(_classifier(olmoe_dir), batch, subcenter_diversity_weight=0.1)
 
 
 def test_export_keeps_unrelated_files(tmp_path: Path, olmoe_dir: Path) -> None:

@@ -372,14 +372,15 @@ def test_a_slice_without_silence_has_no_hallucination_rate() -> None:
     assert metric.count == 3 and metric.aux == {"nonspeech_clips": 0}
 
 
-def test_a_run_with_an_empty_slice_finishes_without_a_best(tmp_path) -> None:
+def test_an_empty_slice_stops_the_run_before_it_trains(tmp_path) -> None:
+    """The gate would hold every checkpoint of such a run, and best/ would never be written."""
     batch = _batch(_clips(), [[2, 3], [1], [4, 4, 5], [], [6]])
     cfg = RunConfig(tmp_path, total_steps=2, warmup_steps=0, eval_every=1, ckpt_every=1)
-    receipt = CudaEngineRunner(cfg).run(_recipe(_asr(n_layers=1), [batch, batch], {"dev": []}))
-    assert receipt.completed_steps == 2 and receipt.best_primary is None
-    assert not list(tmp_path.glob("best*/weights.pt"))
-    rows = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
-    assert [row["slices"]["dev"]["count"] for row in rows if row["event"] == "eval"] == [0, 0, 0]
+    with pytest.raises(ValueError, match="nothing to score in non_speech,"):
+        CudaEngineRunner(cfg).run(_recipe(_asr(n_layers=1), [batch, batch], {"dev": [batch], "non_speech": []}))
+    assert (tmp_path / "log.jsonl").read_text() == "" and not list(tmp_path.glob("*/*"))
+    receipt = CudaEngineRunner(cfg).run(_recipe(_asr(n_layers=1), [batch, batch], {"dev": [batch]}))
+    assert receipt.completed_steps == 2 and (tmp_path / "best" / "weights.pt").exists()
 
 
 # ---------------------------------------------------------------------------

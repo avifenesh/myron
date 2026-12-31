@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Iterable, Mapping
 
 from myron.protocol import GateDecision, SliceMetric, SliceScores
@@ -18,6 +19,24 @@ def check_primary_metric(primary_metric: str, slice_names: Iterable[str]) -> Non
         raise ValueError(
             f"primary_metric {primary_metric!r} is not an eval slice (slices: {sorted(names)}); "
             f"use {UNIFORM_SLICE_MEAN!r} for the uniform slice mean"
+        )
+
+
+def check_slices_measured(slices: Mapping[str, SliceMetric]) -> None:
+    """Raise when a slice has nothing to score at step 0, and warn when its score is NaN for another reason.
+
+    Every later score is compared with this one, so the gate would hold every checkpoint of the run.
+    """
+    unmeasured = {name: metric.count for name, metric in sorted(slices.items()) if math.isnan(metric.score)}
+    if empty := [name for name, count in unmeasured.items() if not count]:
+        raise ValueError(
+            f"There is nothing to score in {', '.join(empty)}, so no checkpoint could pass the validation gate. Give each "
+            "eval slice rows that count, or leave it out"
+        )
+    if unmeasured:
+        warnings.warn(
+            f"The score of {', '.join(unmeasured)} is NaN at step 0, so the validation gate will hold every checkpoint",
+            stacklevel=2,
         )
 
 

@@ -17,7 +17,7 @@ from typing import Any, Iterable, Iterator, Mapping
 import numpy as np
 
 from myron.backends.decay import name_excluded_from_decay
-from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, primary_score
+from myron.contracts.val_delta import ValDeltaGate, check_primary_metric, check_slices_measured, primary_score
 from myron.protocol import RunConfig, SliceMetric, SliceScores, StageReceipt, TaskRecipe
 
 
@@ -345,6 +345,8 @@ class MlxEngineRunner:
                 res: dict[str, SliceMetric] = {}
                 for s_name, s_batches in eval_streams.items():
                     res[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
+                if step == 0:
+                    check_slices_measured(res)
                 pri = primary_score(res, self.cfg.primary_metric)
                 dec = self.gate.evaluate(SliceScores(step=step, primary=pri, slices=res))
                 if dec.promote_best:
