@@ -419,13 +419,15 @@ class RoutedLikelihoodRecipe:
                 rts = torch.full((B,), c, dtype=torch.long, device=dev)
                 ll_c, cnt_c = m.sequence_mean_logprobs(ids, att, rts)
                 mat[:, c] = (ll_c * torch.sqrt(cnt_c)).cpu().numpy()
+            has_tokens = (att > 0).any(dim=1).cpu().numpy()  # every author scores 0 without any
+            mat = mat[has_tokens]
             # Center per-author baseline bias across the eval slice after loop
             all_scores.append(mat)
-            y_np = b.true_authors.cpu().numpy()
-            neg_np = b.neg_authors.cpu().numpy()
+            y_np = b.true_authors.cpu().numpy()[has_tokens]
+            neg_np = b.neg_authors.cpu().numpy()[has_tokens]
             all_y.append(y_np)
-            pos_sc = mat[np.arange(B), y_np]
-            neg_sc = mat[np.arange(B), neg_np]
+            pos_sc = mat[np.arange(len(mat)), y_np]
+            neg_sc = mat[np.arange(len(mat)), neg_np]
             pair_wins += int((pos_sc > neg_sc).sum())
 
         n_rows = sum(len(y) for y in all_y)

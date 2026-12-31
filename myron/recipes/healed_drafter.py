@@ -959,7 +959,8 @@ class HealedDrafterRecipe:
                     row_lp = ((lp * val).sum(dim=(1, 2)) / den).detach().cpu().numpy()
                     row_t1 = ((t1 * val).sum(dim=(1, 2)) / den).detach().cpu().numpy()
                     tgt = b.is_target_writer.bool().detach().cpu().numpy()
-                    for s, a1, is_p in zip(row_lp, row_t1, tgt):
+                    has_targets = (val.sum(dim=(1, 2)) > 0).cpu().numpy()  # a row without any would have the best score, 0
+                    for s, a1, is_p in zip(row_lp[has_targets], row_t1[has_targets], tgt[has_targets]):
                         if is_p:
                             pos_scores.append(float(s))
                             pos_top1.append(float(a1))
@@ -970,22 +971,22 @@ class HealedDrafterRecipe:
                 m.train()
 
         n_tot = len(pos_scores) + len(neg_scores)
-        if n_tot == 0:
+        if not pos_scores:
             return SliceMetric(score=float("nan"), count=0)  # nothing was measured, and NaN breaches the gate
-        if pos_scores and neg_scores:
+        if neg_scores:
             ps = np.asarray(pos_scores)[:, None]
             ns = np.asarray(neg_scores)[None, :]
             auroc = float((ps > ns).mean() + 0.5 * (ps == ns).mean())
             gap = float(ps.mean() - ns.mean())
         else:
-            auroc = float(np.mean(pos_top1)) if pos_top1 else 0.0
+            auroc = float(np.mean(pos_top1))
             gap = 0.0
         return SliceMetric(
             score=auroc,
             count=n_tot,
             aux={
                 "auroc_vs_rivals": round(auroc, 5),
-                "pos_top1_acc": round(float(np.mean(pos_top1)) if pos_top1 else 0.0, 5),
+                "pos_top1_acc": round(float(np.mean(pos_top1)), 5),
                 "lp_gap": round(gap, 5),
             },
         )

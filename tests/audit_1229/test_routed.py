@@ -239,6 +239,46 @@ def test_empty_signature_and_drafter_slices_have_no_score() -> None:
         assert math.isnan(metric.score) and metric.count == 0
 
 
+def _scored_rows(kind, rows):
+    """evaluate_slice of a recipe on some of six rows, of which the last two have nothing that could be scored."""
+    ids = torch.randint(1, VOCAB, (6, 8), generator=torch.Generator().manual_seed(2))
+    mask, author = torch.ones_like(ids), torch.tensor([0, 1, 2, 3, 0, 1])
+    if kind == "likelihood":
+        mask[4:] = 0
+        model = _likelihood_model()
+        recipe = RoutedLikelihoodRecipe(MagicMock(), MagicMock())
+        batch = RoutedLikelihoodBatch(ids[rows], mask[rows], author[rows], (author[rows] + 1) % 4)
+    elif kind == "mtp":
+        mask[4:, 1:] = 0  # one token has no next one
+        model = _mtp(torch.float32)
+        recipe = _mtp_recipe(model)
+        batch = RoutedMTPBatch(ids[rows], mask[rows], author[rows, None])
+    else:
+        model = MagicMock(spec=HealedRealOpenMTP, training=False)
+        model.parameters.side_effect = lambda: iter([torch.zeros(1)])
+        logprobs = torch.tensor([-1.0, -3.0, -2.0, -4.0, 0.0, 0.0])[rows, None, None]
+        model.forward_anchors.return_value = {"logprobs": logprobs, "top1": (logprobs > -2).float(), "valid": logprobs < 0}
+        recipe, batch = HealedDrafterRecipe(MagicMock(), MagicMock()), MagicMock(is_target_writer=torch.arange(6)[rows] % 2 == 0)
+    return recipe.evaluate_slice(TorchTrainState(model=model), "held_out", [batch])
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("kind", ["likelihood", "mtp", "drafter"])
+def test_a_row_with_nothing_to_score_does_not_count(kind) -> None:
+    """All authors had the same score for it, and for the drafter it was the best score that a row can have."""
+    metric = _scored_rows(kind, slice(0, 6))
+    assert metric.count == 4 and metric == _scored_rows(kind, slice(0, 4))
+    metric = _scored_rows(kind, slice(4, 6))
+    assert math.isnan(metric.score) and metric.count == 0
+
+
+def test_a_drafter_slice_of_rivals_only_is_not_measured() -> None:
+    """Its score was 0.0 at every step."""
+    metric = _scored_rows("drafter", [1, 3])
+    assert math.isnan(metric.score) and metric.count == 0
+    assert _scored_rows("drafter", [0, 2]).score == 0.5  # top-1 accuracy, where there are no rivals
+
+
 # ---------------------------------------------------------------------------
 # Qwen style recipe: tiny random backbones of the two architectures it trains.
 # ---------------------------------------------------------------------------

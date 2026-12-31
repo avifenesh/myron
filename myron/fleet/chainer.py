@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import warnings
 from dataclasses import asdict, dataclass
@@ -131,7 +132,14 @@ class AutonomousStageChainer:
             # The sweep scores candidates with the final stage's metric, so it uses that direction.
             wf_gate = ValDeltaGate(higher_is_better=stages[-1].config.higher_is_better)
             # Anchor step0 baseline at the raw base checkpoint or final stage checkpoint
-            wf_gate.evaluate(slice_evaluator_fn(final_sd))
+            baseline = slice_evaluator_fn(final_sd)
+            if unmeasured := sorted(name for name, metric in baseline.slices.items() if math.isnan(metric.score)):
+                warnings.warn(
+                    f"The best weights of the last stage have no score on {', '.join(unmeasured)}, so no mix can pass "
+                    "the gate, and these weights are sealed",
+                    stacklevel=2,
+                )
+            wf_gate.evaluate(baseline)
             w_alphas, w_sd, _ = sweep_layerwise_wise_ft(
                 base_sd=base_sd,
                 soup_sd=soup_sd,

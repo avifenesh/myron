@@ -918,12 +918,13 @@ class RoutedMTPRecipe:
                 ((tau_sum * m_min).sum(-1) / m_min.sum(-1).clamp_min(1.0)).cpu().numpy()
             )
 
-            all_true.append(bd.candidate_authors[:, 0].cpu().numpy())
-            all_scores_k1.append(s_k1)
-            all_scores_mtp.append(0.25 * s_k1 + 0.75 * mtp_acc)
-            all_tau.append(mean_tau)
+            has_targets = (msks[0][:, 0].sum(-1) > 0).cpu().numpy()  # every author scores 0 without any
+            all_true.append(bd.candidate_authors[:, 0].cpu().numpy()[has_targets])
+            all_scores_k1.append(s_k1[has_targets])
+            all_scores_mtp.append((0.25 * s_k1 + 0.75 * mtp_acc)[has_targets])
+            all_tau.append(mean_tau[has_targets])
 
-        if not all_true:
+        if not sum(map(len, all_true)):
             return SliceMetric(score=float("nan"), count=0)  # nothing was measured, and NaN breaches the gate
         y = np.concatenate(all_true, axis=0)
         S1 = np.concatenate(all_scores_k1, axis=0)

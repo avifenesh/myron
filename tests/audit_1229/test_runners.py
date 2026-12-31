@@ -165,6 +165,19 @@ def test_mlx_names_a_slice_that_is_empty_later(mx, tmp_path):
         assert MlxEngineRunner(_counter_cfg(tmp_path)).run(Recipe()).best_step == 1
 
 
+def test_mlx_says_after_a_resume_that_step_0_holds_every_checkpoint(mx, tmp_path):
+    class Recipe(_StepCounter):
+        def evaluate_slice(self, state, name, batches):
+            metric = super().evaluate_slice(state, name, batches)
+            return SliceMetric(float("nan"), 200) if name == "b" and not state.model.weight.item() else metric
+
+    with pytest.warns(UserWarning, match="score of b is NaN at step 0, .* holds every checkpoint"):
+        MlxEngineRunner(_counter_cfg(tmp_path, stop_at_step=1)).run(Recipe())
+    with pytest.warns(UserWarning, match="score of b was NaN at step 0, .* holds every checkpoint of this run"):
+        MlxEngineRunner(_counter_cfg(tmp_path)).run(Recipe())
+    assert not (tmp_path / "best").exists()
+
+
 def test_mlx_checkpoint_holds_the_scores_a_recipe_reports(mx, tmp_path):
     """R4-2: a score may be a NumPy or MLX scalar, and an aux value that is no number stopped the first checkpoint."""
 
@@ -660,6 +673,25 @@ def test_best_raw_holds_the_weights_that_were_scored(tmp_path, ema):
     assert torch.equal(raw, recipe.evaluated[-1])
     assert recipe.score(raw) == receipt.best_raw_primary
     assert torch.equal(raw, recipe.model.weight) == (not ema)  # training goes on from the live weights
+
+
+@needs_torch
+def test_a_resumed_run_says_that_step_0_holds_every_checkpoint(tmp_path):
+    """Its scores are in the checkpoint. Nothing said why such a run never wrote best/."""
+    from myron.backends.torch_cuda.runner import CudaEngineRunner
+
+    class Recipe(_GuardedRegression):
+        def evaluate_slice(self, state, name, batches):
+            metric = super().evaluate_slice(state, name, batches)
+            started = name == "val" or not torch.equal(state.model.weight, self.w0)
+            return metric if started else SliceMetric(float("nan"), 100)
+
+    cfg = dict(run_dir=tmp_path, total_steps=8, warmup_steps=1, eval_every=4, ckpt_every=4, primary_metric="val")
+    with pytest.warns(UserWarning, match="score of guard is NaN at step 0, .* holds every checkpoint"):
+        CudaEngineRunner(RunConfig(**cfg, stop_at_step=4)).run(Recipe())
+    with pytest.warns(UserWarning, match="score of guard was NaN at step 0, .* holds every checkpoint of this run"):
+        CudaEngineRunner(RunConfig(**cfg)).run(Recipe())
+    assert not (tmp_path / "best").exists()
 
 
 class _Line:

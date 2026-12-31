@@ -22,11 +22,19 @@ def check_primary_metric(primary_metric: str, slice_names: Iterable[str]) -> Non
         )
 
 
-def check_slices_measured(slices: Mapping[str, SliceMetric], step: int) -> None:
+def check_slices_measured(slices: Mapping[str, SliceMetric], step: int, step0: SliceScores | None = None) -> None:
     """Raise when a slice has nothing to score at step 0, and warn when a score is NaN for another reason or later.
 
-    Every later score is compared with that of step 0, so the gate would hold every checkpoint of the run.
+    Every later score is compared with that of step 0, so the gate would hold every checkpoint of the run. `step0` has
+    the scores of step 0, which a resumed run takes from its checkpoint.
     """
+    if step0 is not None and (never := sorted(k for k in slices if k in step0.slices and math.isnan(step0.slices[k].score))):
+        warnings.warn(
+            f"The score of {', '.join(never)} was NaN at step 0, so the validation gate holds every checkpoint of this run. "
+            "A new run from its weights scores step 0 again",
+            stacklevel=2,
+        )
+        return
     unmeasured = {name: metric.count for name, metric in sorted(slices.items()) if math.isnan(metric.score)}
     empty = [name for name, count in unmeasured.items() if not count]
     if empty and step == 0:

@@ -1,5 +1,6 @@
 """Signature recipe: what each loss term sees, which rows and depths are read, and what an evaluation may report."""
 import math
+import warnings
 from dataclasses import replace
 
 import pytest
@@ -356,6 +357,11 @@ def test_a_score_that_is_nan_from_the_start_is_reported():
         check_slices_measured({"dev": broken, "other": fine}, 0)
     with pytest.raises(ValueError, match="nothing to score in none,"):
         check_slices_measured({"dev": broken, "other": fine, "none": SliceMetric(float("nan"), 0)}, 0)
+    with pytest.warns(UserWarning, match="score of dev was NaN at step 0, so the validation gate holds every checkpoint of"):
+        check_slices_measured({"dev": fine, "other": fine}, 4, SliceScores(0, 0.5, {"dev": broken, "other": fine}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        check_slices_measured({"dev": fine, "new": fine}, 4, SliceScores(0, 0.5, {"dev": fine, "gone": broken}))
 
 
 def test_a_model_that_diverged_does_not_score_like_a_guess():

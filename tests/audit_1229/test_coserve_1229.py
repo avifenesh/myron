@@ -836,6 +836,18 @@ def test_a_dora_chain_seals_its_last_stage_without_the_sweep(tmp_path, n_stages)
     assert sealed.keys() == last.keys() and all(torch.equal(sealed[k], last[k]) for k in last)
 
 
+def test_a_chain_says_that_no_mix_can_pass_a_slice_without_a_score(tmp_path):
+    from myron.fleet import AutonomousStageChainer
+    from myron.protocol import SliceMetric, SliceScores
+
+    scores = SliceScores(1, 1.0, {"g": SliceMetric(1.0, 4), "empty": SliceMetric(float("nan"), 0)})
+    with pytest.warns(UserWarning, match="no score on empty, so no mix can pass"):
+        receipt = AutonomousStageChainer("p", tmp_path / "out").execute(
+            [_chain_stage(tmp_path, "s1")], lambda: torch.load(tmp_path / "s1/best/weights.pt", weights_only=True),
+            [{"g": 0.5}], lambda key: "g", lambda sd: scores)
+    assert receipt.wise_ft_winner_alphas is None and Path(receipt.sealed_manifest_path).is_file()
+
+
 class _BestOnlyRunner:
     def __init__(self, cfg, gate=None):
         self.cfg = cfg
