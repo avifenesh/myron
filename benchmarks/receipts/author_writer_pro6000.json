@@ -686,7 +686,7 @@
   }
  },
  "contrast_shared_prefix_fp8": {
-  "note": "6 candidates, one copy of the prefix per row, FP8 backward. It fails the gate, so its speed does not count.",
+  "note": "6 candidates, one copy of the prefix per row, FP8 backward, fresh adapters. It fails the gate, so its speed does not count.",
   "variant": "fp8",
   "pack": 8192,
   "rows_per_pack": 6.191950464396285,
@@ -968,6 +968,136 @@
    "card": "RTX PRO 6000 Blackwell Max-Q, 300 W"
   }
  },
+ "shared_prefix_from_a_trained_adapter": {
+  "what": "The adapter and the first two sets of rows of contrast_from_a_trained_adapter. Fused bf16, one or six copies of the prefix, with and without --fp32-sums. A pass is forward and backward of the 24 rows, without an optimizer step.",
+  "card": "RTX PRO 6000 Blackwell Max-Q, 300 W",
+  "code": "5f11e20",
+  "not_measured": "The third set of rows. The time limit of 600 s ended the run while it computed that reference.",
+  "gate": [
+   {
+    "prefix": "shared",
+    "fp32_sums": true,
+    "rows": "first 4",
+    "mean_nats": 0.0012287386925891042,
+    "max_nats": 0.005775820929557085,
+    "grad_cosine": 0.9981734524361553,
+    "grad_error": 0.06082196353547371,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "shared",
+    "fp32_sums": true,
+    "rows": "first 24",
+    "mean_nats": 0.0009806111920624971,
+    "max_nats": 0.0038737058639526367,
+    "grad_cosine": 0.9968651594745097,
+    "grad_error": 0.07937779263372903,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "copied",
+    "fp32_sums": true,
+    "rows": "first 4",
+    "mean_nats": 0.00135753711219877,
+    "max_nats": 0.0042740460485219955,
+    "grad_cosine": 0.9973868501480166,
+    "grad_error": 0.07290872989783767,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "copied",
+    "fp32_sums": true,
+    "rows": "first 24",
+    "mean_nats": 0.0009056610288098454,
+    "max_nats": 0.0049367137253284454,
+    "grad_cosine": 0.9968288189383102,
+    "grad_error": 0.08021279191137669,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "shared",
+    "fp32_sums": false,
+    "rows": "first 4",
+    "mean_nats": 0.0019466057419776917,
+    "max_nats": 0.0048169782385230064,
+    "grad_cosine": 0.994260980367453,
+    "grad_error": 0.10730176905659208,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "shared",
+    "fp32_sums": false,
+    "rows": "first 24",
+    "mean_nats": 0.0016572655877098441,
+    "max_nats": 0.006194672081619501,
+    "grad_cosine": 0.9925505117009377,
+    "grad_error": 0.1225696640367235,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "copied",
+    "fp32_sums": false,
+    "rows": "first 4",
+    "mean_nats": 0.00227410183288157,
+    "max_nats": 0.005823308601975441,
+    "grad_cosine": 0.9929784071474668,
+    "grad_error": 0.12500068973162057,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   },
+   {
+    "prefix": "copied",
+    "fp32_sums": false,
+    "rows": "first 24",
+    "mean_nats": 0.0015891982475295663,
+    "max_nats": 0.007877102121710777,
+    "grad_cosine": 0.9920137281345585,
+    "grad_error": 0.12684835935998517,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "passed": true
+   }
+  ],
+  "passes": [
+   {
+    "prefix": "shared",
+    "fp32_sums": true,
+    "pass_of_24_rows_seconds": 9.484,
+    "peak_gib": 71.84
+   },
+   {
+    "prefix": "copied",
+    "fp32_sums": true,
+    "pass_of_24_rows_seconds": 22.15,
+    "peak_gib": 73.94
+   },
+   {
+    "prefix": "shared",
+    "fp32_sums": false,
+    "pass_of_24_rows_seconds": 8.166,
+    "peak_gib": 66.22
+   },
+   {
+    "prefix": "copied",
+    "fp32_sums": false,
+    "pass_of_24_rows_seconds": 19.059,
+    "peak_gib": 67.69
+   }
+  ]
+ },
  "learning_on_synthetic_authors": {
   "what": "6 authors, 25% of the answer tokens replaced by words of the author, shared prefix, learning rate 5e-4, one seed. An easy task that shows that every path learns, not how well.",
   "held_out_rows": 100,
@@ -1218,7 +1348,7 @@
   ]
  },
  "open": [
-  "the shared prefix with a contrast: gate with and without --fp32-sums, and what that costs",
+  "the shared prefix with a contrast: the third set of rows, fresh adapters with --fp32-sums, and loss curves against copied prefixes",
   "four cards against one card that accumulates the same packs",
   "throughput on four cards and the cost of the all-reduce",
   "loss curves of 200 steps, unfused against FP8 backward, two seeds",

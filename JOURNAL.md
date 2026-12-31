@@ -110,6 +110,26 @@ Still open: the 18 findings in the Flash v2 files, which are being changed on an
 
 ---
 
+## 2026-12-31 15:40 Jerusalem · Slice 21 · The shared prefix passes from a trained adapter
+
+I ran the contrast gate again with one shared copy of the prefix, with and without `--fp32-sums`. Fused bf16, six candidates, the same trained adapter and rows as below, one RTX PRO 6000 Max-Q at 300 W, PyTorch 2.15.0+cu132, CUDA 13.2. One run each.
+
+| Prefix | Sums | gradient cosine, 4 and 24 rows | gradient error, 4 and 24 rows | 24 rows, forward and backward | peak GiB |
+| --- | --- | --- | --- | --- | --- |
+| copied | bf16 | .9930, .9920 | .125, .127 | 19.1 s | 67.7 |
+| copied | fp32 | .9974, .9968 | .073, .080 | 22.2 s | 73.9 |
+| shared | bf16 | .9943, .9926 | .107, .123 | 8.2 s | 66.2 |
+| shared | fp32 | .9982, .9969 | .061, .079 | 9.5 s | 71.8 |
+
+All eight pass, with no leaks. The 4 rows are among the 24. Two things follow:
+
+- **The shared prefix is not less exact here.** It is as close to fp32 as six copies, and 2.3x faster. The misses in the entry below came from fresh adapters with FP8 backward and from a weakly trained adapter in unfused bf16. So the adapter matters, and I was wrong to put the miss down to sharing alone.
+- **`--fp32-sums` works on the GPU.** It cuts the gradient error by 35 to 43% and costs 16% more time and about 6 GiB. Shared with fp32 sums is still 2.0x faster than what a contrast run uses now, and more exact.
+
+The third set of rows is missing: the run had 600 seconds, and they ended while it computed that reference. Also open are fresh adapters with `--fp32-sums`, and loss curves of shared against copied prefixes. The defaults do not change before that.
+
+Receipt: `benchmarks/receipts/author_writer_pro6000.json`, under `shared_prefix_from_a_trained_adapter`.
+
 ## 2026-12-31 14:30 Jerusalem · Slice 21 · A causal LM that names the author of an answer
 
 `myron author-writer` trains LoRA on a causal LM to write as each of its authors: p(answer | author tag, request, other replies). To attribute an answer, it scores the answer under every candidate author. The slice is open. What is missing is at the end.
