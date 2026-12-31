@@ -16,6 +16,7 @@ import pickle
 import random
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import socket
@@ -1161,18 +1162,87 @@ def test_a_best_raw_that_the_run_began_from_is_left_out_when_latest_is_gone(teth
     assert [path.parent.name for path in (tmp_path / "run").glob("*/row_split.npz")] == ["best"]
 
 
-def test_a_start_that_another_run_replaced_is_not_taken_for_the_one_of_the_run(tether, tmp_path):
-    start = tmp_path / "a" / "best"
-    tether.before(range(700), "a")
-    run = tether.before(range(1000, 1700), "b", "--warm-start-v2", start)
-    tether.before(range(3000, 3700), "a")
-    tether(range(3000, 3700), "a", "--record-split", 665)
-    record = lambda: tether(range(1000, 1700), "b", "--record-split", len(run.trained), "--warm-start-v2", start).said
+def _records(directory):
+    return sorted(path.parent.name for path in directory.glob("*/row_split.npz"))
+
+
+@pytest.mark.parametrize("later", ["of today", "from before the change", "and one more that was stopped"])
+@pytest.mark.parametrize("score", [1.6, 2.6], ids=["a lower score", "a higher score"])
+def test_a_best_raw_of_another_run_is_known_without_a_training_state(tether, tmp_path, later, score):
+    """Runs before 26 December had none. A run of today has a record in best/ and latest/."""
+    tether.before(range(5000, 5700), "old")
+    tether.scores = itertools.repeat(score)
+    tether.before(range(700), "run")
+    tether.scores = itertools.chain([2.5], itertools.repeat(1.0))
+    start = ("--warm-start-v2", tmp_path / "old" / "best")
+    second = (tether if later == "of today" else tether.before)(range(1000, 1700), "run", *start)
+    (tmp_path / "run" / "latest" / "training_state.pt").unlink()
+    if "stopped" in later:
+        tether(range(700), "run", *start, stop_after=2)
+    said = tether(range(1000, 1700), "run", "--record-split", len(second.trained), *start).said
+    assert "run/best_raw is left out: an earlier run" in said and not (tmp_path / "run" / "best_raw" / "row_split.npz").exists()
+    assert _records(tmp_path / "run") == ["best", "latest"]
+
+
+@pytest.mark.parametrize("state", [True, False], ids=["", "no training state"])
+@pytest.mark.parametrize("first_start", [(), ("--warm-start-v2", "other/best")], ids=["from scratch", "from a checkpoint"])
+def test_the_best_of_a_run_that_was_stopped_is_left_out(tether, tmp_path, state, first_start):
+    """A run from a checkpoint writes best/ before its first step, over that of the run before it."""
+    first_start = [tmp_path / x if "/" in x else x for x in first_start]
+    for name in ("old", "other"):
+        tether.before(range(5000, 5700), name)
+    first = tether.before(range(700), "run", *first_start)
+    second = tether.before(range(1000, 1700), "run", "--warm-start-v2", tmp_path / "old" / "best", stop_after=2)
+    assert second.batches
+    if not state:
+        (tmp_path / "run" / "latest" / "training_state.pt").unlink()
+    record = lambda: tether(range(700), "run", "--record-split", len(first.trained), *first_start).said
+    if not state and not first_start:
+        with pytest.raises(ValueError, match="run/best is the start of a run.* move it away and repeat this command"):
+            record()
+    else:
+        assert "run/best is left out: a later run that was stopped" in record() and "best" not in _records(tmp_path / "run")
+    # What the messages say, for either run
+    (tmp_path / "run" / "best").rename(tmp_path / "best")
+    said = record()
+    if not state:  # nothing else shows whether best_raw/ and latest/ are of one run
+        assert "run/best_raw is left out: an earlier run" in said and "move latest/ away" in said
+        (tmp_path / "run" / "latest").rename(tmp_path / "latest")
+        record()
+        (tmp_path / "latest").rename(tmp_path / "run" / "latest")
+    assert _records(tmp_path / "run") == ["best_raw", "latest"]
+    for name in ("best_raw", "latest"):
+        (tmp_path / "run" / name).rename(tmp_path / name)
+    (tmp_path / "best").rename(tmp_path / "run" / "best")
+    said = tether(range(1000, 1700), "run", "--record-split", 665, "--warm-start-v2", tmp_path / "old" / "best").said
+    assert "left out" not in said and said.count("wrote") == 1
+
+
+def test_a_copy_with_another_name_is_left_out(tether, tmp_path):
+    """It can be from an earlier run in the directory."""
+    tether.before(range(700), "run")
+    shutil.copytree(tmp_path / "run" / "best", tmp_path / "run" / "best_run1")
+    second = tether.before(range(1000, 1700), "run")
+    said = tether(range(1000, 1700), "run", "--record-split", len(second.trained)).said
+    assert re.search("run/best_run1 is left out: the trainer writes only best, best_raw, latest", said)
+    assert _records(tmp_path / "run") == ["best", "best_raw", "latest"]
+
+
+@pytest.mark.parametrize("name", ["best", "latest"])
+def test_a_start_that_another_run_replaced_is_not_taken_for_the_one_of_the_run(tether, tmp_path, name):
+    """A run began from latest/ when that had no training state. The one in it now is of the later run."""
+    start = tmp_path / "an old run" / name
+    flag = "--warm-start-v2" if name == "best" else "--resume-from"
+    tether.before(range(700), "an old run")
+    (tmp_path / "an old run" / "latest" / "training_state.pt").unlink()
+    run = tether.before(range(1000, 1700), "b", flag, start)
+    tether(range(3000, 3700), "an old run")
+    record = lambda: tether(range(1000, 1700), "b", "--record-split", len(run.trained), flag, start).said
     gap = lambda: str(np.load(tmp_path / "b" / "best" / "row_split.npz")["gap"])
     said = record()
-    assert "a/best is newer than " in said and "a/best was written after it" in gap()
+    assert f"an old run/{name} is newer than " in said and f"an old run/{name} was written after it" in gap()
     # What it says for a copy of the right weights
-    subprocess.run(re.search("touch -r .*", said)[0].split(), check=True)
+    subprocess.run(shlex.split(re.search("touch -r .*", said)[0]), check=True)
     assert "newer" not in record() and not gap()
 
 
@@ -1616,29 +1686,66 @@ def test_dflash2_writes_no_record_when_the_checkpoints_are_of_two_earlier_runs(d
         (tmp_path / other).rename(tmp_path / "run" / other)
 
 
+SECOND_RUN = '{"step": 0, "tau": 1.0, "alpha": [0.0, 0.0]}\n{"step": 20, "tau": 1.6, "alpha": [0.5, 0.2]}\n'
+
+
+def _written_in_this_order(*checkpoints):
+    for minutes, checkpoint in enumerate(checkpoints):
+        os.utime(checkpoint / "model.safetensors", (time.time() + 60 * minutes,) * 2)
+
+
 def test_dflash2_knows_the_last_of_an_earlier_run_by_its_time(dflash2, tmp_path):
     """The second run had written best/ when it was stopped. It began at the same tau."""
     dflash2.before(dflash2.singles(range(2000)), "run")
-    best = tmp_path / "run" / "best"
+    best, last = tmp_path / "run" / "best", tmp_path / "run" / "last"
     _receipt(best)
-    os.utime(best / "model.safetensors", (time.time() + 60,) * 2)
+    with open(tmp_path / "run" / "train.jsonl", "a") as log:
+        log.write(SECOND_RUN)
+    _written_in_this_order(last, best)
     record = lambda: dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840)
     with pytest.raises(ValueError, match="run/best and .*run/last are of two runs: last/ is older.* Move the one"):
         record()
     best.rename(tmp_path / "best")
-    assert record().said.count("wrote") == 1
+    said = record().said
+    assert said.count("wrote") == 1 and re.search("scores of 2 runs.* made .*run/last, delete the row_split.npz there", said)
 
 
-def test_dflash2_says_when_its_log_has_more_runs(dflash2, tmp_path):
+@pytest.mark.parametrize("after", ["", '{"step": 0, "tau": 1.9, "alpha": [0.5, 0.6]}\n'], ids=["a copy", "a later start"])
+def test_dflash2_records_a_single_run(dflash2, tmp_path, after):
+    """"cp -r" can write last/ first. A run that ends before its first evaluation leaves a line in the log and no checkpoint."""
+    dflash2.before(dflash2.singles(range(2000)), "run")
+    _receipt(tmp_path / "run" / "best")
+    with open(tmp_path / "run" / "train.jsonl", "a") as log:
+        log.write(after)
+    _written_in_this_order(tmp_path / "run" / "last", tmp_path / "run" / "best")
+    said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840).said
+    assert said.count("wrote") == 2 and ("has the scores of 2 runs" in said) == bool(after)
+
+
+def test_dflash2_says_when_only_the_last_run_in_its_log_is_of_today(dflash2, tmp_path):
     dflash2.before(dflash2.singles(range(2000)), "run")
     log = tmp_path / "run" / "train.jsonl"
     first, record = log.read_text(), lambda: dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840)
-    log.write_text(first + '{"step": 0, "tau": 1.9, "alpha": [0.5, 0.6]}\n')  # a run of today that was stopped
+    log.write_text(first + '{"step": 0, "tau": 1.0, "alpha": [0, 0]}\n{"step": 20, "tau": 1.9, "alpha": [0.5, 0.6]}\n')
     with pytest.raises(ValueError, match="30 or 31 December .*If only the last lines .* delete them"):
         record()
-    log.write_text(first * 2)
-    said = record().said
-    assert re.search("train.jsonl has the logs of 2 runs.* delete the row_split.npz there", said) and said.count("wrote") == 2
+    log.write_text(first)
+    assert record().said.count("wrote") == 2
+
+
+def test_dflash2_says_when_no_log_tells_whether_the_checkpoints_are_of_one_run(dflash2, tmp_path):
+    dflash2.before(dflash2.singles(range(2000)), "run")
+    _receipt(tmp_path / "run" / "best")
+    (tmp_path / "run" / "train.jsonl").unlink()
+    said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840).said
+    assert re.search("train.jsonl has the scores of no run.* made .*run/best or .*run/last, delete", said) and said.count("wrote") == 2
+
+
+def test_dflash2_leaves_out_a_copy_with_another_name(dflash2, tmp_path):
+    dflash2.before(dflash2.singles(range(2000)), "run")
+    (tmp_path / "run" / "best").rename(tmp_path / "run" / "best_run1")
+    said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840).said
+    assert re.search("run/best_run1 is left out: the trainer writes only best, last", said) and said.count("wrote") == 1
 
 
 def test_dflash2_does_not_use_the_record_of_a_start_that_is_newer_than_the_run(dflash2, tmp_path):
@@ -1647,6 +1754,21 @@ def test_dflash2_does_not_use_the_record_of_a_start_that_is_newer_than_the_run(d
     os.utime(tmp_path / "old" / "model.safetensors", (time.time() + 60,) * 2)
     said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840).said
     assert "old is newer than " in said and said.count("old was written after it") == 2
+
+
+def test_dflash2_does_not_compare_a_start_with_the_checkpoint_of_another_run(dflash2, tmp_path):
+    """The best/ of an earlier run is older than the start of the one that is recorded."""
+    dflash2.before(dflash2.singles(range(2000)), "run")
+    first = dflash2(dflash2.singles(range(3000, 4000)), "old", "first")
+    with dflash2.monkeypatch.context() as no_gain:
+        no_gain.setattr(dflash2.mod, "evaluate", lambda *a: ([0.5, 0.4], 1.75, 1.0))
+        run = dflash2(dflash2.singles(range(5000, 6000)), "first/best", "run")
+    _written_in_this_order(*(tmp_path / name for name in ("run/best", "first/best", "first/last", "run/last")))
+    dflash2.mod.RowSplit().save(tmp_path / "old")
+    dflash2(dflash2.singles(range(3000, 4000)), "old", "first", "--record-split", len(first.trained))
+    said = dflash2(dflash2.singles(range(5000, 6000)), "first/best", "run", "--record-split", len(run.trained)).said
+    assert "run/best is left out" in said and "is newer than" not in said
+    assert "run/last/row_split.npz" in said and "can be others" not in said
 
 
 @pytest.mark.parametrize("numbers", [range(3000), range(2000)], ids=["more data", "the same data"])

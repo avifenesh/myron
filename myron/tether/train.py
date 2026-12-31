@@ -62,6 +62,7 @@ from myron.contracts.row_split import (
     RowSplit,
     digest,
     hold_out,
+    made_before,
     record_run,
     short_name,
     unfinished_records,
@@ -543,24 +544,65 @@ def split_corpus(
     return [rows[i] for i in train], [rows[i] for i in val], record
 
 
-def best_raw_of_another_run(out_dir: Path, raw: RowSplit | None, start_dir: str) -> bool:
-    """Whether the best_raw/ in `out_dir`, with `raw` as its record, can be from an earlier run than latest/. A run that
-    never beats its start, which is `start_dir`, writes no best_raw/.
+def scores_of(checkpoint: Path) -> tuple[int | None, float | None]:
+    """The step of a checkpoint and its validation score, from its training_meta.json."""
+    path = checkpoint / "training_meta.json"
+    meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return meta.get("step"), (meta.get("val_summary") or {}).get("overall_expected_tokens_per_cycle")
 
-    Two records tell it. When best_raw/ has none, the training state in latest/ has the best score of its run. An equal
-    score is no proof when it is that of the start: a run that goes on from best_raw/ begins with the score of best_raw/.
+
+def of_another_run(out_dir: Path, start_dir: str) -> dict[Path, str]:
+    """The checkpoints in `out_dir` that can be from another run than latest/, and from which one. `start_dir` is the
+    start of the run that the command names.
+
+    A run that begins from a checkpoint measures it first and saves it as best/ with step 0. When it is stopped before its
+    first evaluation, latest/ and best_raw/ are still those of the run before. When it never beats that score, it writes no
+    best_raw/, and the one of an earlier run stays.
+
+    Records and the training state in latest/ tell the runs apart. The state has the best scores of its run. One that is
+    also the score of the start is no proof, because a run from best_raw/ begins with the score of best_raw/. A run from
+    before 26 December 2026 left neither. Then the scores and the order in which the files were written have to do.
     """
-    if raw and (out_dir / "latest").is_dir():
-        path = out_dir / "latest" / SPLIT_FILE
-        last = RowSplit.from_bytes(path.read_bytes()) if path.is_file() else None
-        return not last or (raw.start, raw.validation.tolist()) != (last.start, last.validation.tolist())
-    state, meta = out_dir / "latest" / TRAIN_STATE_FILE, out_dir / "best_raw" / "training_meta.json"
-    if not state.is_file() or not meta.is_file():
-        return bool(start_dir) and Path(start_dir).resolve() == meta.parent.resolve()
-    of_run = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)["extra"]
-    best = of_run.get("best_raw_exp_tok")
-    score = (json.loads(meta.read_text(encoding="utf-8")).get("val_summary") or {}).get("overall_expected_tokens_per_cycle")
-    return None not in (best, score) and (score != best or best == of_run.get("base_overall_exp"))
+    best, raw, latest = (out_dir / name for name in ("best", "best_raw", "latest"))
+    written = {d: (d / "model.safetensors").stat().st_mtime for d in (latest, best, raw) if (d / "model.safetensors").is_file()}
+    if len(written) < 2:
+        return {}
+    known = next(iter(written))
+    records = {d: RowSplit.from_bytes((d / SPLIT_FILE).read_bytes()) for d in written if (d / SPLIT_FILE).is_file()}
+    rows = {d: (record.start, record.validation.tolist()) for d, record in records.items()}
+    steps, scores = ({d: scores_of(d)[i] for d in written} for i in (0, 1))
+    state = latest / TRAIN_STATE_FILE
+    of_run = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)["extra"] if state.is_file() else {}
+    began = of_run.get("base_overall_exp")
+    equal = lambda a, b: None not in (a, b) and math.isclose(a, b, abs_tol=5e-4)  # they have three decimals
+    others = {}
+    if best in written and best != known:
+        kept = of_run.get("best_exp_tok")
+        if {best, known} & rows.keys():
+            other = rows.get(best) != rows.get(known)
+        elif None not in (kept, scores[best]):
+            other = not equal(kept, scores[best]) or (steps[best] == 0 and not equal(kept, began))
+        else:
+            other = steps[best] == 0 and written[best] > written[latest]
+        if other:
+            others[best] = "a later run that was stopped"
+    if raw in written and raw != known:
+        kept = of_run.get("best_raw_exp_tok")
+        own = [d for d in (latest, best) if d in written and d not in others]
+        if {raw, known} & rows.keys():
+            other = rows.get(raw) != rows.get(known)
+        elif None not in (kept, scores[raw]):
+            other = not equal(kept, scores[raw]) or equal(kept, began)
+        else:
+            other = (
+                best not in own  # then nothing shows it
+                or any(None not in (scores[raw], scores[d]) and scores[raw] < scores[d] for d in own)
+                or (steps[best] == 0 and written[raw] < written[best])
+                or (bool(start_dir) and Path(start_dir).resolve() == raw.resolve())
+            )
+        if other:
+            others[raw] = "an earlier run"
+    return others
 
 
 def check_earlier_run(
@@ -595,9 +637,16 @@ def check_earlier_run(
         if was and was != counts:
             raise ValueError(f"{path.parent} was validated on {was} rows, and this command holds out {counts}. {needs}")
     if not state.is_file():
+        if scores_of(out_dir / "best")[0] == 0 and not start.start:
+            raise ValueError(
+                f"{out_dir / 'best'} is the start of a run from a checkpoint, and this command names none. If a later run that "
+                f"was stopped left it, move it away and repeat this command. {needs}"
+            )
+        saved_last = next(d for d in (out_dir / "latest", out_dir / "best", *unfinished) if d.is_dir())
         print(
             f"[train] {out_dir} has no latest/{TRAIN_STATE_FILE} that could name the rows of the run. Compare the line above "
-            "with the one in its log: the domains and the numbers of tokens have to be the same",
+            f"with the one in the log of the last run that saved {saved_last}: the domains and the numbers of tokens have to be "
+            f"the same. If they are not, delete the {SPLIT_FILE} files of this command",
             flush=True,
         )
     if not start.start and not any(unfinished.values()):
@@ -1837,15 +1886,16 @@ def train(at_end: contextlib.ExitStack) -> None:
     if recording:
         args.dp_rank, args.dp_world_size, args.grad_accum_steps = 0, 1, 1
         out_dir = Path(args.output_dir)
-        unfinished = unfinished_records(out_dir)
-        best_raw = out_dir / "best_raw"
-        if best_raw in unfinished and best_raw_of_another_run(out_dir, unfinished[best_raw], start_dir):
-            del unfinished[best_raw]
-            print(
-                f"[train] {best_raw} is left out: an earlier run can have made it. To record it, move best/ and "
-                "latest/ away and repeat the command of that run",
-                flush=True,
-            )
+        unfinished = unfinished_records(out_dir, ("best", "best_raw", "latest"))
+        for d, run in of_another_run(out_dir, start_dir).items():
+            if d in unfinished:
+                del unfinished[d]
+                rest = " and ".join(f"{x}/" for x in ("best", "best_raw", "latest") if x != d.name and (out_dir / x).is_dir())
+                print(
+                    f"[train] {d} is left out: {run} can have made it. To record it, move {rest} away and repeat the "
+                    "command of that run",
+                    flush=True,
+                )
         if not unfinished:
             return
 
@@ -1942,7 +1992,10 @@ def train(at_end: contextlib.ExitStack) -> None:
     if dp_pg is not None and is_master:
         tell_ranks(dp_pg.store, args.dp_world_size, cache)
 
-    resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
+    state = Path(args.resume_from) / TRAIN_STATE_FILE
+    resume = bool(args.resume_from) and state.is_file()
+    if resume and recording and made_before(state, unfinished):
+        resume = False  # the state of a later run: this one began from the weights alone
     if resume:
         start, warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
     else:

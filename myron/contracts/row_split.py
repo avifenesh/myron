@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shlex
 from collections import Counter
 from collections.abc import Hashable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, fields, replace
@@ -157,13 +158,10 @@ class RowSplit:
             raise FileNotFoundError(f"{directory} has no model.safetensors to start from")
         if not path.is_file():
             return cls(gap=f"{start} had no {SPLIT_FILE}", start=start, by_position=True)
-        times = {d: (d / "model.safetensors").stat().st_mtime for d in made or ()}
-        first = min(times, key=times.__getitem__, default=None)
-        if first and weights.is_file() and not any(weights.samefile(d / "model.safetensors") for d in times) and (
-                weights.stat().st_mtime > times[first]):
+        if weights.is_file() and (first := made_before(weights, made or ())):
             print(f"{directory} is newer than {first}, so another run can have replaced it since, and its {SPLIT_FILE} is not "
                   "used. If it is a copy of the weights that the run began from, repeat this command after\n"
-                  f"  touch -r {first / 'model.safetensors'} {weights}")
+                  f"  touch -r {shlex.quote(str(first / 'model.safetensors'))} {shlex.quote(str(weights))}")
             return cls(gap=f"{start} was written after it", start=start, by_position=True)
         return replace(cls.from_bytes(path.read_bytes()), start=start, by_position=False, both_sides=False)
 
@@ -198,8 +196,20 @@ class RowSplit:
         os.replace(tmp, directory / SPLIT_FILE)
 
 
-def unfinished_records(out: Path) -> dict[Path, RowSplit | None]:
-    """The checkpoints that a run left in `out` without a record (None), or with one that has a gap."""
+def made_before(file: Path, made: Iterable[Path]) -> Path | None:
+    """The first of the checkpoints that a run has `made`, when it is older than `file` from the start of that run. Another
+    run can have written the file since."""
+    times = {d: (d / "model.safetensors").stat().st_mtime for d in made}
+    first = min(times, key=times.__getitem__, default=None)
+    own = any((d / file.name).is_file() and file.samefile(d / file.name) for d in times)
+    return first if first and not own and file.stat().st_mtime > times[first] else None
+
+
+def unfinished_records(out: Path, names: Sequence[str]) -> dict[Path, RowSplit | None]:
+    """The checkpoints that a run left in `out` without a record (None), or with one that has a gap.
+
+    The trainer writes them under `names`. One with another name is a copy, and can be from an earlier run.
+    """
     found = [d for d in (out, *sorted(out.glob("*"))) if (d / "model.safetensors").is_file()]
     if not found:
         raise FileNotFoundError(f"{out} has no checkpoint (a directory with model.safetensors) to write {SPLIT_FILE} to")
@@ -208,6 +218,9 @@ def unfinished_records(out: Path) -> dict[Path, RowSplit | None]:
         old = RowSplit.from_bytes((d / SPLIT_FILE).read_bytes()) if (d / SPLIT_FILE).is_file() else None
         if old is not None and not old.gap:
             print(f"{d} has a {SPLIT_FILE} already")
+        elif d != out and d.name not in names:
+            print(f"{d} is left out: the trainer writes only {', '.join(names)}. To record it, move those away, give it one "
+                  "of these names and repeat the command of its run")
         else:
             unfinished[d] = old
     return unfinished

@@ -53,6 +53,7 @@ from myron.contracts.row_split import (
     digest,
     hold_out,
     record_run,
+    short_name,
     unfinished_records,
 )
 
@@ -169,27 +170,40 @@ def scores_in(path: Path) -> list[dict]:
     return [r for r in map(json.loads, path.read_text().splitlines()) if "tau" in r] if path.is_file() else []
 
 
+def runs_in(log: Path) -> tuple[int, list[list[dict]]]:
+    """How many runs a train.jsonl has, and the scores of those that got to their first evaluation. The others left no
+    checkpoint."""
+    runs: list[list[dict]] = []
+    for line in scores_in(log):
+        if line["step"] == 0 or not runs:
+            runs.append([])
+        runs[-1].append(line)
+    return len(runs), [run for run in runs if run[-1]["step"]]
+
+
 def drew_by_domain(checkpoint: Path, out: Path) -> bool:
     """Whether `checkpoint` is from 30 or 31 December 2026, when the trainer drew the held-out rows by domain.
 
     The tau of such a run is a mean over blocks. An older one follows from the mean acceptance of each slot. best/ has
     its scores beside it. last/ is from the last run in the log of `out`.
     """
-    files = [checkpoint / "receipt.json", out / "train.jsonl", *sorted(out.glob("*/receipt.json"))]
-    scores = next(filter(None, map(scores_in, files)), None)
+    runs = [scores_in(checkpoint / "receipt.json"), *runs_in(out / "train.jsonl")[1][-1:],
+            *map(scores_in, sorted(out.glob("*/receipt.json")))]
+    scores = next(filter(None, runs), None)
     if not scores:
         raise ValueError(f"{out} has no train.jsonl or receipt.json of the run. The tau in it tells in which way the run "
                          "drew its held-out rows")
     return not math.isclose(scores[-1]["tau"], 1 + sum(accumulate(scores[-1]["alpha"], mul)), rel_tol=1e-6)
 
 
-def of_one_run(out: Path, unfinished: dict[Path, RowSplit | None], start: RowSplit) -> dict[Path, RowSplit | None]:
+def of_one_run(out: Path, unfinished: dict[Path, RowSplit | None], start: str) -> dict[Path, RowSplit | None]:
     """The checkpoints in `unfinished` that a run from `start` can have made. The others are left out, and it says why.
 
-    A run that does not beat its start writes last/ alone, so best/ can be from an earlier one.
+    A run that does not beat its start writes last/ alone, so best/ can be from an earlier one. A run that was stopped can
+    leave best/ alone, so last/ can be from an earlier one too.
     """
     records = {d: old for d, old in unfinished.items() if old}
-    records = {d: old for d, old in records.items() if old.start == start.start} or records
+    records = {d: old for d, old in records.items() if old.start == start} or records
     before = all(old.both_sides for old in records.values())  # a run from before the change writes no record itself
     own: dict[Path, RowSplit | None] = {}
     for d, old in unfinished.items():
@@ -200,20 +214,20 @@ def of_one_run(out: Path, unfinished: dict[Path, RowSplit | None], start: RowSpl
         else:
             print(f"[d2] {d} is left out: it has no {SPLIT_FILE}, so it is from an earlier run. To record that one, move "
                   f"{' and '.join(map(str, records))} away and repeat its command")
-    best, last = out / "best", out / "last"
-    kept = scores_in(best / "receipt.json")
-    began = [r["tau"] for r in scores_in(out / "train.jsonl") if r["step"] == 0]
-    if {best, last} <= own.keys():
-        written_best, written_last = ((d / "model.safetensors").stat().st_mtime for d in (best, last))
-        why = "last/ is older, and a run writes it at its end" if written_last < written_best else ""
-        if kept and began and kept[0]["tau_base"] != began[-1]:
-            why = f"that of best/ began at tau {kept[0]['tau_base']}, and the last one in train.jsonl at {began[-1]}"
+    best, last, log = out / "best", out / "last", out / "train.jsonl"
+    kept, (began, runs) = scores_in(best / "receipt.json"), runs_in(log)
+    if {best, last} <= own.keys() and not (own[best] and own[last]):
+        why = ""
+        if kept and runs and kept[0]["tau_base"] != runs[-1][0]["tau"]:
+            why = f"that of best/ began at tau {kept[0]['tau_base']}, and the last one in train.jsonl at {runs[-1][0]['tau']}"
+        elif len(runs) > 1 and (last / "model.safetensors").stat().st_mtime < (best / "model.safetensors").stat().st_mtime:
+            why = "last/ is older, and a run writes it at its end"
         if why:
             raise ValueError(f"{best} and {last} are of two runs: {why}. Move the one that this command did not make away and "
                              "repeat it")
-    if before and len(began) > 1:
-        print(f"[d2] {out / 'train.jsonl'} has the logs of {len(began)} runs. If another command than this one made "
-              f"{' and '.join(map(str, own))}, delete the {SPLIT_FILE} there and repeat that one")
+    if before and began != 1:
+        print(f"[d2] {log} has the scores of {f'{began} runs' if began else 'no run'}. If another command than this one "
+              f"made {' or '.join(map(str, own))}, delete the {SPLIT_FILE} there and repeat that one")
     return own
 
 
@@ -621,15 +635,16 @@ def main() -> None:
         if not getattr(cfg, "causal", True):
             raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
         out.mkdir(parents=True, exist_ok=True)
-    elif not (unfinished := unfinished_records(out)):
+    elif not (unfinished := unfinished_records(out, ("best", "last"))):
         return
     rows, row_counts = load_rows(args.data, args.max_len, args.keep_length_cut or recording)
     print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
           flush=True)
     rng = random.Random(args.seed)
+    if recording:
+        unfinished = of_one_run(out, unfinished, short_name(args.init))
     start = RowSplit.of_checkpoint(args.init, unfinished if recording else None)
     if recording:
-        unfinished = of_one_run(out, unfinished, start)
         made, run = next(((d, old) for d, old in unfinished.items() if old), (out, None))
         if run and not run.both_sides:  # a run of today, whose record has a gap
             own = set(run.validation.tolist())
