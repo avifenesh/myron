@@ -159,3 +159,50 @@ def test_rows_round_trip(tmp_path):
     rows = make_rows(6)
     rows.save(tmp_path / "rows.npz")
     assert AuthorRows.load(tmp_path / "rows.npz").sha256() == rows.sha256()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_triton_kernels_match_torch(monkeypatch):
+    """The elementwise kernels against their own torch fallbacks, in bf16, with strided rows and odd sizes."""
+    from myron.backends.torch_cuda.kernels import fused_decoder as fd
+
+    if fd.triton is None:
+        pytest.skip("needs triton")
+    gen = torch.Generator("cuda").manual_seed(0)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", generator=gen).bfloat16()
+
+    n, d, h = 37, 2500, 3001
+    x, w, g, residual = rand(n, d), rand(d), rand(n, d + 17), rand(n, d)
+    gu, gp = rand(n, 2 * h), rand(n, h + 9)
+    raw, angle, qn, gq = rand(n, 8 * 64 + 40), torch.rand(n, 32, device="cuda"), rand(64), rand(n, 8, 64)
+    cos, sin = (torch.cat((f(angle), f(angle)), 1).bfloat16() for f in (torch.cos, torch.sin))
+
+    def run():
+        y = torch.zeros(n, d + 5, device="cuda", dtype=torch.bfloat16)
+        fd.rmsnorm_into(x, w, 1e-6, y[:, :d])
+        back = fd.rmsnorm_backward(x, w, 1e-6, g[:, :d], residual)
+        p = torch.zeros(n, h + 9, device="cuda", dtype=torch.bfloat16)
+        fd.swiglu_into(gu, p[:, :h])
+        gu2, gp2 = gu.clone(), gp.clone()
+        fd.swiglu_backward_(gu2, gp2[:, :h])
+        out = [y, back, p, gu2, gp2]
+        x8, scale = fd.quantize_rows(g[:, :d])
+        out += [x8.float() * scale, scale]
+        out.append(fd.rmsnorm_backward(x, w, 1e-6, g[:, :d], residual, scale))
+        gu3, gp3 = gu.clone(), gp.clone()
+        g8, s8 = fd.swiglu_backward_(gu3, gp3[:, :h], scale)
+        out += [gu3, gp3, g8.float() * s8]
+        for norm in (qn, None):
+            out.append(fd.rotate(raw[:, :512], 8, cos, sin, norm, 1e-6))
+            d_raw = torch.zeros_like(raw)
+            fd.rotate_backward(raw[:, :512], gq, cos, sin, norm, 1e-6, d_raw[:, :512])
+            out.append(d_raw)
+        return out
+
+    fast = run()
+    monkeypatch.setattr(fd, "_on_triton", lambda t: False)
+    for a, b in zip(fast, run(), strict=True):
+        assert (a.float() - b.float()).abs().max() <= 2e-2 * b.float().abs().max().clamp(min=1)
+        assert (a.float() - b.float()).norm() <= 4e-3 * b.float().norm()

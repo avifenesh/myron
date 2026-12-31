@@ -23,7 +23,7 @@ import torch
 from torch import Tensor
 
 from myron.backends.torch_cuda.kernels.chunked_head import chunked_frozen_head_logprobs
-from myron.backends.torch_cuda.kernels.fused_decoder import fuse_decoder_layers
+from myron.backends.torch_cuda.kernels.fused_decoder import fp8_backward_supported, fuse_decoder_layers
 from myron.backends.torch_cuda.runner import TorchTrainState, adamw_param_groups
 from myron.hf import WrappedCausalLM, fit_activation_checkpointing
 from myron.protocol import ParityReport, RunConfig, SliceMetric
@@ -513,6 +513,7 @@ class AuthorWriterRecipe:
         eval_rows: Mapping[str, AuthorRows] | None = None,
         limits: GateLimits = GateLimits(),
         fuse: bool = True,
+        fp8_backward: bool | None = None,
         checkpointed_layers: int | None = None,
     ) -> None:
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
@@ -528,7 +529,8 @@ class AuthorWriterRecipe:
         self.picks = probe_rows(rows)
         self.reference = reference_pass(wrapped, rows, self.picks)
         self.parity: WriterParity | None = None
-        self.fused_layers = fuse_decoder_layers(wrapped.trunk) if fuse else 0
+        self.fp8_backward = fuse and (fp8_backward_supported(wrapped.trunk) if fp8_backward is None else fp8_backward)
+        self.fused_layers = fuse_decoder_layers(wrapped.trunk, self.fp8_backward) if fuse else 0
         self.checkpointed_layers = self._fit_checkpointing(checkpointed_layers)
 
     def unit_lengths(self) -> np.ndarray:

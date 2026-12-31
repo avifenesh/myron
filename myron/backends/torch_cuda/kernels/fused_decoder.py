@@ -7,8 +7,9 @@ base GEMMs, seven adapter epilogues and about a dozen elementwise passes, and au
 - Projections that read the same input (q/k/v, gate/up) share one GEMM. Its weight has the adapters' B as extra columns
   and its input has x A^T as extra columns, so the adapters add no pass over the outputs, forward or backward.
 - RMSNorm, the SwiGLU product, q/k norm with rotation, and their derivatives are single Triton kernels.
-- Backward recomputes what an elementwise kernel can rebuild (the SwiGLU product, norm factors), so a layer keeps about
-  half the activations and fewer layers, often none, need activation checkpointing.
+- Backward recomputes what an elementwise kernel can rebuild (normalized inputs, the SwiGLU product), so a layer keeps
+  about half the activations and fewer layers, often none, need activation checkpointing.
+- Optionally the frozen matrices carry gradients back in FP8. Only the gradient is then approximate, not the loss.
 
 The modules keep their names, parameters and adapters: base weights become views of the fused matrices, so exports,
 checkpoints and the original forward keep working.
@@ -53,9 +54,12 @@ if triton is not None:
             tl.store(y + row * y_stride + cols, v * s * tl.load(w + cols, mask=m, other=0.0).to(tl.float32), mask=m)
 
     @triton.jit
-    def _rmsnorm_backward_kernel(x, w, g, g_stride, residual, out, eps, D: tl.constexpr, B: tl.constexpr):
-        """out = residual + d(norm)/dx^T g"""
+    def _rmsnorm_backward_kernel(
+        x, w, g, g_stride, scale, residual, out, eps, D: tl.constexpr, B: tl.constexpr, SCALED: tl.constexpr
+    ):
+        """out = residual + d(norm)/dx^T g, where row i of the gradient is g[i] * scale[i]"""
         row = tl.program_id(0).to(tl.int64)
+        k = tl.load(scale + row) if SCALED else 1.0
         total = 0.0
         dot = 0.0
         for c in range(0, D, B):
@@ -75,7 +79,7 @@ if triton is not None:
             gw = tl.load(g + row * g_stride + cols, mask=m, other=0.0).to(tl.float32)
             gw *= tl.load(w + cols, mask=m, other=0.0).to(tl.float32)
             r = tl.load(residual + row * D + cols, mask=m, other=0.0).to(tl.float32)
-            tl.store(out + row * D + cols, r + s * (gw - v * (s2 * dot / D)), mask=m)
+            tl.store(out + row * D + cols, r + k * s * (gw - v * (s2 * dot / D)), mask=m)
 
     @triton.jit
     def _swiglu_kernel(gu, p, p_stride, H: tl.constexpr, B: tl.constexpr):
@@ -87,21 +91,56 @@ if triton is not None:
         tl.store(p + row * p_stride + cols, gate * up / (1.0 + tl.exp(-gate)), mask=m)
 
     @triton.jit
-    def _swiglu_backward_kernel(gu, gp, gp_stride, H: tl.constexpr, B: tl.constexpr):
-        """Overwrite gp with silu(gate) * up, and gate and up with their gradients."""
+    def _swiglu_backward_kernel(
+        gu, gp, gp_stride, scale, out8, out_scale, H: tl.constexpr, B: tl.constexpr, FP8: tl.constexpr
+    ):
+        """Overwrite gp with silu(gate) * up, and gate and up with their gradients, for a product gradient of
+        gp[i] * scale[i]. With FP8 also write those gradients as out8[i] * out_scale[i], while they are in cache."""
         row = tl.program_id(0).to(tl.int64)
-        cols = tl.program_id(1) * B + tl.arange(0, B)
-        m = cols < H
-        gate_ptr = gu + row * 2 * H + cols
-        gp_ptr = gp + row * gp_stride + cols
-        gate = tl.load(gate_ptr, mask=m, other=0.0).to(tl.float32)
-        up = tl.load(gate_ptr + H, mask=m, other=0.0).to(tl.float32)
-        g = tl.load(gp_ptr, mask=m, other=0.0).to(tl.float32)
-        sig = 1.0 / (1.0 + tl.exp(-gate))
-        act = gate * sig
-        tl.store(gp_ptr, act * up, mask=m)
-        tl.store(gate_ptr, g * up * (sig + act * (1.0 - sig)), mask=m)
-        tl.store(gate_ptr + H, g * act, mask=m)
+        k = tl.load(scale + row) if FP8 else 1.0
+        top = 0.0
+        for c in range(0, H, B):
+            cols = c + tl.arange(0, B)
+            m = cols < H
+            gate_ptr = gu + row * 2 * H + cols
+            gp_ptr = gp + row * gp_stride + cols
+            gate = tl.load(gate_ptr, mask=m, other=0.0).to(tl.float32)
+            up = tl.load(gate_ptr + H, mask=m, other=0.0).to(tl.float32)
+            g = tl.load(gp_ptr, mask=m, other=0.0).to(tl.float32) * k
+            sig = 1.0 / (1.0 + tl.exp(-gate))
+            act = gate * sig
+            dgate = g * up * (sig + act * (1.0 - sig))
+            dup = g * act
+            tl.store(gp_ptr, act * up, mask=m)
+            tl.store(gate_ptr, dgate, mask=m)
+            tl.store(gate_ptr + H, dup, mask=m)
+            if FP8:
+                top = tl.maximum(top, tl.maximum(tl.max(tl.abs(dgate), 0), tl.max(tl.abs(dup), 0)))
+        if FP8:
+            s = tl.maximum(top / 448.0, 1e-36)
+            tl.store(out_scale + row, s)
+            for c in range(0, 2 * H, B):
+                cols = c + tl.arange(0, B)
+                m = cols < 2 * H
+                v = tl.load(gu + row * 2 * H + cols, mask=m, other=0.0).to(tl.float32)
+                tl.store(out8 + row * 2 * H + cols, (v / s).to(tl.float8e4nv), mask=m)
+
+    @triton.jit
+    def _quantize_rows_kernel(x, x_stride, out8, out_scale, D: tl.constexpr, B: tl.constexpr):
+        """x[i] ~ out8[i] * out_scale[i]"""
+        row = tl.program_id(0).to(tl.int64)
+        top = 0.0
+        for c in range(0, D, B):
+            cols = c + tl.arange(0, B)
+            v = tl.load(x + row * x_stride + cols, mask=cols < D, other=0.0).to(tl.float32)
+            top = tl.maximum(top, tl.max(tl.abs(v), 0))
+        s = tl.maximum(top / 448.0, 1e-36)
+        tl.store(out_scale + row, s)
+        for c in range(0, D, B):
+            cols = c + tl.arange(0, B)
+            m = cols < D
+            v = tl.load(x + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+            tl.store(out8 + row * D + cols, (v / s).to(tl.float8e4nv), mask=m)
 
     @triton.jit
     def _rotate_kernel(
@@ -167,14 +206,17 @@ def rmsnorm_into(x: Tensor, w: Tensor, eps: float, y: Tensor) -> None:
     y.copy_(f * torch.rsqrt(f.square().mean(1, keepdim=True) + eps) * w.float())
 
 
-def rmsnorm_backward(x: Tensor, w: Tensor, eps: float, g: Tensor, residual: Tensor) -> Tensor:
+def rmsnorm_backward(
+    x: Tensor, w: Tensor, eps: float, g: Tensor, residual: Tensor, scale: Tensor | None = None
+) -> Tensor:
     if _on_triton(x):
         d, out = x.shape[1], torch.empty_like(x)
         _rmsnorm_backward_kernel[(len(x),)](
-            x, w, g, g.stride(0), residual, out, eps, d, min(1024, triton.next_power_of_2(d)), num_warps=4
+            x, w, g, g.stride(0), g if scale is None else scale, residual, out, eps, d,
+            min(1024, triton.next_power_of_2(d)), scale is not None, num_warps=4,
         )
         return out
-    f, gw = x.float(), g.float() * w.float()
+    f, gw = x.float(), g.float() * w.float() * (1.0 if scale is None else scale)
     s2 = 1.0 / (f.square().mean(1, keepdim=True) + eps)
     return (residual.float() + s2.sqrt() * (gw - f * (s2 * (f * gw).mean(1, keepdim=True)))).to(x.dtype)
 
@@ -187,13 +229,20 @@ def swiglu_into(gu: Tensor, p: Tensor) -> None:
     p.copy_(F.silu(gu[:, :h].float()) * gu[:, h:].float())
 
 
-def swiglu_backward_(gu: Tensor, gp: Tensor) -> None:
-    """Overwrite gp with the SwiGLU product, and gu with the gradients of its gate and up halves."""
+def swiglu_backward_(gu: Tensor, gp: Tensor, scale: Tensor | None = None) -> tuple[Tensor, Tensor] | None:
+    """Overwrite gp with the SwiGLU product, and gu with the gradients of its gate and up halves.
+
+    With `scale` the incoming gradient is gp * scale, and the outgoing ones are also returned as `quantize_rows` would.
+    """
     h = gu.shape[1] // 2
     if _on_triton(gu):
-        _swiglu_backward_kernel[(len(gu), triton.cdiv(h, 2048))](gu, gp, gp.stride(0), h, 2048, num_warps=8)
-        return
-    gate, up, g = gu[:, :h].float(), gu[:, h:].float(), gp.float()
+        out = None if scale is None else (torch.empty_like(gu, dtype=torch.float8_e4m3fn), torch.empty_like(scale))
+        g8, s8 = out or (gp, gp)
+        _swiglu_backward_kernel[(len(gu),)](
+            gu, gp, gp.stride(0), gp if scale is None else scale, g8, s8, h, 2048, scale is not None, num_warps=8
+        )
+        return out
+    gate, up, g = gu[:, :h].float(), gu[:, h:].float(), gp.float() * (1.0 if scale is None else scale)
     sig = torch.sigmoid(gate)
     act = gate * sig
     # In fp32 gate, up and g are views of the tensors written here, so compute everything first.
@@ -201,6 +250,19 @@ def swiglu_backward_(gu: Tensor, gp: Tensor) -> None:
     gp.copy_(product)
     gu[:, :h].copy_(dgate)
     gu[:, h:].copy_(dup)
+    return None if scale is None else quantize_rows(gu)
+
+
+def quantize_rows(x: Tensor) -> tuple[Tensor, Tensor]:
+    """FP8 (e4m3) x8 and an fp32 scale [rows, 1], x ~ x8 * scale. The largest value of a row becomes 448."""
+    scale = torch.empty((len(x), 1), dtype=torch.float32, device=x.device)
+    if _on_triton(x):
+        out, d = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device), x.shape[1]
+        _quantize_rows_kernel[(len(x),)](x, x.stride(0), out, scale, d, min(2048, triton.next_power_of_2(d)), num_warps=8)
+        return out, scale
+    torch.amax(x.float().abs(), 1, keepdim=True, out=scale)
+    scale.div_(448.0).clamp_min_(1e-36)
+    return (x.float() / scale).to(torch.float8_e4m3fn), scale
 
 
 def _norm_scale(raw: Tensor, eps: float) -> Tensor:
@@ -269,6 +331,7 @@ class LinearGroup:
         columns = self.width + self.rank + int(self.has_bias)
         self.weight = torch.zeros((sum(self.outs), columns), dtype=first.dtype, device=first.device)
         self.slabs: list[Tensor] = []
+        self.weight8: Tensor | None = None
         row, col = 0, self.width
         for m in linears:
             part = self.weight[row : row + m.out_features]
@@ -278,6 +341,13 @@ class LinearGroup:
                 part[:, -1].copy_(m.base.bias)
             self.slabs.append(part[:, col : col + m.rank])
             row, col = row + m.out_features, col + m.rank
+
+    def fp8_backward(self) -> None:
+        """Compute the base matrix's part of the input gradient in FP8 from now on. The adapters' part stays exact."""
+        base = self.weight[:, : self.width]
+        self.scale8 = base.abs().max().float().clamp_min(1e-30) / 448.0
+        self.weight8 = (base / self.scale8).to(torch.float8_e4m3fn)
+        self.one = torch.ones(1, device=base.device)
 
     @property
     def params(self) -> list[nn.Parameter]:
@@ -293,6 +363,10 @@ class LinearGroup:
     def a(self) -> Tensor:
         return torch.cat([m.lora_a.detach() for m in self.linears]).to(self.weight.dtype)
 
+    def hidden(self, x: Tensor) -> Tensor:
+        """The adapters' hidden columns that `forward` put into `x`, without keeping `x`."""
+        return x[:, self.width : self.width + self.rank].clone()
+
     def forward(self, x: Tensor, onto: Tensor | None = None) -> Tensor:
         """x W^T, plus `onto` when given. Fills the adapter columns of `x`."""
         for m, slab in zip(self.linears, self.slabs):
@@ -300,12 +374,23 @@ class LinearGroup:
         x[:, self.width : self.width + self.rank] = x[:, : self.width] @ self.a().t()
         return x @ self.weight.t() if onto is None else torch.addmm(onto, x, self.weight.t())
 
-    def backward(self, g: Tensor) -> tuple[Tensor, Tensor]:
-        """The gradient of the input, in a buffer with spare columns, and that of the adapters' hidden columns."""
-        gx = g @ self.weight
-        gh = gx[:, self.width : self.width + self.rank].clone()
-        gx[:, : self.width].addmm_(gh, self.a())
-        return gx, gh
+    def backward(
+        self, g: Tensor, quantized: tuple[Tensor, Tensor] | None = None
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """The gradient of the input, that of the adapters' hidden columns, and a factor for each row of the first.
+
+        `quantized` is `quantize_rows(g)` when the caller has it already.
+        """
+        adapters = slice(self.width, self.width + self.rank)
+        if self.weight8 is None:
+            full = g @ self.weight
+            gx, gh, scale = full[:, : self.width], full[:, adapters].clone(), None
+            return gx.addmm_(gh, self.a()), gh, scale
+        g8, scale = quantized or quantize_rows(g)
+        gx = torch._scaled_mm(g8, self.weight8, scale_a=self.one, scale_b=self.one, out_dtype=g.dtype)
+        gh = g @ self.weight[:, adapters]
+        scale = scale * self.scale8
+        return gx.addmm_((gh / scale).to(g.dtype), self.a()), gh, scale
 
     def param_grads(self, g: Tensor, gh: Tensor, x: Tensor, h: Tensor) -> list[Tensor]:
         """Gradients in the order of `params`, from those of output and hidden columns and the inputs of both."""
@@ -320,6 +405,8 @@ class LinearGroup:
 
 
 class _Qkv(torch.autograd.Function):
+    """q, k and v, and the residual again, so that its two gradients meet in the kernel that writes their sum."""
+
     @staticmethod
     def forward(ctx, r: Tensor, layer: FusedLayer, cos: Tensor, sin: Tensor, *params: Tensor):
         group = layer.qkv
@@ -331,14 +418,14 @@ class _Qkv(torch.autograd.Function):
         q = rotate(raw[:, :nq], nq // dim, cos, sin, layer.q_norm, layer.eps)
         k = rotate(raw[:, nq : nq + nk], nk // dim, cos, sin, layer.k_norm, layer.eps)
         v = raw[:, nq + nk :].reshape(len(r), -1, dim)
-        ctx.save_for_backward(r, x, raw if layer.q_norm is not None else None, cos, sin)
+        ctx.save_for_backward(r, group.hidden(x), raw if layer.q_norm is not None else None, cos, sin)
         ctx.layer = layer
-        return q, k, v
+        return q, k, v, r.view_as(r)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, gq: Tensor, gk: Tensor, gv: Tensor):
-        r, x, raw, cos, sin = ctx.saved_tensors
+    def backward(ctx, gq: Tensor, gk: Tensor, gv: Tensor, gr: Tensor):
+        r, h, raw, cos, sin = ctx.saved_tensors
         layer, group = ctx.layer, ctx.layer.qkv
         nq, nk, nv = group.outs
         g = r.new_empty((len(r), nq + nk + nv))
@@ -346,11 +433,11 @@ class _Qkv(torch.autograd.Function):
         rotate_backward(like[:, :nq], gq.contiguous(), cos, sin, layer.q_norm, layer.eps, g[:, :nq])
         rotate_backward(like[:, nq : nq + nk], gk.contiguous(), cos, sin, layer.k_norm, layer.eps, g[:, nq : nq + nk])
         g[:, nq + nk :] = gv.reshape(len(r), nv)
-        gx, gh = group.backward(g)
-        grads = group.param_grads(g, gh, x[:, : group.width], x[:, group.width : group.width + group.rank])
-        zero = torch.zeros((), dtype=r.dtype, device=r.device).expand_as(r).contiguous()
-        out = rmsnorm_backward(r, layer.norm1.weight, layer.eps, gx[:, : group.width], zero)
-        return out, None, None, None, *grads
+        gx, gh, scale = group.backward(g)
+        x = torch.empty_like(r)
+        rmsnorm_into(r, layer.norm1.weight, layer.eps, x)
+        grads = group.param_grads(g, gh, x, h)
+        return rmsnorm_backward(r, layer.norm1.weight, layer.eps, gx, gr, scale), None, None, None, *grads
 
 
 class _Output(torch.autograd.Function):
@@ -362,18 +449,18 @@ class _Output(torch.autograd.Function):
         x = group.buffer(len(a))
         x[:, : group.width] = a
         y = group.forward(x, onto=r)
-        ctx.save_for_backward(x)
+        ctx.save_for_backward(a, group.hidden(x))
         ctx.layer = layer
         return y
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, g: Tensor):
-        (x,) = ctx.saved_tensors
+        a, h = ctx.saved_tensors
         group = ctx.layer.out
-        gx, gh = group.backward(g)
-        grads = group.param_grads(g, gh, x[:, : group.width], x[:, group.width : group.width + group.rank])
-        return g, gx[:, : group.width].contiguous(), None, *grads
+        gx, gh, scale = group.backward(g)
+        grads = group.param_grads(g, gh, a, h)
+        return g, gx.contiguous() if scale is None else gx.mul_(scale), None, *grads
 
 
 class _Mlp(torch.autograd.Function):
@@ -388,26 +475,26 @@ class _Mlp(torch.autograd.Function):
         p = down.buffer(len(r))
         swiglu_into(gu, p[:, : down.width])
         y = down.forward(p, onto=r)
-        ctx.save_for_backward(r, x, gu, p[:, down.width : down.width + down.rank].clone())
+        ctx.save_for_backward(r, inner.hidden(x), gu, down.hidden(p))
         ctx.layer = layer
         return y
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, g: Tensor):
-        r, x, gu, h = ctx.saved_tensors
+        r, h_inner, gu, h_down = ctx.saved_tensors
         layer, inner, down = ctx.layer, ctx.layer.gate_up, ctx.layer.down
         if getattr(ctx, "spent", False):
             raise RuntimeError("a fused decoder layer frees its activations in backward and cannot run it twice")
         ctx.spent = True
-        gp, gh = down.backward(g)
-        gp = gp[:, : down.width]
-        swiglu_backward_(gu, gp)
-        down_grads = down.param_grads(g, gh, gp, h)
-        gx, gh = inner.backward(gu)
-        grads = inner.param_grads(gu, gh, x[:, : inner.width], x[:, inner.width : inner.width + inner.rank])
-        out = rmsnorm_backward(r, layer.norm2.weight, layer.eps, gx[:, : inner.width], g)
-        return out, None, *grads, *down_grads
+        gp, gh, scale = down.backward(g)
+        quantized = swiglu_backward_(gu, gp, scale)
+        down_grads = down.param_grads(g, gh, gp, h_down)
+        gx, gh, scale = inner.backward(gu, quantized)
+        x = torch.empty_like(r)
+        rmsnorm_into(r, layer.norm2.weight, layer.eps, x)
+        grads = inner.param_grads(gu, gh, x, h_inner)
+        return rmsnorm_backward(r, layer.norm2.weight, layer.eps, gx, g, scale), None, *grads, *down_grads
 
 
 class FusedLayer:
@@ -450,7 +537,7 @@ class FusedLayer:
         batch, length, width = hidden_states.shape
         r = hidden_states.reshape(-1, width)
         cos, sin = (t.expand(batch, -1, -1).reshape(-1, self.head_dim) for t in position_embeddings)
-        q, k, v = _Qkv.apply(r, self, cos, sin, *self.qkv.params)
+        q, k, v, r = _Qkv.apply(r, self, cos, sin, *self.qkv.params)
         q, k, v = (t.view(batch, length, -1, self.head_dim).transpose(1, 2) for t in (q, k, v))
         attend = ALL_ATTENTION_FUNCTIONS[self.attn.config._attn_implementation]
         a, _ = attend(self.attn, q, k, v, attention_mask, dropout=0.0, scaling=self.attn.scaling,
@@ -485,14 +572,31 @@ def why_not_fused(layer: nn.Module) -> str:
     return ""
 
 
-def fuse_decoder_layers(trunk: nn.Module) -> int:
-    """Fuse every decoder layer of `trunk` that can be. Returns how many were. Call it after the model is on its device."""
+def fp8_backward_supported(trunk: nn.Module) -> bool:
+    """FP8 needs bf16 weights on a card with FP8 tensor cores (compute capability 8.9 or later) and Triton."""
+    p = next(trunk.parameters())
+    if triton is None or not p.is_cuda or p.dtype != torch.bfloat16:
+        return False
+    return torch.cuda.get_device_capability(p.device) >= (8, 9)
+
+
+def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False) -> int:
+    """Fuse every decoder layer of `trunk` that can be. Returns how many were. Call it after the model is on its device.
+
+    With `fp8_backward` the frozen matrices carry gradients back in FP8, from a copy at half their size. The forward
+    pass, and so the loss, stays exact, and so do the adapters' own products.
+    """
+    if fp8_backward and not fp8_backward_supported(trunk):
+        raise ValueError("FP8 backward needs bf16 weights on a CUDA card with FP8 tensor cores, and triton")
     count = 0
     with torch.no_grad():
         for layer in trunk.layers:
             if "_myron_fused" in layer.__dict__ or why_not_fused(layer):
                 continue
-            layer._myron_fused = layer.forward = FusedLayer(layer)
+            layer._myron_fused = layer.forward = fused = FusedLayer(layer)
+            if fp8_backward:
+                for group in (fused.qkv, fused.out, fused.gate_up, fused.down):
+                    group.fp8_backward()
             count += 1
     return count
 
