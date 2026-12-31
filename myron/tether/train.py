@@ -63,6 +63,7 @@ from myron.contracts.row_split import (
     digest,
     hold_out,
     record_run,
+    short_name,
     unfinished_records,
 )
 from myron.tether.model import (
@@ -1571,7 +1572,7 @@ def interrupted_run(ckpt_dir: Path) -> tuple[RowSplit, bool, bool]:
     if "row_split" in state["extra"]:
         split = RowSplit.from_bytes(state["extra"]["row_split"])
     else:
-        gap = f"the run in {ckpt_dir} began before checkpoints named the rows behind them"
+        gap = f"the run in {short_name(ckpt_dir)} began before checkpoints named the rows behind them"
         split = RowSplit(gap=gap, start=UNKNOWN_START, by_position=True, both_sides=True)
     on_target_basis = any("._pred_basis_" in name for name in state["model"])
     return split.completed(ckpt_dir), was_warm_started(state), on_target_basis

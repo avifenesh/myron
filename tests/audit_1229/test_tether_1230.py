@@ -928,7 +928,9 @@ def test_a_start_from_before_the_change_keeps_its_validation_rows(tether, tmp_pa
     assert second.validated == old.validated and not set(third.validated) & {*old.trained, *second.trained}
     for run in (second, third):  # what the old checkpoint had seen before its own run stays unknown
         warning, = run.warnings
-        assert str(tmp_path / "old") in warning and "--record-split" in warning
+        assert "old/best has no row_split.npz" in warning and "--record-split" in warning
+    with np.load(tmp_path / "third" / "best" / "row_split.npz") as record:  # a published checkpoint has this file
+        assert not any(str(tmp_path) in str(record[name]) for name in record.files)
 
 
 @pytest.mark.parametrize("state", [True, False], ids=["with a state", "from before states"])
@@ -1369,7 +1371,7 @@ def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
     for run in (first, second):
         assert run.trained and run.validated
         warning, = run.warnings
-        assert str(tmp_path / "old") in warning and "--record-split" in warning
+        assert f"{tmp_path.name}/old has no row_split.npz" in warning and "--record-split" in warning
 
 
 def test_dflash2_records_the_split_of_an_earlier_run(dflash2, tmp_path):
@@ -1414,7 +1416,7 @@ def test_dflash2_completes_the_record_of_a_later_run(dflash2, tmp_path):
             dflash2(dflash2.singles(numbers), init, "second", "--record-split", trained)
         assert [path.read_bytes() for path in records] == with_gap
     said = dflash2(dflash2.singles(range(3000, 4000)), "run/best", "second", "--record-split", 840).said
-    assert said.count("wrote") == 2 and said.count(f"can be others, because {tmp_path / 'old'} has no row_split.npz") == 2
+    assert said.count("wrote") == 2 and said.count(f"can be others, because {tmp_path.name}/old has no row_split.npz") == 2
     third = dflash2(dflash2.singles(range(4000)), "second/last", "third")
     assert set(second.validated) <= set(third.validated) and not set(third.validated) & {*old.trained, *second.trained}
 

@@ -101,6 +101,11 @@ def _digests(rows: Iterable[int]) -> np.ndarray:
     return np.array(sorted(set(rows)), dtype=np.uint64)
 
 
+def short_name(directory: str | Path) -> str:
+    """The last two names in its path. A record stays with a checkpoint that is published, and should not name a home."""
+    return str(Path(*Path(os.path.abspath(directory)).parts[-2:]))
+
+
 @dataclass
 class RowSplit:
     """The rows behind a checkpoint, as digests of their conversations. A run from scratch starts from an empty record.
@@ -108,8 +113,8 @@ class RowSplit:
     validation: the conversations the run was validated on.
     trained: the conversations its weights have seen, in this run and in the runs before it.
     gap: why rows can be missing from `trained`, or "".
-    start: the last two names in the path of the checkpoint the run started from, "" for a run from scratch, or
-        UNKNOWN_START for a run that began before there was a record.
+    start: the short name of the checkpoint the run started from, "" for a run from scratch, or UNKNOWN_START for a run
+        that began before there was a record.
     by_position: Tether holds rows out by their place in the shuffled corpus, as in every run before 2026-12-31. That
         is for such a run when it is resumed, and for a run that starts from a checkpoint without a record: on the same
         corpus and with the same options it is then validated on the rows that the checkpoint was validated on.
@@ -126,15 +131,14 @@ class RowSplit:
 
     @property
     def origin(self) -> str:
-        return f"from {self.start}" if self.start else "from scratch"
+        return {"": "from scratch", UNKNOWN_START: "from an unknown start"}.get(self.start, f"from {self.start}")
 
     @classmethod
     def of_checkpoint(cls, directory: str | Path) -> RowSplit:
         """The record in a checkpoint directory, for a run that starts from its weights."""
-        path = Path(directory) / SPLIT_FILE
-        start = "/".join(Path(os.path.abspath(directory)).parts[-2:])
+        path, start = Path(directory) / SPLIT_FILE, short_name(directory)
         if not path.is_file():
-            return cls(gap=f"{directory} has no {SPLIT_FILE}", start=start, by_position=True)
+            return cls(gap=f"{start} has no {SPLIT_FILE}", start=start, by_position=True)
         return replace(cls.from_bytes(path.read_bytes()), start=start, by_position=False, both_sides=False)
 
     def with_run(self, validation: Iterable[int], trained: Iterable[int]) -> RowSplit:
