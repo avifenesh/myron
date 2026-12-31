@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -868,21 +870,54 @@ def test_a_part_on_another_host_whose_lock_was_seen_is_missed(build, clock):
     assert 3600 <= clock.now <= 3602
 
 
-def test_a_part_on_another_host_that_dies_before_it_is_waited_for_is_missed(build, clock, monkeypatch):
+@pytest.mark.parametrize("start", [0, 30])
+def test_a_part_on_another_host_that_dies_before_it_is_waited_for_is_missed(build, clock, monkeypatch, start):
     """Part 0 is busy with its own share meanwhile, and looks at the locks now and then."""
     build.finish(nparts=2)
     unlink_layer(build, 1, [0, 1])
-    lock, encode = running(build, 1, host="node-b"), Encoded.expert
+    lock, encode = [], Encoded.expert
 
     def expert(*tensors, **settings):
+        if len(Encoded.experts) == start:
+            lock.append(running(build, 1, host="node-b"))
         if len(Encoded.experts) == 100:
-            lock.close()
+            lock.pop().close()
         return encode(*tensors, **settings)
 
     monkeypatch.setattr(sauce_encoder, "encode_swiglu_expert_sauce", expert)
     with pytest.raises(RuntimeError, match="[Pp]art 1 "):
         build(part="0/2")
     assert len(Encoded.experts) == 192 and 600 <= clock.now <= 602
+
+
+def test_a_part_that_went_on_on_another_host_is_waited_for(build, clock, capsys):
+    """Its lock was seen on node-b. It died there, and node-c shows its locks to nobody."""
+    lock = running(build, 1, host="node-b")
+    clock.at(3000, lambda: (lock.close(), running(build, 1, host="node-c").close()))
+    clock.at(7200, lambda: build.finish(nparts=2, parts=[1]))
+    pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert clock.now == 7200 and "part 1 may be running on node-c" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("every", [1, 2])
+@pytest.mark.parametrize("code", [errno.ESTALE, errno.EIO, errno.EACCES])
+def test_a_failed_look_at_another_part_does_not_end_a_part(build, clock, monkeypatch, capsys, every, code):
+    """As on a network file system. What it has encoded would be lost."""
+    build.finish(nparts=2)
+    unlink_layer(build, 1, [0, 1])
+    running(build, 1).close()
+    looks = itertools.count()
+
+    def fail(path, *mode):
+        if str(path) == str(build.out / "work_p1" / "alive") and next(looks) % every == 0:
+            raise OSError(code, os.strerror(code), path)
+        return open(path, *mode)
+
+    monkeypatch.setattr(pass1_sauce, "open", fail, raising=False)
+    clock.at(3000, lambda: build.layer(1, 1, 2))
+    assert build(part="0/2") == 0
+    said = f"part 1 cannot be seen ({os.strerror(code)})" in capsys.readouterr().out
+    assert next(looks) > 1000 and (said or every == 2)
 
 
 @pytest.mark.parametrize("host", ["here", "node-b"])
@@ -898,10 +933,7 @@ def test_a_part_that_stopped_with_an_error_is_missed_on_every_host(build, clock,
 
 @pytest.mark.parametrize("code", [errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP])
 def test_a_file_system_without_locks_does_not_stop_a_build(build, clock, monkeypatch, capsys, code):
-    def flock(f, mode):
-        raise OSError(code, os.strerror(code))
-
-    monkeypatch.setattr(fcntl, "flock", flock)
+    without_locks(monkeypatch, code)
     assert build() == 0
     assert re.search(rf"WARNING: {re.escape(str(build.out))} .*no file locks", capsys.readouterr().out)
     with pytest.raises(ValueError, match="tau 512.0, now 64.0"):
@@ -913,8 +945,97 @@ def test_a_file_system_without_locks_does_not_stop_a_build(build, clock, monkeyp
     assert clock.now == 7200
 
 
+def without_locks(monkeypatch, code=errno.ENOLCK):
+    def flock(f, mode):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+
+
+@pytest.mark.parametrize("there", [[0, 1, 2], [2]], ids=["all others", "the one of the same number"])
+def test_a_part_that_may_run_on_another_host_holds_the_number_of_parts(build, clock, there):
+    """Each host sees only its own locks, as with BeeGFS and Lustre. node-b had part 3 of 4, and lost its GPU."""
+    build.finish(nparts=4)
+    unlink_layer(build, 1, range(4))
+    assert build("--layers", "0-0", part="3/4") == 0
+    for p in there:
+        running(build, p, host="node-a").close()
+    (build.out / "work_plans").mkdir()
+    for _ in range(2):  # a refused start changes nothing
+        with pytest.raises(ValueError, match=r"parts 4, now 3\. ") as refused:
+            build(part="2/3")
+        assert re.findall(r"Part (\d) may be running on node-a: .*?delete \S*/work_p(\d)/alive", str(refused.value)) == [
+            (str(p), str(p)) for p in there]
+    assert len(Streamer.loaded) == 1
+    for p in there:
+        (build.out / f"work_p{p}" / "alive").unlink()
+    clock.at(60, lambda: [build.layer(1, p, 3) for p in (0, 1)])
+    assert build(part="2/3") == 0
+    assert len(Encoded.experts) == 128
+
+
+def test_a_part_that_may_run_on_another_host_holds_the_settings(build, clock, monkeypatch):
+    """It has not written a file yet. A start that nobody runs any more could be corrected."""
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(Streamer, "loading", mock.Mock(side_effect=KeyboardInterrupt))
+        build("--tau", "5120", part="0/2")
+    running(build, 1, host="node-a").close()
+    with pytest.raises(ValueError, match="tau 5120.0, now 512.0.* Part 1 may be running on node-a"):
+        build(part="0/2")
+    (build.out / "work_p1" / "alive").unlink()
+    assert build() == 0
+
+
+def test_without_locks_a_build_goes_on_with_other_parts_once_all_have_ended(build, clock, monkeypatch):
+    without_locks(monkeypatch)
+    build.finish(nparts=4)
+    unlink_layer(build, 1, range(4))
+    assert build("--layers", "0-0", part="0/4") == 0
+    killed = build.out / "work_p1" / "alive"
+    killed.parent.mkdir()
+    killed.write_text(socket.gethostname())
+    with pytest.raises(ValueError, match=f"parts 4, now 3.* Part 1 may be running on {socket.gethostname()}.* delete {re.escape(str(killed))}"):
+        build(part="0/3")
+    killed.unlink()
+    clock.at(60, lambda: [build.layer(1, p, 3) for p in (1, 2)])
+    assert build(part="0/3") == 0
+    assert len(Encoded.experts) == 128
+
+
+def test_parts_that_restart_together_can_be_fewer(build):
+    """They look at the locks of each other while they load. Killed parts have left their files."""
+    build.finish(nparts=4)
+    unlink_layer(build, 1, range(4))
+    assert build("--layers", "0-0", part="0/4") == 0
+    for p in range(4):
+        running(build, p).close()
+    codes, logs = ends_of([start_part(build, f"{p}/3", load_s=p) for p in range(3)])
+    assert codes == [0, 0, 0], logs
+
+
+def test_parts_that_start_together_without_locks_write_one_record(build, tmp_path):
+    codes, logs = ends_of([start_part(build, f"{p}/2", load_s=0, together=tmp_path / "together") for p in range(2)])
+    assert codes == [0, 0], logs
+    assert json.loads((build.out / ".pass1_experts").read_text())["parts"] == 2
+
+
+def test_a_second_account_joins_a_build(build, clock):
+    """A umask of 022 lets it read the files of the first account, which had part 1."""
+    build.finish(nparts=2)
+    assert build(part="1/2") == 0
+    unlink_layer(build, 1, [0])
+    theirs = [p for d in (build.out, build.dense) for p in d.rglob("*") if p.is_file() and "layer_" not in p.name]
+    for path in theirs:
+        path.chmod(0o444)
+    assert {".pass1_experts", ".pass1_experts.lock", ".pass1_dense", "alive"} <= {p.name for p in theirs}
+    assert build(part="0/2") == 0
+    assert len(Encoded.experts) == 192
+    with pytest.raises(ValueError, match="tau 512.0, now 64.0"):
+        build("--tau", "64", part="0/2")
+
+
 PART = """
-import importlib.util, json, sys, time
+import errno, fcntl, importlib.util, json, os, pathlib, sys, time
 import pytest
 spec = importlib.util.spec_from_file_location("test_passes", sys.argv[1])
 tests = importlib.util.module_from_spec(spec)
@@ -924,22 +1045,45 @@ def loading(self):
     print("loading", flush=True)
     time.sleep(float(sys.argv[2]))
 
-tests.install_stand_ins(pytest.MonkeyPatch())
+def replace(source, target):
+    if target.endswith(".pass1_experts"):  # wait until the other part is here too
+        together.mkdir(exist_ok=True)
+        (together / str(os.getpid())).touch()
+        until = time.monotonic() + 60
+        while len(list(together.iterdir())) < 2 and time.monotonic() < until:
+            time.sleep(0.01)
+    put(source, target)
+
+patch, put, together = pytest.MonkeyPatch(), os.replace, pathlib.Path(sys.argv[4])
+if sys.argv[4]:
+    tests.without_locks(patch)
+    patch.setattr(os, "replace", replace)
+tests.install_stand_ins(patch)
 tests.Streamer.loading = loading
 sys.exit(tests.pass1_sauce.main(json.loads(sys.argv[3])))
 """
 
 
-def start_part(build, part, load_s):
-    """Run a part in a process of its own."""
-    return subprocess.Popen([sys.executable, "-c", PART, __file__, str(load_s), json.dumps(build.argv(part=part))],
-                            stdout=subprocess.PIPE, text=True)
+def start_part(build, part, load_s, together=""):
+    """Run a part in a process of its own. With `together`, without locks, and two of them write their record at one time."""
+    return subprocess.Popen([sys.executable, "-c", PART, __file__, str(load_s), json.dumps(build.argv(part=part)), str(together)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def ends_of(parts):
+    """The exit codes and the logs of parts that run together. The others are killed when one fails, as by the launcher."""
+    until = time.monotonic() + 120
+    while None in (codes := [p.poll() for p in parts]) and not any(codes) and time.monotonic() < until:
+        time.sleep(0.05)
+    for p in parts:
+        p.kill()
+    logs = [p.communicate()[0] for p in parts]
+    return [p.returncode for p in parts], logs
 
 
 def test_q3_4_two_parts_side_by_side_finish_a_build(build):
-    parts = [start_part(build, f"{p}/2", load_s=p) for p in range(2)]
-    logs = [p.communicate(timeout=120)[0] for p in parts]
-    assert [p.returncode for p in parts] == [0, 0]
+    codes, logs = ends_of([start_part(build, f"{p}/2", load_s=p) for p in range(2)])
+    assert codes == [0, 0]
     assert "WARNING" not in "".join(logs)
     assert build.heads() == ["dense_head.safetensors", "mtp_head.safetensors"]
     assert build(part="0/2") == 0
