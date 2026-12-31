@@ -502,8 +502,7 @@ class CudaEngineRunner:
                 for s_name, s_batches in eval_streams.items():
                     slice_results[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
 
-            if step == 0:
-                check_slices_measured(slice_results)
+            check_slices_measured(slice_results, step)
             primary = primary_score(slice_results, self.cfg.primary_metric)
             scores = SliceScores(step=step, primary=primary, slices=slice_results)
             decision = self.gate.evaluate(scores)

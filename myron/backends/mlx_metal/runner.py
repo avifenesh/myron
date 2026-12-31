@@ -345,8 +345,7 @@ class MlxEngineRunner:
                 res: dict[str, SliceMetric] = {}
                 for s_name, s_batches in eval_streams.items():
                     res[s_name] = recipe.evaluate_slice(state, s_name, s_batches)
-                if step == 0:
-                    check_slices_measured(res)
+                check_slices_measured(res, step)
                 pri = primary_score(res, self.cfg.primary_metric)
                 dec = self.gate.evaluate(SliceScores(step=step, primary=pri, slices=res))
                 if dec.promote_best:

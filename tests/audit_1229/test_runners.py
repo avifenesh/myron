@@ -155,6 +155,16 @@ def test_mlx_stops_before_it_trains_when_a_slice_is_empty(mx, tmp_path):
     assert recipe.model.weight.item() == 0.0 and not (tmp_path / "best").exists()
 
 
+def test_mlx_names_a_slice_that_is_empty_later(mx, tmp_path):
+    class Recipe(_StepCounter):
+        def evaluate_slice(self, state, name, batches):
+            metric = super().evaluate_slice(state, name, batches)
+            return SliceMetric(float("nan"), 0) if name == "b" and state.model.weight.item() > 1.5 else metric
+
+    with pytest.warns(UserWarning, match="score of b is NaN at step 2, .* holds this checkpoint: there is nothing"):
+        assert MlxEngineRunner(_counter_cfg(tmp_path)).run(Recipe()).best_step == 1
+
+
 def test_mlx_checkpoint_holds_the_scores_a_recipe_reports(mx, tmp_path):
     """R4-2: a score may be a NumPy or MLX scalar, and an aux value that is no number stopped the first checkpoint."""
 
@@ -1043,6 +1053,6 @@ def test_a_slice_in_which_no_token_counts_has_nothing_to_score(name):
     score = lambda *batches: recipe.evaluate_slice(SimpleNamespace(slice_evaluator=None, chunk_size=8), state, "a", batches)
     whole = score(batch(True), batch(False))
     assert whole.count == 4 and whole.score == score(batch(True)).score
-    check_slices_measured({"whole": whole})
+    check_slices_measured({"whole": whole}, 0)
     with pytest.raises(ValueError, match="nothing to score in prompts,"):
-        check_slices_measured({"whole": whole, "prompts": score(batch(False), batch(False))})
+        check_slices_measured({"whole": whole, "prompts": score(batch(False), batch(False))}, 0)

@@ -22,20 +22,23 @@ def check_primary_metric(primary_metric: str, slice_names: Iterable[str]) -> Non
         )
 
 
-def check_slices_measured(slices: Mapping[str, SliceMetric]) -> None:
-    """Raise when a slice has nothing to score at step 0, and warn when its score is NaN for another reason.
+def check_slices_measured(slices: Mapping[str, SliceMetric], step: int) -> None:
+    """Raise when a slice has nothing to score at step 0, and warn when a score is NaN for another reason or later.
 
-    Every later score is compared with this one, so the gate would hold every checkpoint of the run.
+    Every later score is compared with that of step 0, so the gate would hold every checkpoint of the run.
     """
     unmeasured = {name: metric.count for name, metric in sorted(slices.items()) if math.isnan(metric.score)}
-    if empty := [name for name, count in unmeasured.items() if not count]:
+    empty = [name for name, count in unmeasured.items() if not count]
+    if empty and step == 0:
         raise ValueError(
             f"There is nothing to score in {', '.join(empty)}, so no checkpoint could pass the validation gate. Give each "
             "eval slice rows that count, or leave it out"
         )
     if unmeasured:
         warnings.warn(
-            f"The score of {', '.join(unmeasured)} is NaN at step 0, so the validation gate will hold every checkpoint",
+            f"The score of {', '.join(unmeasured)} is NaN at step {step}, so the validation gate holds "
+            f"{'this checkpoint' if step else 'every checkpoint'}"
+            f"{': there is nothing to score in ' + ', '.join(empty) if empty else ''}",
             stacklevel=2,
         )
 

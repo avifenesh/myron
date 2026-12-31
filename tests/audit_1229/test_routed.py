@@ -206,6 +206,19 @@ def test_empty_likelihood_slice_stops_the_run_before_it_trains(tmp_path, held_ou
     assert math.isnan(metric.score) and metric.count == 0
 
 
+def test_a_slice_that_is_empty_after_step_0_is_named(tmp_path) -> None:
+    """A generator gives its batches once. The gate holds what it cannot score, and the run says why."""
+    ids = torch.randint(1, VOCAB, (4, 8), generator=torch.Generator().manual_seed(1))
+    rows = RoutedLikelihoodBatch(ids, torch.ones_like(ids), torch.tensor([0, 1, 2, 3]), torch.tensor([1, 2, 3, 0]))
+    recipe = RoutedLikelihoodRecipe(
+        lambda cfg: TorchTrainState(model=_likelihood_model()),
+        lambda cfg: ([rows], {"held_out": iter([rows]), "again": [rows]}),
+    )
+    cfg = RunConfig(run_dir=tmp_path, total_steps=2, warmup_steps=0, eval_every=2, ckpt_every=0, primary_metric="again")
+    with pytest.warns(UserWarning, match="score of held_out is NaN at step 2, .* holds this checkpoint: there is nothing"):
+        assert CudaEngineRunner(cfg).run(recipe).best_step == 0
+
+
 def test_empty_signature_and_drafter_slices_have_no_score() -> None:
     """Review of 30 December: these two recipes still scored such a slice 0.0."""
     clf, drafter = MagicMock(spec=OrthogonalSignatureClassifier), MagicMock(spec=HealedRealOpenMTP)

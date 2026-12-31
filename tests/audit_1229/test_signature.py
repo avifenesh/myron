@@ -239,6 +239,31 @@ def test_the_first_token_of_every_row_is_dropped_on_either_padding_side():
     torch.testing.assert_close(pool([changed, texts[1]], "left", 9)[0], alone[0], atol=1e-5, rtol=0)
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_weights_from_before_the_change_leave_out_the_token_that_they_were_trained_without(strict):
+    """Also in a run that was interrupted before it. The state of such a run does not name the rule."""
+    data = batch(rows=4)
+    mask = (torch.arange(16)[None] >= torch.tensor([0, 3, 6, 9])[:, None]).long()  # three rows are padded on the left
+    data.input_ids[:, 9] = torch.tensor([5, 6, 7, 8])
+    model, saved = classifier(), classifier(seed=1).state_dict()
+    model.load_state_dict(saved)
+    new = model(data.input_ids, mask)[0]
+    del saved["readout.first_token_of_row"]
+    model.load_state_dict(saved, strict=strict)
+    old = model(data.input_ids, mask)[0]
+    assert torch.equal(old[0], new[0]) and not torch.isclose(old[1:], new[1:]).all(1).any()
+    model.readout.drop_first_token = False
+    torch.testing.assert_close(model(data.input_ids, mask)[0][1:], old[1:])
+    model.readout.drop_first_token = True
+    again = classifier()
+    again.load_state_dict(model.state_dict())
+    assert torch.equal(again(data.input_ids, mask)[0], old)
+    # Weights of the trunk alone say nothing about a head.
+    fresh = classifier()
+    fresh.load_state_dict({k: v for k, v in saved.items() if k.startswith("backbone.")}, strict=False)
+    assert fresh.readout.first_token_of_row
+
+
 @pytest.mark.parametrize("name, options", [
     ("DebertaV2", {"conv_kernel_size": 3, "conv_act": "gelu", "relative_attention": True, "position_biased_input": False,
                    "pos_att_type": ["p2k", "c2p"], "max_relative_positions": 16, "norm_rel_ebd": "layer_norm",
@@ -285,10 +310,10 @@ def recipe_and_state(model, **options):
 
 def test_a_score_that_is_nan_from_the_start_is_reported():
     fine, broken = SliceMetric(0.5, 36), SliceMetric(float("nan"), 36)
-    with pytest.warns(UserWarning, match="score of dev is NaN at step 0"):
-        check_slices_measured({"dev": broken, "other": fine})
+    with pytest.warns(UserWarning, match="score of dev is NaN at step 0, so the validation gate holds every checkpoint$"):
+        check_slices_measured({"dev": broken, "other": fine}, 0)
     with pytest.raises(ValueError, match="nothing to score in none,"):
-        check_slices_measured({"dev": broken, "other": fine, "none": SliceMetric(float("nan"), 0)})
+        check_slices_measured({"dev": broken, "other": fine, "none": SliceMetric(float("nan"), 0)}, 0)
 
 
 def test_a_model_that_diverged_does_not_score_like_a_guess():
