@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 
@@ -97,6 +98,90 @@ def _check(rows, stage, width, block):
                 )
 
 
+def training_exposure(log, run):
+    """Count anchors once and actual loss weight at each width in this segment.
+
+    A resumed log starts after its checkpoint. Sampled prefixes have fractional
+    reach, so keep the sums in floating point and allow FP32 reduction noise.
+    """
+    recipe = run["contract"]["recipe"]
+    greedy = recipe["policy"] == "greedy"
+    tolerance = 0.0 if greedy else 1e-6
+    first = run["resumed_step"]
+    counts = {
+        str(w): {k: [0] * (w - 1) for k in ("valid", "reached", "accepted")}
+        for w in recipe["widths"]
+    }
+    tokens = rows = anchors = updates = 0
+    digest = hashlib.sha256()
+    with log.open("rb") as stream:
+        for line in stream:
+            digest.update(line)
+            step = json.loads(line)
+            updates += 1
+            blocks = step["blocks"]
+            if step["step"] != first + updates or blocks.keys() != counts.keys():
+                raise ValueError("training step or width mismatch")
+            n = next(iter(blocks.values()))["anchors"]
+            weight = 0
+            for width, totals in counts.items():
+                block = blocks[width]
+                slots = block["slots"]
+                if (
+                    type(n) is not int
+                    or n < step["rows"]
+                    or block["anchors"] != n
+                    or len(slots) != int(width) - 1
+                    or slots[0]["valid"] != n
+                    or slots[0]["reached"] != n
+                ):
+                    raise ValueError("training anchor mismatch")
+                previous = available = n
+                for i, slot in enumerate(slots):
+                    valid, reached, taken = (
+                        slot["valid"],
+                        slot["reached"],
+                        slot["accepted"],
+                    )
+                    if not (
+                        type(valid) is int
+                        and 0 <= taken <= reached <= valid <= available
+                        and (
+                            reached <= previous
+                            or math.isclose(reached, previous, rel_tol=tolerance)
+                        )
+                    ):
+                        raise ValueError("training prefix count mismatch")
+                    for k, values in totals.items():
+                        if greedy and int(slot[k]) != slot[k]:
+                            raise ValueError("fractional greedy training count")
+                        values[i] += int(slot[k]) if greedy else slot[k]
+                    weight += reached
+                    previous, available = taken, valid
+            if not math.isclose(weight, step["weight"], rel_tol=tolerance):
+                raise ValueError("training denominator mismatch")
+            anchors += n
+            rows += step["rows"]
+            tokens += step["tokens"]
+    if (
+        updates == 0
+        or updates + first != run["step"]
+        or tokens != run["training_sequence_tokens"]
+        or rows != run["training_rows"]
+    ):
+        raise ValueError("training log disagrees with final cursor")
+    return {
+        "log_sha256": digest.hexdigest(),
+        "resumed_step": first,
+        "updates": updates,
+        "sequence_tokens": tokens,
+        "rows": rows,
+        "anchors": anchors,
+        "reached": sum(sum(v["reached"]) for v in counts.values()),
+        "per_width": counts,
+    }
+
+
 def compare(directories, primary):
     """Choose a serving diagnostic. A replay comparison cannot promote a model."""
     reference = None
@@ -132,6 +217,7 @@ def compare(directories, primary):
 
         summary = {
             "trainable": run["trainable"],
+            "training": training_exposure(directory / "train.jsonl", run),
             "bf16_changed": sum(x["changed"] for x in run["export_changes"].values()),
             "paired": stats,
         }

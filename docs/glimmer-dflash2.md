@@ -90,11 +90,15 @@ uv run myron dflash2 glimmer compare --primary 8 \
 
 Myron checks the run contracts, training cursors, held-out groups, original predictions and per-slot counts. It recomputes intervals from paired observations. It favors improvements at all tested widths, then the largest gain at the primary width. The chosen export is a candidate for a serving test even if no arm improves on stock.
 
+Keep `train.jsonl` beside `metrics.json`. Each arm's `training` section counts anchors once across widths and reports the valid, reached and accepted positions separately at each width. Myron checks the sum of reached positions against every update's loss denominator. Greedy training includes the first rejected position. Sampled training weights positions by the probability of reaching them. After a restart, these counters cover only the new segment. The top-level step, row and token counts still include earlier segments.
+
 For greedy runs, `first_misses` assigns one reason to the first rejected position in each observed prefix. The draft vocabulary can filter out the token. An eligible token can miss the unary top 16. The selector can rank it below the first three children in a tree or below first place in a chain. A remaining tree candidate can lose the last verification slot to a different branch. A history that ends before rejection contributes no failure.
 
 ## Q24 pilot
 
 I ran three adaptations on one RTX PRO 6000 and kept the original assistant as the control. Each arm saw the same 256 rows over 128 updates, with 1,210,705 sequence positions and 343,676 reply positions. I drew up to 32 anchors per reply. For this run use the command above with `--seed 20261230 --steps 128 --anchors 32 --greedy-holdout 64 --save-every 64 --reuse-gib 80` in place of the example values. The later arms reused frozen features. Their elapsed times exclude the first pass through the teacher.
+
+Each arm drew 8,173 training anchors. In the joint run, 29,509 positions at width 8 and 40,471 at width 16 contributed to the objective. The two widths score some of the same tokens. These 69,980 positions include selector misses outside the top 16. Only the unary loss can train those misses directly.
 
 I scored 1,691 anchors from 53 held-out turns in 16 conversation groups. Thirty prompts had at least 32,768 tokens. The longest had 118,170. Two greedy continuations stopped within 64 tokens and 51 reached the observation boundary. The table counts consecutive verified proposals per anchor. The held-out turns also selected the export for the Mac check.
 

@@ -82,6 +82,14 @@ def test_cli_resume_matches_an_uninterrupted_run_and_refuses_drift(
     from myron.dflash2.glimmer.compare import compare
 
     sample = compare([restored], 16)
+    trained = sample["arms"]["joint"]["training"]
+    history = [
+        json.loads(s) for s in (restored / "train.jsonl").read_text().splitlines()
+    ]
+    assert trained["resumed_step"] == 1 and trained["updates"] == 2
+    assert trained["reached"] == pytest.approx(sum(s["weight"] for s in history))
+    assert trained["anchors"] == sum(s["blocks"]["16"]["anchors"] for s in history)
+    assert trained["sequence_tokens"] == report["training_sequence_tokens"]
     assert (
         sample["policy"] == "sampled" and "first_misses" not in sample["arms"]["joint"]
     )
@@ -230,6 +238,30 @@ def test_comparison_reuses_teacher_without_sharing_draft_or_optimizer(tmp_path, 
     assert result["arms"]["joint"]["bf16_changed"] == sum(
         x["changed"] for x in b["export_changes"].values()
     )
+    training = result["arms"]["joint"]["training"]
+    log = out / "joint/train.jsonl"
+    original = log.read_text()
+    steps = [json.loads(line) for line in original.splitlines()]
+    assert training["resumed_step"] == 0 and training["updates"] == 2
+    assert training["reached"] == sum(step["weight"] for step in steps)
+    assert training["anchors"] == sum(step["blocks"]["8"]["anchors"] for step in steps)
+    for width in ("8", "16"):
+        t = training["per_width"][width]
+        assert t["reached"][0] == training["anchors"]
+        assert t["accepted"][1] == sum(
+            step["blocks"][width]["slots"][1]["accepted"] for step in steps
+        )
+    for field in ("step", "weight", "tokens", "rows"):
+        steps[0][field] += 1
+        log.write_text("".join(json.dumps(step) + "\n" for step in steps))
+        with pytest.raises(ValueError, match="training"):
+            main(compare)
+        steps[0][field] -= 1
+    steps[0]["blocks"]["8"]["slots"][0]["accepted"] = -1
+    log.write_text("".join(json.dumps(step) + "\n" for step in steps))
+    with pytest.raises(ValueError, match="training"):
+        main(compare)
+    log.write_text(original)
     stats = result["arms"]["joint"]["first_misses"]["8"]
     for section in ("before", "after"):
         slots = b[section]["8"]["slots"]
