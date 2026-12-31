@@ -1071,10 +1071,10 @@ def test_l7_5_the_readme_shows_the_real_control_file(tmp_path):
     run = _controlled(tmp_path, example, items=2)
     events = " ".join(run.receipt.control_events_applied)
     assert run.receipt.verified_admitted == 2 and "ignored" not in events
-    # Every setting in it does something. straggler_cutoff_s goes with its action.
+    # Every setting in it is known, and no question goes to another teacher. straggler_cutoff_s goes with its action.
     settings = json.loads(example)
     options = dict(re.findall(r"--(model|compaction-models) (\S+)", section))
-    assert set(settings["disabled_models"]) < set(options["model"].split(",")) - set(options["compaction-models"].split(","))
+    assert options["model"] == "qwen4-max" and settings["disabled_models"] == []
     assert [k for k in schema[1:-1] if f"{k}=" not in events] == [] and settings["action"] == "run"
     governor = run.teacher.governor
     assert (governor.rpm_limit, governor.tpm_limit) == (settings["rpm_limit"], settings["tpm_limit"])
