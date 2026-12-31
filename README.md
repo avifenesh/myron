@@ -16,6 +16,10 @@ Off-the-shelf post-training frameworks couple their distributed outer loop, chec
 
 [`myron dflash2 glimmer`](docs/glimmer-dflash2.md) checks the Q24 token archive, compares the PyTorch forward pass with an MLX capture, and fine-tunes the proposal model against a frozen target. It exports an MLX assistant and compares accepted prefixes at the same draft widths on held-out conversations. The [Q24 pilot](docs/glimmer-dflash2.md#q24-pilot) kept the original assistant.
 
+## Train a model that names the author
+
+`myron author-writer` trains LoRA on a causal LM to write as each of its authors, then scores an answer under every candidate. On Qwen3-14B-Base and one 300 W RTX PRO 6000 it trains at up to 4,935 tok/s, against 2,398 for the same packs without fused layers. The [journal entry](JOURNAL.md) has the quality gate and what is still open.
+
 ## Quantize
 
 For Mistral 5 Flash on two DGX Sparks, see the [Myron MXFP4 pack](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-MXFP4), [optional Tether heads](https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Tether) and [conversion instructions](docs/quant/flash.md#download-the-tested-weights). This format requires Myron and a compatible Flare recipe. On [12 cold requests with 8,192 input tokens each](docs/quant/flash.md#cold-8k-results-on-two-dgx-sparks), native MTP delivered 20.83 decode tokens/s with BF16 projections. MXFP8 GDP weights with BF16 inputs and banded expert launches delivered [26.88 decode and 17.05 end-to-end tokens/s](docs/quant/flash.md#group-expert-rows-into-bands). The [precision comparison](docs/quant/flash.md#choosing-the-projection-precision) uses unbanded MXFP8 exports; neither met the original replay threshold.

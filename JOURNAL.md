@@ -110,6 +110,50 @@ Still open: the 18 findings in the Flash v2 files, which are being changed on an
 
 ---
 
+## 2026-12-31 14:30 Jerusalem · Slice 21 · A causal LM that names the author of an answer
+
+`myron author-writer` trains LoRA on a causal LM to write as each of its authors: p(answer | author tag, request, other replies). To attribute an answer, it scores the answer under every candidate author. The slice is open. What is missing is at the end.
+
+**What others do.** PyTorch's [`varlen_attn`](https://docs.pytorch.org/docs/main/nn.attention.varlen.html) runs flash attention on packed rows. Its docs warn that the default split choice depends on the batch, so results can change with the neighbours of a row. [EpiLoRA](https://arxiv.org/abs/2611.03899) adds the adapters' up-projections in the epilogue of low-precision GEMMs and trains on FP8 weights. An [Unsloth change](https://github.com/unslothai/unsloth/pull/12027) shows how sensitive FP8 kernels are to `torch.compile`: 1,710 to 204 ms a step after taking it off. A [study of MXFP8 training](https://arxiv.org/abs/2610.34915) finds that it pays only above about 4,500 tokens per micro-batch. My baseline is packed flash attention with bf16 weights, fp32 adapters and an fp32 head, as in a good script of today.
+
+**What I chose.** Adapters on frozen weights leave room that a general trainer cannot use. `fused_decoder.py` turns a decoder layer into three autograd functions. Projections that read the same input share one GEMM, with the adapters as extra columns. RMSNorm, SwiGLU and the rotation are single Triton kernels. Backward rebuilds what is cheap to rebuild, so no layer needs checkpointing at 8,192 tokens. The frozen matrices can carry the gradient back in FP8. The forward pass stays bf16.
+
+**Speed.** Qwen3-14B-Base, r16 on all linears, packs of 8,192 tokens of public text, one RTX PRO 6000 Max-Q at 300 W, PyTorch 2.15.0+cu132, CUDA 13.2. One run each.
+
+| Layers | tok/s | | mJ per token | peak GiB | layers checkpointed | gradient cosine / error |
+| --- | --- | --- | --- | --- | --- | --- |
+| unfused, the baseline | 2,398 | | 124.3 | 83.0 | 14 of 40 | .9993 / .036 |
+| unfused, Myron's LoRA and head kernels | 2,527 | 1.05x | 117.9 | 82.8 | 14 of 40 | .9994 / .036 |
+| fused | 4,011 | 1.67x | 74.3 | 68.6 | 0 | .9992 / .039 |
+| fused, FP8 backward | 4,912 | 2.05x | 60.6 | 80.9 | 0 | .9958 / .091 |
+
+All four pass the gate: at most 0.015 nats mean and 0.03 max per token against fp32, gradient cosine at least 0.99, relative gradient error at most 0.15, no leaks. On a Server Edition card at 600 W the first three reach 4,004, 4,258 and 6,017 tok/s. There, reading 18 candidate authors takes 0.22 s per answer with one copy of the prefix and 0.37 s with a copy per author.
+
+**The contrast needs more precision.** With `--beta` the loss also compares the candidates of a row. Its gradient is a small difference of large ones, and rounding shows. From a trained adapter with six candidates, on three sets of rows:
+
+| Layers, a copy of the prefix per candidate | gradient cosine | gradient error | |
+| --- | --- | --- | --- |
+| unfused bf16 | .9891 to .9933 | .121 to .148 | 1 of 3 pass |
+| fused bf16 | .9919 to .9964 | .085 to .128 | 3 of 3 pass |
+| fused, FP8 backward | .9703 to .9849 | .176 to .246 | 0 of 3 pass |
+
+So a run with a contrast uses fused bf16 and copies the prefix. One update of four packs takes 7.79 s and peaks at 66.1 GiB. With one shared copy of the prefix, rows with a long prefix need about a third of the tokens. That fails the gate: with FP8 backward the cosine was .62 from fresh adapters, and unfused bf16 fails too (.937 from a weakly trained adapter).
+
+`--fp32-sums` is my attempt at that. It adds up the residual stream, the adapters' products and the head's inputs in fp32. On a tiny model on a CPU a prototype cut the noise of the scores from .027 to .015 nats and the gradient error from .015 to .011. That model does not show the shared prefix's miss, so the question is open until it runs on a GPU.
+
+**What went wrong on the way.**
+
+- The gate added noise to B in every case, so that fresh adapters have gradients to compare. From a trained adapter it measured other weights than the ones the run starts from, and one of three sets missed the limit by .0011. Noise now goes in only when all of B is zero.
+- FP8 in the forward pass missed the gate. It is not in the code.
+- Smaller MLP tiles, meant to stay in the cache, were slower: 4,684, 4,632 and 4,522 tok/s at 4,096, 2,048 and 1,024 rows against 4,935 without tiles.
+- Computing the last layer for scored positions only is in the code, but its run had other rows and a lower clock (4,706 tok/s). It has no fair comparison yet.
+
+**Tests.** `tests/test_author_writer.py` trains, stops, resumes, exports and reads a tiny model on the CPU, and two ranks give the weights of one within 2e-5. On synthetic authors with an easy style, all three layer variants name 100 of 100 held-out rows after 60 steps. That shows that the paths learn, not how well.
+
+**Open.** Four cards against one card that accumulates the same packs, which has to pass before a long run. Four-card throughput and the cost of the all-reduce. The shared prefix with `--fp32-sums`. 200-step loss curves of unfused against FP8 backward. Longer packs and `torch.compile`. Stop and resume on a GPU with a contrast. Three runs per figure.
+
+Receipt: `benchmarks/receipts/author_writer_pro6000.json`. Script: `benchmarks/bench_author_writer.py`.
+
 ## 2026-12-31 13:10 Jerusalem · Parquet needs pyarrow 26.0.1
 
 pyarrow wheels before 26.0.1 carry the Brotli decoder of [CVE-2026-111497](https://github.com/advisories/GHSA-9v8h-qqgm-4m35), which writes out of bounds on a crafted stream. The [fixed wheel](https://arrow.apache.org/blog/2026/11/03/26.0.1-release) needs Python 3.11, so the lock gave 25.0.1 to Python 3.10, through `glimmer` and through the `datasets` package of `export`. The secret scan opens any Parquet file it is given, also inside an archive, and ran that decoder on a Brotli file.

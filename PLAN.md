@@ -422,3 +422,16 @@
    In `glimmer/compare.py` reconcile the per-position training counts with each update's loss denominator, including partial batches and resumed segments. Distinguish the prompt and response lengths from the positions that contributed to training.
 4. CPU for deterministic gates, Instabox 24 GB M6 for the stock reference and reload, one Instabox PRO 6000 for the CUDA pilot once allocated. Keep the stock assistant unless the repacked challenger wins on matched short and long multi-turn serving with unchanged target verification. Keep sampling distinct from greedy and report candidate recall, accepted prefixes, end-to-end time and memory.
 5. In `myron/dflash2/glimmer/serving.py` compare the timed turns from each pair of launches on CPU. Refuse incomplete, unmatched or reused evidence. Separate the effect of a different cycle count from the cost per cycle and the wait for the first event. Check every pair against independent server records from the M6.
+
+### Slice 21 · `myron author-writer`: authorship attribution by a causal LM
+
+**In progress, 2026-12-31.** A causal LM with LoRA learns p(answer | author tag, request, other replies). To name the author of an answer, score it under every candidate. The recipe trains and reads on one RTX PRO 6000. Four cards are not measured. [Receipt](benchmarks/receipts/author_writer_pro6000.json).
+
+1. **Shipped in the branch.** `myron/recipes/author_writer.py` and `author_writer_cli.py`: rows of any number of authors, packs with exact isolation, a contrast between candidate authors with a learned scale, given pack plans, held-out scores on the way, exact resume, PEFT export and a reader. Works on every trunk in `PACKED_VARLEN_TRUNKS`. `tests/test_author_writer.py` runs the whole path on a tiny model, on one and on two ranks.
+2. **Gate for every speed change.** Against the same rows as full sequences in fp32: at most 0.015 nats mean and 0.03 max per token, gradient cosine of the loss at least 0.99, relative gradient error at most 0.15, no leak between rows or from later tokens. The gate runs before the first step of every run. It adds noise to B only when all of B is zero.
+3. **Measured.** Fused decoder layers (`myron/backends/torch_cuda/kernels/fused_decoder.py`): 2,398 to 4,011 tok/s at 300 W. With the frozen matrices' backward in FP8, 4,912. Both pass without a contrast. One run per figure.
+4. **Contrast.** Fused bf16 with one copy of the prefix per candidate passes from a trained adapter. FP8 backward fails, so it is off by default there. One shared copy of the prefix fails as well. `--fp32-sums` is written to fix that and has not run on a GPU. Kill it if the shared prefix still misses the gate.
+5. **Pending on one card.** Shared prefix with and without `--fp32-sums`, packs of 16K and 32K tokens, `torch.compile`, the last-layer saving beside its baseline, 200-step loss curves of unfused against FP8 backward on two seeds, stop and resume with a contrast, three runs per figure.
+6. **Pending on four cards.** Five updates on four cards against five on one card that accumulates the same packs. This has to pass before a long run. Then throughput and the cost of the all-reduce.
+
+**Hardware.** RTX PRO 6000 Blackwell: Max-Q at 300 W and Server Edition at 600 W. CPU for the tests.

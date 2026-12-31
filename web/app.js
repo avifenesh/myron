@@ -3027,6 +3027,15 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "myron dflash2 glimmer checks the archive and MLX capture, trains three variants against the frozen Q24 target and exports the assistant for oMLX. Replaying each training log against the archive recovered 867,029 prompt and 343,676 reply tokens per arm.",
       gate: "On the RTX PRO 6000, joint training lifted the accepted prefix from 3.6180 to 3.6233 at width 8 and tied stock at width 16. Two of 22 recomputed choices differed from MLX. On the 24 GiB M6 all 48 turn pairs matched. Joint won 6 of 12 fixed-session wall timings. I kept the stock assistant.",
     },
+    {
+      id: 21,
+      status: "ACTIVE",
+      label: ["Author writer", "Who wrote it?"],
+      short: "21 · Author writer",
+      title: "Slice 21 [IN PROGRESS] · myron author-writer: a Causal LM Names the Author",
+      ships: "myron author-writer encode, train and read. Packed rows with exact isolation, any number of authors, an optional contrast between candidates, given pack plans, held-out scores on the way, exact resume and PEFT export. Decoder layers are fused for LoRA on frozen weights, and FP8 can carry the backward pass.",
+      gate: "IN PROGRESS. Each speed change must stay within 0.015 nats mean and 0.03 max of fp32, with a gradient cosine of at least 0.99, a gradient error of at most 0.15 and no leaks. Qwen3-14B-Base on one 300 W RTX PRO 6000, one run each: 2,398 tok/s unfused, 4,011 fused, 4,912 with FP8 backward. All pass without a contrast. With one, fused bf16 passes and FP8 backward fails. Open: four cards, the shared prefix with fp32 sums, 200-step loss curves. Receipt: benchmarks/receipts/author_writer_pro6000.json.",
+    },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
   const compactSlices = window.matchMedia("(max-width: 760px)");
