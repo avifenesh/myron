@@ -8,7 +8,7 @@ USAGE = """usage: myron dflash2 {regen,train,glimmer} [options]
 
   regen   regenerate assistant turns with the target under its serving sampler
   train   fine-tune a causal Qwen4 export with a vLLM or memra teacher
-  glimmer audit, check parity, adapt or compare Glimmer Q24 assistants
+  glimmer audit, check parity, adapt and compare Glimmer Q24 assistants on replay or live logs
 
 'myron dflash2 <command> --help' lists each command's options."""
 

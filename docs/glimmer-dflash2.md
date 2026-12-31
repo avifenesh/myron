@@ -94,6 +94,31 @@ Keep `train.jsonl` beside `metrics.json`. Each arm's `training` section counts a
 
 For greedy runs, `first_misses` assigns one reason to the first rejected position in each observed prefix. The draft vocabulary can filter out the token. An eligible token can miss the unary top 16. The selector can rank it below the first three children in a tree or below first place in a chain. A remaining tree candidate can lose the last verification slot to a different branch. A history that ends before rejection contributes no failure.
 
+## Check the exported assistant in oMLX
+
+Run one greedy session per launch. Alternate the launch order. Keep the model, verifier, sampling settings, warmup and cache policy fixed. Check server logs for fallbacks, unexpected reclaims and a disabled draft before comparing the turns. Keep the original logs private.
+
+```sh
+uv run myron dflash2 glimmer serving --turns 3 \
+    --pair stock-a/turns.jsonl candidate-a/turns.jsonl \
+    --pair stock-b/turns.jsonl candidate-b/turns.jsonl \
+    --pair stock-c/turns.jsonl candidate-c/turns.jsonl
+```
+
+Use one JSON object per measured turn, in order. Exclude the warmup.
+
+| Fields | Meaning |
+|---|---|
+| `turn`, `finish`, `pressure` | One-based turn number, `"stop"`, zero pressure events |
+| `input_sha`, `request_sha`, `output_sha` | Lowercase SHA-256 digests of history, full request, and full reply including reasoning. Use the same serialization on both sides. |
+| `prompt_tokens`, `restore` | Prompt length and number of tokens restored from the prefix cache |
+| `decoded`, `cycles`, `log_tokens` | Client completion count minus one, MTP cycle count, and server count including the first token and stop token |
+| `first`, `decode`, `wall` | Seconds to the first nonempty text or reasoning event, seconds from there to stream close, and the sum |
+
+Each invocation covers repeats of one conversation. Myron checks that requests, replies, token counts and restored prefixes match across launches. It refuses repeated timing records. Verify the model and runtime separately. The turn files cannot attest to which weights the server loaded.
+
+Decode speed divides total timed tokens by total decode time. Follow-up speed excludes turn one. For each pair, Myron prices the change in cycle count at the stock cost per cycle. The remaining decode difference and the change in wait time explain the rest of the wall time. A negative time difference favors the candidate. Each median uses the individual launches. Repeats of the same prompt measure timing variation only.
+
 ## Q24 pilot
 
 I ran three adaptations on one RTX PRO 6000 and kept the original assistant as the control. Each arm saw the same 256 rows over 128 updates, with 1,210,705 sequence positions and 343,676 reply positions. I drew up to 32 anchors per reply. For this run use the command above with `--seed 20261230 --steps 128 --anchors 32 --greedy-holdout 64 --save-every 64 --reuse-gib 80` in place of the example values. The later arms reused frozen features. Their elapsed times exclude the first pass through the teacher.

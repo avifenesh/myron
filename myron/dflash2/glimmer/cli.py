@@ -26,6 +26,19 @@ def parser():
     report = sub.add_parser(
         "compare", help="check matched runs and attribute first rejections"
     )
+    live = sub.add_parser(
+        "serving", help="compare repeated greedy sessions with matched MTP turn logs"
+    )
+    live.add_argument(
+        "--pair",
+        metavar=("STOCK", "CANDIDATE"),
+        nargs=2,
+        type=Path,
+        required=True,
+        action="append",
+        help="one pair of JSONL turn logs per repetition of the same workload",
+    )
+    live.add_argument("--turns", required=True, type=int, help="expected turns per log")
     report.add_argument(
         "runs", type=Path, nargs="+", help="directories containing metrics.json"
     )
@@ -162,6 +175,15 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.command == "serving":
+        from .serving import compare_sessions
+
+        print(
+            json.dumps(
+                compare_sessions(args.pair, args.turns), indent=2, allow_nan=False
+            )
+        )
+        return 0
     if args.command == "compare":
         from .compare import compare
 

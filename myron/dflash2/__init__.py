@@ -1,1 +1,1 @@
-"""DFlash2 drafter training for Qwen4 (warm start from a published checkpoint)."""
+"""Train and compare DFlash2 assistants for Qwen4 and Glimmer."""
