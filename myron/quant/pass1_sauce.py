@@ -16,8 +16,8 @@ Runs `--part P/N` (e.g., 0/4 .. 3/4 across parallel leased GPUs):
 
 A restarted part takes over the files that are on disk. The settings that decide what those files hold are recorded in
 `.pass1_experts` (in --out) and `.pass1_dense` (in --dense-out): a part with other settings stops before any work.
-Files without a record are used with a warning. So a build can go on with fewer parts after a GPU is lost: delete
-`.pass1_experts` and the part files of the unfinished layer.
+Files without a record are used with a warning. When no part runs any more, a build can go on with fewer parts, as after a
+GPU is lost, or with more: finished layers stay, and the part files of the unfinished layer have to be deleted.
 
 While a part runs it holds an flock on `work_pP/alive` in --out, so that the others can tell a slow part from a dead
 one. Where they cannot see that lock, because the file system has no locks or each host sees only its own, a part that
@@ -446,29 +446,34 @@ def bind_settings(records, held: contextlib.ExitStack, log=print):
 
     `records` lists (record path, settings, names of the files made with them). The first part writes the record, with a
     list of the files that were there before it. It counts while a part runs under it, and once a part has written a file
-    under it. So a start that wrote nothing can be corrected.
+    under it. So a start that wrote nothing can be corrected. The number of parts counts only while a part runs: a build
+    can go on with fewer GPUs, or more, see check_split.
     """
     with contextlib.ExitStack() as mutexes:
         for path, _, _ in records:
             with contextlib.suppress(OSError):  # no locks here, as hold_part has said
                 fcntl.flock(mutexes.enter_context(open(path + ".lock", "a")), fcntl.LOCK_EX)
-        unrecorded = []
+        unrecorded, new_parts = [], []
         for path, settings, patterns in records:
             directory = os.path.dirname(path)
             names = [n for p in patterns for n in sorted(glob.glob(p + ".*", root_dir=directory))
                      if n.endswith((".json", ".safetensors"))]
             files = {n: [(st := os.stat(os.path.join(directory, n))).st_size, st.st_mtime_ns] for n in names}
-            record = read_json(path)
-            older = record.get("older_files", {})
-            if record and all(older.get(n) == state for n, state in files.items()):
+            record, idle = read_json(path), None
+            if record:
                 with open(path, "a+") as f:
-                    if try_lock(f, fcntl.LOCK_EX):  # no part runs under it
-                        record = {}
+                    idle = try_lock(f, fcntl.LOCK_EX)  # whether no part runs under it, None if that is unknown
+            if idle and all(record.get("older_files", {}).get(n) == state for n, state in files.items()):
+                record = {}
+            elif idle and record.get("parts") != settings.get("parts"):
+                record["parts"] = settings["parts"]
+                new_parts.append((path, record))
             for name in [os.path.basename(path)] if record else [n for n in names if n.endswith(".json")]:
                 source = os.path.join(directory, name)
-                saved = stated_settings(source)
+                saved = record or stated_settings(source)
                 if changed := [f"{k} {saved[k]}, now {v}" for k, v in settings.items() if saved.get(k, v) != v]:
-                    hint = f". If the files there were made with the settings of this run, delete {path}" if record else ""
+                    hint = "" if not record else ". A part runs there now" if idle is False else (
+                        f". If the files there were made with the settings of this run, delete {path}")
                     raise ValueError(f"{source} comes from a run with other settings: {'; '.join(changed)}. All parts "
                                      f"and restarts need the same ones: use those, or another output directory{hint}")
             if not record:
@@ -478,21 +483,36 @@ def bind_settings(records, held: contextlib.ExitStack, log=print):
                 log(f"WARNING: {os.path.dirname(path)} has files but no record of their settings (older versions wrote "
                     "none). This run uses them. It compared their token counts and dense rates, and nothing else")
             write_json(path, {**settings, "older_files": files})
+        for path, record in new_parts:
+            write_json(path, record)
         for path, _, _ in records:
             try_lock(held.enter_context(open(path, "a+")), fcntl.LOCK_SH)
 
 
+def finished_parts(out_dir: str, l: int) -> Dict[int, int]:
+    """How many experts of a layer each part has encoded. There may have been more parts than now, or fewer."""
+    found = {}
+    for name in glob.glob(f"layer_{l:02d}.part*.safetensors", root_dir=out_dir):
+        stem = name.removesuffix(".safetensors")
+        found[int(stem.split(".part")[1])] = len(read_json(os.path.join(out_dir, stem + ".json")).get("experts", ()))
+    return found
+
+
+def layer_done(out_dir: str, l: int) -> bool:
+    experts = finished_parts(out_dir, l).values()
+    return all(experts) and sum(experts) == 384
+
+
 def check_split(out_dir: str, layers: int, nparts: int):
-    """Refuse part files of another number of parts in a layer that is still to be done: they would be written over."""
+    """Refuse a layer that another number of parts has left unfinished: its files would be written over, or overlap."""
     for l in range(layers):
-        parts = [os.path.join(out_dir, f"layer_{l:02d}.part{p}.json") for p in range(nparts)]
-        if all(map(os.path.exists, parts)):
+        if layer_done(out_dir, l):
             continue
-        for p, path in enumerate(parts):
-            have, own = len(read_json(path).get("experts", ())), len(range(p, 384, nparts))
-            if have not in (0, own):
-                raise ValueError(f"{path} has {have} experts, and part {p}/{nparts} would write {own}: use as many parts as "
-                                 f"before, or delete the part files of layer {l} to encode it again")
+        for p, have in sorted(finished_parts(out_dir, l).items()):
+            if p >= nparts or have not in (0, len(range(p, 384, nparts))):
+                raise ValueError(f"layer_{l:02d}.part{p} in {out_dir} has {have} of the 384 experts and was not written by "
+                                 f"one of {nparts} parts, and the layer is not finished: use as many parts as before, or "
+                                 f"delete the part files of layer {l} to encode it again")
 
 
 def alive_file(out_dir: str, part: int) -> str:
@@ -543,6 +563,13 @@ def part_state(out_dir: str, part: int) -> str:
     if host and path not in _seen_running and (locked is None or host != socket.gethostname()):
         return f"may be running on {host}"
     return "is not running"
+
+
+def look_at_parts(out_dir: str, part: int, nparts: int):
+    """Look at the locks of the other parts while they run. Only a lock that was seen once can be missed on another host."""
+    for p in range(nparts):
+        if p != part:
+            part_state(out_dir, p)
 
 
 def wait_for(path: str, out_dir: str, part: int, log=print):
@@ -714,16 +741,13 @@ def _run_part(args, part: int, nparts: int, held: contextlib.ExitStack) -> int:
     head_k, mtp_head_k = missing_heads(args.dense_out, args.head_k, args.mtp_head_k) if writes_heads else (0, 0)
     for l in range(0, hi + 1):
         rates = expert_rates(plan["layers"][str(l)], 384)
+        look_at_parts(args.out, part, nparts)
         t0 = time.time()
         torch.set_default_dtype(torch.bfloat16)
         blk = s.load(l)
 
-        # Resume check: if all nparts already wrote layer_XX.part*.json (+ dense_LXX if enabled), replay fast!
-        all_parts_done = all(
-            os.path.exists(os.path.join(args.out, f"layer_{l:02d}.part{p}.json"))
-            and os.path.exists(os.path.join(args.out, f"layer_{l:02d}.part{p}.safetensors"))
-            for p in range(nparts)
-        )
+        # Resume check: if all experts are encoded already (+ dense_LXX if enabled), replay fast!
+        all_parts_done = layer_done(args.out, l)
         dense_done = (not args.dense_out) or os.path.exists(os.path.join(args.dense_out, f"dense_L{l:02d}.safetensors"))
         if all_parts_done and not dense_done and (l % nparts == part):
             # Routed experts already done; capture & encode dense_LXX during replay!
@@ -850,6 +874,7 @@ def _run_part(args, part: int, nparts: int, held: contextlib.ExitStack) -> int:
 
                 done = idx_m + 1
                 if done % 24 == 0 or done == len(mine):
+                    look_at_parts(args.out, part, nparts)
                     e_err = sum(m["out_err"] for m in metrics["experts"].values())
                     e_en = sum(m["out_energy"] for m in metrics["experts"].values())
                     log(

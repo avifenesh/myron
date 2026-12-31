@@ -401,17 +401,20 @@ class Build:
         self.dense.mkdir(exist_ok=True)
         for l in range(LAYERS):
             for p in range(nparts) if parts is None else parts:
-                name = f"layer_{l:02d}.part{p}"
-                save_shapes({f"layers.{l}.ffn.experts.{e}.{proj}.trellis": t["trellis"]
-                             for e in range(p, 384, nparts) for proj, t in trellis(3, 3).items()},
-                            self.out / f"{name}.safetensors")
-                (self.out / f"{name}.json").write_text(json.dumps(
-                    {"layer": l, "part": p, "experts": {str(e): {} for e in range(p, 384, nparts)}, "tokens": tokens,
-                     "files": [f"{name}.safetensors"]}))
+                self.layer(l, p, nparts, tokens)
             if dense:
                 (self.dense / f"dense_L{l:02d}.safetensors").write_text("{}")
                 (self.dense / f"dense_L{l:02d}.json").write_text(json.dumps(
                     {"attn.wq_a": {"k": 5}, "attn.wq_b": {"k": 5}, "attn.wo_a.slice.0": {"k": 6}}))
+
+    def layer(self, l, p, nparts, tokens=TOKENS):
+        name = f"layer_{l:02d}.part{p}"
+        experts = range(p, 384, nparts)
+        save_shapes({f"layers.{l}.ffn.experts.{e}.{proj}.trellis": t["trellis"]
+                     for e in experts for proj, t in trellis(3, 3).items()}, self.out / f"{name}.safetensors")
+        (self.out / f"{name}.json").write_text(json.dumps(
+            {"layer": l, "part": p, "experts": {str(e): {} for e in experts}, "tokens": tokens,
+             "files": [f"{name}.safetensors"]}))
 
     def heads(self):
         return sorted(p.name for p in self.dense.glob("*head.safetensors"))
@@ -497,31 +500,55 @@ def test_a_part_number_outside_the_run_is_refused(build, part):
     assert not Streamer.loaded and not build.out.exists()
 
 
-def test_q3_1_another_number_of_parts_is_refused_as_long_as_the_record_is_there(build):
+def unlink_layer(build, l, parts):
+    for p in parts:
+        for path in build.out.glob(f"layer_{l:02d}.part{p}.*"):
+            path.unlink()
+
+
+@pytest.mark.parametrize("now", [3, 8])
+def test_a_build_goes_on_with_another_number_of_parts(build, clock, now):
+    """A GPU is lost, or there are more. The finished layers stay."""
     build.finish(nparts=4)
-    for path in build.out.glob("layer_01.part0.*"):
-        path.unlink()
+    unlink_layer(build, 1, [0])
     assert build(part="0/4") == 0
     assert len(Encoded.experts) == 96
-    with pytest.raises(ValueError, match=r"parts 4, now 3\..* delete .*\.pass1_experts"):
-        build(part="0/3")
+    unlink_layer(build, 1, [2])
+    with pytest.raises(ValueError, match=f"layer_01.part0 in .* has 96 .* one of {now} parts.* delete the part files of layer 1"):
+        build(part=f"0/{now}")
     assert len(Streamer.loaded) == 1
-    (build.out / ".pass1_experts").unlink()
-    assert build(part="0/3") == 0
-    assert len(Encoded.experts) == 96
-
-
-def test_more_parts_do_not_overwrite_the_layers_of_fewer(build, clock):
-    """In a directory from before the records, only the layer files tell how many parts there were."""
-    build.finish(nparts=2)
-    before = {p.name: p.read_bytes() for p in build.out.iterdir()}
-    with pytest.raises(ValueError, match=r"layer_00\.part0\.json has 192 experts.* 96"):
-        build(part="0/4")
-    assert not Streamer.loaded and before.items() <= {p.name: p.read_bytes() for p in build.out.iterdir() if p.is_file()}.items()
-    for path in build.out.glob("layer_0*"):
-        path.unlink()
-    build.finish(nparts=4, parts=[1, 2, 3])
+    unlink_layer(build, 1, range(4))
+    clock.at(60, lambda: [build.layer(1, p, now) for p in range(1, now)])
+    assert build(part=f"0/{now}") == 0
+    assert len(Encoded.experts) == 96 + 384 // now
+    # Only parts that run together have to agree.
+    with (build.out / ".pass1_experts").open() as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        with pytest.raises(ValueError, match=rf"parts {now}, now 4\..* A part runs there now"):
+            build(part="0/4")
     assert build(part="0/4") == 0
+
+
+@pytest.mark.parametrize("left", [(0, 1, 2), (1, 2, 3), (3,)])
+@pytest.mark.parametrize("part", ["0/3", "0/8"])
+def test_an_unfinished_layer_of_another_number_of_parts_is_refused_before_any_work(build, clock, part, left):
+    """In a directory from before the records, only the layer files tell how many parts there were."""
+    build.finish(nparts=4)
+    unlink_layer(build, 1, set(range(4)) - set(left))
+    before = {p.name: p.read_bytes() for p in build.out.iterdir()}
+    with pytest.raises(ValueError, match=f"layer_01.part{left[0]} in .* has 96 .* delete the part files of layer 1"):
+        build(part=part)
+    assert not Streamer.loaded and before.items() <= {p.name: p.read_bytes() for p in build.out.iterdir() if p.is_file()}.items()
+
+
+@pytest.mark.parametrize("before", [2, 4, 8])
+def test_the_layers_of_any_number_of_parts_are_replayed_below_the_first_one(build, clock, before):
+    """--layers 1-1 with 4 parts, after another number of parts has done layer 0."""
+    build.finish(nparts=before)
+    unlink_layer(build, 1, range(before))
+    clock.at(60, lambda: [build.layer(1, p, 4) for p in range(1, 4)])
+    assert build("--layers", "1-1", part="0/4") == 0
+    assert len(Encoded.experts) == 96
 
 
 @pytest.mark.parametrize("change", [
@@ -839,6 +866,23 @@ def test_a_part_on_another_host_whose_lock_was_seen_is_missed(build, clock):
     with pytest.raises(RuntimeError, match="[Pp]art 1 "):
         pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
     assert 3600 <= clock.now <= 3602
+
+
+def test_a_part_on_another_host_that_dies_before_it_is_waited_for_is_missed(build, clock, monkeypatch):
+    """Part 0 is busy with its own share meanwhile, and looks at the locks now and then."""
+    build.finish(nparts=2)
+    unlink_layer(build, 1, [0, 1])
+    lock, encode = running(build, 1, host="node-b"), Encoded.expert
+
+    def expert(*tensors, **settings):
+        if len(Encoded.experts) == 100:
+            lock.close()
+        return encode(*tensors, **settings)
+
+    monkeypatch.setattr(sauce_encoder, "encode_swiglu_expert_sauce", expert)
+    with pytest.raises(RuntimeError, match="[Pp]art 1 "):
+        build(part="0/2")
+    assert len(Encoded.experts) == 192 and 600 <= clock.now <= 602
 
 
 @pytest.mark.parametrize("host", ["here", "node-b"])
