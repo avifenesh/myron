@@ -127,13 +127,21 @@ def _group_alpha(key: str, group_alphas: Mapping[str, float], group_classifier: 
     return float(group_alphas[grp])
 
 
-def with_readout_rule(state_dicts: Sequence[Mapping[str, Tensor]]) -> list[Mapping[str, Tensor]]:
+def with_readout_rule(state_dicts: Sequence[Mapping[str, Tensor]], kept: str) -> list[Mapping[str, Tensor]]:
     """The state dicts, each with the `first_token_of_row` of a signature readout that any of them has.
 
-    One from before 31 December 2026 has none. False stands for the rule of that time, as when it is loaded.
+    One from before 31 December 2026 has none. False stands for the rule of that time, as when it is loaded. When they
+    have both rules, a warning says that the mix gets that of the `kept` one.
     """
     rules = {key for sd in state_dicts for key in sd if key.rpartition(".")[2] == "first_token_of_row"}
-    return [{**sd, **{key: torch.tensor(False) for key in rules - sd.keys()}} for sd in state_dicts]
+    state_dicts = [{**sd, **{key: torch.tensor(False) for key in rules - sd.keys()}} for sd in state_dicts]
+    if any(bool(sd[key]) != bool(state_dicts[0][key]) for sd in state_dicts for key in rules):
+        warnings.warn(
+            "The signature heads were trained with two rules for rows that are padded on the left, and their average has "
+            f"that of {kept}",
+            stacklevel=4,  # past the public function and its no_grad wrapper
+        )
+    return state_dicts
 
 
 @torch.no_grad()
@@ -149,7 +157,7 @@ def layerwise_wise_ft(
     Full weights interpolate key by key. LoRA factors interpolate as the update B @ A they stand for, with the alpha of
     their lora_B key: exact against a base whose lora_B is zero (see merge_lora_pairs). DoRA state dicts are refused.
     """
-    base_sd, soup_sd = with_readout_rule([base_sd, soup_sd])
+    base_sd, soup_sd = with_readout_rule([base_sd, soup_sd], "the soup")
     if set(base_sd.keys()) != set(soup_sd.keys()):
         raise ValueError("base_sd and soup_sd keys must match for WiSE-FT")
 

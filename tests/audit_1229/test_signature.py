@@ -297,13 +297,17 @@ def test_states_from_before_and_after_the_change_can_be_averaged():
         soup = uniform_swa_soup(states)
         assert all(torch.equal(soup[k], old[k]) for k in old)
         assert not soup.get("readout.first_token_of_row", False)
+    two_rules = "two rules for rows that are padded on the left, and their average has that of the "  # base has that of today
     for tuned in (old, new):  # the older rule is that of the weights which are mixed into the base
-        mixed = layerwise_wise_ft(base, tuned, {"all": 1.0}, lambda key: "all")
+        with pytest.warns(UserWarning, match=two_rules + "soup") as warned:
+            mixed = layerwise_wise_ft(base, tuned, {"all": 1.0}, lambda key: "all")
+        assert warned[0].filename == __file__
         model = classifier()
         model.load_state_dict(mixed)
         assert torch.equal(model(*left_padded())[0], next_stage(*left_padded())[0])
-    with pytest.warns(UserWarning, match="two rules for rows that are padded on the left"):  # base has that of today
+    with pytest.warns(UserWarning, match=two_rules + "first one") as warned:
         uniform_swa_soup([old, base])
+    assert warned[0].filename == __file__
     del new["head.sig_proj.weight"]
     with pytest.raises(ValueError, match="keys do not match"):
         uniform_swa_soup([old, new])

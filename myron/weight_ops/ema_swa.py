@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import warnings
 from collections.abc import Iterator, Mapping, Sequence
 
 import torch
@@ -273,7 +272,7 @@ def uniform_swa_soup(
     """
     if not state_dicts:
         raise ValueError("state_dicts must be non-empty")
-    state_dicts = with_readout_rule(state_dicts)
+    state_dicts = with_readout_rule(state_dicts, "the first one")
     ref_keys = set(state_dicts[0].keys())
     acc: dict[str, Tensor] = {}
     for idx, sd in enumerate(state_dicts):
@@ -288,12 +287,6 @@ def uniform_swa_soup(
                     acc[k].add_(vf)
             elif idx == 0:
                 acc[k] = v.detach().cpu().clone()
-            elif k.rpartition(".")[2] == "first_token_of_row" and bool(v) != bool(acc[k]):
-                warnings.warn(
-                    "The signature heads were trained with two rules for rows that are padded on the left, and their "
-                    "average has that of the first one",
-                    stacklevel=3,  # past the no_grad wrapper
-                )
 
     inv_k = 1.0 / float(len(state_dicts))
     result: dict[str, Tensor] = {}
