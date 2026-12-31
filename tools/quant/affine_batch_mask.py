@@ -5,8 +5,8 @@ different left pads and different numbers of rejected speculative tokens.
 """
 import argparse
 import hashlib
-import json
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -14,6 +14,9 @@ import mlx.core as mx
 from mlx_vlm.turboquant import TurboQuantMSEState
 from omlx import affine4
 from omlx.affine4 import BatchAffine8KVCache
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 
 def repeated(state, copies):
@@ -145,23 +148,21 @@ def partitions(depth, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=out_file, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--model-mask", action="store_true", help="Measure mask creation and one global layer on stock or patched oMLX")
     mode.add_argument("--partitions", action="store_true", help="Compare launch widths with the default rows kernel")
     args = parser.parse_args()
     mx.random.seed(29)
     if args.partitions:
-        results = [partitions(d, n) for d in (65536, 987136) for n in (1, 2, 3, 5)]
-        args.out.write_text(json.dumps(results, indent=1) + "\n")
+        save([partitions(d, n) for d in (65536, 987136) for n in (1, 2, 3, 5)], args.out)
         return
     if args.model_mask:
-        results = [model_mask(d, n) for d in (65536, 987136) for n in (2, 3, 5, 9)]
-        args.out.write_text(json.dumps(results, indent=1) + "\n")
+        save([model_mask(d, n) for d in (65536, 987136) for n in (2, 3, 5, 9)], args.out)
         return
     results = [measure(depth, n, True) for depth in (65536, 262144, 987136) for n in (1, 2, 3, 4, 5, 9)]
     results.extend(measure(65536, n, kernel) for kernel in (False, None) for n in (2, 3, 5))
-    args.out.write_text(json.dumps(results, indent=1) + "\n")
+    save(results, args.out)
     if any(case["maximum"] != 0 for case in results):
         raise SystemExit("Packed attention changed its output")
 

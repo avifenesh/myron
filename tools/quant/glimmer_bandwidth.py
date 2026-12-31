@@ -8,9 +8,13 @@ import argparse
 import json
 import statistics
 import struct
+import sys
 import time
 from collections import Counter
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 
 def sizes(folder):
@@ -87,7 +91,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
     parser.add_argument("draft", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=out_file, required=True)
     args = parser.parse_args()
     target = sizes(args.target)
     draft = sizes(args.draft)
@@ -101,7 +105,7 @@ def main():
         "target_projection_stream_ms": round(body / rate / 1e6, 3),
         "interpretation": "One read of stored projection bytes at the best synthetic median. Not measured inference time.",
     }
-    args.out.write_text(json.dumps(report, indent=2) + "\n")
+    save(report, args.out, indent=2)
     print(rate, report["target_projection_stream_ms"])
 
 

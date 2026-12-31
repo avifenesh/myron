@@ -5,11 +5,15 @@ usage: qmm_rows_bench.py [--bits 4,5,6,8] [--groups 64,128] [--rows 1,2,3,4,5,6,
 Shapes are Glimmer's projections. Each cell is the median of timed runs after a warm-up, in milliseconds.
 """
 import argparse
-import json
+import os
 import statistics
+import sys
 import time
 
 import mlx.core as mx
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 SHAPES = {"mlp_up": (6656, 19968), "mlp_down": (19968, 6656), "attn_q": (6656, 4096), "attn_o": (4096, 6656),
           "attn_kv": (6656, 256), "head": (6656, 202048)}
@@ -23,7 +27,7 @@ def main():
     ap.add_argument("--shapes", default=",".join(SHAPES))
     ap.add_argument("--runs", type=int, default=30)
     ap.add_argument("--dtype", default="bfloat16")
-    ap.add_argument("--out")
+    ap.add_argument("--out", type=out_file)
     args = ap.parse_args()
     dtype = getattr(mx, args.dtype)
     rows = [int(r) for r in args.rows.split(",")]
@@ -51,9 +55,7 @@ def main():
                 print(f"{name:9s} q{bits} g{group:3d} " + " ".join(f"{m}:{cell[m]:.2f}" for m in rows), flush=True)
                 del w, s, b
         del weight
-    if args.out:
-        with open(args.out, "w") as fh:
-            json.dump(report, fh, indent=1)
+    save(report, args.out)
 
 
 if __name__ == "__main__":

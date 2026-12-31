@@ -5,15 +5,20 @@ usage: conc_depth.py PORT MODEL PANEL.jsonl --size 1100000 --session NAME --sess
 The document bytes equal cache_probe.py's for the same size and session, so each session restores the stored prefix.
 Pass --plain with a UTF-8 text file in place of the panel to run the same workload on your own prose.
 The size is in groups of four characters. Read prompt_tokens for the actual token count.
+Until the last round, and when a session failed, the report is in FILE.partial.
 """
 import argparse
 import http.client
 import json
 import os
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 TASKS = ["List the ten most important named people, places or works in the text above, one line each.",
          "Write five quiz questions about the text above, each with its answer.",
@@ -93,13 +98,11 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=int, default=14400)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", type=out_file, required=True)
     args = ap.parse_args()
     tasks = RECALL if args.recall else TASKS
     if not 1 <= args.sessions <= len(tasks) or min(args.size, args.rounds, args.max_tokens) <= 0:
         ap.error(f"Use 1 to {len(tasks)} sessions and positive sizes, rounds and token counts")
-    if not os.path.isdir(os.path.dirname(args.out) or "."):
-        ap.error(f"--out: the directory of {args.out} does not exist")
     doc = document(args.panel, args.domain, args.size, args.session, plain=args.plain)
     report = {"size": args.size, "sessions": args.sessions, "rounds": []}
     if args.recall:
@@ -118,11 +121,10 @@ def main():
         row = {"wall_s": round(time.monotonic() - start, 2), "each": out}
         report["rounds"].append(row)
         failed = failed or any(entry is None or "error" in entry for entry in out)
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=1)
+        written = save(report, args.out, finished=number == args.rounds - 1 and not failed)
         print(json.dumps(row), flush=True)
     if failed:
-        raise SystemExit("a session failed; inspect the affected round in the output file")
+        raise SystemExit(f"a session failed; inspect the affected round in {written}")
     if args.recall and any(not row["matched"] or row["finish_reason"] != "stop"
                            for run in report["rounds"] for row in run["each"]):
         raise SystemExit("incomplete answer or first-line recall mismatch")

@@ -2,17 +2,21 @@
 """Sessions decoding at the same time: N task prompts sent together, sampled with the model card's settings.
 
 usage: conc_bench.py PORT MODEL TASKS.jsonl --names python,essay,sql --rounds 3 --max-tokens 384 --out FILE
-Reports each request's own decode speed and the tokens per second of the whole round. The file is rewritten after every
-counted round, with an "incomplete" entry until the last one.
+Reports each request's own decode speed and the tokens per second of the whole round. Until the last round the report is
+in FILE.partial, with an "incomplete" entry.
 """
 import argparse
 import json
 import os
 import secrets
 import statistics
+import sys
 import threading
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 
 def ask(port, model, prompt, max_tokens, out, index):
@@ -36,12 +40,10 @@ def main():
     ap.add_argument("--names", required=True)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=384)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", type=out_file, required=True)
     args = ap.parse_args()
     if args.rounds < 1:
         ap.error("--rounds: at least one round is needed")
-    if not os.path.isdir(os.path.dirname(args.out) or "."):
-        ap.error(f"--out: the directory of {args.out} does not exist")
     prompts = {}
     with open(args.tasks, encoding="utf-8") as fh:
         for row in map(json.loads, filter(str.strip, fh)):
@@ -75,8 +77,7 @@ def main():
                   "round_tok_s_best": max(r["round_tok_s"] for r in rounds)}
         if number < args.rounds:
             report["incomplete"] = f"{number} of {args.rounds} rounds"
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=1)
+        save(report, args.out, finished=number == args.rounds)
     print(json.dumps({k: v for k, v in report.items() if k != "rounds"}))
 
 

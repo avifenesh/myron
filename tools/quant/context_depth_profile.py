@@ -30,9 +30,13 @@ import os
 import re
 import statistics
 import subprocess
+import sys
 import time
 
 import mlx.core as mx
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 GIB = 1024**3
 BLOCK = 8192  # tokens of random keys and values that are tiled to the wanted depth
@@ -625,7 +629,7 @@ def main():
     ap.add_argument("--headroom-gib", type=float, default=6.0)
     ap.add_argument("--final-layer", action="store_true",
                     help="mark the last layer's packed cache as the scheduler does (engines with that flag)")
-    ap.add_argument("--out")
+    ap.add_argument("--out", type=out_file, help="write the report here; until the last depth, to FILE.partial")
     args = ap.parse_args()
     if args.final_layer and args.format != "affine8":
         ap.error("--final-layer needs --format affine8")
@@ -644,9 +648,8 @@ def main():
         mx.clear_cache()
         report["depths"][str(depth)] = profile.run_depth(depth)
         print(f"depth {depth}: {json.dumps(report['depths'][str(depth)])}", flush=True)
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as fh:
-                json.dump(report, fh, indent=1)
+        save(report, args.out, finished=False)
+    save(report, args.out)
     print(json.dumps(report))
 
 

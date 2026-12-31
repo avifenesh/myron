@@ -6,14 +6,17 @@ Check the full written rows, including their zero padding, after both joins.
 """
 import argparse
 import importlib
-import json
 import statistics
+import sys
 import time
 from pathlib import Path
 
 import mlx.core as mx
 from mlx_vlm.turboquant import TurboQuantMSEState
 from omlx.affine4 import Affine8KVCache
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 
 def make_row(tokens, index):
@@ -51,7 +54,7 @@ def check(joined, lengths):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", type=int, default=988215)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=out_file, required=True)
     args = parser.parse_args()
     if args.tokens <= 6:
         parser.error("--tokens must exceed 6")
@@ -79,7 +82,7 @@ def main():
     report = {"lengths": lengths, "samples": samples}
     for n, runs in samples.items():
         print(n, statistics.median(r["ms"] for r in runs), max(r["peak_extra_bytes"] for r in runs))
-    args.out.write_text(json.dumps(report, indent=1) + "\n")
+    save(report, args.out)
 
 
 if __name__ == "__main__":

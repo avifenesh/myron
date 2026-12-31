@@ -25,6 +25,9 @@ from mlx import nn
 
 from myron.quant.glimmer import Checkpoint, _Module, mlx_name, modules, receipt_path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
+
 BOS = 200000
 LM = "model.language_model."
 # How panel_ids chose the text of a run. Older run files name no selection: they hold the first tokens of each domain,
@@ -299,7 +302,7 @@ def run_compare(args):
               "candidate": {"kind": args.kind, "dir": receipt_path(args.dir)}, "selection": selection,
               "sources": json.loads(meta.get("sources", "null")), "all": stats(every),
               "domains": {d: stats(every[np.array(domains) == d]) for d in dict.fromkeys(domains)}}
-    Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+    save(report, args.out, indent=2)
     print(json.dumps(report["all"]))
 
 
@@ -310,7 +313,7 @@ def main():
     h.add_argument("kind", choices=KINDS)
     h.add_argument("dir")
     h.add_argument("--panel", required=True)
-    h.add_argument("--out", required=True)
+    h.add_argument("--out", type=out_file, required=True)
     h.add_argument("--windows", type=int, default=16, help="windows per domain, shared evenly by its sources")
     h.add_argument("--length", type=int, default=512)
     h.add_argument("--batch", type=int, default=8)
@@ -322,12 +325,10 @@ def main():
     c.add_argument("kind", choices=KINDS)
     c.add_argument("dir")
     c.add_argument("run")
-    c.add_argument("--out", required=True)
+    c.add_argument("--out", type=out_file, required=True)
     c.add_argument("--chunk", type=int, default=128)
     c.set_defaults(func=run_compare)
     args = ap.parse_args()
-    if not Path(args.out).parent.is_dir():
-        ap.error(f"--out: the directory of {args.out} does not exist")
     args.func(args)
 
 

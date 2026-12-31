@@ -6,9 +6,13 @@ physical traffic. No pages are forced out and no cache files are written.
 """
 import argparse
 import json
+import sys
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 
 def longest_prefix(folder, model):
@@ -45,7 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--model", default="glimmer15")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=out_file, required=True)
     args = parser.parse_args()
     from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 
@@ -58,7 +62,7 @@ def main():
     if count != len(files) or not 0 < read <= report["stored_bytes"]:
         raise RuntimeError("Incomplete SSD prefetch")
     print(report)
-    args.out.write_text(json.dumps(report, indent=1) + "\n")
+    save(report, args.out)
 
 
 if __name__ == "__main__":

@@ -8,16 +8,20 @@ a fresh random nonce, new in every invocation, so no run reuses a cached prefix.
 
 The report is one JSON object, printed at the end. When a request fails or the run is interrupted, it is printed
 with the runs that finished and an "incomplete" entry (the size or task it stopped at, and the error), and the exit
-status is not zero. --out also keeps the report in a file from the start of the run, replaced after every counted
-request, so a process that is killed leaves its finished runs there: "incomplete" with a null error means that the
-run never ended.
+status is not zero. --out also writes the report to a file. Until the run is complete it is in FILE.partial, replaced
+after every counted request, so a process that is killed leaves its finished runs there: "incomplete" with a null error
+means that the run never ended.
 """
 import argparse
 import json
 import os
 import secrets
 import statistics
+import sys
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 
 def ask(args, content):
@@ -31,11 +35,11 @@ def ask(args, content):
         return json.load(resp)["usage"]
 
 
-def time_sizes(args, sizes, corpus, report, save):
+def time_sizes(args, sizes, corpus, report, keep):
     """Fill one entry per prompt size. Each entry is up to date after every counted run."""
     for size in sizes:
         report["incomplete"]["step"] = str(size)
-        save()
+        keep()
         rows = []
         for run in range(args.no_warmup, args.runs + 1):
             body = (corpus * (size * 4 // len(corpus) + 1))[: size * 4]
@@ -52,15 +56,15 @@ def time_sizes(args, sizes, corpus, report, save):
                                  "cached_tokens": [r.get("prompt_tokens_details", {}).get("cached_tokens") for r in rows],
                                  "decode_all": [round(r["generation_tokens_per_second"], 2) for r in rows],
                                  "prefill_all": [round(r["prompt_tokens_per_second"], 1) for r in rows]}
-            save()
+            keep()
 
 
-def time_tasks(args, tasks, report, save):
+def time_tasks(args, tasks, report, keep):
     """Fill one entry per task in the same way, then the total over all of them."""
     tokens = seconds = 0.0
     for index, (name, prompt) in enumerate(tasks):
         report["incomplete"]["step"] = name
-        save()
+        keep()
         rows = []
         for run in range(args.runs + (index == 0)):
             usage = ask(args, f"Session {secrets.token_hex(8)}.\n\n{prompt}")
@@ -70,7 +74,7 @@ def time_tasks(args, tasks, report, save):
             report[name] = {"decode_tok_s": statistics.median(r["generation_tokens_per_second"] for r in rows),
                             "decode_all": [round(r["generation_tokens_per_second"], 1) for r in rows],
                             "completion_tokens": [r["completion_tokens"] for r in rows]}
-            save()
+            keep()
         tokens += sum(r["completion_tokens"] for r in rows)
         seconds += sum(r["generation_duration"] for r in rows)
     report["all"] = {"tokens": int(tokens), "decode_seconds": round(seconds, 2), "decode_tok_s": round(tokens / seconds, 2)}
@@ -91,7 +95,7 @@ def main():
                                       "Names are unique; all (the pooled total) and incomplete are taken")
     ap.add_argument("--extra", default="{}")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds to wait for one answer")
-    ap.add_argument("--out", help="also keep the report in this file, replaced after every counted request")
+    ap.add_argument("--out", type=out_file, help="also write the report to this file; until it is complete, to FILE.partial")
     args = ap.parse_args()
     if args.runs < 1:
         ap.error("--runs: at least one run is needed")
@@ -115,24 +119,21 @@ def main():
                 texts.append(row["text"])
     report = {"incomplete": {"step": None, "error": None}}
 
-    def save():
-        if args.out:
-            with open(args.out + ".tmp", "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(report) + "\n")
-            os.replace(args.out + ".tmp", args.out)
+    def keep():
+        save(report, args.out, finished="incomplete" not in report, indent=None)
 
     try:
         if args.prompts:
-            time_tasks(args, tasks, report, save)
+            time_tasks(args, tasks, report, keep)
         else:
-            time_sizes(args, sizes, "\n".join(texts), report, save)
+            time_sizes(args, sizes, "\n".join(texts), report, keep)
         del report["incomplete"]
     except BaseException as error:  # Ctrl-C too
         report["incomplete"]["error"] = repr(error)
         raise
     finally:
         print(json.dumps(report), flush=True)
-        save()
+        keep()
 
 
 if __name__ == "__main__":

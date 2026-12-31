@@ -4,6 +4,7 @@ global layers' cache native, packed to 8 bits in every layer, and packed in all 
 
 usage: kv_quality.py MODEL PANEL.jsonl [--tokens 65536] [--chunk 2048] [--out FILE]
 Per configuration: KL(native || configuration) over the full vocabulary, same top token, and perplexity of the text.
+The text is the panel from its start, so --tokens decides how many of its domains are scored.
 Run with the engine's Python and PYTHONPATH holding the engine and this directory's parent.
 """
 import argparse
@@ -17,6 +18,7 @@ import mlx.core as mx
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from context_depth_profile import Profile
+from out_file import out_file, save
 
 KINDS = ("native", "affine8-all", "affine8-skiplast")
 
@@ -25,12 +27,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("panel")
-    ap.add_argument("--tokens", type=int, default=65536)
+    ap.add_argument("--tokens", type=int, default=65536, help="how much of the panel to score, from its start")
     ap.add_argument("--chunk", type=int, default=2048)
-    ap.add_argument("--out")
+    ap.add_argument("--out", type=out_file)
     args = ap.parse_args()
-    if args.out and not os.path.isdir(os.path.dirname(args.out) or "."):
-        ap.error(f"--out: the directory of {args.out} does not exist")
     profile = Profile(types.SimpleNamespace(model=args.model, format="affine8", chunk=args.chunk,
                                             capture="1,13,25,37,49", real_depths="", final_layer=False))
     lm = profile.lm
@@ -99,9 +99,7 @@ def main():
                                  "same_top_token": round(total[kind]["same"] / positions, 5),
                                  "perplexity": round(math.exp(total[kind]["nll"] / positions), 4)} for kind in KINDS},
               "chunks": chunks}
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=1)
+    save(report, args.out)
     print(json.dumps(report["summary"]))
 
 

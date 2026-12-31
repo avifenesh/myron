@@ -193,11 +193,12 @@ def test_bench_chat_exits_with_an_error_after_an_incomplete_report(serve, panel)
 
 def test_bench_chat_keeps_the_report_in_a_file_during_the_run(serve, panel, tmp_path, monkeypatch, capsys):
     out = tmp_path / "out" / "report.json"
+    partial = tmp_path / "out" / "report.json.partial"
     out.parent.mkdir()
     seen = {}
 
     def reply(n):
-        seen[n] = json.loads(out.read_text())
+        seen[n] = json.loads(partial.read_text())
         return answers(fail_at=8)(n)
 
     port, _ = serve(reply)
@@ -207,7 +208,7 @@ def test_bench_chat_keeps_the_report_in_a_file_during_the_run(serve, panel, tmp_
     assert seen[1] == {"incomplete": {"step": "100", "error": None}}
     assert seen[4] == {"incomplete": {"step": "100", "error": None}, "100": sized(2, 3)}
     assert seen[5] == seen[6] == {"incomplete": {"step": "300", "error": None}, "100": sized(2, 3, 4)}
-    assert json.loads(out.read_text()) == json.loads(capsys.readouterr().out)
+    assert json.loads(partial.read_text()) == json.loads(capsys.readouterr().out)
 
     port, _ = serve(answers())
     bench_chat(monkeypatch, port, "m", panel, "--sizes", "100", "--runs", "3", "--out", str(out))
@@ -328,7 +329,7 @@ def test_conc_bench_writes_every_finished_round(serve, tmp_path, monkeypatch, ca
     port, _ = serve(answers(fail_at=3))
     with pytest.raises(SystemExit, match="round 2"):
         probe(monkeypatch, "conc_bench", port, "m", path, "--names", "a", "--rounds", "3", "--out", str(out))
-    report = json.loads(out.read_text())
+    report = json.loads((tmp_path / "rounds.json.partial").read_text())
     assert [r["each_tok_s"] for r in report["rounds"]] == [[22.0]] and report["incomplete"] == "1 of 3 rounds"
 
 
@@ -365,18 +366,79 @@ def test_depth_decode_writes_every_finished_run(serve, panel, tmp_path, monkeypa
     port, _ = serve(reply)
     with pytest.raises(urllib.error.HTTPError):
         probe(monkeypatch, "depth_decode", port, *argv, "--runs", "3")
-    report = json.loads(out.read_text())
+    report = json.loads((tmp_path / "depth.json.partial").read_text())
     assert [r["decode_tok_s"] for r in report["runs"]] == [22.0, 23.0] and report["incomplete"] == "2 of 3 runs"
+
+
+CHAT = {"choices": [{"message": {"content": "An answer."}, "finish_reason": "stop"}]}
+
+
+@pytest.mark.parametrize("name, argv, fail_at", [
+    ("conc_bench", ("{tasks}", "--names", "a", "--rounds", "2"), 3),
+    ("depth_decode", ("{panel}", "--size", "100", "--session", "s", "--runs", "2"), 3),
+    ("cache_probe", ("{panel}", "--size", "100", "--session", "s", "--phase", "first"), 4),
+    ("cache_probe", ("{panel}", "--size", "100", "--session", "s", "--phase", "restart"), 2),
+    ("conc_depth", ("{panel}", "--size", "100", "--session", "s", "--sessions", "1", "--rounds", "3"), 3),
+    ("bench_chat", ("{panel}", "--sizes", "100,200", "--runs", "1"), 4),
+])
+def test_a_rerun_that_fails_leaves_the_earlier_report(name, argv, fail_at, serve, panel, tmp_path, monkeypatch, capsys):
+    def reply(n):
+        if n == fail_at:
+            return 500, b"out of memory"
+        if name == "cache_probe":
+            return streamed("An answer.", 64)
+        return 200, json.dumps({**CHAT, "usage": {**usage(n), "prompt_tokens_details": {"cached_tokens": 64}}}).encode()
+
+    def run():
+        port, _ = serve(reply)
+        probe(monkeypatch, name, port, "m", *(word.format(tasks=tasks(tmp_path, "a"), panel=panel) for word in argv),
+              "--out", str(folder / "report.json"))
+
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+    folder = tmp_path / "out"
+    folder.mkdir()
+    fail_at, failing = None, fail_at
+    run()
+    complete = (folder / "report.json").read_text()
+    assert complete.endswith("}\n") and [p.name for p in folder.iterdir()] == ["report.json"]
+    fail_at = failing
+    with pytest.raises((SystemExit, urllib.error.HTTPError)) as stop:
+        run()
+    assert (folder / "report.json").read_text() == complete
+    unfinished = json.loads((folder / "report.json.partial").read_text())
+    assert len(json.dumps(unfinished)) > 100, "the finished measurements are kept beside it"
+    assert name != "conc_depth" or "report.json.partial" in str(stop.value)
+    fail_at = None
+    run()
+    assert [p.name for p in folder.iterdir()] == ["report.json"]
+
+
+def test_a_recall_mismatch_is_a_finished_report(serve, panel, tmp_path, monkeypatch):
+    port, _ = serve(lambda n: (200, json.dumps({**CHAT, "usage": usage(n)}).encode()))
+    with pytest.raises(SystemExit, match="recall mismatch"):
+        probe(monkeypatch, "conc_depth", port, "m", panel, "--size", "100", "--session", "s", "--sessions", "1", "--recall",
+              "--out", str(tmp_path / "recall.json"))
+    assert [e["matched"] for r in json.loads((tmp_path / "recall.json").read_text())["rounds"] for e in r["each"]] == [False] * 2
+
+
+def test_a_report_goes_through_a_link_and_to_a_device(tmp_path):
+    save = script("out_file").save
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link.json").symlink_to(tmp_path / "real/report.json")
+    save({"a": 1}, str(tmp_path / "link.json"), finished=False)
+    assert not (tmp_path / "real/report.json").exists()
+    save({"a": 2}, str(tmp_path / "link.json"))
+    assert (tmp_path / "link.json").is_symlink() and [p.name for p in (tmp_path / "real").iterdir()] == ["report.json"]
+    assert (tmp_path / "real/report.json").read_text() == '{\n "a": 2\n}\n'
+    save({"a": 3}, "/dev/null", finished=False)
+    save({"a": 3}, "/dev/null")
+    save({"a": 3}, None)  # a tool that was started without --out
 
 
 @pytest.mark.parametrize("name, argv, bad", [
     ("conc_bench", ("{tasks}", "--names", "a", "--out", "{dir}/x.json", "--rounds", "0"), "--rounds"),
     ("conc_bench", ("{tasks}", "--names", "a,c", "--out", "{dir}/x.json"), "--names"),
-    ("conc_bench", ("{tasks}", "--names", "a", "--out", "{dir}/missing/x.json"), "--out"),
     ("depth_decode", ("{panel}", "--size", "100", "--session", "s", "--out", "{dir}/x.json", "--runs", "0"), "--runs"),
-    ("depth_decode", ("{panel}", "--size", "100", "--session", "s", "--out", "{dir}/missing/x.json"), "--out"),
-    ("conc_depth", ("{panel}", "--size", "100", "--session", "s", "--out", "{dir}/missing/x.json"), "--out"),
-    ("cache_probe", ("{panel}", "--session", "s", "--phase", "first", "--out", "{dir}/missing/x.json"), "--out"),
 ])
 def test_probes_refuse_a_bad_command_line_before_the_first_request(name, argv, bad, serve, panel, tmp_path, monkeypatch, capsys):
     port, asked = serve(answers())
@@ -387,23 +449,28 @@ def test_probes_refuse_a_bad_command_line_before_the_first_request(name, argv, b
     assert asked == []
 
 
-@pytest.mark.parametrize("name, argv", [
-    ("glimmer_gate", ("hidden", "bf16", "model", "--panel", "p.jsonl")),
-    ("glimmer_gate", ("compare", "bf16", "ref", "ref.safetensors", "mlx", "model", "run.safetensors")),
-    ("kv_quality", ("model", "p.jsonl")),
-])
-def test_scoring_tools_find_a_missing_output_directory_before_they_load_a_model(name, argv, request, tmp_path, monkeypatch, capsys):
-    request.getfixturevalue("mlx")
-    with pytest.raises(SystemExit) as stop:
-        probe(monkeypatch, name, *argv, "--out", str(tmp_path / "missing/x"))
-    assert stop.value.code == 2 and "error: --out" in capsys.readouterr().err
+WITH_OUT = sorted(p.stem for p in TOOLS.glob("*.py") if '"--out"' in p.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("name", WITH_OUT)
+def test_every_tool_refuses_an_out_file_that_cannot_be_written_before_it_starts(name, mlx, tmp_path, monkeypatch, capsys):
+    (tmp_path / "folder").mkdir()
+    for command in (("hidden",), ("compare",)) if name == "glimmer_gate" else ((),):
+        for out, why in (("missing/x.json", "does not exist"), ("missing/", "does not exist"), ("folder", "is a directory"),
+                         ("folder/", "is a directory")):
+            with pytest.raises(SystemExit) as stop:
+                probe(monkeypatch, name, *command, "--out", f"{tmp_path}/{out}")
+            assert stop.value.code == 2 and re.search(rf"error: argument --out: .*{why}", capsys.readouterr().err), (command, out)
+        with pytest.raises(SystemExit) as stop:  # an unset variable in a job script
+            probe(monkeypatch, name, *command, "--out", "")
+        assert stop.value.code == 2 and "error: argument --out" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
 # The MLX code runs on a small NumPy module in place of mlx.core. The packages around it import as empty ones.
 # ---------------------------------------------------------------------------
 
-STAND_INS = ("mlx", "mlx_lm", "omlx", "pyarrow", "drinkme")
+STAND_INS = ("mlx", "mlx_lm", "mlx_vlm", "omlx", "pyarrow", "drinkme")
 
 
 class Empty(types.ModuleType):

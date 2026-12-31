@@ -4,13 +4,16 @@ The assistant and shared output head are real. The input is synthetic
 captured hidden state, so these timings cannot measure draft acceptance.
 """
 import argparse
-import json
 import statistics
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 
 def main():
@@ -18,7 +21,7 @@ def main():
     parser.add_argument("target")
     parser.add_argument("draft")
     parser.add_argument("--automatic", action="store_true", help="Use the loaded drafter's own default batch width")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=out_file, required=True)
     args = parser.parse_args()
     from omlx.patches.mlx_vlm_muse_glimmer_compat import (
         apply_mlx_vlm_muse_glimmer_compat_patch,
@@ -93,7 +96,8 @@ def main():
             }
             print(batch, block, row["median_ms"], flush=True)
             report["measurements"].append(row)
-            args.out.write_text(json.dumps(report, indent=1) + "\n")
+            save(report, args.out, finished=False)
+    save(report, args.out)
 
 
 if __name__ == "__main__":

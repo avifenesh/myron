@@ -7,9 +7,13 @@ cycle can end before the bonus or correction reaches the client.
 import argparse
 import json
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 MTP = re.compile(
     r"MTP\[(\d+)\] finish=([^ ]+) tokens=(\d+) cycles=(\d+) tok/cycle=[^ ]+ "
@@ -88,11 +92,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--stages", action="store_true", help="Summarize a glimmer_stage_profile.py trace instead")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=out_file, required=True)
     args = parser.parse_args()
     with args.log.open() as stream:
         result = stage_medians(stream) if args.stages else summarize(stream)
-    args.out.write_text(json.dumps(result, indent=1) + "\n")
+    save(result, args.out)
     if not args.stages:
         print(f"{result['row_cycles']} row cycles, {result['tokens_per_row_cycle_excluding_init']:.3f} tokens per cycle")
 

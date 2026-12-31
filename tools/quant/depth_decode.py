@@ -3,13 +3,17 @@
 
 usage: depth_decode.py PORT MODEL PANEL.jsonl --size 280000 --session NAME --runs 5 --max-tokens 256 --out FILE
 The prompt bytes equal cache_probe.py's first request for the same size and session, so a stored prefix is reused.
-The file is rewritten after every counted run, with an "incomplete" entry until the last one.
+Until the last run the report is in FILE.partial, with an "incomplete" entry.
 """
 import argparse
 import json
 import os
 import statistics
+import sys
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 TASK_A = "Write a detailed, well organized summary of the text above in about 300 words."
 
@@ -25,12 +29,10 @@ def main():
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=int, default=7200)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", type=out_file, required=True)
     args = ap.parse_args()
     if args.runs < 1:
         ap.error("--runs: at least one run is needed")
-    if not os.path.isdir(os.path.dirname(args.out) or "."):
-        ap.error(f"--out: the directory of {args.out} does not exist")
     texts = []
     with open(args.panel, encoding="utf-8") as fh:
         next(fh)
@@ -65,8 +67,7 @@ def main():
                   "decode_tok_s_best": max(r["decode_tok_s"] for r in rows)}
         if run < args.runs:
             report["incomplete"] = f"{run} of {args.runs} runs"
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=1)
+        save(report, args.out, finished=run == args.runs)
     print(json.dumps({k: v for k, v in report.items() if k != "runs"}))
 
 

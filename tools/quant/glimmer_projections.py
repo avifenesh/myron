@@ -6,10 +6,13 @@ traffic and launch costs for the real shapes, without the dependencies of
 the full decoder. It does not measure tokens per second.
 """
 import argparse
-import json
 import statistics
+import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from out_file import out_file, save
 
 
 def projections(lm):
@@ -23,7 +26,7 @@ def projections(lm):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--out", type=out_file, required=True)
     args = parser.parse_args()
     import mlx.core as mx
     from glimmer_bandwidth import sizes
@@ -79,7 +82,8 @@ def main():
                   "effective_GB_s": {k: round(count / v / 1e6, 2) for k, v in medians.items()}, "runs_ms": times}
         print(batch, width, medians, sample["effective_GB_s"], round(drift, 6), flush=True)
         report["samples"].append(sample)
-        args.out.write_text(json.dumps(report, indent=1) + "\n")
+        save(report, args.out, finished=False)
+    save(report, args.out)
 
 
 if __name__ == "__main__":

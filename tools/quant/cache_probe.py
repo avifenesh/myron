@@ -4,7 +4,8 @@ same prompt after a server restart.
 
 usage: cache_probe.py PORT MODEL PANEL.jsonl --size 100000 --session NAME --phase first|restart --out FILE
 The session name replaces bench_chat's random nonce, so the restart phase sends the same bytes as the first.
-Sampling uses the model card's settings (temperature 1.0, top_p 0.95, top_k 64).
+Sampling uses the model card's settings (temperature 1.0, top_p 0.95, top_k 64). Until the last request of the phase the
+report is in FILE.partial.
 
 Every request is streamed. Per request the report holds two times to the first token:
   client_ttft_s  this client's clock, from sending the request to the first content or reasoning delta that is
@@ -22,8 +23,12 @@ row says which ("assistant": "model" or "fixed") and how long that answer was (a
 import argparse
 import json
 import os
+import sys
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_file import out_file, save
 
 TASK_A = "Write a detailed, well organized summary of the text above in about 300 words."
 TASK_B = "List the ten most important named people, places or works in the text above, one line each."
@@ -126,10 +131,8 @@ def main():
     ap.add_argument("--phase", choices=["first", "restart"], required=True)
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--timeout", type=int, default=7200)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", type=out_file, required=True)
     args = ap.parse_args()
-    if not os.path.isdir(os.path.dirname(args.out) or "."):
-        ap.error(f"--out: the directory of {args.out} does not exist")
     texts = []
     with open(args.panel, encoding="utf-8") as fh:
         next(fh)
@@ -148,8 +151,7 @@ def main():
         if name == "cold" and row["cached_tokens"]:
             name = "first_cached"
         row = report[name] = {**row, **sent}
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=1)
+        save(report, args.out, finished=False)
         print(name, json.dumps(row), flush=True)
         return answer
 
@@ -164,6 +166,7 @@ def main():
     else:
         run("after_restart", first)
         run("after_restart_repeat", first)
+    save(report, args.out)
 
 
 if __name__ == "__main__":
