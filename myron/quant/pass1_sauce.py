@@ -20,9 +20,9 @@ Files without a record are used with a warning. When no part runs any more, a bu
 GPU is lost, or with more: finished layers stay, and the part files of the unfinished layer have to be deleted.
 
 While a part runs it holds an flock on `work_pP/alive` in --out, and its host is in that file, so that the others can tell
-a slow part from a dead one. Some file systems have no locks, and on others each host sees only its own. There a part that
-was killed looks like one that still runs. The others wait for it without a limit, and a start with other settings or
-another number of parts is refused until that file is deleted.
+a slow part from a dead one. A part that ends in order, by SIGTERM too, empties the file. After a SIGKILL on another
+machine, or on a file system without locks, nothing here shows whether the part still runs. The others wait for it without
+a limit, and a start with other settings or another number of parts is refused until that file is deleted.
 """
 
 import argparse
@@ -31,6 +31,7 @@ import fcntl
 import glob
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -49,6 +50,8 @@ _RATES = {code: int(k) if k.is_integer() else k for k, code in KCHAR.items()}
 # Seconds: how long to go on waiting for a part that ran here and is gone, and how often a waiting part says so.
 GONE_LIMIT = 600
 LOG_EVERY = 60
+
+BOOT_ID = "/proc/sys/kernel/random/boot_id"  # Linux: one for all containers of a machine, until that starts again
 
 
 def kval(c) -> int | float:
@@ -465,6 +468,7 @@ def bind_settings(records, alive, held: contextlib.ExitStack, log=print):
         for path, _, _ in records:
             with contextlib.suppress(OSError):  # no locks here, as hold_part has said
                 fcntl.flock(mutexes.enter_context(open_to_lock(path + ".lock")), fcntl.LOCK_EX)
+        out_dir, own = os.path.split(os.path.dirname(alive.name))
         unseen = unseen_parts(alive)  # before the records are read: a part writes its record first and then its host
         unrecorded, new_parts = [], []
         for path, settings, patterns in records:
@@ -472,11 +476,14 @@ def bind_settings(records, alive, held: contextlib.ExitStack, log=print):
             names = [n for p in patterns for n in sorted(glob.glob(p + ".*", root_dir=directory))
                      if n.endswith((".json", ".safetensors"))]
             files = {n: [(st := os.stat(os.path.join(directory, n))).st_size, st.st_mtime_ns] for n in names}
-            record = read_json(path)
-            idle = bool(record) and not unseen
-            if idle:
+            record, in_use = read_json(path), ""
+            if record:
                 with open_to_lock(path) as f:
-                    idle = try_lock(f, fcntl.LOCK_EX) is not False  # a part that runs under it has a shared lock
+                    free = try_lock(f, fcntl.LOCK_EX)  # a part that runs under it has a shared lock
+                if free is None:  # no locks here, or a file of another account over NFS
+                    free = not any(part_state(out_dir, p) == "is running" for p in parts_in(out_dir) if own != f"work_p{p}")
+                in_use = unseen if free else ". A part runs there now"
+            idle = bool(record) and not in_use
             if idle and all(record.get("older_files", {}).get(n) == state for n, state in files.items()):
                 record = {}
             elif idle and record.get("parts") != settings.get("parts"):
@@ -486,7 +493,7 @@ def bind_settings(records, alive, held: contextlib.ExitStack, log=print):
                 source = os.path.join(directory, name)
                 saved = record or stated_settings(source)
                 if changed := [f"{k} {saved[k]}, now {v}" for k, v in settings.items() if saved.get(k, v) != v]:
-                    hint = "" if not record else unseen or (". A part runs there now" if not idle else
+                    hint = "" if not record else in_use or (
                         f". If the files there were made with the settings of this run, delete {path}")
                     raise ValueError(f"{source} comes from a run with other settings: {'; '.join(changed)}. All parts "
                                      f"and restarts need the same ones: use those, or another output directory{hint}")
@@ -534,6 +541,30 @@ def alive_file(out_dir: str, part: int) -> str:
     return os.path.join(out_dir, f"work_p{part}", "alive")
 
 
+def parts_in(out_dir: str) -> list[int]:
+    """The parts that ever started in this directory."""
+    names = (os.path.dirname(n).removeprefix("work_p") for n in glob.glob("work_p*/alive", root_dir=out_dir))
+    return sorted(int(n) for n in names if n.isdigit())
+
+
+def this_host() -> str:
+    """The name of this host and, on Linux, the id of its running kernel."""
+    try:
+        with open(BOOT_ID) as f:
+            return f"{socket.gethostname()} {f.read().strip()}"
+    except OSError:
+        return socket.gethostname()
+
+
+def same_machine(host: str) -> bool:
+    """Whether the `host` in an `alive` file is this machine, which shows all its own locks.
+
+    One match is enough. A new container has another name than the one before, and a machine that was restarted has
+    another kernel id.
+    """
+    return not set(host.split()).isdisjoint(this_host().split())
+
+
 @contextlib.contextmanager
 def hold_part(out_dir: str, part: int, log=print):
     """Show that `part` runs in this directory, with a lock on its file until the block ends or the process dies.
@@ -550,9 +581,14 @@ def hold_part(out_dir: str, part: int, log=print):
             time.sleep(0.1)
         else:
             raise RuntimeError(f"Part {part} already runs in {out_dir}. A second one would write the same files")
+        f.seek(0)
+        earlier = f.read()
         if locked is None:
             log(f"WARNING: {out_dir} is on a file system with no file locks. This run cannot see whether another start of "
                 f"part {part} works there too, and it waits without a limit for a part that was killed")
+        elif earlier and not same_machine(earlier):
+            log(f"WARNING: part {part} was started on {earlier.split()[0]} before, and did not end in order. If it still runs "
+                "there, stop it: both write the same files")
         yield f
 
 
@@ -560,8 +596,10 @@ def hold_part(out_dir: str, part: int, log=print):
 def name_host(alive):
     """Name this host in the file of its part. The file is empty when the block has ended, with an error too."""
     alive.truncate(0)
-    alive.write(socket.gethostname())
+    alive.write(this_host())
     alive.flush()
+    with contextlib.suppress(OSError):
+        os.fsync(alive.fileno())  # NFS sends it to the other hosts now, and not some time later
     try:
         yield
     finally:
@@ -579,8 +617,8 @@ def state_of(alive, mode: int) -> str:
     if locked is False:
         _seen_running.add((alive.name, host))
         return "is running"
-    if host and (alive.name, host) not in _seen_running and (locked is None or host != socket.gethostname()):
-        return f"may be running on {host}"
+    if host and (alive.name, host) not in _seen_running and (locked is None or not same_machine(host)):
+        return f"may be running on {host.split()[0]}"
     return "is not running"
 
 
@@ -595,14 +633,26 @@ def part_state(out_dir: str, part: int) -> str:
 
 
 def unseen_parts(alive) -> str:
-    """The parts that may run in the directory of this one, though their locks do not say so, and what to do about them."""
-    out_dir, own = os.path.split(os.path.dirname(alive.name))
+    """The parts that may run in the directory of this one where no lock shows them, and what to do about each.
+
+    The lock of a file that names another machine is no answer, whoever holds it. A new part takes it first, and puts its
+    own host there when its settings are accepted.
+    """
+    out_dir = os.path.dirname(os.path.dirname(alive.name))
+    no_locks = try_lock(alive, fcntl.LOCK_EX) is None
     found = []
-    for name in sorted(glob.glob("work_p*", root_dir=out_dir)):
-        if (part := name.removeprefix("work_p")).isdigit():
-            state = state_of(alive, fcntl.LOCK_EX) if name == own else part_state(out_dir, int(part))
-            if state not in ("has not started", "is running", "is not running"):
-                found.append(f". Part {part} {state}: if it has ended, delete {alive_file(out_dir, int(part))}")
+    for part in parts_in(out_dir):
+        path = alive_file(out_dir, part)
+        try:
+            with open(path) as f:
+                host = f.read()
+        except OSError as exc:
+            state = f"cannot be seen ({exc.strerror})"
+        else:
+            if not host or (same_machine(host) and not no_locks):
+                continue
+            state = f"may be running on {host.split()[0]}"
+        found.append(f". Part {part} {state}: if it has ended, delete {path}")
     return "".join(found)
 
 
@@ -1011,5 +1061,14 @@ def main(argv=None) -> int:
         return run_part(args)
 
 
+def end_in_order(signum, _):
+    """End as Ctrl-C does, so that the files of this part do not say that it may still run. A second signal ends it at once."""
+    signal.signal(signum, signal.SIG_DFL)
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) == signal.SIG_DFL:  # nohup ignores SIGHUP
+            signal.signal(signum, end_in_order)
     sys.exit(main())

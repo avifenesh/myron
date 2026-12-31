@@ -813,6 +813,28 @@ def running(build, part, host=None):
     return f
 
 
+def host(monkeypatch, tmp_path, name, boot_id):
+    """Give this process another host name, and the id that the kernel of a machine has until that starts again."""
+    (tmp_path / "boot_id").write_text(boot_id + "\n")
+    monkeypatch.setattr(socket, "gethostname", lambda: name)
+    monkeypatch.setattr(pass1_sauce, "BOOT_ID", str(tmp_path / "boot_id"), raising=False)
+
+
+def killed(build, *flags, part):
+    """Leave what SIGKILL leaves of a part that was about to load the model."""
+    alive = build.out / f"work_p{part.split('/')[0]}" / "alive"
+    left = []
+
+    def loading(self):
+        left.append(alive.read_text())
+        raise KeyboardInterrupt
+
+    with pytest.MonkeyPatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(Streamer, "loading", loading)
+        build(*flags, part=part)
+    alive.write_text(left[0])
+
+
 @pytest.mark.parametrize("state", ["has not started", "is running"])
 def test_q3_4_a_part_that_can_still_write_is_waited_for_without_limit(build, clock, capsys, state):
     lock = running(build, 1) if state == "is running" else None
@@ -897,6 +919,29 @@ def test_a_part_that_went_on_on_another_host_is_waited_for(build, clock, capsys)
     clock.at(7200, lambda: build.finish(nparts=2, parts=[1]))
     pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
     assert clock.now == 7200 and "part 1 may be running on node-c" in capsys.readouterr().out
+
+
+def test_a_killed_part_is_missed_in_a_new_container(build, clock, monkeypatch, tmp_path):
+    """A container that is started again has another host name, and the locks of its machine."""
+    host(monkeypatch, tmp_path, "c1", "boot-a")
+    killed(build, part="1/2")
+    host(monkeypatch, tmp_path, "c2", "boot-a")
+    with pytest.raises(RuntimeError, match="[Pp]art 1 "):
+        pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert 600 <= clock.now <= 602
+
+
+@pytest.mark.parametrize("flags, change", [(("--tau", "64"), "tau 64.0, now 512.0"), ((), "parts 4, now 3")], ids=["settings", "parts"])
+def test_killed_parts_hold_a_build_only_against_another_machine(build, clock, monkeypatch, tmp_path, flags, change):
+    host(monkeypatch, tmp_path, "c1", "boot-a")
+    for p in range(4):
+        killed(build, *flags, part=f"{p}/4")
+    host(monkeypatch, tmp_path, "c2", "boot-b")
+    with pytest.raises(ValueError, match=f"{change}.* Part 1 may be running on c1: if it has ended, delete "):
+        build(part="0/3")
+    host(monkeypatch, tmp_path, "c2", "boot-a")
+    clock.at(60, lambda: build.finish(nparts=3, parts=[1, 2]))
+    assert build(part="0/3") == 0
 
 
 @pytest.mark.parametrize("every", [1, 2])
@@ -986,6 +1031,31 @@ def test_a_part_that_may_run_on_another_host_holds_the_settings(build, clock, mo
     assert build() == 0
 
 
+def test_new_parts_do_not_hide_the_parts_on_another_host(build, clock):
+    """They hold their locks before their settings are accepted, and their files still name the other host."""
+    with pytest.MonkeyPatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(Streamer, "loading", mock.Mock(side_effect=KeyboardInterrupt))
+        build(part="1/2")
+    record = (build.out / ".pass1_experts").read_text()
+    new = [running(build, p, host="node-a") for p in (0, 1)]
+    with pytest.raises(ValueError, match="parts 2, now 4.* Part 0 may be running on node-a: .* Part 1 may be running on node-a: "):
+        build(part="2/4")
+    assert (build.out / ".pass1_experts").read_text() == record
+    for f in new:
+        f.close()
+
+
+def test_a_part_that_may_run_on_another_host_too_says_so(build, clock, monkeypatch, tmp_path, capsys):
+    host(monkeypatch, tmp_path, "node-a", "boot-a")
+    killed(build, part="0/1")
+    capsys.readouterr()
+    host(monkeypatch, tmp_path, "node-b", "boot-b")
+    assert build() == 0
+    assert "WARNING: part 0 was started on node-a before" in capsys.readouterr().out
+    assert build() == 0
+    assert "WARNING" not in capsys.readouterr().out
+
+
 def test_without_locks_a_build_goes_on_with_other_parts_once_all_have_ended(build, clock, monkeypatch):
     without_locks(monkeypatch)
     build.finish(nparts=4)
@@ -1019,6 +1089,10 @@ def test_parts_that_start_together_without_locks_write_one_record(build, tmp_pat
     assert json.loads((build.out / ".pass1_experts").read_text())["parts"] == 2
 
 
+needs_file_modes = pytest.mark.skipif(os.geteuid() == 0, reason="root may write to a read-only file")
+
+
+@needs_file_modes
 def test_a_second_account_joins_a_build(build, clock):
     """A umask of 022 lets it read the files of the first account, which had part 1."""
     build.finish(nparts=2)
@@ -1034,8 +1108,32 @@ def test_a_second_account_joins_a_build(build, clock):
         build("--tau", "64", part="0/2")
 
 
+@needs_file_modes
+@pytest.mark.parametrize("part, flags", [("0/2", ("--tau", "64")), ("2/4", ())], ids=["settings", "parts"])
+def test_a_second_account_changes_nothing_while_a_part_runs(build, clock, monkeypatch, part, flags):
+    """Over NFS an exclusive lock needs a file that may be written to, and the second account may only read this one."""
+    lock = fcntl.flock
+
+    def nfs(f, mode):
+        if mode & fcntl.LOCK_EX and not f.writable():
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        lock(f, mode)
+
+    theirs = start_part(build, "1/2", load_s=600)
+    try:
+        assert theirs.stdout.readline() == "loading\n"
+        for path in [p for d in (build.out, build.dense) for p in d.rglob("*") if p.is_file()]:
+            path.chmod(0o444)
+        monkeypatch.setattr(fcntl, "flock", nfs)
+        with pytest.raises(ValueError, match="A part runs there now"):
+            build(*flags, part=part)
+    finally:
+        theirs.kill()
+        theirs.communicate()
+
+
 PART = """
-import errno, fcntl, importlib.util, json, os, pathlib, sys, time
+import errno, fcntl, importlib.util, json, os, pathlib, runpy, sys, time
 import pytest
 spec = importlib.util.spec_from_file_location("test_passes", sys.argv[1])
 tests = importlib.util.module_from_spec(spec)
@@ -1043,7 +1141,7 @@ spec.loader.exec_module(tests)
 
 def loading(self):
     print("loading", flush=True)
-    time.sleep(float(sys.argv[2]))
+    time.sleep(load_s)
 
 def replace(source, target):
     if target.endswith(".pass1_experts"):  # wait until the other part is here too
@@ -1054,20 +1152,25 @@ def replace(source, target):
             time.sleep(0.01)
     put(source, target)
 
+load_s, argv, as_command = float(sys.argv[2]), json.loads(sys.argv[3]), len(sys.argv) > 5
 patch, put, together = pytest.MonkeyPatch(), os.replace, pathlib.Path(sys.argv[4])
 if sys.argv[4]:
     tests.without_locks(patch)
     patch.setattr(os, "replace", replace)
 tests.install_stand_ins(patch)
 tests.Streamer.loading = loading
-sys.exit(tests.pass1_sauce.main(json.loads(sys.argv[3])))
+if as_command:
+    sys.argv[1:] = argv
+    del sys.modules["myron.quant.pass1_sauce"]
+    runpy.run_module("myron.quant.pass1_sauce", run_name="__main__")  # "python -m" does this
+sys.exit(tests.pass1_sauce.main(argv))
 """
 
 
-def start_part(build, part, load_s, together=""):
+def start_part(build, part, load_s, together="", *as_command):
     """Run a part in a process of its own. With `together`, without locks, and two of them write their record at one time."""
-    return subprocess.Popen([sys.executable, "-c", PART, __file__, str(load_s), json.dumps(build.argv(part=part)), str(together)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.Popen([sys.executable, "-c", PART, __file__, str(load_s), json.dumps(build.argv(part=part)), str(together),
+                             *as_command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 def ends_of(parts):
@@ -1104,6 +1207,21 @@ def test_q3_4_a_killed_part_is_noticed(build, clock):
         with pytest.raises(RuntimeError, match="[Pp]art 1 "):
             pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
         assert 7800 <= clock.now <= 7802
+    finally:
+        part.kill()
+        part.communicate()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_part_that_is_stopped_ends_in_order(build, signum):
+    """The launcher stops the others with SIGTERM when one fails. After that no file says that they may still run."""
+    part = start_part(build, "1/2", 600, "", "as a command")
+    try:
+        assert part.stdout.readline() == "loading\n"
+        assert (build.out / "work_p1" / "alive").read_text()
+        part.send_signal(signum)
+        assert part.wait(30) == 128 + signum
+        assert (build.out / "work_p1" / "alive").read_text() == ""
     finally:
         part.kill()
         part.communicate()
