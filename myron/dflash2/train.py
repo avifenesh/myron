@@ -19,9 +19,9 @@ Each step:
      The held-out rows are whole conversations (agent sessions, where the shard names them), and
      every domain gives its share. Each checkpoint keeps digests of its conversations in
      row_split.npz. A run that starts from it keeps its held-out rows and holds out none that it was
-     trained on. A checkpoint from before 2026-12-31 has no such file: repeat the command that made
-     it with --record-split to write one. That does not work for one that was trained with the code
-     of 2026-12-30, which drew the held-out rows in another way.
+     trained on. A checkpoint from before 2026-12-31 has no such file. To write one, repeat the
+     command that made it with --record-split and the number of training rows in its log. That works
+     for a run from before 2026-12-30. The code of that day drew the held-out rows in another way.
 """
 
 from __future__ import annotations
@@ -123,7 +123,8 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
                     resp = resp[: max_len - p0]
                     counts["truncated"] += 1
                 rows.append({"ids": r["prompt_ids"] + resp, "p0": p0, "thinking": bool(r["thinking"]),
-                             "domain": r.get("domain"), "group": group})
+                             "domain": r.get("domain"), "group": group, "truncated": truncated,
+                             "length_cut": cut and not truncated})
     for r in rows:
         if calls := sessions.get(r["group"]):
             r["group"] = max(calls, key=lambda c: (calls[c], c))
@@ -132,6 +133,24 @@ def load_rows(pattern: str, max_len: int, keep_length_cut: bool = False) -> tupl
     if counts["read"] == 0:
         raise FileNotFoundError(f"no regen rows matched --data {pattern!r}")
     return rows, counts
+
+
+def rows_of_earlier_run(rows: list[dict], trained: int, held: int, keep_length_cut: bool) -> list[dict]:
+    """The rows of a run from before 2026-12-30 that trained on `trained` rows and held out `held`.
+
+    `rows` are all rows that load_rows gives with keep_length_cut. Until 2026-12-26 it left out the rows over max_len and
+    kept every row that stopped at the regen cap. One row more or less changes the whole draw.
+    """
+    later = [r for r in rows if keep_length_cut or not r["length_cut"]]
+    earlier = [r for r in rows if not r["truncated"]]
+    counts = f"{len(later) - held} training rows since 26 December and {len(earlier) - held} before"
+    if trained + held not in (len(later), len(earlier)):
+        raise ValueError(f"--record-split {trained}: with this data and these options a run had {counts}. It needs the "
+                         "command of the run, its data and the number of rows in its log")
+    if len(later) == len(earlier) and later != earlier:
+        raise ValueError(f"--record-split {trained}: a run had {counts}. They are not the same rows, so both are possible "
+                         "and nothing can be recorded")
+    return later if len(later) == trained + held else earlier
 
 
 def split_held(rows: list[dict], n: int, rng: random.Random, start: RowSplit) -> tuple[list[dict], list[dict]]:
@@ -523,32 +542,35 @@ def main() -> None:
     ap.add_argument("--memra-ckpt", default="")
     ap.add_argument("--memra-env", default="", help="space-separated KEY=VALUE serving env for the teacher")
     ap.add_argument("--memra-dir", default="/dev/shm/d2teacher")
-    ap.add_argument("--record-split", action="store_true",
+    ap.add_argument("--record-split", type=int, metavar="ROWS",
                     help=f"repeat the command of a run from before 2026-12-30 with this flag to write {SPLIT_FILE} "
-                         "into the checkpoints in its --out; nothing is trained")
+                         "into the checkpoints in its --out; nothing is trained. ROWS is the number of training rows in "
+                         "its log: 1840 for \"[d2] rows 1840 held 160\"")
     args = ap.parse_args()
+    recording = args.record_split is not None
 
     from safetensors.torch import load_file, save_file
 
     out = Path(args.out)
-    if not args.record_split:
+    if not recording:
         out.mkdir(parents=True, exist_ok=True)
     cfg = D2Config.from_json(Path(args.init) / "config.json")
     if not getattr(cfg, "causal", True):
         raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
-    rows, row_counts = load_rows(args.data, args.max_len, args.keep_length_cut)
+    rows, row_counts = load_rows(args.data, args.max_len, args.keep_length_cut or recording)
     print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
           flush=True)
     rng = random.Random(args.seed)
     start = RowSplit.of_checkpoint(args.init)
-    if args.record_split:
-        rng.shuffle(rows)
+    if recording:
         n = args.eval_rows
+        rows = rows_of_earlier_run(rows, args.record_split, n, args.keep_length_cut)
+        rng.shuffle(rows)
         start.with_run((r["group"] for r in rows[:n]), (r["group"] for r in rows[n:])).save_to_earlier_run(out)
         return
     if start.gap:
         print(f"[d2] Warning: the held-out rows can be rows that the --init weights were trained on, and tau is then too "
-              f"high: {start.gap}. If this trainer made it, repeat its command with --record-split first", flush=True)
+              f"high: {start.gap}. If this trainer made it, see --record-split", flush=True)
     held, rows = split_held(rows, args.eval_rows, rng, start)
     if len(start.trained) and len(held) < args.eval_rows:
         print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: the --init weights were trained on others, "

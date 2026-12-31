@@ -19,7 +19,8 @@ validated on conversations that it was trained on.
 
 A checkpoint from before 2026-12-31 has no such file. A run that starts from one holds rows out by position, as the run
 that made it did: with the same corpus and options these are the same rows. Before a run on another corpus, repeat the
-command that made the checkpoint with `--record-split`, which writes the file.
+command that made the checkpoint with `--record-split`, which writes the file. It refuses when the checkpoint names other
+numbers of validation rows.
 """
 
 from __future__ import annotations
@@ -496,6 +497,11 @@ def record_split(split: RowSplit, out_dir: Path, val_rows: list[Row]) -> None:
                 "the options of the run that made the checkpoint"
             )
     split.save_to_earlier_run(out_dir)
+    print(
+        "This is the split of that run only if the log of that run has the same \"Tokenized valid=\" line: one row more or "
+        "less changes the whole draw",
+        flush=True,
+    )
 
 
 class TeacherFeatureCapture:
@@ -1747,7 +1753,8 @@ def main() -> None:
             "--grad-accum-steps 1 on one GPU."
         )
 
-    from vllm import LLM
+    if not args.record_split:
+        from vllm import LLM  # here, so that a run without vLLM stops before it reads the corpus
 
     dp_pg = None
     if args.dp_world_size > 1:

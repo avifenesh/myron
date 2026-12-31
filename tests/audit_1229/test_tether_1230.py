@@ -25,6 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -856,12 +857,14 @@ def test_a_start_from_before_the_change_keeps_its_validation_rows(tether, tmp_pa
         assert str(tmp_path / "old") in warning and "--record-split" in warning
 
 
-def test_the_split_of_an_earlier_run_can_be_recorded(tether, tmp_path):
+def test_the_split_of_an_earlier_run_can_be_recorded(tether, monkeypatch, tmp_path):
     domain = lambda n: "math" if n % 3 else "prose"
     old = tether.before(range(700), "old", domain=domain)
-    tether.llm.reset_mock()
-    assert "Tokenized valid=700 (train=665, val=35" in tether(range(700), "old", "--record-split", domain=domain).said
-    assert not tether.llm.called and all((d / "row_split.npz").is_file() for d in (tmp_path / "old").iterdir())
+    with monkeypatch.context() as without_vllm:
+        without_vllm.setitem(sys.modules, "vllm", None)
+        said = tether(range(700), "old", "--record-split", domain=domain).said
+    assert "Tokenized valid=700 (train=665, val=35" in said and "the log of that run" in said
+    assert all((d / "row_split.npz").is_file() for d in (tmp_path / "old").iterdir())
     again = tether(range(700), "again", "--warm-start-v2", tmp_path / "old" / "best", domain=domain)
     assert set(again.validated) == set(old.validated) and not again.warnings
     second = tether(range(1400), "second", "--warm-start-v2", tmp_path / "old" / "best", domain=domain)
@@ -1095,7 +1098,7 @@ class _DFlash2:
                                warnings=[line for line in said.splitlines() if "Warning" in line])
 
     def before(self, rows, out, n=160, seed=20261220):
-        """What a run before 2026-12-30 validated and trained on. It shuffled the rows and held out the first n."""
+        """What a run before 2026-12-30 validated and trained on. It shuffled its rows and held out the first n."""
         from safetensors.torch import save_file
 
         rows = list(rows)
@@ -1163,7 +1166,7 @@ def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
 def test_dflash2_records_the_split_of_an_earlier_run(dflash2, tmp_path):
     dflash2.before(dflash2.singles(range(2000)), "run")
     dflash2.monkeypatch.delattr(dflash2.mod, "Teacher")
-    said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split").said
+    said = dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840).said
     assert "trained on 1840 conversations, validated on 160" in said
     assert sorted(p.name for p in (tmp_path / "run").iterdir()) == ["best", "last"]
     dflash2.monkeypatch.undo()
@@ -1171,15 +1174,56 @@ def test_dflash2_records_the_split_of_an_earlier_run(dflash2, tmp_path):
 
 def test_dflash2_goes_on_from_an_earlier_run_that_was_recorded(dflash2, tmp_path):
     old = dflash2.before(dflash2.singles(range(2000)), "run")
-    dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split")
+    dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840)
     record = (tmp_path / "run" / "best" / "row_split.npz").read_bytes()
     second = dflash2(dflash2.singles(range(3000)), "run/best", "second")
     assert set(old.validated) <= set(second.validated) and not set(second.validated) & set(old.trained)
-    dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", "--seed", 5)
+    dflash2(dflash2.singles(range(2000)), "old", "run", "--record-split", 1840, "--seed", 5)
     assert (tmp_path / "run" / "best" / "row_split.npz").read_bytes() == record
     with pytest.raises(FileNotFoundError, match="nothing-here"):
-        dflash2(dflash2.singles(range(2000)), "old", "nothing-here", "--record-split")
+        dflash2(dflash2.singles(range(2000)), "old", "nothing-here", "--record-split", 1840)
     assert not (tmp_path / "nothing-here").exists()
+
+
+def _rows_of_every_length(dflash2, cut, long):
+    """2,000 rows, of which `cut` stopped at the regen cap and `long` do not fit in 64 tokens."""
+    rows = dflash2.singles(range(2000))
+    for row in rows[100:100 + cut]:
+        row["finish"] = "length"
+    for row in rows[1000:1000 + long]:
+        row["response_ids"] = [9] * 100
+    return rows
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("made", ["on 21 December", "on 27 December"])
+def test_dflash2_records_the_rows_that_the_loader_of_that_day_kept(dflash2, tmp_path, made, keep):
+    """Until 26 December the loader left out rows over --max-len and kept those that stopped at the regen cap."""
+    rows = _rows_of_every_length(dflash2, cut=100, long=200)
+    if made == "on 21 December":
+        kept = [r for r in rows if len(r["response_ids"]) < 100]
+    else:
+        kept = [r for r in rows if keep or r["finish"] == "stop"]
+    old = dflash2.before(kept, "run")
+    flags = ["--max-len", 64, *(["--keep-length-cut"] if keep else [])]
+    dflash2(rows, "old", "run", "--record-split", len(kept) - 160, *flags)
+    digests = {r["prompt_ids"][2] - 1000: dflash2.mod.conversation(r["prompt_ids"]) for r in rows}
+    for name in ("best", "last"):
+        with np.load(tmp_path / "run" / name / "row_split.npz") as record:
+            assert set(record["trained"].tolist()) == {digests[n] for n in old.trained}
+            assert set(record["validation"].tolist()) == {digests[n] for n in old.validated}
+
+
+@pytest.mark.parametrize("cut, long, trained, message", [
+    (100, 200, 1739, "1740.*1640"),  # neither loader keeps that many
+    (150, 150, 1690, "both"),  # both do, but not the same rows
+])
+def test_dflash2_refuses_to_record_a_run_that_had_other_rows(dflash2, tmp_path, cut, long, trained, message):
+    rows = _rows_of_every_length(dflash2, cut, long)
+    dflash2.before(rows, "run")
+    with pytest.raises(ValueError, match=message):
+        dflash2(rows, "old", "run", "--record-split", trained, "--max-len", 64)
+    assert not list((tmp_path / "run").glob("*/row_split.npz"))
 
 
 def _sessions(dflash2, numbers, side_call=None):
