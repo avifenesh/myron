@@ -631,6 +631,33 @@ def test_parquet_is_not_opened_with_the_vulnerable_brotli_decoder(
         assert hit.startswith(f"{name}:0:not_scanned:Parquet data, and pyarrow ") and "CVE-2026-111497" in hit
 
 
+def test_parquet_with_a_zip_in_its_first_cell_is_opened_as_parquet(tmp_path: Path) -> None:
+    # Such as a .docx: the header of the zip is in the first bytes of the file, and its directory near the end.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    document = _zip({"document.bin": np.random.default_rng(0).bytes(6000)})
+    table = pa.table({"file": [document], "text": ["ok " * 2000 + HF]})
+    pq.write_table(table, tmp_path / "docs.parquet", compression="zstd")
+    raw = (tmp_path / "docs.parquet").read_bytes()
+    assert b"PK\x03\x04" in raw[:512] and HF.encode() not in raw
+    assert scan_for_secrets(tmp_path, use_scrump=False) == (False, ["docs.parquet:1:huggingface_token (rows)"])
+
+
+@pytest.mark.parametrize("magic", [b"PAR1", b"PARE"], ids=["plain", "encrypted_footer"])
+def test_parquet_that_cannot_be_opened_fails_the_scan_under_any_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, magic: bytes
+) -> None:
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    ds = _dir(tmp_path, {"part-0": magic + bytes(20) + _zip({"ok.txt": b"ok"}) + bytes(100) + magic})
+    clean, hits = scan_for_secrets(ds, use_scrump=False)
+    assert not clean and len(hits) == 1 and hits[0].startswith("part-0:0:not_scanned:"), hits
+
+
+def test_text_that_starts_like_an_encrypted_parquet_file_is_read_as_text(tmp_path: Path) -> None:
+    ds = _dir(tmp_path, {"tree.csv": b"PARENT,CHILD\na,b\n", "job.env": f"PARENT=1\nHF_TOKEN={HF}\n".encode()})
+    assert scan_for_secrets(ds, use_scrump=False) == (False, ["job.env:2:huggingface_token"])
+
+
 def test_parquet_rows_are_read(tmp_path: Path) -> None:
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")

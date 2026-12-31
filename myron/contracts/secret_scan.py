@@ -627,13 +627,14 @@ class _Scan:
         # An empty tar file is all zeros.
         if _is_tar(head) or (suffix == ".tar" and head == bytes(tarfile.BLOCKSIZE)):
             self._scan_tar(stream, rel, member, depth)
-        elif b"PK\x03\x04" in head:  # a .pyz file starts with the name of its interpreter
-            with self._scan_as_it_is(stream, rel, member) as file:
-                self._scan_zip(file, rel, member, depth)
-        elif head.startswith(b"PAR1"):
+        # Before zip: the first cell can be one, such as a .docx. PARE is an encrypted footer, or text such as PARENT.
+        elif head.startswith(b"PAR1") or (head.startswith(b"PARE") and _NOT_TEXT_RE.search(head)):
             # snappy and LZ4 store long values, such as images, in pieces of text that scrump takes for keys.
             with self._scan_as_it_is(stream, rel, member, scrump=False) as file:
                 self._scan_parquet(file, rel, member)
+        elif b"PK\x03\x04" in head:  # a .pyz file starts with the name of its interpreter
+            with self._scan_as_it_is(stream, rel, member) as file:
+                self._scan_zip(file, rel, member, depth)
         elif head.startswith(b"SQLite format 3\x00"):
             with self._scan_as_it_is(stream, rel, member) as file:  # deleted rows
                 self._scan_sqlite(file, rel, member)
