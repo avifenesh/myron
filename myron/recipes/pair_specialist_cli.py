@@ -36,9 +36,12 @@ def _parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="Search, train and score the arms on every fold, on one card")
     r.add_argument("--model", required=True)
     r.add_argument("--share", type=float, default=1.0, help="of the training pairs, for a learning curve")
-    g = sub.add_parser("grid", help="'run' for every model, share and fold, one process per free card")
-    g.add_argument("--models", type=_words, required=True)
-    g.add_argument("--shares", type=_floats, default=(1.0,))
+    r.add_argument("--pairs", type=Path, required=True,
+                   help="JSONL of {pair, fold, component, a, b}; other fields come back in the scores")
+    r.add_argument("--arms", type=_words, default=("ce", "dpo", "classifier"))
+    g = sub.add_parser("grid", help="'run' for blocks of pairs, models, arms and shares, on every free card")
+    g.add_argument("--block", nargs=4, action="append", required=True, metavar=("PAIRS", "MODELS", "ARMS", "SHARES"),
+                   help="comma lists; every combination of a block is run, and blocks go in the order given")
     g.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     for r in (r, g):
         _run_options(r)
@@ -56,13 +59,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _run_options(r: argparse.ArgumentParser) -> None:
-    r.add_argument("--pairs", type=Path, required=True,
-                   help="JSONL of {pair, fold, component, a, b}; other fields come back in the scores")
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--folds", type=_words, default=(),
                    help=f"held-out folds, default all of them; '{FULL}' trains on every pair and keeps the weights")
     r.add_argument("--seeds", type=_words, default=("0",), help="they share a search, which is seed 0's")
-    r.add_argument("--arms", type=_words, default=("ce", "dpo", "classifier"))
     r.add_argument("--train", choices=("lora", "full"), default="lora", help="adapters or every weight")
     r.add_argument("--rank", type=int, default=64)
     r.add_argument("--max-text-tokens", type=int, default=1024)
@@ -72,7 +72,8 @@ def _run_options(r: argparse.ArgumentParser) -> None:
     r.add_argument("--epochs", type=int, default=4, help="the most; the search picks how many")
     r.add_argument("--lrs", type=_floats, default=(), help="where the search starts; default: 6 rates, 50-fold")
     r.add_argument("--betas", type=_floats, default=())
-    r.add_argument("--screen-pairs", type=int, default=400, help="every rate first runs on at most so many pairs")
+    r.add_argument("--first-part", type=float, default=1 / 3, help="the share of its steps that every rate runs")
+    r.add_argument("--keep", type=int, default=2, help="how many rates run the rest")
     r.add_argument("--save", action="store_true", help="keep the weights of every fold")
 
 
@@ -112,72 +113,138 @@ def _free_cards() -> list[str]:
     return [card.strip() for card, used in (line.split(",") for line in lines) if int(used) < 500]
 
 
+CONFIG = ("train", "rank", "max_text_tokens", "max_tokens", "margin", "anchor", "epochs", "first_part", "keep", "lrs",
+          "betas")
+
+
+def _settings(args: argparse.Namespace, model: str, pairs: Path, arms: Sequence[str], share: float) -> dict[str, Any]:
+    """What must be the same for finished files to count."""
+    from myron.recipes.pair_specialist import PairConfig
+
+    config = PairConfig(arms=tuple(arms), **{k: getattr(args, k) for k in CONFIG})
+    return {"model": str(model), "share": share, "config": json.loads(json.dumps(asdict(config))),
+            "pairs_sha256": hashlib.sha256(pairs.read_bytes()).hexdigest()}
+
+
+def _finished(path: Path, settings: dict[str, Any]) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    got = json.loads(path.read_text(encoding="utf-8"))
+    if any(got["settings"].get(k) != v for k, v in settings.items()):
+        raise ValueError(f"{path} is from other settings or pairs; use another --out")
+    return got
+
+
 def _grid(args: argparse.Namespace) -> dict[str, Any]:
-    """Whole data first, so that the learning curve comes last. A finished fold is not run again."""
+    """A job is one seed of one fold. The first seed's job searches, and the other seeds wait for what it found.
+
+    A free card takes the first job that can start, so a later block fills the cards that an earlier one leaves idle.
+    A cell is one block's model, share and pairs. When its last job ends, its scores and grid.json are written."""
     import time
 
-    pairs = _jsonl(args.pairs)
-    folds = args.folds or tuple(sorted({str(r["fold"]) for r in pairs}))
-    homes = {(m, s): args.out / Path(m).name / f"share_{s:g}"
-             for s in sorted(args.shares, reverse=True) for m in args.models}
-    if len(set(homes.values())) != len(homes):
-        raise ValueError("two models have the same directory name, or a share is there twice")
-    passed = [x for k in ("pairs", "train", "rank", "max_text_tokens", "max_tokens", "margin", "anchor", "epochs",
-                          "screen_pairs") for x in (f"--{k.replace('_', '-')}", str(getattr(args, k)))]
-    passed += [x for k in ("seeds", "arms", "lrs", "betas") if getattr(args, k)
-               for x in (f"--{k}", ",".join(map(str, getattr(args, k))))]
+    cells: dict[Path, dict[str, Any]] = {}
+    jobs: list[dict[str, Any]] = []
+    passed = [x for k in CONFIG if (v := getattr(args, k)) != ()
+              for x in (f"--{k.replace('_', '-')}", ",".join(map(str, v)) if isinstance(v, tuple) else str(v))]
     passed += ["--save"] if args.save else []
-    program = [sys.executable, "-m", "myron.cli", "pair-specialist", "run"]
-    waiting = [(home, fold, [*program, "--model", m, "--share", str(s), "--folds", fold, "--out", str(home), *passed])
-               for (m, s), home in homes.items() for fold in folds]
+    for pairs, models, arms, shares in args.block:
+        begin, rest = [], []
+        for share in _floats(shares):
+            for model in _words(models):
+                for path in map(Path, _words(pairs)):
+                    kind = "+".join(_words(arms))
+                    home = args.out / path.stem / Path(model).name / f"share_{share:g}" / kind
+                    if home in cells:
+                        raise ValueError(f"two cells have the directory {home}")
+                    folds = args.folds or tuple(sorted({str(r["fold"]) for r in _jsonl(path)}))
+                    settings = _settings(args, model, path, _words(arms), share)
+                    cells[home] = {"pairs": path.stem, "name": f"{Path(model).name}/{share:g}", "left": 0,
+                                   "scored": any(f != FULL for f in folds)}
+                    command = [sys.executable, "-m", "myron.cli", "pair-specialist", "run", "--model", model,
+                               "--pairs", str(path), "--arms", arms, "--share", str(share), "--out", str(home), *passed]
+                    for fold in folds:
+                        search = home / f"fold_{fold}_search.json"
+                        _finished(search, settings)
+                        for n, seed in enumerate(args.seeds):
+                            if _finished(home / f"fold_{fold}_seed_{seed}.json", settings) is not None:
+                                continue
+                            cells[home]["left"] += 1
+                            (rest if n else begin).append({
+                                "home": home, "log": home / f"fold_{fold}_seed_{seed}.log", "search": search,
+                                "command": [*command, "--folds", fold, "--seeds", seed]})
+        # Without the first seed's job, the first of the others searches.
+        started = {j["search"] for j in begin}
+        for job in list(rest):
+            if job["search"] not in started and not job["search"].exists():
+                started.add(job["search"])
+                rest.remove(job)
+                begin.append(job)
+        jobs += [{**j, "searches": True} for j in begin] + [{**j, "searches": False} for j in rest]
     if args.dry_run:
-        return {"jobs": len(waiting), "commands": [command for *_, command in waiting]}
+        return {"jobs": len(jobs), "commands": [j["command"] for j in jobs]}
     cards = _free_cards()
     if not cards:
         raise RuntimeError("no card is free")
-    jobs, running, failed = len(waiting), {}, []
+    count, waiting, running, failed = len(jobs), jobs, {}, []
+    report: dict[str, Any] = {"cells": {}, "refused": {}}
+    for home, cell in cells.items():
+        if not cell["left"]:
+            _finish_cell(args.out, home, cell, report)
     try:
         while waiting or running:
             for card in cards:
-                if card not in running and waiting:
-                    home, fold, command = waiting.pop(0)
-                    home.mkdir(parents=True, exist_ok=True)
-                    path = home / f"fold_{fold}.log"
-                    env = {**os.environ, "CUDA_VISIBLE_DEVICES": card}
-                    with path.open("a", encoding="utf-8") as log:
-                        running[card] = path, subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
-            for card, (path, process) in list(running.items()):
-                if process.poll() is not None:
-                    del running[card]
-                    if process.returncode:
-                        failed.append(str(path))
-                    left = len(waiting) + len(running)
-                    print(json.dumps({"log": str(path), "exit": process.returncode, "left": left}), flush=True)
-            time.sleep(0.5)
+                job = next((j for j in waiting if j["searches"] or j["search"].exists()), None)
+                if card in running or job is None:
+                    continue
+                waiting.remove(job)
+                job["home"].mkdir(parents=True, exist_ok=True)
+                env = {**os.environ, "CUDA_VISIBLE_DEVICES": card}
+                with job["log"].open("a", encoding="utf-8") as log:
+                    running[card] = job, subprocess.Popen(job["command"], env=env, stdout=log, stderr=subprocess.STDOUT)
+            ended = [(card, *x) for card, x in running.items() if x[1].poll() is not None]
+            for card, job, process in ended:
+                del running[card]
+                if process.returncode:
+                    failed.append(str(job["log"]))
+                    if not job["search"].exists():  # The other seeds would wait for ever.
+                        lost = [j for j in waiting if j["search"] == job["search"]]
+                        failed += [str(j["log"]) for j in lost]
+                        waiting = [j for j in waiting if j["search"] != job["search"]]
+                else:
+                    cells[job["home"]]["left"] -= 1
+                print(json.dumps({"log": str(job["log"]), "exit": process.returncode,
+                                  "left": len(waiting) + len(running)}), flush=True)
+            for home in dict.fromkeys(job["home"] for _, job, _ in ended):
+                if not cells[home]["left"]:
+                    _finish_cell(args.out, home, cells[home], report)
+            if not ended:
+                time.sleep(0.5)
     finally:
         for _, process in running.values():
             process.terminate()
     if failed:
-        raise RuntimeError(f"{len(failed)} of {jobs} jobs failed; the same command runs only those again: {failed}")
-    table, merged, refused = {}, {}, {}
-    for home in homes.values():
-        for f in sorted(home.glob("fold_*_search.json")):
-            if got := json.loads(f.read_text(encoding="utf-8"))["refused"]:
-                refused[str(f)] = got
-    if held := [f for f in folds if f != FULL]:
-        for (m, s), home in homes.items():
-            name = f"{Path(m).name}/{s:g}"
-            _combine(argparse.Namespace(out=home, draws=1000))
-            summary = json.loads((home / "summary.json").read_text(encoding="utf-8"))
-            table[name] = {k: v["auc"] for k, v in summary["ensemble"].items() if k in SCORES}
-            for line in _jsonl(home / "ensemble.jsonl"):
-                known = {k: v for k, v in line.items() if k not in (*SCORES, *PARTS, *CHANCES, "seeds")}
-                row = merged.setdefault((str(line["pair"]), line["side"]), known)
-                row |= {f"{name}/{k}": line[k] for k in (*SCORES, *CHANCES) if k in line}
-        _write(args.out / "out_of_fold.jsonl",
-               "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in merged.values()))
-        _write(args.out / "grid.json", json.dumps({"folds": held, "auc": table, "refused": refused}, indent=1) + "\n")
-    return {"jobs": jobs, "cards": cards, "auc": table, "refused": {k: sorted(v) for k, v in refused.items()}}
+        raise RuntimeError(f"{len(failed)} of {count} jobs failed; the same command runs only those again: {failed}")
+    return {"jobs": count, "cards": cards, "cells": report["cells"],
+            "refused": {k: sorted(v) for k, v in report["refused"].items()}}
+
+
+def _finish_cell(out: Path, home: Path, cell: dict[str, Any], report: dict[str, Any]) -> None:
+    """Combine the seeds of a cell, add it to grid.json and to the scores of its pairs."""
+    for f in sorted(home.glob("fold_*_search.json")):
+        if got := json.loads(f.read_text(encoding="utf-8"))["refused"]:
+            report["refused"][str(f)] = got
+    if cell["scored"]:
+        _combine(argparse.Namespace(out=home, draws=1000))
+        summary = json.loads((home / "summary.json").read_text(encoding="utf-8"))["ensemble"]
+        report["cells"][str(home.relative_to(out))] = {k: v for k, v in summary.items() if k in SCORES}
+        path = out / cell["pairs"] / "out_of_fold.jsonl"
+        rows = {(str(x["pair"]), x["side"]): x for x in (_jsonl(path) if path.exists() else ())}
+        for line in _jsonl(home / "ensemble.jsonl"):
+            known = {k: v for k, v in line.items() if k not in (*SCORES, *PARTS, *CHANCES, "seeds")}
+            row = rows.setdefault((str(line["pair"]), line["side"]), known)
+            row |= {f"{cell['name']}/{k}": line[k] for k in (*SCORES, *CHANCES) if k in line}
+        _write(path, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows.values()))
+    _write(out / "grid.json", json.dumps(report, indent=1) + "\n")
 
 
 def _run(args: argparse.Namespace) -> dict[str, Any]:
@@ -197,34 +264,22 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         take_share,
     )
 
-    names = ("arms", "train", "rank", "max_text_tokens", "max_tokens", "margin", "anchor", "epochs", "lrs", "betas",
-             "screen_pairs")
-    config = PairConfig(**{k: getattr(args, k) for k in names})
     if not 0 < args.share <= 1:
         raise ValueError("--share must be above 0 and at most 1")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     start = start_tokens(tokenizer)
+    settings = _settings(args, args.model, args.pairs, args.arms, args.share) | {"start": start}
+    config = PairConfig(**settings["config"])
     texts = encode_pairs(_jsonl(args.pairs), tokenizer, start, config.max_text_tokens)
     folds = np.array([str(r["fold"]) for r in texts.records])
     chosen = args.folds or tuple(sorted(set(folds)))
     if unknown := set(chosen) - set(folds) - {FULL}:
         raise ValueError(f"no pair is in folds {sorted(unknown)}")
-    settings = {"model": str(args.model), "start": start, "share": args.share,
-                "config": json.loads(json.dumps(asdict(config))),
-                "pairs_sha256": hashlib.sha256(args.pairs.read_bytes()).hexdigest()}
     args.out.mkdir(parents=True, exist_ok=True)
     model, done = None, []
 
-    def finished(path: Path) -> dict[str, Any] | None:
-        if not path.exists():
-            return None
-        got = json.loads(path.read_text(encoding="utf-8"))
-        if got["settings"] != settings:
-            raise ValueError(f"{path} is from other settings or pairs; use another --out")
-        return got
-
     for fold in chosen:
-        left = [int(s) for s in args.seeds if finished(args.out / f"fold_{fold}_seed_{s}.json") is None]
+        left = [int(s) for s in args.seeds if _finished(args.out / f"fold_{fold}_seed_{s}.json", settings) is None]
         if not left:
             continue
         model = model or _load(args.model, config)
@@ -234,7 +289,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"every pair is in fold {fold}; nothing is left to train on")
         train = take_share(texts, train, args.share)
         searched = args.out / f"fold_{fold}_search.json"
-        search = finished(searched)
+        search = _finished(searched, settings)
         if search is None:
             run = PairRun(model, texts, 0)
             search = {"settings": settings, **run.choose(train), "gates": run.gates, "timing": _speeds(run.timing)}

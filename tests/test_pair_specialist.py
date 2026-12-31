@@ -119,12 +119,12 @@ def test_packed_gradients_match_plain_fp32(monkeypatch, train, tie):
 def test_the_reference_is_read_once(monkeypatch):
     model, texts = make(epochs=2)
     run, pairs = ps.PairRun(model, texts, 0), np.arange(12)
-    states = run.ce(pairs, 1e-3, 1)[0]
+    states = run.ce(pairs, 1e-3, 1)
     refs = run.references(states, pairs, 20.0)
     reads = []
     real = model.read
     monkeypatch.setattr(model, "read", lambda *a: (reads.append(1), real(*a))[1])
-    after, _ = run.dpo(states, refs, pairs, 1e-3, 20.0, 2)
+    after = run.dpo(states, refs, pairs, 1e-3, 20.0, 2)
     assert not reads
     assert any(not torch.equal(a, b) for a, b in zip(after[0], states[0], strict=True))
     # At the start the policy is its reference, so the loss is that of a margin of 0.
@@ -134,17 +134,57 @@ def test_the_reference_is_read_once(monkeypatch):
     assert torch.allclose(loss, torch.full((4,), 2 * np.log(2.0)).float(), atol=1e-3)
 
 
-def test_the_search_goes_on_past_an_end_that_wins():
-    search, seen = ps.Search(), []
+@pytest.mark.parametrize("arm", ps.ARMS)
+def test_a_paused_run_ends_where_an_unbroken_one_does(arm):
+    model, texts = make(epochs=3)
+    run, pairs = ps.PairRun(model, texts, 0), np.arange(16)
+    read = ps.both_texts(np.arange(16, 24)).reshape(-1)
+    states = run.ce(pairs, 1e-3, 1)
+    sides = {"ce": lambda: run._ce_sides(pairs), "classifier": lambda: run._classifier_sides(pairs),
+             "dpo": lambda: run._dpo_sides(states, run.references(states, np.arange(24), 20.0), pairs, 20.0)}[arm]()
+    want = [run._train(arm, sides[:1], 3e-3, stop)[0] for stop in (1, 2, 3)]
+    trials = [run._trial(arm, sides[:1], lr, read, lambda x: x) for lr in (3e-3, 1e-3)]
+    first = [next(t)[0] for t in trials]  # The other run trains between the two parts.
+    curve = next(trials[0])
+    assert not np.array_equal(*first) and len(curve) == 3
+    assert all(torch.equal(a, b) for a, b in zip(model.state(), want[2], strict=True))
+    if arm == "ce":  # And the curve holds what stopping after each epoch gives.
+        for state, scores in zip(want, curve, strict=True):
+            model.load(state)
+            assert np.array_equal(sides[0].read(read), scores)
 
-    def attempt(lr):
-        seen.append(lr)
-        top = -abs(np.log10(lr) + 1)
-        return [(0.9, top - 1), (0.9, top), (0.8, top + 9)]  # The AUC decides, and the separation between equal ones.
 
-    best = search.run("lr", (1e-4, 1e-3, 1e-2), attempt, arm="ce")
-    assert seen == pytest.approx([1e-4, 1e-3, 1e-2, 1e-1, 1.0])
-    assert best["lr"] == pytest.approx(0.1) and best["epochs"] == 2 and len(search.table) == 5
+def test_the_search_halves_and_goes_on_past_an_end_that_wins():
+    is_a, log = np.arange(8) % 2 == 0, []
+
+    def trials(top, early=lambda lr: 0.0):
+        """The best rate is `top`, and the first part of the steps sees it moved by `early`."""
+        def start(lr):
+            def scores(gain):
+                return np.where(is_a, gain, 0.0) + np.arange(8) * 1e-3
+            log.append(("first", round(np.log10(lr), 6)))
+            yield [scores(9 - abs(np.log10(lr) - top) + early(lr))]
+            log.append(("rest", round(np.log10(lr), 6)))
+            yield [scores(4 - abs(np.log10(lr) - top)), scores(9 - abs(np.log10(lr) - top)), scores(1)]
+        return start
+
+    grid = (1e-6, 1e-5, 1e-4, 1e-3)
+    best = ps.Search(is_a).run("lr", grid, trials(-5), arm="ce")
+    assert best["lr"] == 1e-5 and best["epochs"] == 2 and not best["at_an_end"]
+    assert [x for x in log if x[0] == "rest"] == [("rest", -5), ("rest", -6)] and len(log) == 6
+    # An end that wins the first part is passed at once, up to twice.
+    log.clear()
+    search = ps.Search(is_a)
+    best = search.run("lr", grid, trials(-1), arm="ce")
+    assert best["lr"] == pytest.approx(0.1) and best["at_an_end"]
+    assert [x for x in log if x[0] == "rest"] == [("rest", -1), ("rest", -2)] and len(search.table) == 6
+    assert search.kept["ce"][0] == (best["auc"], best["separation"])
+    # One that wins only at the end is passed as well.
+    log.clear()
+    best = ps.Search(is_a).run("lr", grid, trials(-2, lambda lr: -3.0 * (lr > 5e-4)), arm="ce", keep=4, further=2)
+    assert best["lr"] == pytest.approx(1e-2) and not best["at_an_end"] and log[-1] == ("rest", -1)
+    # Nothing runs on that is not above what is given.
+    assert ps.Search(is_a).run("lr", grid, trials(-5), further=0, above=(1.0, 1e9), arm="ce") is None
     for train in ("lora", "full"):
         lrs = ps.PairConfig(train=train).lrs
         assert len(lrs) >= 5 and max(lrs) / min(lrs) >= 30
@@ -207,45 +247,63 @@ def test_a_smaller_share_is_part_of_a_larger_one():
     assert parts[0] < parts[1] < parts[2] == set(range(24)) and [len(p) for p in parts] == [6, 12, 24]
 
 
-def test_the_grid_runs_on_free_cards_and_only_what_is_left(tmp_path, monkeypatch, capsys):
+def test_the_grid_runs_blocks_in_order_on_free_cards_and_only_what_is_left(tmp_path, monkeypatch, capsys):
     """A stand-in for 'run' writes scores. The grid deals the jobs out, stops on a failure and goes on from there."""
     worker = tmp_path / "worker.py"
     worker.write_text(
         "import json, os, sys\n"
-        "a = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
-        "out, fold = a['--out'], a['--folds']\n"
-        "open(out + '/cards', 'a').write(os.environ['CUDA_VISIBLE_DEVICES'])\n"
-        "if fold == '1' and not os.path.exists(out + '/again'):\n"
-        "    open(out + '/again', 'w').close(); sys.exit(3)\n"
-        "s = {'settings': {'share': a['--share']}}\n"
-        "json.dump({**s, 'refused': {'dpo': 1} if fold == '2' else {}}, open(f'{out}/fold_{fold}_search.json', 'w'))\n"
-        "for seed in a['--seeds'].split(','):\n"
-        "    json.dump(s, open(f'{out}/fold_{fold}_seed_{seed}.json', 'w'))\n"
-        "    f = open(f'{out}/fold_{fold}_seed_{seed}.scores.jsonl', 'w')\n"
-        "    for i in range(4):\n"
-        "        for side in 'ab':\n"
-        "            row = {'pair': f'{fold}-{i}', 'component': i, 'fold': fold, 'side': side, 'seed': int(seed)}\n"
-        "            f.write(json.dumps({**row, 'ce': float(side == 'a'), 'length': 0.0}) + '\\n')\n"
+        "from pathlib import Path\n"
+        "from myron.recipes import pair_specialist_cli as c\n"
+        "a = c._parser().parse_args(sys.argv[1:])\n"
+        "fold, seed, search = a.folds[0], a.seeds[0], a.out / f'fold_{a.folds[0]}_search.json'\n"
+        "open(a.out / 'cards', 'a').write(os.environ['CUDA_VISIBLE_DEVICES'])\n"
+        "s = {'settings': c._settings(a, a.model, a.pairs, a.arms, a.share)}\n"
+        "assert search.exists() or not (a.out / f'{fold}_searching').exists()\n"
+        "(a.out / f'{fold}_searching').touch()\n"
+        "if fold == '1' and not (a.out / 'again').exists():\n"
+        "    (a.out / 'again').touch(); (a.out / '1_searching').unlink(); sys.exit(3)\n"
+        "if not search.exists():\n"
+        "    c._write(search, json.dumps({**s, 'refused': {'dpo': 1} if fold == '2' else {}}))\n"
+        "rows = [{'pair': f'{fold}-{i}', 'component': i, 'fold': fold, 'side': side, 'seed': int(seed),\n"
+        "         'ce': float(side == 'a'), 'length': 0.0} for i in range(4) for side in 'ab']\n"
+        "c._write(a.out / f'fold_{fold}_seed_{seed}.scores.jsonl', ''.join(json.dumps(r) + '\\n' for r in rows))\n"
+        "c._write(a.out / f'fold_{fold}_seed_{seed}.json', json.dumps(s))\n"
     )
-    real = pair_specialist_cli.subprocess.Popen
-    monkeypatch.setattr(pair_specialist_cli.subprocess, "Popen",
-                        lambda command, **kw: real([command[0], str(worker), *command[5:]], **kw))
+    real, begun, seen = pair_specialist_cli.subprocess.Popen, [], []
+
+    def popen(command, **kw):
+        begun.append([command[command.index(k) + 1] for k in ("--pairs", "--model", "--arms", "--folds", "--seeds")])
+        if (tmp_path / "grid" / "grid.json").exists():
+            seen.append(set(json.loads((tmp_path / "grid" / "grid.json").read_text())["cells"]))
+        return real([command[0], str(worker), *command[4:]], **kw)
+
+    monkeypatch.setattr(pair_specialist_cli.subprocess, "Popen", popen)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
-    (tmp_path / "pairs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in make_pairs()))
-    command = ["grid", "--models", "x/small,x/large", "--shares", "0.5,1", "--seeds", "17,29", "--pairs",
-               str(tmp_path / "pairs.jsonl"), "--out", str(tmp_path / "grid")]
+    files = [tmp_path / f"{name}.jsonl" for name in ("one", "two")]
+    for f in files:
+        f.write_text("".join(json.dumps(r) + "\n" for r in make_pairs()))
+    both = ",".join(map(str, files))
+    command = ["grid", "--block", str(files[0]), "x/small", "ce,dpo", "1", "--block", both, "x/large", "ce", "1,0.5",
+               "--seeds", "17,29", "--out", str(tmp_path / "grid"), "--max-text-tokens", "288"]
     assert cli([*command, "--dry-run"]) == 0
     jobs = json.loads(capsys.readouterr().out)
-    assert jobs["jobs"] == 12 and [c[c.index("--share") + 1] for c in jobs["commands"]] == ["1.0"] * 6 + ["0.5"] * 6
-    with pytest.raises(RuntimeError, match="4 of 12"):
+    assert jobs["jobs"] == 5 * 6 and all("288" in c for c in jobs["commands"])
+    with pytest.raises(RuntimeError, match="10 of 30"):
         cli(command)
+    assert begun[0][1:] == ["x/small", "ce,dpo", "0", "17"] and {b[1] for b in begun[-6:]} == {"x/large"}
+    begun.clear()
     assert cli(command) == 0
-    assert {c for f in (tmp_path / "grid").glob("*/*/cards") for c in f.read_text()} == {"2", "3"}
+    assert len(begun) == 10 and {b[3] for b in begun} == {"1"}
+    assert {"one/small/share_1/ce+dpo"} in seen  # Its results were there before the other blocks ended.
+    assert {c for f in (tmp_path / "grid").glob("*/*/*/*/cards") for c in f.read_text()} == {"2", "3"}
     grid = json.loads((tmp_path / "grid" / "grid.json").read_text())
-    assert set(grid["auc"]) == {f"{m}/{s}" for m in ("small", "large") for s in ("0.5", "1")}
-    rows = [json.loads(x) for x in (tmp_path / "grid" / "out_of_fold.jsonl").read_text().splitlines()]
-    assert len(grid["refused"]) == 4
+    assert set(grid["cells"]) == {"one/small/share_1/ce+dpo", *(
+        f"{d}/large/share_{s}/ce" for d in ("one", "two") for s in ("1", "0.5"))}
+    assert len(grid["refused"]) == 5 and grid["cells"]["two/large/share_1/ce"]["ce"]["auc"] == 1.0
+    rows = [json.loads(x) for x in (tmp_path / "grid" / "one" / "out_of_fold.jsonl").read_text().splitlines()]
     assert len(rows) == 24 and rows[0]["small/1/ce"] == 1.0 and "large/0.5/length" in rows[0]
+    with pytest.raises(ValueError, match="other settings"):
+        cli([*command, "--anchor", "2"])
 
 
 def test_figures_and_splits():
@@ -279,7 +337,7 @@ def test_run_combine_and_score(tmp_path, monkeypatch, capsys, train):
     out = tmp_path / "out"
     command = ["run", "--model", str(tmp_path / "base"), "--pairs", str(tmp_path / "pairs.jsonl"), "--out", str(out),
                "--train", train, "--rank", "4", "--max-tokens", "200", "--max-text-tokens", "30", "--epochs", "2",
-               "--lrs", "0.003,0.01", "--betas", "20", "--screen-pairs", "9"]
+               "--lrs", "0.003,0.01", "--betas", "20,40"]
     assert cli([*command, "--seeds", "0,1"]) == 0
     lines = [json.loads(x) for x in (out / "fold_1_seed_0.scores.jsonl").read_text().splitlines()]
     assert {x["pair"] for x in lines} == {r["pair"] for r in records if r["fold"] == 1} and len(lines) == 24
@@ -291,7 +349,9 @@ def test_run_combine_and_score(tmp_path, monkeypatch, capsys, train):
     report = json.loads((out / "fold_1_seed_0.json").read_text())
     search = json.loads((out / "fold_1_search.json").read_text())
     assert search["picks"] == report["picks"] == json.loads((out / "fold_1_seed_1.json").read_text())["picks"]
-    assert {r["pairs"] for r in search["table"]} == {10, search["train_pairs"]}  # A few pairs first, then all.
+    for arm in ps.ARMS:
+        rates = [r for r in search["table"] if r["arm"] == arm and r.get("beta") != 20]
+        assert len(rates) >= 2 and any("curve" in r for r in rates)
     assert set(search["picks"]) == set(report["gates"]) == set(report["timing"]) == set(ps.ARMS)
     capsys.readouterr()
     assert cli(command) == 0 and json.loads(capsys.readouterr().out)["done"] == []  # Finished folds stay.

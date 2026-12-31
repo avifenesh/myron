@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -68,7 +68,8 @@ class PairConfig:
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     search_share: float = 0.25  # of the training components, held back for the search
-    screen_pairs: int = 400  # every rate and beta first runs on at most so many pairs. The best go on to all of them
+    first_part: float = 1 / 3  # of its steps, which every rate and beta of the search runs
+    keep: int = 2  # how many rates run the rest
 
     def __post_init__(self) -> None:
         for name in ("arms", "lrs", "betas"):
@@ -84,6 +85,8 @@ class PairConfig:
             object.__setattr__(self, "lrs", tuple(float(x) for x in np.geomspace(low, high, 6)))
         if not self.betas:  # A text has hundreds of tokens, and its mean is that much smaller than its sum.
             object.__setattr__(self, "betas", (5.0, 20.0, 80.0) if self.margin == "mean" else (0.03, 0.1, 0.3))
+        if not 0 < self.first_part < 1 or self.keep < 1:
+            raise ValueError("first_part must be between 0 and 1, and keep at least 1")
         if min(self.lrs) <= 0 or min(self.betas) <= 0 or self.epochs < 1 or not 0 < self.search_share < 1:
             raise ValueError("rates, betas and epochs must be positive, and search_share between 0 and 1")
 
@@ -205,6 +208,15 @@ def _trained_head_logprobs(hidden: Tensor, weight: Tensor, targets: Tensor, chun
 
     pieces = zip(hidden.split(chunk), targets.split(chunk), strict=True)
     return torch.cat([checkpoint(part, h, weight, t, use_reentrant=False) for h, t in pieces])
+
+
+@dataclass
+class Progress:
+    """Where a training run paused, and what it needs to go on as if it had not."""
+
+    step: int = 0
+    weights: list[Tensor] = field(default_factory=list)
+    optimizer: dict[str, Any] = field(default_factory=dict)
 
 
 class GateRefused(RuntimeError):
@@ -446,48 +458,67 @@ class PairModel:
     def fit(
         self, rows: AuthorRows, units: np.ndarray, loss: Loss, *, lr: float, epochs: int, seed: int,
         stop: int | None = None, pooled: bool = False, on_epoch: Callable[[], None] | None = None,
+        progress: Progress | None = None, part: float = 1.0,
     ) -> dict[str, float]:
-        """AdamW on a schedule of `epochs` passes, left after `stop` of them."""
+        """AdamW on a schedule of `epochs` passes, left after `stop` of them.
+
+        With `progress` it goes on from there, up to the share `part` of all steps, and notes there where it paused."""
         c = self.config
         lengths = packed_tokens(rows, units).sum(1)
         plans = [plan_packs(lengths, c.max_tokens, 1, seed + e) for e in range(epochs)]
-        total = sum(p.steps for p in plans)
+        packs = [pack for p in plans for pack in p.packs]
+        ends = np.cumsum([p.steps for p in plans]).tolist()
+        total, last = len(packs), ends[-1 if stop is None else stop - 1]
+        if part < 1:
+            last = min(last, max(1, round(part * total)))
         warm = max(1, round(c.warmup * total))
         trained = self._trained(pooled)
         groups = [{"params": [p for p in trained if (p.ndim > 1) == decay], "weight_decay": c.weight_decay * decay}
                   for decay in (True, False)]
         opt = torch.optim.AdamW([g for g in groups if g["params"]], lr=lr, fused=self.device.type == "cuda")
+        first = step = progress.step if progress else 0
+        if step:
+            with torch.no_grad():
+                for p, value in zip(trained, progress.weights, strict=True):
+                    p.copy_(value)
+            opt.load_state_dict(progress.optimizer)
         self.wrapped.model.train()
-        step = tokens = 0
-        spent, losses = 0.0, []
-        for plan in plans[: epochs if stop is None else stop]:
-            began = time.perf_counter()
-            for pack in plan.packs:
-                if step < warm:
-                    share = (step + 1) / warm
-                else:
-                    done = (step - warm) / max(1, total - warm)
-                    share = c.min_lr_ratio + (1 - c.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * done))
-                for g in opt.param_groups:
-                    g["lr"] = lr * share
-                part = units[pack]
-                value = loss(self.scores(rows, part.reshape(-1), pooled).view(part.shape), part).mean()
-                value.backward()
-                nn.utils.clip_grad_norm_(trained, c.max_grad_norm)
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-                losses.append(value.detach())
-                step += 1
-            tokens += int(plan.tokens.sum())
-            if not math.isfinite(float(torch.stack(losses).sum())):  # This waits for the card, so the clock is right.
-                raise FloatingPointError(f"the loss is not finite at a rate of {lr}")
-            spent += time.perf_counter() - began
-            if on_epoch is not None:
-                self.wrapped.model.eval()
-                on_epoch()
-                self.wrapped.model.train()
+        tokens, spent, losses, began = 0, 0.0, [], time.perf_counter()
+        for pack in packs[first:last]:
+            if step < warm:
+                share = (step + 1) / warm
+            else:
+                done = (step - warm) / max(1, total - warm)
+                share = c.min_lr_ratio + (1 - c.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * done))
+            for g in opt.param_groups:
+                g["lr"] = lr * share
+            unit = units[pack]
+            value = loss(self.scores(rows, unit.reshape(-1), pooled).view(unit.shape), unit).mean()
+            value.backward()
+            nn.utils.clip_grad_norm_(trained, c.max_grad_norm)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            losses.append(value.detach())
+            step += 1
+            tokens += int(lengths[pack].sum())
+            if step == last or step in ends:
+                if not math.isfinite(float(torch.stack(losses).sum())):  # This waits for the card: the clock is right.
+                    raise FloatingPointError(f"the loss is not finite at a rate of {lr}")
+                spent += time.perf_counter() - began
+                if step in ends and on_epoch is not None:
+                    self.wrapped.model.eval()
+                    on_epoch()
+                    self.wrapped.model.train()
+                began = time.perf_counter()
         self.wrapped.model.eval()
-        return {"steps": step, "tokens": tokens, "seconds": spent}
+        if progress and step < total and step > first:
+            progress.weights = [p.detach().cpu().clone() for p in trained]
+            state = opt.state_dict()
+            progress.optimizer = {**state, "state": {
+                i: {k: v.cpu() if torch.is_tensor(v) else v for k, v in s.items()} for i, s in state["state"].items()}}
+        if progress:
+            progress.step = step
+        return {"steps": step - first, "tokens": tokens, "seconds": spent}
 
 
 # --- Figures ---------------------------------------------------------------------------------------------------------
@@ -542,44 +573,77 @@ def calibrate(score: np.ndarray, is_a: np.ndarray, ridge: float = 1e-3) -> tuple
 # --- Search and folds ------------------------------------------------------------------------------------------------
 
 
+Rank = tuple[float, float]
+
+
 @dataclass
 class Search:
-    """Tries values of one setting, then values past an end that wins. Keeps what every epoch scored."""
+    """Successive halving over one setting. Keeps what every value scored."""
 
+    is_a: np.ndarray  # of the texts that the scores are for
     table: list[dict[str, Any]] = field(default_factory=list)
+    kept: dict[str, tuple[Rank, np.ndarray]] = field(default_factory=dict)  # an arm's best scores, for `calibrate`
 
-    kept: dict[str, tuple[tuple[float, float], np.ndarray]] = field(default_factory=dict)  # the best scores of an arm
+    def run(
+        self, name: str, grid: Sequence[float], start: Callable[[float], Iterator[list[np.ndarray]]], keep: int = 2,
+        further: int = 2, above: Rank | None = None, **fixed: Any,
+    ) -> dict[str, Any] | None:
+        """The best value. `start(value)` yields the scores after the first part of its steps, then every epoch's.
 
-    @staticmethod
-    def rank(result: Mapping[str, Any]) -> tuple[float, float]:
-        return result["auc"], result["separation"]
+        All values run the first part and the best `keep` run the rest, if they are `above` what is given. When an end
+        of the values wins either stage, up to `further` more follow past it. `at_an_end` says that one won even so."""
+        ratio = max(grid) / sorted(grid)[-2] if len(grid) > 1 else 1.0
+        mine: list[dict[str, Any]] = []
+        paused: list[tuple[Rank, dict[str, Any], Iterator[list[np.ndarray]]]] = []
+        arm = fixed["arm"]
 
-    def judge(self, arm: str, scores: Iterable[np.ndarray], is_a: np.ndarray) -> list[tuple[float, float]]:
-        """The quality of every epoch's scores. The scores of the best are kept for `calibrate`."""
-        out = []
-        for s in scores:
-            out.append(quality(s, is_a))
-            if arm not in self.kept or out[-1] > self.kept[arm][0]:
-                self.kept[arm] = out[-1], s
-        return out
+        def begin(value: float) -> None:
+            trial = start(value)
+            first = quality(next(trial)[0], self.is_a)
+            mine.append({**fixed, name: value, "first_auc": first[0], "first_separation": first[1]})
+            paused.append((first, mine[-1], trial))
+            paused.sort(key=lambda x: x[0], reverse=True)
+            for *_, trial in paused[keep:]:
+                trial.close()  # Its weights are not needed any more.
+            del paused[keep:]
 
-    def run(self, name: str, grid: Sequence[float], attempt: Callable[[float], Sequence[tuple[float, float]]],
-            further: int = 2, **fixed: Any) -> dict[str, Any]:
-        waiting, mine = sorted(grid), []
-        ratio = waiting[1] / waiting[0] if len(waiting) > 1 else 1.0
-        while waiting:
-            value = waiting.pop(0)
-            curve = attempt(value)
-            epoch = max(range(len(curve)), key=curve.__getitem__)
-            mine.append({**fixed, name: value, "epochs": epoch + 1, "auc": curve[epoch][0],
-                         "separation": curve[epoch][1], "curve": [c[0] for c in curve]})
-            best = max(mine, key=self.rank)
-            tried = sorted(r[name] for r in mine)
-            if not waiting and further and ratio > 1 and best[name] in (tried[0], tried[-1]):
-                further -= 1
-                waiting.append(best[name] * ratio if best[name] == tried[-1] else best[name] / ratio)
+        def finish() -> None:
+            for first, row, trial in paused:
+                if above is not None and first <= above:
+                    continue
+                scores = next(trial)
+                curve = [quality(s, self.is_a) for s in scores]
+                epoch = max(range(len(curve)), key=curve.__getitem__)
+                row |= {"epochs": epoch + 1, "auc": curve[epoch][0], "separation": curve[epoch][1],
+                        "curve": [x[0] for x in curve]}
+                if arm not in self.kept or curve[epoch] > self.kept[arm][0]:
+                    self.kept[arm] = curve[epoch], scores[epoch]
+            paused.clear()
+
+        def past(row: dict[str, Any]) -> float | None:
+            """The next value after `row`'s if that is an end."""
+            low, high = min(r[name] for r in mine), max(r[name] for r in mine)
+            if ratio == 1 or row[name] not in (low, high):
+                return None
+            return row[name] * ratio if row[name] == high else row[name] / ratio
+
+        for value in sorted(grid):
+            begin(value)
+        while further and (value := past(paused[0][1])) is not None:
+            further -= 1
+            begin(value)
+        finish()
+        while done := [r for r in mine if "auc" in r]:
+            best = max(done, key=lambda r: (r["auc"], r["separation"]))
+            value = past(best)
+            best["at_an_end"] = value is not None
+            if value is None or not further:
+                break
+            further -= 1
+            begin(value)
+            finish()
         self.table += mine
-        return best
+        return best if done else None
 
 
 def take_share(texts: Texts, pairs: np.ndarray, share: float) -> np.ndarray:
@@ -614,7 +678,16 @@ def both_texts(pairs: np.ndarray) -> np.ndarray:
 
 
 States = list[list[Tensor]]
-Curves = list[list[np.ndarray]]
+
+
+@dataclass(frozen=True)
+class Side:
+    """One of the models that an arm trains."""
+
+    begin: Callable[[], None]  # sets the weights it starts from
+    units: np.ndarray
+    loss: Loss
+    read: Callable[[np.ndarray], np.ndarray]  # its part of the score of texts
 
 
 class PairRun:
@@ -638,31 +711,51 @@ class PairRun:
             self.gates[arm] = self.model.gate(self.rows, units[drawn], loss, pooled)
         self.model.use(self.gates[arm]["mode"])
 
-    def _fit(
-        self, arm: str, units: np.ndarray, loss: Loss, lr: float, stop: int, note: Callable[[], None] | None
-    ) -> None:
-        got = self.model.fit(self.rows, units, loss, lr=lr, epochs=self.model.config.epochs, stop=stop, seed=self.seed,
-                             pooled=arm == "classifier", on_epoch=note)
+    def _fit(self, arm: str, side: Side, lr: float, stop: int, note: Callable[[], None] | None, **pause: Any) -> None:
+        got = self.model.fit(self.rows, side.units, side.loss, lr=lr, epochs=self.model.config.epochs, stop=stop,
+                             seed=self.seed, pooled=arm == "classifier", on_epoch=note, **pause)
         total = self.timing.setdefault(arm, dict.fromkeys(got, 0))
         for k in total:
             total[k] += got[k]
 
-    def ce(self, pairs: np.ndarray, lr: float, stop: int, read: np.ndarray | None = None) -> tuple[States, Curves]:
-        """Both authors' weights after `stop` epochs, and [author][epoch] log-probabilities per token of `read`."""
-        states, curves = [], []
-        for side in (0, 1):
-            units, loss = both_texts(pairs)[:, side : side + 1], ce_loss(self.tokens)
-            curve: list[np.ndarray] = []
+    def _train(self, arm: str, sides: Sequence[Side], lr: float, stop: int) -> States:
+        out = []
+        for side in sides:
+            side.begin()
+            self._gate(arm, side.units, side.loss)
+            self._fit(arm, side, lr, stop, None)
+            out.append(self.model.state())
+        return out
 
-            def note(curve: list[np.ndarray] = curve) -> None:
-                curve.append(self.model.read(self.rows, read) / self.tokens[read])
+    def _trial(
+        self, arm: str, sides: Sequence[Side], lr: float, read: np.ndarray, join: Callable[..., np.ndarray]
+    ) -> Iterator[list[np.ndarray]]:
+        """For `Search`: the scores of `read` after the first part of the steps, then those after every epoch."""
+        c = self.model.config
+        at: list[Progress] = [Progress() for _ in sides]
+        curves: list[list[np.ndarray]] = [[] for _ in sides]
+        for part in (c.first_part, 1.0):
+            now = []
+            for side, progress, curve in zip(sides, at, curves, strict=True):
+                if not progress.step:
+                    side.begin()
+                    self._gate(arm, side.units, side.loss)
+                self.model.use(self.gates[arm]["mode"])
+                self._fit(arm, side, lr, c.epochs, lambda side=side, curve=curve: curve.append(side.read(read)),
+                          progress=progress, part=part)
+                if part < 1:
+                    now.append(side.read(read))
+            if part < 1:
+                yield [join(*now)]
+        yield [join(*x) for x in zip(*curves, strict=True)]
 
-            self.model.reset(self.seed)
-            self._gate("ce", units, loss)
-            self._fit("ce", units, loss, lr, stop, note if read is not None else None)
-            states.append(self.model.state())
-            curves.append(curve)
-        return states, curves
+    def _ce_sides(self, pairs: np.ndarray) -> list[Side]:
+        return [Side(lambda: self.model.reset(self.seed), both_texts(pairs)[:, s : s + 1], ce_loss(self.tokens),
+                     lambda read: self.model.read(self.rows, read) / self.tokens[read]) for s in (0, 1)]
+
+    def ce(self, pairs: np.ndarray, lr: float, stop: int) -> States:
+        """Both authors' weights after `stop` epochs."""
+        return self._train("ce", self._ce_sides(pairs), lr, stop)
 
     def _dpo_loss(self, refs: Sequence[np.ndarray], side: int, beta: float) -> Loss:
         c = self.model.config
@@ -683,83 +776,63 @@ class PairRun:
         self.model.use(self.gates["dpo"]["mode"])
         return [table(state) for state in states]
 
-    def dpo(self, states: States, refs: Sequence[np.ndarray], pairs: np.ndarray, lr: float, beta: float, stop: int,
-            read: np.ndarray | None = None) -> tuple[States, Curves]:
-        """As `ce`, for the two that go on from `states`. The curves hold log pi - log ref per token."""
-        after, curves = [], []
-        for side in (0, 1):
-            curve: list[np.ndarray] = []
+    def _dpo_sides(self, states: States, refs: Sequence[np.ndarray], pairs: np.ndarray, beta: float) -> list[Side]:
+        return [Side(lambda s=s: self.model.load(states[s]), both_texts(pairs), self._dpo_loss(refs, s, beta),
+                     lambda read, s=s: (self.model.read(self.rows, read) - refs[s][read]) / self.tokens[read])
+                for s in (0, 1)]
 
-            def note(side: int = side, curve: list[np.ndarray] = curve) -> None:
-                curve.append((self.model.read(self.rows, read) - refs[side][read]) / self.tokens[read])
+    def dpo(self, states: States, refs: Sequence[np.ndarray], pairs: np.ndarray, lr: float, beta: float,
+            stop: int) -> States:
+        """As `ce`, for the two that go on from `states`."""
+        return self._train("dpo", self._dpo_sides(states, refs, pairs, beta), lr, stop)
 
-            self.model.load(states[side])
-            loss = self._dpo_loss(refs, side, beta)
-            self._gate("dpo", both_texts(pairs), loss)
-            self._fit("dpo", both_texts(pairs), loss, lr, stop, note if read is not None else None)
-            after.append(self.model.state())
-            curves.append(curve)
-        return after, curves
+    def _classifier_sides(self, pairs: np.ndarray) -> list[Side]:
+        return [Side(lambda: self.model.reset(self.seed), both_texts(pairs).reshape(-1, 1), classifier_loss,
+                     lambda read: self.model.read(self.rows, read, True))]
 
-    def classifier(self, pairs: np.ndarray, lr: float, stop: int, read: np.ndarray | None = None) -> tuple[Any, Any]:
-        """The classifier's weights, its head's last, and [epoch] logits of `read`."""
-        units, curve = both_texts(pairs).reshape(-1, 1), []
-        self.model.reset(self.seed)
-        self._gate("classifier", units, classifier_loss)
-        self._fit("classifier", units, classifier_loss, lr, stop,
-                  (lambda: curve.append(self.model.read(self.rows, read, True))) if read is not None else None)
-        return [*self.model.state(), *(p.detach().cpu().clone() for p in self.model.head.parameters())], curve
+    def classifier(self, pairs: np.ndarray, lr: float, stop: int) -> list[Tensor]:
+        """The classifier's weights, its head's last."""
+        weights = self._train("classifier", self._classifier_sides(pairs), lr, stop)[0]
+        return [*weights, *(p.detach().cpu().clone() for p in self.model.head.parameters())]
 
     def choose(self, pairs: np.ndarray) -> dict[str, Any]:
         """Rate, epochs and beta of every arm, by the AUC on single texts of components held back from `pairs`.
 
-        With many pairs, every rate runs on a few of them first. The best one and the next lower one then run on all:
-        more steps favour a lower rate."""
+        Every rate runs the first part of its steps, and the best ones run the rest. A beta runs on after its first part
+        only if it is ahead of what the picked rate had there."""
         c = self.model.config
         inner, held = split_components(self.texts, pairs, c.search_share, self.seed)
-        few = take_share(self.texts, inner, min(1.0, c.screen_pairs / len(inner)))
         read = both_texts(held).reshape(-1)
-        is_a, picks, search = read % 2 == 0, {}, Search()
+        is_a, picks = read % 2 == 0, {}
+        search = Search(is_a)
 
-        def judge(arm: str, curves: Curves, base: float | np.ndarray = 0.0) -> list[tuple[float, float]]:
-            return search.judge(arm, (base + a - b for a, b in zip(*curves, strict=True)), is_a)
-
-        def rate(arm: str, attempt: Callable[[np.ndarray, float], Any], screened: Callable[[dict], dict] = dict,
-                 **fixed: Any) -> dict[str, Any]:
-            best = search.run("lr", c.lrs, lambda lr: attempt(few, lr), arm=arm, pairs=len(few), **fixed)
-            best = screened(best)
-            if len(few) == len(inner):
-                return best
-            search.kept.pop(arm)  # The scores of the picked setting come from all of the pairs.
-            fixed = {k: best[k] for k in fixed}
-            lower = max((r["lr"] for r in search.table if r["arm"] == arm and r["lr"] < best["lr"]), default=None)
-            grid = [best["lr"]] if lower is None else [lower, best["lr"]]
-            return search.run("lr", grid, lambda lr: attempt(inner, lr, **fixed), 1, arm=arm, pairs=len(inner), **fixed)
+        def rate(arm: str, sides: Callable[[], list[Side]], join: Callable[..., np.ndarray], **fixed: Any) -> Any:
+            return search.run("lr", c.lrs, lambda lr: self._trial(arm, sides(), lr, read, join), c.keep, arm=arm,
+                              **fixed)
 
         def ce() -> dict[str, Any]:
-            return rate("ce", lambda some, lr: judge("ce", self.ce(some, lr, c.epochs, read)[1]))
+            return rate("ce", lambda: self._ce_sides(inner), np.subtract)
 
         def dpo() -> dict[str, Any]:
-            states, curves = self.ce(inner, picks["ce"]["lr"], picks["ce"]["epochs"], read)
+            states = self.ce(inner, picks["ce"]["lr"], picks["ce"]["epochs"])
             middle = sorted(c.betas)[len(c.betas) // 2]
-            refs, base = self.references(states, pairs, middle), curves[0][-1] - curves[1][-1]
+            refs = self.references(states, pairs, middle)
+            base = (refs[0][read] - refs[1][read]) / self.tokens[read]
 
-            def attempt(some: np.ndarray, lr: float, beta: float = middle) -> list[tuple[float, float]]:
-                return judge("dpo", self.dpo(states, refs, some, lr, beta, c.epochs, read)[1], base)
+            def join(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+                return base + a - b
 
-            def betas(best: dict[str, Any]) -> dict[str, Any]:
-                others = [b for b in c.betas if b != middle]
-                if not others:
-                    return best
-                other = search.run("beta", others, lambda b: attempt(few, best["lr"], b), 0, arm="dpo", pairs=len(few),
-                                   lr=best["lr"])
-                return max(best, other, key=search.rank)
-
-            return rate("dpo", attempt, betas, beta=middle) | {"ce_auc": auc(base, is_a)}
+            best = rate("dpo", lambda: self._dpo_sides(states, refs, inner, middle), join, beta=middle)
+            if others := [b for b in c.betas if b != middle]:
+                other = search.run(
+                    "beta", others, lambda b: self._trial("dpo", self._dpo_sides(states, refs, inner, b), best["lr"],
+                                                          read, join),
+                    1, 0, (best["first_auc"], best["first_separation"]), arm="dpo", lr=best["lr"])
+                best = max((x for x in (best, other) if x), key=lambda r: (r["auc"], r["separation"]))
+            return best | {"ce_auc": auc(base, is_a)}
 
         def classifier() -> dict[str, Any]:
-            return rate("classifier", lambda some, lr: search.judge(
-                "classifier", self.classifier(some, lr, c.epochs, read)[1], is_a))
+            return rate("classifier", lambda: self._classifier_sides(inner), lambda logits: logits)
 
         refused: dict[str, Any] = {}
         for arm, pick in (("ce", ce), ("dpo", dpo), ("classifier", classifier)):
@@ -780,15 +853,15 @@ class PairRun:
         """Every arm on all of `pairs`, with the settings the search picked."""
         out: dict[str, list[Tensor]] = {}
         if "ce" in picks:
-            states = self.ce(pairs, picks["ce"]["lr"], picks["ce"]["epochs"])[0]
+            states = self.ce(pairs, picks["ce"]["lr"], picks["ce"]["epochs"])
             out |= {"ce_a": states[0], "ce_b": states[1]}
         if "dpo" in picks:
             p = picks["dpo"]
             refs = self.references(states, pairs, p["beta"])
-            after = self.dpo(states, refs, pairs, p["lr"], p["beta"], p["epochs"])[0]
+            after = self.dpo(states, refs, pairs, p["lr"], p["beta"], p["epochs"])
             out |= {"dpo_a": after[0], "dpo_b": after[1]}
         if "classifier" in picks:
-            out["classifier"] = self.classifier(pairs, picks["classifier"]["lr"], picks["classifier"]["epochs"])[0]
+            out["classifier"] = self.classifier(pairs, picks["classifier"]["lr"], picks["classifier"]["epochs"])
         return out
 
 
