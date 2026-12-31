@@ -141,3 +141,22 @@ The [CUDA receipt](../benchmarks/receipts/glimmer_dflash2_q24_cuda.json) records
 The first CUDA restart changed 29,114 exported BF16 values across 19 tensors. Deterministic kernels and the cuBLAS workspace setting made the two-step restart check byte-identical. The reloaded scores also matched.
 
 The objective draws on [block diffusion](https://arxiv.org/abs/2602.06036), [position-aware supervision](https://arxiv.org/abs/2605.18810), [overlap-based acceptance](https://arxiv.org/abs/2610.28355) and [TV fine-tuning](https://arxiv.org/abs/2611.00588). The replay weights here condition on the recorded token and use a separate stopping rule for greedy histories.
+
+## Serving result on the 24 GiB M6
+
+I kept the stock assistant. The [live results](../benchmarks/receipts/glimmer_dflash2_q24_m6.json) compare the joint export with stock on the same virtual Mac. Q24 verified every proposal. I used one client, temperature zero, low reasoning effort, affine8 KV and a 1,024-row draft window. The oMLX build includes ordered verification and a tree budget based on the cost of a second eight-row tile. Both assistants used that same build.
+
+Each row reports medians of three fresh launches per assistant. I varied which assistant ran first. Each launch started with an empty cache and an unrelated warmup. The three requests in each conversation used fixed histories and ran to a natural stop. All 36 turn pairs matched in prompt, answer including reasoning, token counts and prefix reuse. Decode excludes the first token and wait in each turn. Wall time includes all three waits.
+
+| Session | Stock tok/s | Joint tok/s | Cycles, stock → joint | Wall seconds, stock → joint |
+|---|---:|---:|---:|---:|
+| Short Python | 33.71 | 33.47 | 832 → 839 | 182.3 → 183.6 |
+| Short prose | 17.82 | 17.86 | 1,488 → 1,486 | 257.7 → 256.8 |
+| 33K Python | 29.81 | 30.08 | 791 → 782 | 592.9 → 591.8 |
+| 33K prose | 15.83 | 15.90 | 1,527 → 1,515 | 694.0 → 694.3 |
+
+Joint won 8 of 12 paired decode timings and 6 of 12 wall timings. On 33K Python it saved nine cycles each time. The median wall time fell by 1.1 seconds. On 33K prose it saved 12 cycles but the median session took 0.3 seconds longer. The repeated launches quantify variation on the same prompts.
+
+I then used each actual answer and its reasoning in the next turn. All 12 turn pairs matched in this separate pass, which shares the four initial prompts with the fixed test. The 33K Python result changed from 30.43 to 30.38 tok/s and 33K prose from 15.93 to 16.06. Long prose gained decode speed in both tests. Its rolling test also finished 3.9 seconds sooner, while the fixed test took slightly longer.
+
+Separate traces measure the fraction of ranked cycles retaining proposals through positions 2, 3, 4 and 5. The mean of those four fractions on 33K follow-ups rose from 42.91% to 43.67% on Python and from 18.47% to 18.98% on prose. On short Python it fell from 45.73% to 45.50%. Those traces are excluded from timing.

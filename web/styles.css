@@ -874,20 +874,30 @@ figure.plate figcaption strong {
 #glimmer .glimmer-fold .plate {
   max-width: 780px;
 }
-#glimmer .proposal-misses {
+#glimmer .glimmer-serving {
+  max-width: 68ch;
+  margin-block: 2rem;
+}
+#glimmer .glimmer-serving h4 {
+  margin-bottom: 0.5rem;
+}
+#glimmer .glimmer-serving [hidden] {
+  display: none;
+}
+#glimmer :is(.proposal-misses, #glimmer-m6-live) {
   min-width: 0;
   max-width: 68ch;
   margin-block: 1.25rem;
 }
-#glimmer .proposal-misses caption {
+#glimmer :is(.proposal-misses, #glimmer-m6-live) caption {
   text-align: left;
   font-weight: 600;
   margin-bottom: 0.5rem;
 }
-#glimmer .proposal-misses tbody th {
+#glimmer :is(.proposal-misses, #glimmer-m6-live) tbody th {
   font-weight: 400;
 }
-#glimmer .proposal-misses :is(td, th:not(:first-child)) {
+#glimmer :is(.proposal-misses, #glimmer-m6-live) :is(td, th:not(:first-child)) {
   text-align: right;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;

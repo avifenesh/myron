@@ -4,6 +4,14 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-31 05:01 Jerusalem · Serving the trained Glimmer assistant
+
+I kept the stock DFlash2 assistant. On an Instabox Apple M6 virtual Mac with 24 GiB, macOS 26.6.2 and MLX 0.33.0, I alternated stock and joint on the same ordered oMLX build based on `8cf635def`. The tests used the RTX PRO 6000 export below. The [48 turn pairs](benchmarks/receipts/glimmer_dflash2_q24_m6.json) covered four conversations repeated three times plus one pass carrying actual answers into follow-ups. Every pair matched the prompt, full answer, token counts and prefix hits. No pressure event or reclaim occurred.
+
+The [DFlash paper](https://arxiv.org/abs/2602.06036) motivates drafting a block in one pass. The live cost also depends on how many rows the verifier uses. At 33K, joint saved nine cycles on Python (29.81 to 30.08 tok/s) and 12 on prose (15.83 to 15.90). The median wall changes were -1.1 and +0.3 seconds respectively. Short Python needed seven more cycles. The new `serving` command checks the turn logs and separates cycle count, time per cycle and first-event wait. It reproduced the independent [timing comparison](docs/glimmer-dflash2.md#serving-result-on-the-24-gib-m6).
+
+I checked the target's stop IDs against the assistant settings and the original run. Both used 200001 and 200008. All segment plans admitted at least 140,994 rows. The MLX capture used ordered candidates. The CPU recheck reproduced the original CUDA receipt including its failed full recomputation check. A fresh wheel reproduced the archive audit and the comparison of all three arms.
+
 ## 2026-12-31 00:41 Jerusalem · Glimmer Q24 DFlash2 adaptation
 
 I measured the G128 assistant against three adaptations on the same frozen group-64 Q24 target. The [recipe](docs/glimmer-dflash2.md) links the block-diffusion, position-weighted supervision and overlap objectives. Glimmer needs a bidirectional draft block, five residual taps, absolute positions and a 1,024-row draft window. The causal Qwen4 path stays separate.

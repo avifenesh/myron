@@ -24,6 +24,7 @@
     slice: parseInt(params.get("slice"), 10),
     gview: params.get("gview") === "cycle" ? "cycle" : "decode",
     gdepth: params.get("gdepth") === "decode" ? "decode" : "prefill",
+    gpilot: ["follow", "wall", "survival"].includes(params.get("gpilot")) ? params.get("gpilot") : "decode",
     dfmodel: ["inkling2_mini", "gemma3_12b", "qwen3_1_7b"].includes(params.get("dfmodel"))
       ? params.get("dfmodel")
       : "inkling2_mini",
@@ -54,6 +55,7 @@
     if (state.slice !== DELIVERY_SLICES.at(-1).id) p.set("slice", String(state.slice));
     if (state.gview !== "decode") p.set("gview", state.gview);
     if (state.gdepth !== "prefill") p.set("gdepth", state.gdepth);
+    if (state.gpilot !== "decode") p.set("gpilot", state.gpilot);
     if (state.dfmodel !== "inkling2_mini") p.set("dfmodel", state.dfmodel);
     if (state.dfview !== "pareto_test") p.set("dfview", state.dfview);
     if (state.dfarm !== 3) p.set("dfarm", String(state.dfarm));
@@ -2307,6 +2309,37 @@
     }
   }
 
+  function setupGlimmerServing() {
+    const table = document.getElementById("glimmer-m6-live");
+    if (!table) return;
+    const controls = table.parentNode.querySelector(".seg-group");
+    const buttons = controls.querySelectorAll("[data-gpilot-btn]");
+    const labels = {
+      decode: table.caption.textContent,
+      follow: "Decode tokens per second on the two follow-ups",
+      wall: "Total seconds including the wait for each reply",
+      survival: "Mean survival through positions 2 to 5 on follow-ups",
+    };
+    const cells = table.querySelectorAll("td");
+    cells.forEach((cell) => { cell.dataset.decode = cell.textContent; });
+    function update() {
+      buttons.forEach((button) => {
+        button.setAttribute("aria-pressed", String(button.dataset.gpilotBtn === state.gpilot));
+      });
+      cells.forEach((cell) => { cell.textContent = cell.dataset[state.gpilot]; });
+      table.caption.textContent = labels[state.gpilot];
+    }
+    buttons.forEach((button) => {
+      button.addEventListener("click", () => {
+        state.gpilot = button.dataset.gpilotBtn;
+        syncUrl();
+        update();
+      });
+    });
+    controls.hidden = false;
+    update();
+  }
+
   function renderGlimmerDepthSvg() {
     const svg = document.getElementById("glimmer-depth-svg");
     if (!svg) return;
@@ -3234,6 +3267,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
     renderGlimmerHeadSvg();
     renderGlimmerQualitySvg();
     renderGlimmerSpeedSvg();
+    setupGlimmerServing();
     renderGlimmerDepthSvg();
     renderGlimmerCacheSvg();
     renderRepoExplorer();

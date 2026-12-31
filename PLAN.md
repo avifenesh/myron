@@ -413,7 +413,7 @@
 
 ### Slice 18 · Glimmer Q24 and the DFlash2 assistant
 
-**In progress.** Optimize verified tokens per second at fixed Q24 target weights. The control is the untouched group-128 assistant in oMLX. Keep the causal Qwen4 path separate.
+**Measured & shipped, 2026-12-31.** The [CUDA pilot](benchmarks/receipts/glimmer_dflash2_q24_cuda.json) and [M6 follow-ups](benchmarks/receipts/glimmer_dflash2_q24_m6.json) keep the stock group-128 assistant. Joint training gained 0.0053 proposals at width 8 and tied at width 16. It missed the short and long serving gate. The training, export and comparison commands ship independently. The causal Qwen4 path stays separate.
 
 1. In `myron/dflash2/model.py` match Glimmer's noncausal 8- and 16-row draft blocks, 1,023 preceding rows at the serving window of 1,024, and absolute RoPE. Check against independent one-block attention and a real MLX forward. Kill on cross-block leakage or a tap offset.
 2. Add a streaming reader for the Glimmer Q24 token archive and a frozen teacher. Preserve original IDs, reasoning and full prompts. Exclude other splits and the replay supplement. Gather the residuals after target layers 1, 13, 25, 37, 49. Project only the teacher rows that score proposals. Verify the archive hashes and parity before training.

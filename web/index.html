@@ -861,6 +861,38 @@
         · <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/glimmer_dflash2_q24_cuda.json">CUDA results</a>
       </p>
 
+      <section class="glimmer-serving" aria-labelledby="glimmer-m6-check">
+        <h4 id="glimmer-m6-check">Does the trained assistant save time on the M6?</h4>
+        <p>
+          I kept the stock assistant. Joint decoded 33K Python faster on all three launches, but the median session saved only 1.1 seconds out of 593.
+          Each row covers three greedy turns on a 24 GiB virtual Mac. The replies, reasoning and prefix hits matched.
+        </p>
+        <div class="seg-group" role="group" aria-label="Serving measurement" hidden>
+          <button type="button" class="seg-btn" data-gpilot-btn="decode" aria-pressed="true">Decode</button>
+          <button type="button" class="seg-btn" data-gpilot-btn="follow" aria-pressed="false">Follow-ups</button>
+          <button type="button" class="seg-btn" data-gpilot-btn="wall" aria-pressed="false">Wall</button>
+          <button type="button" class="seg-btn" data-gpilot-btn="survival" aria-pressed="false">Survival</button>
+        </div>
+        <table class="matrix-table" id="glimmer-m6-live">
+          <caption aria-live="polite">Decode tokens per second across all three turns</caption>
+          <thead>
+            <tr><th scope="col">Session</th><th scope="col">Stock</th><th scope="col">Joint</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Short Python</th><td data-wall="182.3" data-follow="33.02" data-survival="45.73%">33.71</td><td data-wall="183.6" data-follow="32.75" data-survival="45.50%">33.47</td></tr>
+            <tr><th scope="row">Short prose</th><td data-wall="257.7" data-follow="17.92" data-survival="19.34%">17.82</td><td data-wall="256.8" data-follow="17.94" data-survival="19.62%">17.86</td></tr>
+            <tr><th scope="row">33K Python</th><td data-wall="592.9" data-follow="28.69" data-survival="42.91%">29.81</td><td data-wall="591.8" data-follow="28.87" data-survival="43.67%">30.08</td></tr>
+            <tr><th scope="row">33K prose</th><td data-wall="694.0" data-follow="16.19" data-survival="18.47%">15.83</td><td data-wall="694.3" data-follow="16.30" data-survival="18.98%">15.90</td></tr>
+          </tbody>
+        </table>
+        <p>
+          The timings are medians of three launches per assistant with fixed histories. I measured survival separately.
+          On each follow-up I counted how many ranked trees kept at least two, three, four and five proposals, then averaged the four fractions.
+          The <a href="https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/glimmer_dflash2_q24_m6.json">M6 results</a>
+          include four more sessions that use the actual replies and reasoning in their follow-ups.
+        </p>
+      </section>
+
       <h3 id="glimmer-published">Published, and Open Upstream</h3>
       <p>
         The <a href="https://github.com/avifenesh/glimmer15-mac-recipe/blob/main/CHANGES.md">recipe lists the changes</a> to oMLX. Alongside the six below, I submitted <a href="https://github.com/jundot/omlx/pull/6662">shared verification</a>, <a href="https://github.com/jundot/omlx/pull/6664">snapshot cleanup</a>, <a href="https://github.com/jundot/omlx/pull/6665">cache eviction</a> and a <a href="https://github.com/jundot/omlx/pull/6666">draft for freeing memory when a session ends</a>. Session joins, buffer growth and Glimmer video support are on my fork.
@@ -1019,6 +1051,13 @@
               <td>96 GB</td>
               <td>Glimmer Q24. Three matched fine-tunes of the DFlash2 assistant, 128 updates each. No gain at both draft widths.</td>
               <td><code>24fa1335cc52...</code></td>
+            </tr>
+            <tr>
+              <td><a href="#glimmer-m6-check"><code>glimmer_dflash2_q24_m6.json</code></a></td>
+              <td class="col-ours">Apple M6 virtual Mac</td>
+              <td>24 GiB</td>
+              <td>Stock and joint DFlash2. All 48 turn pairs matched across repeated sessions. Stock stays in service.</td>
+              <td><code>609208226e3e...</code></td>
             </tr>
             <tr>
               <td><code>slice1_2_cuda.json</code></td>
