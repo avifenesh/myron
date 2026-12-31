@@ -862,6 +862,37 @@ def test_a_lock_directory_of_another_account_that_has_no_file_for_the_card(smi, 
     assert stat.S_IMODE(session.old_lock.parent.stat().st_mode) == 0o1777
 
 
+def test_jobs_that_start_at_the_same_moment_hold_both_locks(smi, session, monkeypatch):
+    from myron.quant.gpu_lease import lease_gpu
+
+    mkdir = os.mkdir
+
+    def second(path, *args, **kwargs):
+        if Path(path).name == session.old_lock.parent.name:
+            mkdir(path)  # the other job
+        mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", second)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with lease_gpu(0):
+            assert busy(session.lock) and busy(session.old_lock)
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["TMPDIR", "DRINKME_GPU_UUID_LOCK_DIR"])
+def test_other_accounts_can_open_the_lock_file_whatever_the_umask(smi, session, monkeypatch, tmp_path, shared):
+    lock = session.old_lock
+    if shared:
+        lock = tmp_path / "shared" / "GPU-aaaa.lock"
+        monkeypatch.setenv("DRINKME_GPU_UUID_LOCK_DIR", str(lock.parent))
+    before = os.umask(0o077)
+    try:
+        assert leased() == "GPU-aaaa"
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o666
+
+
 def test_the_lock_directories_from_the_environment_are_used(smi, session, monkeypatch, tmp_path):
     from myron.quant.gpu_lease import lease_gpu
 

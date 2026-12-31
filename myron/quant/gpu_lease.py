@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """Optional cooperative GPU flock lease and thermal safety check (< 90 C default)."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import os
 import pwd
@@ -70,6 +70,8 @@ def lease_gpu(
     def hold(path: str) -> None:
         try:
             fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+            with suppress(PermissionError):  # it is the file of another account
+                os.fchmod(fd, 0o666)  # whatever the umask: other accounts have to open it
         except PermissionError:  # a lock needs no write access, and the file of another account often gives none
             if not os.path.exists(path):
                 raise
@@ -102,8 +104,9 @@ def lease_gpu(
                     if path == mine:
                         os.makedirs(path, mode=0o700, exist_ok=True)
                     elif not os.path.isdir(path):
-                        os.mkdir(path)
-                        os.chmod(path, 0o1777)  # whatever the umask: other accounts add the files of other cards
+                        with suppress(FileExistsError):  # a job that starts at the same moment was faster
+                            os.mkdir(path)
+                            os.chmod(path, 0o1777)  # whatever the umask: other accounts add the files of other cards
                     hold(os.path.join(path, f"{uuid}.lock"))
                     held.append(path)
                 except OSError as exc:
