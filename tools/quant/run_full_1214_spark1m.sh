@@ -19,6 +19,21 @@ FINAL_CKPT="${DRINKME_DSV41_OUT_CKPT:-./checkpoints/DeepSeek-V4.1-Flash-1214-EXL
 
 mkdir -p "$SAUCE/experts" "$SAUCE/dense" "$SAUCE/drafter" "$RUN/logs" "$RUN/kld_full40_sauce" "$(dirname "$FINAL_CKPT")"
 
+stop_parts() {
+  trap '' PIPE  # with "| tee", Ctrl-C ends the reader of the next line as well
+  kill $(jobs -pr) 2>/dev/null || true
+  echo "$1" >&2 || true
+  for _ in {1..60}; do
+    [[ -z $(jobs -pr) ]] && break
+    sleep 1
+  done
+  kill -KILL $(jobs -pr) 2>/dev/null || true  # one that hangs in the driver does not end by itself
+  wait
+}
+# Bash starts the parts with SIGINT ignored, so Ctrl-C has to reach them from here. A second one ends the launcher at once.
+trap 'trap - INT TERM; stop_parts "Stopping the Pass-1 parts"; exit 130' INT
+trap 'trap - INT TERM; stop_parts "Stopping the Pass-1 parts"; exit 143' TERM
+
 echo "[1/4] Launching 4-GPU 40-Layer 2D-Staircase + Secret-Sauce Pass-1 + Fused Dense + Head..."
 PIDS=()
 for g in 0 1 2 3; do
@@ -35,17 +50,11 @@ done
 for _ in "${PIDS[@]}"; do
   wait -n || {
     status=$?
-    echo "A Pass-1 part ended with status $status, stopping the others. See $RUN/logs/full_pass1_p*.log" >&2
-    kill $(jobs -pr) 2>/dev/null || true
-    for _ in {1..60}; do
-      [[ -z $(jobs -pr) ]] && break
-      sleep 1
-    done
-    kill -KILL $(jobs -pr) 2>/dev/null || true  # one that hangs in the driver does not end by itself
-    wait
+    stop_parts "A Pass-1 part ended with status $status, stopping the others. See $RUN/logs/full_pass1_p*.log"
     exit "$status"
   }
 done
+trap - INT TERM
 
 echo "[2/4] Encoding 1214 DSpark Drafter (mtp.0-2 dense K5/main_proj K6 + routed experts K3)..."
 "$PY" -m myron.quant.encode_drafter_1214 \

@@ -1290,15 +1290,19 @@ def launch(tmp_path):
     calls = tmp_path / "calls"
     started = []
 
-    def run(case, **environment):
+    def run(case, reader="", **environment):
         python = tmp_path / "python"
         python.write_text(f'#!/bin/sh\necho "$$ $*" >> "{calls}"\ncase "$*" in\n{case}\nesac\n')
         python.chmod(0o755)
         env = {**os.environ, "PYTHON": str(python), "DRINKME_DSV41_CKPT": "ckpt",
                "DRINKME_RUN_DIR": str(tmp_path / "run"), "DRINKME_DSV41_OUT_CKPT": str(tmp_path / "final" / "ckpt"),
                **environment}
-        started.append(subprocess.Popen([bash, str(LAUNCHER)], cwd=tmp_path, env=env, start_new_session=True,
+        # In a suite that runs in the background SIGINT is ignored, and bash cannot trap it then.
+        handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        piped = ["-o", "pipefail", "-c", f'"$BASH" "$0" 2>&1 | {reader}'] if reader else []
+        started.append(subprocess.Popen([bash, *piped, str(LAUNCHER)], cwd=tmp_path, env=env, start_new_session=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+        signal.signal(signal.SIGINT, handler)
         output, _ = started[-1].communicate(timeout=30)
         lines = [line.split(" ", 1) for line in calls.read_text().splitlines()]
         return started[-1].returncode, output, {int(pid): arguments for pid, arguments in lines}
@@ -1327,6 +1331,20 @@ def test_q3_4_the_launcher_stops_every_part_when_one_fails(launch, end, status):
     assert "full_pass1_p" in output  # where to read why
     assert len(calls) == 4 and all("pass1_sauce" in arguments for arguments in calls.values())
     assert not any(map(alive, calls))
+
+
+@pytest.mark.parametrize("reader", ["", "head -n 1"], ids=["", "nobody reads the output any more"])
+@pytest.mark.parametrize("stop, status", [("kill -INT 0", 130), ("kill -TERM $PPID", 143), ("exit 3", 3)],
+                         ids=["Ctrl-C", "SIGTERM", "a part fails"])
+def test_q3_4_the_launcher_stops_its_parts_when_it_is_stopped(launch, stop, status, reader):
+    """Bash starts them with SIGINT ignored, so Ctrl-C ended the launcher and left four parts on the GPUs.
+
+    With "| tee" Ctrl-C ends the reader as well, and SIGPIPE the launcher when it writes something then.
+    """
+    begun = "until [ $(wc -l < calls) -ge 4 ]; do sleep 0.1; done"
+    code, output, calls = launch(f'*"--part 2/4"*) {begun}; {stop}; exec sleep 60 ;;\n*pass1_sauce*) exec sleep 60 ;;', reader)
+    assert code == status and (reader or re.search("[Ss]topping the ", output))
+    assert len(calls) == 4 and not any(map(alive, calls))
 
 
 def test_q3_4_the_launcher_kills_a_part_that_hangs(launch, tmp_path):
