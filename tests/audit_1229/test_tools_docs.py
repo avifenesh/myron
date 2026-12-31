@@ -12,11 +12,13 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import types
 import urllib.error
@@ -433,6 +435,29 @@ def test_a_report_goes_through_a_link_and_to_a_device(tmp_path):
     save({"a": 3}, "/dev/null", finished=False)
     save({"a": 3}, "/dev/null")
     save({"a": 3}, None)  # a tool that was started without --out
+
+
+def test_a_report_goes_into_a_pipe_when_it_is_finished(tmp_path):
+    save, pipe, got = script("out_file").save, tmp_path / "pipe", []
+    os.mkfifo(pipe)
+    reader = threading.Thread(target=lambda: got.append(pipe.read_text()), daemon=True)
+    reader.start()
+    save({"a": 1}, str(pipe), finished=False)
+    save({"a": 2}, str(pipe))
+    reader.join(10)
+    assert got == ['{\n "a": 2\n}\n'] and [p.name for p in tmp_path.iterdir()] == ["pipe"]
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="Linux only")
+def test_shared_memory_holds_a_report_like_any_directory():
+    """It is below /dev, and an unfinished report was written nowhere."""
+    save = script("out_file").save
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as folder:
+        path = Path(folder, "report.json")
+        assert save({"a": 1}, str(path), finished=False) == f"{path}.partial"
+        assert [p.name for p in Path(folder).iterdir()] == ["report.json.partial"]
+        save({"a": 2}, str(path))
+        assert [p.name for p in Path(folder).iterdir()] == ["report.json"]
 
 
 @pytest.mark.parametrize("name, argv, bad", [

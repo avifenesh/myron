@@ -22,7 +22,7 @@ def save(report, path, finished=True, indent=1):
     text = json.dumps(report, indent=indent) + "\n"
     if path is None:
         return None
-    if path.startswith("/dev/"):  # /dev/null, or >(command)
+    if path.startswith(("/dev/fd/", "/dev/std")) or os.path.exists(path) and not os.path.isfile(path):  # >(command), a pipe
         if finished:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
