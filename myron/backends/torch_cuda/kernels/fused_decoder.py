@@ -611,6 +611,16 @@ def fp8_backward_supported(trunk: nn.Module) -> bool:
     return torch.cuda.get_device_capability(p.device) >= (8, 9)
 
 
+def unfuse_decoder_layers(trunk: nn.Module) -> None:
+    """Give the layers their own forward back. The memory of the joint matrices is free when nothing else holds them."""
+    hook = trunk.__dict__.pop("_myron_fp32_embeddings", None)
+    if hook is not None:
+        hook.remove()
+    for layer in trunk.layers:
+        if layer.__dict__.pop("_myron_fused", None) is not None:
+            del layer.forward
+
+
 def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False, fp32_sums: bool = False) -> int:
     """Fuse every decoder layer of `trunk` that can be. Returns how many were. Call it after the model is on its device.
 

@@ -434,15 +434,19 @@ LOG_BETA = "author_writer_log_beta"  # the model's parameter for a learned beta
 # --- Model -----------------------------------------------------------------------------------------------------------
 
 
-def target_logprobs(wrapped: WrappedCausalLM, batch: PackedBranches, chunk_size: int = 1024) -> tuple[Tensor, ...]:
-    """fp32 log-probabilities of the target tokens, one tensor per branch. The logits stay in fp32."""
+def target_states(wrapped: WrappedCausalLM, batch: PackedBranches) -> Tensor:
+    """Final states [scored, dim] of the tokens that predict a target token, branch after branch."""
     rows = replace(batch.rows, calls=0)
     if "_myron_fused" in wrapped.trunk.layers[-1].__dict__:
         rows.tail = (batch.take, batch.tail)
     states = packed_varlen_hidden(wrapped.trunk, batch.input_ids, batch.positions, rows)
     hidden = states[max(states)][0]
-    if rows.tail is None:
-        hidden = hidden.index_select(0, batch.take)
+    return hidden.index_select(0, batch.take) if rows.tail is None else hidden
+
+
+def target_logprobs(wrapped: WrappedCausalLM, batch: PackedBranches, chunk_size: int = 1024) -> tuple[Tensor, ...]:
+    """fp32 log-probabilities of the target tokens, one tensor per branch. The logits stay in fp32."""
+    hidden = target_states(wrapped, batch)
     lp = chunked_frozen_head_logprobs(
         hidden, wrapped.lm_head_weight, batch.targets, chunk_size=chunk_size, logit_softcap=wrapped.logit_softcap,
         fp32_logits=True,

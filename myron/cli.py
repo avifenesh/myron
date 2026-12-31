@@ -1120,6 +1120,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Regenerate data and fine-tune DFlash2 drafters against the served target; 'myron dflash2 --help'")
     sub.add_parser("tether", add_help=False,
                    help="Train Qwen4 Tether drafters against a live vLLM teacher; 'myron tether --help'")
+    sub.add_parser("pair-specialist", add_help=False,
+                   help="Tell two authors apart with small models; 'myron pair-specialist --help'")
     sub.add_parser("author-writer", add_help=False,
                    help="Train and read p(answer | author) on packed rows; 'myron author-writer --help'")
     sub.add_parser("coserve", add_help=False,
@@ -1375,6 +1377,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:1] == ["author-writer"]:
         from myron.recipes.author_writer_cli import main as author_writer_main
         return author_writer_main(argv[1:])
+    if argv[:1] == ["pair-specialist"]:
+        from myron.recipes.pair_specialist_cli import main as pair_specialist_main
+        return pair_specialist_main(argv[1:])
     if argv[:1] == ["tether"]:
         from myron.tether.cli import main as tether_main
         return int(tether_main(argv[1:]) or 0)
