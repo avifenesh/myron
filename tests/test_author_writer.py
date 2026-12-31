@@ -446,12 +446,57 @@ def test_the_gradient_check_can_take_other_rows():
     assert recipe.parity_gate(None).passed and recipe.parity.grad_rows == 16
     assert recipe.parity.four_rows_grad_error < 1e-4
     # An error in the 16 rows' gradient alone fails it. One in the four rows' gradient is on record and does not.
-    scores, grad = recipe.gradient_reference
-    recipe.gradient_reference = scores, 2 * grad
+    recipe.gradient_reference *= 2
     assert not recipe.parity_gate(None).passed
-    recipe.gradient_reference = scores, grad
+    recipe.gradient_reference /= 2
     recipe.reference = recipe.reference[0], 2 * recipe.reference[1]
     assert recipe.parity_gate(None).passed and recipe.parity.four_rows_grad_error == pytest.approx(0.5, abs=1e-3)
+
+
+def test_rows_that_rounding_alone_turns_do_not_judge_the_contrast(monkeypatch):
+    """A steep contrast between candidates that score nearly the same has a gradient that rounding turns on any path."""
+    def rounded(q, k, v, *args, **kw):
+        return reference_attention(q.float(), k.float(), v.float(), *args, **kw).to(q.dtype)
+
+    monkeypatch.setattr(signature_varlen, "_kernel", rounded)
+
+    def build(beta=300.0, **kw):
+        wrapped = tiny(dtype=torch.bfloat16)
+        torch.manual_seed(1)
+        with torch.no_grad():
+            for name, p in wrapped.model.named_parameters():
+                if name.endswith("lora_b"):
+                    p.normal_(0, 0.05)
+        config = WriterConfig(max_tokens=700, beta=beta, alpha=0.1, share_prefix=True)
+        return AuthorWriterRecipe(wrapped, make_rows(), config, fp32_sums=True, **kw)
+
+    recipe = build()
+    out = [i for i, _ in recipe.unsteady]
+    assert recipe.parity_gate(None).passed
+    assert 0 < len(out) == recipe.parity.unsteady_rows and recipe.parity.grad_rows == 32 - len(out)
+    # What those rows give is on record and does not decide. The others' gradient does.
+    recipe.all_rows_reference *= 2
+    assert recipe.parity_gate(None).passed and recipe.parity.all_rows_grad_error > 0.4
+    recipe.gradient_reference *= 2
+    assert not recipe.parity_gate(None).passed
+    assert not build(beta=0.5).unsteady
+
+    # The packed pass has no say in which rows count: with wrong positions the same ones do, and the gate refuses.
+    real = author_writer.collate
+
+    def shifted(*args):
+        batch = real(*args)
+        batch.positions.add_((batch.positions > 5).long() * 40)
+        return batch
+
+    monkeypatch.setattr(author_writer, "collate", shifted)
+    wrong = build()
+    assert [i for i, _ in wrong.unsteady] == out
+    assert not wrong.parity_gate(None).passed and wrong.parity.grad_error > 0.15
+    monkeypatch.setattr(author_writer, "collate", real)
+
+    # With most rows out nothing is left to judge by.
+    assert not build(limits=author_writer.GateLimits(grad_error=1e-9)).parity_gate(None).passed
 
 
 RANK_PROGRAM = """
