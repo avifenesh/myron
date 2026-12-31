@@ -34,6 +34,8 @@ import os
 import random
 import time
 from collections import Counter
+from itertools import accumulate
+from operator import mul
 from pathlib import Path
 
 import numpy as np
@@ -43,7 +45,13 @@ from torch.utils.checkpoint import checkpoint
 
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
-from myron.contracts.row_split import SPLIT_FILE, RowSplit, digest, hold_out, shares
+from myron.contracts.row_split import (
+    SPLIT_FILE,
+    RowSplit,
+    digest,
+    hold_out,
+    record_earlier_run,
+)
 
 from .model import D2Config, DFlash2, export_state_dict, load_export, param_count
 from .regen import SAMPLING
@@ -153,6 +161,15 @@ def rows_of_earlier_run(rows: list[dict], trained: int, held: int, keep_length_c
     return later if len(later) == trained + held else earlier
 
 
+def drew_by_domain(log: Path) -> bool:
+    """Whether `log` is that of a run from 30 or 31 December 2026, which drew its held-out rows by domain.
+
+    The tau in it is a mean over blocks. An older one follows from the mean acceptance of each slot.
+    """
+    scores = [r for r in map(json.loads, log.read_text().splitlines()) if "tau" in r] if log.is_file() else []
+    return any(not math.isclose(r["tau"], 1 + sum(accumulate(r["alpha"], mul)), rel_tol=1e-6) for r in scores[-1:])
+
+
 def split_held(rows: list[dict], n: int, rng: random.Random, start: RowSplit) -> tuple[list[dict], list[dict]]:
     """(held, train): whole conversations, from each domain its share of n rows. See `hold_out` for what the record of
     the start weights changes.
@@ -161,8 +178,7 @@ def split_held(rows: list[dict], n: int, rng: random.Random, start: RowSplit) ->
     prompts.
     """
     seen = set(start.trained.tolist())
-    held = hold_out([(r["group"], r["domain"]) for r in rows], shares(n, Counter(r["domain"] for r in rows)),
-                    set(start.validation.tolist()), seen)
+    held = hold_out([(r["group"], "", r["domain"]) for r in rows], {"": n}, set(start.validation.tolist()), seen)
     if n and not held:
         raise ValueError(f"--eval-rows {n}: none of the {len(rows)} rows can be held out: a domain needs a conversation to "
                          f"train on, and the --init weights were trained on {sum(r['group'] in seen for r in rows)} rows. "
@@ -530,8 +546,9 @@ def main() -> None:
                     help="weight of the full-vocabulary unary loss; the proposal is the selector softmax")
     ap.add_argument("--q-top-p", type=float, default=0.9)
     ap.add_argument("--eval-rows", type=int, default=160,
-                    help="held-out rows for tau, from each domain in proportion; whole conversations are held out, so "
-                         "there can be up to one more session, and fewer rows when --init was trained on the rest")
+                    help="held-out rows for tau, from each domain in proportion; whole conversations are held out, so a "
+                         "domain can give up to one session more, and there are fewer rows when --init was trained on the "
+                         "rest")
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--gpu-mem", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=20261220)
@@ -563,18 +580,25 @@ def main() -> None:
     rng = random.Random(args.seed)
     start = RowSplit.of_checkpoint(args.init)
     if recording:
-        n = args.eval_rows
-        rows = rows_of_earlier_run(rows, args.record_split, n, args.keep_length_cut)
-        rng.shuffle(rows)
-        start.with_run((r["group"] for r in rows[:n]), (r["group"] for r in rows[n:])).save_to_earlier_run(out)
+        def split_of_run() -> RowSplit:
+            if drew_by_domain(out / "train.jsonl"):
+                raise ValueError(f"{out} is from 30 or 31 December 2026, when the trainer drew the held-out rows in "
+                                 "another way: nothing can be recorded")
+            n = args.eval_rows
+            drawn = rows_of_earlier_run(rows, args.record_split, n, args.keep_length_cut)
+            rng.shuffle(drawn)
+            return start.with_run((r["group"] for r in drawn[:n]), (r["group"] for r in drawn[n:]))
+
+        record_earlier_run(out, start, split_of_run)
         return
     if start.gap:
         print(f"[d2] Warning: the held-out rows can be rows that the --init weights were trained on, and tau is then too "
               f"high: {start.gap}. If this trainer made it, see --record-split", flush=True)
     held, rows = split_held(rows, args.eval_rows, rng, start)
-    if len(start.trained) and len(held) < args.eval_rows:
-        print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: the --init weights were trained on others, "
-              "and most of the new ones are for training", flush=True)
+    if len(held) < args.eval_rows:
+        why = ("the --init weights were trained on others, and most of the new ones are for training" if len(start.trained)
+               else "every domain keeps a conversation to train on")
+        print(f"[d2] {len(held)} held-out rows instead of {args.eval_rows}: {why}", flush=True)
     if held and (missing := {str(r["domain"]) for r in rows} - {str(r["domain"]) for r in held}):
         print(f"[d2] Warning: no held-out rows from {', '.join(sorted(missing))}", flush=True)
     split = start.with_run((r["group"] for r in held), (r["group"] for r in rows))

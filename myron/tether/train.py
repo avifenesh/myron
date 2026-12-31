@@ -19,8 +19,8 @@ validated on conversations that it was trained on.
 
 A checkpoint from before 2026-12-31 has no such file. A run that starts from one holds rows out by position, as the run
 that made it did: with the same corpus and options these are the same rows. Before a run on another corpus, repeat the
-command that made the checkpoint with `--record-split`, which writes the file. It refuses when the checkpoint names other
-numbers of validation rows.
+first command of the run that made the checkpoint with `--record-split` and the number of training rows in its log, which
+writes the file. That is refused when the number, the training state or the scores of the run say that it had other rows.
 """
 
 from __future__ import annotations
@@ -53,7 +53,13 @@ from transformers import AutoTokenizer
 
 from myron.contracts.leak_guard import row_is_held_out
 from myron.contracts.library_bridge import training_blocked
-from myron.contracts.row_split import SPLIT_FILE, RowSplit, digest, hold_out, shares
+from myron.contracts.row_split import (
+    SPLIT_FILE,
+    RowSplit,
+    digest,
+    hold_out,
+    record_earlier_run,
+)
 from myron.tether.model import (
     Qwen4TetherConfig,
     Qwen4TetherModel,
@@ -446,31 +452,33 @@ def split_corpus(
         val_long_n = min(48, len(long_rows) // 10, val_n // 5)
         short_rows = [i for i, x in enumerate(rows) if len(x[0]) < 3800]
         parts = [(short_rows, val_n - val_long_n), (long_rows, val_long_n)]
+    held = set(start.validation.tolist())
     if start.by_position:
         val = [i for part, n in parts for i in part[:n]]
-    else:
-        held = set(start.validation.tolist())
         if not resume:
-            stratum = {i: (part_no, rows[i][2]) for part_no, (part, _) in enumerate(parts) for i in part}
-            want: dict[tuple[int, str], int] = {}
-            for part, n in parts:
-                want |= shares(n, Counter(stratum[i] for i in part))
+            held = {rows[i][4] for i in val}
+    else:
+        if not resume:
+            part_of = {i: part_no for part_no, (part, _) in enumerate(parts) for i in part}
             seen = set(start.trained.tolist())
-            held = hold_out([(x[4], stratum[i]) for i, x in enumerate(rows)], want, held, seen)
-            n_seen = sum(x[4] in seen for x in rows)
+            held = hold_out([(x[4], part_of[i], x[2]) for i, x in enumerate(rows)],
+                            {part_no: n for part_no, (_, n) in enumerate(parts)}, held, seen)
+            n_seen, n_held = (sum(x[4] in some for x in rows) for some in (seen, held))
             if n_seen and val_n and not held:
                 raise ValueError(
                     f"none of the {len(rows)} rows can be held out for validation: the weights this run starts from were "
                     f"trained on {n_seen} of them. Add conversations they have not seen, or pass --val-size 0"
                 )
-            if n_seen and (n_held := sum(x[4] in held for x in rows)) < val_n:
-                log(
-                    f"[train] Validation has {n_held} rows instead of {val_n}: the start weights were trained on {n_seen} "
-                    f"of the {len(rows)} rows, and most of the new ones are for training"
-                )
+            if n_held < val_n:
+                why = (f"the start weights were trained on {n_seen} of the {len(rows)} rows, and most of the new ones are "
+                       "for training" if n_seen else "every domain keeps a conversation to train on")
+                log(f"[train] Validation has {n_held} rows instead of {val_n}: {why}")
         val = sorted((i for i, x in enumerate(rows) if x[4] in held), key=lambda i: rows[i][4])
     in_val = set(val)
-    train = [i for part, _ in parts for i in part if i not in in_val]
+    # By position, a prompt can have one answer in the validation rows and another one outside them.
+    train = [i for part, _ in parts for i in part if i not in in_val and rows[i][4] not in held]
+    if n_out := len(rows) - len(val) - len(train):
+        log(f"[train] {n_out} rows are not trained on: they are other answers to prompts of the validation rows")
     if len(parts) > 1:
         rng.shuffle(train)
     if val and (missing := {rows[i][2] for i in train} - {rows[i][2] for i in val}):
@@ -479,12 +487,25 @@ def split_corpus(
     return [rows[i] for i in train], [rows[i] for i in val], record
 
 
-def record_split(split: RowSplit, out_dir: Path, val_rows: list[Row]) -> None:
-    """Write `split` into the checkpoints that an earlier run left in `out_dir`.
+def check_earlier_run(out_dir: Path, n_train: int, n_train_in_log: int, val_rows: list[Row], options: dict[str, Any]) -> None:
+    """Raise when a split into `n_train` training rows and `val_rows` is not that of the run that left its checkpoints
+    in `out_dir`. One row more or less changes the whole draw.
 
-    The scores in a checkpoint name the number of its validation rows by domain. Raises when `val_rows` differ, because
-    `split` is then not that of the run.
+    The log of a run has the number of its training rows. Its training state has the `options` that choose the split, the
+    rows included, and the scores in a checkpoint have the number of its validation rows by domain.
     """
+    needs = "This needs the command of the run, its data and the number of training rows in its log."
+    if n_train != n_train_in_log:
+        raise ValueError(
+            f"--record-split {n_train_in_log}: with this data and these options a run has {n_train} training rows. {needs} "
+            "A run from before 26 December 2026 can have kept other rows of the same data, because the trainer tokenized "
+            "them in another way"
+        )
+    state = out_dir / "latest" / TRAIN_STATE_FILE
+    if state.is_file():
+        saved = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)["signature"]
+        if diffs := {k: (saved.get(k), v) for k, v in options.items() if saved.get(k) != v}:
+            raise ValueError(f"the run in {out_dir} had other rows or options (its own, those of this command): {diffs}. {needs}")
     counts = dict(Counter(x[2] for x in val_rows))
     for path in sorted({*out_dir.glob("training_meta.json"), *out_dir.glob("*/training_meta.json")}):
         if path.with_name(SPLIT_FILE).is_file():
@@ -492,16 +513,13 @@ def record_split(split: RowSplit, out_dir: Path, val_rows: list[Row]) -> None:
         summary = json.loads(path.read_text(encoding="utf-8")).get("val_summary") or {}
         was = {domain: score["count"] for domain, score in summary.get("by_domain", {}).items()}
         if was and was != counts:
-            raise ValueError(
-                f"{path.parent} was validated on {was} rows, and this command holds out {counts}: it needs the rows and "
-                "the options of the run that made the checkpoint"
-            )
-    split.save_to_earlier_run(out_dir)
-    print(
-        "This is the split of that run only if the log of that run has the same \"Tokenized valid=\" line: one row more or "
-        "less changes the whole draw",
-        flush=True,
-    )
+            raise ValueError(f"{path.parent} was validated on {was} rows, and this command holds out {counts}. {needs}")
+    if not state.is_file():
+        print(
+            f"[train] {out_dir} has no latest/{TRAIN_STATE_FILE} that could name the rows of the run. Compare the line above "
+            "with the one in its log: the domains and the numbers of tokens have to be the same",
+            flush=True,
+        )
 
 
 class TeacherFeatureCapture:
@@ -1682,7 +1700,7 @@ def main() -> None:
     ap.add_argument("--freeze-trunk-steps", type=int, default=500, help="Freeze warm-started v2 trunk for first N steps")
     ap.add_argument("--gpu-mem-util", type=float, default=0.62)
     ap.add_argument("--eval-every", type=int, default=300)
-    ap.add_argument("--val-size", type=int, default=360, help="Rows held out for validation, at most 5%% of the corpus or 24 rows, whichever is more (0: none)")
+    ap.add_argument("--val-size", type=int, default=360, help="Rows to hold out for validation, limited to 5%% of the corpus or 24 rows, whichever is more (0: none). Whole conversations are held out, so there can be some more, and fewer when the start weights were trained on the rest")
     ap.add_argument("--cpu-offload-gb", type=float, default=0.0, help="vLLM teacher weights kept in host RAM (GiB), for GPUs that cannot hold the FP8 teacher")
     ap.add_argument("--resume-from", default="")
     ap.add_argument("--warm-start-v2", default="", help="Path to v2 checkpoint dir to warm-start v3 trunk from")
@@ -1713,10 +1731,11 @@ def main() -> None:
     ap.add_argument("--dp-world-size", type=int, default=1, help="Number of data-parallel GPUs")
     ap.add_argument("--dp-port", type=int, default=29541, help="Localhost port for StatelessProcessGroup NCCL gradient sync")
     ap.add_argument("--compile-student", action="store_true", help="torch.compile static-shape student submodules (.forward) for Blackwell SM120 fusion")
-    ap.add_argument("--record-split", action="store_true", help=f"Repeat the command of a run from before 2026-12-31 with this flag to write {SPLIT_FILE} into the checkpoints in its --output-dir. Nothing is trained")
+    ap.add_argument("--record-split", type=int, metavar="ROWS", help=f"Repeat the first command of a run from before 2026-12-31 with this flag to write {SPLIT_FILE} into the checkpoints in its --output-dir. Nothing is trained. ROWS is the number of training rows in its log: 7640 for \"Tokenized valid=8000 (train=7640\"")
     args = ap.parse_args()
-    if args.record_split:
-        args.dp_rank, args.dp_world_size = 0, 1
+    recording = args.record_split is not None
+    if recording:
+        args.dp_rank, args.dp_world_size, args.grad_accum_steps = 0, 1, 1
 
     is_master = args.dp_rank == 0
 
@@ -1753,7 +1772,7 @@ def main() -> None:
             "--grad-accum-steps 1 on one GPU."
         )
 
-    if not args.record_split:
+    if not recording:
         from vllm import LLM  # here, so that a run without vLLM stops before it reads the corpus
 
     dp_pg = None
@@ -1817,12 +1836,13 @@ def main() -> None:
         start, was_warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
     else:
         start = RowSplit.of_checkpoint(start_dir) if start_dir else RowSplit()
-    if args.record_split:
-        start.by_position = True
+    if recording:
+        start.by_position, start.validation = True, start.validation[:0]
+        resume = True  # that run trained on all rows outside its validation rows
     elif is_master and start.gap and not resume:
         print(
             f"[train] Warning: validation can have rows that the start weights were trained on, and scores are then too "
-            f"high: {start.gap}. To avoid that, repeat the command that made it with --record-split",
+            f"high: {start.gap}. To avoid that, repeat the first command of the run that made it with --record-split",
             flush=True,
         )
     elif is_master and resume and start.by_position:
@@ -1861,8 +1881,15 @@ def main() -> None:
         )
         if not val_data:
             print("[train] No validation rows: latest/ gets the weights, and no step is saved as best/", flush=True)
-    if args.record_split:
-        record_split(split_record, Path(args.output_dir), val_rows)
+    if recording:
+        out_dir = Path(args.output_dir)
+        options = {"max_seq_len": args.max_seq_len, "val_size": args.val_size, "tok_cache_id": tok_cache_id}
+
+        def split_of_run() -> RowSplit:
+            check_earlier_run(out_dir, len(train_rows), args.record_split, val_rows, options)
+            return split_record
+
+        record_earlier_run(out_dir, start, split_of_run)
         return
 
     if args.max_batch_tokens > 0:

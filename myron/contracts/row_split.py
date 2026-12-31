@@ -10,7 +10,7 @@ import hashlib
 import io
 import os
 from collections import Counter
-from collections.abc import Hashable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,33 +30,43 @@ def digest(*parts: bytes) -> int:
     return int.from_bytes(h.digest()[:8], "big")
 
 
-def shares(n: int, sizes: Mapping[Hashable, int]) -> dict[Hashable, int]:
-    """`n` rows shared out over the strata in proportion to their sizes. Each one gets a row before any gets a second."""
+def shares(n: int, sizes: Mapping[Hashable, int], most: Mapping[Hashable, int]) -> dict[Hashable, int]:
+    """`n` rows shared out over the strata in proportion to their sizes, to none more than its `most`.
+
+    Each stratum gets a row before any gets a second.
+    """
     out = dict.fromkeys(sizes, 0)
-    for _ in range(n if sizes else 0):
-        out[max(sizes, key=lambda s: (not out[s], sizes[s] / (2 * out[s] + 1)))] += 1
+    for _ in range(min(n, sum(most[s] for s in sizes))):
+        out[max((s for s in sizes if out[s] < most[s]), key=lambda s: (not out[s], sizes[s] / (2 * out[s] + 1)))] += 1
     return out
 
 
-def hold_out(rows: Sequence[tuple[int, Hashable]], want: Mapping[Hashable, int], own: Set[int] = frozenset(),
+def hold_out(rows: Sequence[tuple[int, Hashable, Hashable]], want: Mapping[Hashable, int], own: Set[int] = frozenset(),
              seen: Set[int] = frozenset()) -> set[int]:
-    """The groups to hold out of `rows`, which gives the group and the stratum of every row.
+    """The groups to hold out of `rows`, which gives the group, the part and the domain of every row.
 
-    Each stratum gives whole groups until it has given `want` rows: first those in `own`, the held-out groups of the
-    start checkpoint, then the ones with the smallest digests. A group belongs to the stratum of its first row. Nothing
-    in `seen` is held out, and one group of each stratum always trains.
+    `want` is the number of rows to hold out of each part, and each domain in it gives its share of them. The domain gives
+    whole groups until it has given that many rows: first those in `own`, the held-out groups of the start checkpoint,
+    then the ones with the smallest digests. A group belongs to the part and the domain of its first row. Nothing in
+    `seen` is held out, and one group of each domain always trains.
 
     Groups that are new to the start checkpoint are there to be trained on. So they give no more of all wanted rows than
     their share of the corpus, or FEW_ROWS where that is less. Where rows are missing, the other groups in `own` give
     them, whatever their stratum: on the corpus of the start checkpoint a run keeps its validation rows.
     """
-    size = Counter(group for group, _ in rows)
-    stratum: dict[int, Hashable] = {}
-    for group, s in rows:
-        stratum.setdefault(group, s)
-    strata: dict[Hashable, list[int]] = {}
+    size = Counter(group for group, _, _ in rows)
+    stratum: dict[int, tuple[Hashable, Hashable]] = {}
+    for group, part, domain in rows:
+        stratum.setdefault(group, (part, domain))
+    strata: dict[tuple[Hashable, Hashable], list[int]] = {}
     for group in sorted(size):
         strata.setdefault(stratum[group], []).append(group)
+    free = {s: [g for g in (groups[:-1] if seen.isdisjoint(groups) else groups) if g not in seen]
+            for s, groups in strata.items()}
+    n_rows, n_free = ({s: sum(size[g] for g in groups) for s, groups in x.items()} for x in (strata, free))
+    share: dict[tuple[Hashable, Hashable], int] = {}
+    for part, n in want.items():
+        share |= shares(n, {s: n_rows[s] for s in strata if s[0] == part}, n_free)
     held: set[int] = set()
 
     def take(groups: list[int], n: int) -> int:
@@ -69,18 +79,17 @@ def hold_out(rows: Sequence[tuple[int, Hashable]], want: Mapping[Hashable, int],
         return max(0, n)
 
     kept: list[int] = []
-    new: dict[Hashable, list[int]] = {}
-    missing: dict[Hashable, int] = {}
-    for s, groups in strata.items():
-        free = [g for g in (groups[:-1] if seen.isdisjoint(groups) else groups) if g not in seen]
-        new[s] = [g for g in free if g not in own]
-        old = [g for g in free if g in own]
+    new: dict[tuple[Hashable, Hashable], list[int]] = {}
+    missing: dict[tuple[Hashable, Hashable], int] = {}
+    for s, groups in free.items():
+        new[s] = [g for g in groups if g not in own]
+        old = [g for g in groups if g in own]
         kept += old
-        missing[s] = min(take(old, want.get(s, 0)), sum(size[g] for g in new[s]))
+        missing[s] = min(take(old, share[s]), sum(size[g] for g in new[s]))
     n_new = sum(n for g, n in size.items() if g not in seen and g not in own)
     most = max(FEW_ROWS, round(sum(want.values()) * n_new / max(1, len(rows))))
     if sum(missing.values()) > most:
-        missing = shares(most, {s: n for s, n in missing.items() if n})
+        missing = shares(most, {s: n for s, n in missing.items() if n}, missing)
     for s, n in missing.items():
         take(new[s], n)
     take([g for g in kept if g not in held], sum(want.values()) - sum(size[g] for g in held))
@@ -137,14 +146,32 @@ class RowSplit:
         tmp.write_bytes(self.to_bytes())
         os.replace(tmp, directory / SPLIT_FILE)
 
-    def save_to_earlier_run(self, out: Path) -> None:
-        """Write the record into the checkpoints of a finished run that have none."""
-        checkpoints = [d for d in (out, *sorted(out.glob("*"))) if (d / "model.safetensors").is_file()]
-        if not checkpoints:
-            raise FileNotFoundError(f"{out} has no checkpoint (a directory with model.safetensors) to write {SPLIT_FILE} to")
-        for d in checkpoints:
-            if (d / SPLIT_FILE).is_file():
+
+def checkpoints_of(out: Path) -> list[Path]:
+    """The checkpoints that a run left in `out`."""
+    found = [d for d in (out, *sorted(out.glob("*"))) if (d / "model.safetensors").is_file()]
+    if not found:
+        raise FileNotFoundError(f"{out} has no checkpoint (a directory with model.safetensors) to write {SPLIT_FILE} to")
+    return found
+
+
+def record_earlier_run(out: Path, start: RowSplit, split_of_run: Callable[[], RowSplit]) -> None:
+    """Write `split_of_run()` into the checkpoints of a finished run that have no record.
+
+    A checkpoint whose record has a gap keeps its record, and gets the rows in `start`, the record of the weights that
+    the run started from.
+    """
+    split = None
+    for d in checkpoints_of(out):
+        if (d / SPLIT_FILE).is_file():
+            old = RowSplit.from_bytes((d / SPLIT_FILE).read_bytes())
+            if not old.gap:
                 print(f"{d} has a {SPLIT_FILE} already")
-            else:
-                self.save(d)
-                print(f"wrote {d / SPLIT_FILE}: trained on {len(self.trained)} conversations, validated on {len(self.validation)}")
+                continue
+            seen = _digests({*old.trained.tolist(), *start.trained.tolist()})
+            record = RowSplit(old.validation, seen, start.gap, old.by_position)
+        else:
+            record = split = split or split_of_run()
+        record.save(d)
+        print(f"wrote {d / SPLIT_FILE}: trained on {len(record.trained)} conversations, validated on "
+              f"{len(record.validation)}" + (f". There can be others, because {record.gap}" if record.gap else ""))
