@@ -314,10 +314,11 @@ def load_plan(path: str | Path, lengths: Sequence[int] | np.ndarray, capacity: i
 
 @dataclass(frozen=True, eq=False)
 class Watch:
-    """Packs of rows whose raw scores a run writes down at listed steps."""
+    """Packs of rows whose raw scores a run writes down after `steps` steps."""
 
-    name: str
+    kind: str  # "probe": training rows, listed in the packs' order. "held": rows of their own, listed in file order
     digest: str  # SHA-256 of the file it was read from
+    steps: frozenset[int]
     rows: AuthorRows
     ranks: tuple[tuple[tuple[int, ...], ...], ...]  # rows of every pack, for every rank
 
@@ -326,20 +327,27 @@ class Watch:
         return [i for packs in self.ranks for pack in packs for i in pack]
 
 
-def load_watch(path: str | Path, rows: AuthorRows, capacity: int, share: bool = False) -> Watch:
-    """From .json: `ranks`, a list of packs `{"indices": [row, ...]}` for every rank, and `indices`, all of them in that
-    order, which point into `rows`. From .npz: rows of its own, all of them, packed here."""
-    path = Path(path)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    if path.suffix == ".npz":
-        rows = AuthorRows.load(path)
-        packs = plan_packs(branch_tokens(rows, rows.candidate_id, share), capacity).packs
-        return Watch(path.stem, digest, rows, tuple((tuple(pack.tolist()),) for pack in packs))
-    spec = json.loads(path.read_text(encoding="utf-8"))
-    got = Watch(path.stem, digest, rows, tuple(tuple(tuple(p["indices"]) for p in packs) for packs in spec["ranks"]))
+def load_probe(path: str | Path, rows: AuthorRows, steps: Iterable[int] = (0,)) -> Watch:
+    """A .json with `ranks`, a list of packs `{"indices": [row, ...]}` for every rank, and `indices`, all of them in
+    that order, which point into `rows`."""
+    data = Path(path).read_bytes()
+    spec = json.loads(data)
+    ranks = tuple(tuple(tuple(p["indices"]) for p in packs) for packs in spec["ranks"])
+    got = Watch("probe", hashlib.sha256(data).hexdigest(), frozenset(steps), rows, ranks)
     if got.indices != spec["indices"] or not all(0 <= i < len(rows) for i in got.indices):
-        raise ValueError(f"{path}: indices must be the packs' rows in order, each a row of the file they point into")
+        raise ValueError(f"{path}: indices must be the packs' rows in order, each a row of the training file")
     return got
+
+
+def load_held(
+    path: str | Path, plan: str | Path | None, capacity: int, steps: Iterable[int] = (0,), share: bool = False
+) -> Watch:
+    """All rows of a .npz, in the packs of a `load_plan` file or in packs planned here."""
+    rows = AuthorRows.load(path)
+    lengths = branch_tokens(rows, rows.candidate_id, share)
+    packs = (plan_packs(lengths, capacity) if plan is None else load_plan(plan, lengths, capacity)).packs
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return Watch("held", digest, frozenset(steps), rows, tuple((tuple(pack.tolist()),) for pack in packs))
 
 
 Items = Sequence[tuple[int, tuple[int, ...]]]  # rows, and the authors each one has a branch for
@@ -683,14 +691,10 @@ class AuthorWriterRecipe:
         checkpointed_layers: int | None = None,
         plan: str | Path | None = None,
         watch: Sequence[Watch] = (),
-        watch_steps: Sequence[int] = (0,),
     ) -> None:
-        """`plan` is a `load_plan` file to follow in every epoch. The packs of `watch` are scored after
-        `watch_steps` steps, see `on_step`."""
+        """`plan` is a `load_plan` file to follow in every epoch. `watch`: rows to score on the way, see `on_step`."""
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
-        self.world_size, self.watch, self.watch_steps = world_size, tuple(watch), frozenset(watch_steps)
-        if len({w.name for w in self.watch}) < len(self.watch):
-            raise ValueError("two watched files have the same name")
+        self.world_size, self.watch = world_size, tuple(watch)
         self.eval_rows = dict(eval_rows or {})
         self.device = wrapped.lm_head_weight.device
         if config.beta is not None and rows.candidate_id.shape[1] < 2:
@@ -780,7 +784,7 @@ class AuthorWriterRecipe:
     # The runner's hooks.
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
-        self.run_dir = Path(cfg.run_dir)
+        self.run_dir, self.peak = Path(cfg.run_dir), cfg.lr
         model = self.wrapped.model
         model.train()
         names = {id(p): n for n, p in model.named_parameters()}
@@ -795,6 +799,7 @@ class AuthorWriterRecipe:
             [{"params": ps, "lr_mult": m, "weight_decay": d} for (m, d), ps in groups.items()],
             lr=cfg.lr, betas=tuple(cfg.adam_betas), fused=self.device.type == "cuda",
         )
+        self.optimizer = optimizer
         return TorchTrainState(model=model, optimizer=optimizer)
 
     def build_data(self, cfg: RunConfig) -> tuple[Iterable[Any], Mapping[str, Iterable[Any]]]:
@@ -817,29 +822,37 @@ class AuthorWriterRecipe:
     def on_step(self, state: TorchTrainState, step: int) -> None:
         """Score the watched packs. The runner calls this on every rank before the first step and after each one.
 
-        `watch/NAME_step_N.json` of the run directory gets S of the rows in the order of `indices`, from the pass that
-        training uses, in eval mode. Step 0 is scored twice, which shows the pass's own jitter.
+        `watch/KIND_step_N.json` of the run directory gets S of the rows named by `indices`, from the pass that training
+        uses, in eval mode. A probe is scored twice at step 0, which shows the pass's own jitter.
         """
-        if step not in self.watch_steps:
+        due = [w for w in self.watch if step in w.steps]
+        if not due:
             return
         import torch.distributed as dist
 
+        kept = [t for s in state.optimizer.state.values() for t in s.values() if torch.is_tensor(t)]
+        if not all(bool(torch.isfinite(t).all()) for t in (*kept, *_adapters(self.wrapped.model))):
+            raise FloatingPointError(f"an adapter or its optimizer state is not finite after step {step}")
         rank = dist.get_rank() if self.world_size > 1 else 0
-        for watch, again in ((w, a) for w in self.watch for a in ("", "_again")[: 1 + (step == 0)]):
+        for watch, again in ((w, a) for w in due for a in ("", "_again")[: 1 + (step == 0 and w.kind == "probe")]):
             mine = {r: self._watched(watch, r) for r in range(rank, len(watch.ranks), self.world_size)}
             parts: list[Any] = [mine]
             if self.world_size > 1:
                 parts = [None] * self.world_size
                 dist.all_gather_object(parts, mine)
-            if rank == 0:
-                every = {r: scores for part in parts for r, scores in part.items()}
-                out = self.run_dir / "watch" / f"{watch.name}_step_{step}{again}.json"
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(json.dumps({
-                    "probe": watch.digest, "step": step, "indices": watch.indices,
-                    "scores": [row for r in sorted(every) for row in every[r]],
-                    "log_beta": None if self.beta is None else math.log(self.beta),
-                }) + "\n", encoding="utf-8")
+            if rank:
+                continue
+            every = {r: scores for part in parts for r, scores in part.items()}
+            listed = list(zip(watch.indices, (row for r in sorted(every) for row in every[r]), strict=True))
+            if watch.kind == "held":
+                listed.sort()
+            out = self.run_dir / "watch" / f"{watch.kind}_step_{step}{again}.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({
+                watch.kind: watch.digest, "step": step, "peak": self.peak if step else 0,
+                "indices": [i for i, _ in listed], "scores": [row for _, row in listed],
+                "log_beta": None if self.beta is None else math.log(self.beta),
+            }) + "\n", encoding="utf-8")
 
     @torch.no_grad()
     def _watched(self, watch: Watch, rank: int) -> list[list[float]]:

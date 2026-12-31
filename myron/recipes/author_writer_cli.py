@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from collections.abc import Sequence
@@ -45,18 +46,21 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--lora-alpha-pattern", type=_pair, action="append", default=[], metavar="MODULE=ALPHA")
     t.add_argument("--alpha", type=float, default=1.0, help="weight of the likelihood term")
     t.add_argument("--beta", type=float, help="inverse temperature of the contrast between candidates; leave out for none")
-    t.add_argument("--learn-beta", action="store_true", help="train beta from there; --lr-mult beta=X sets its rate")
+    t.add_argument("--learn-beta", action="store_true", help="train beta from there, without weight decay")
     t.add_argument("--weighting", choices=("step", "pass"), default="step")
     t.add_argument("--share-prefix", action="store_true",
                    help="one copy of the prefix for all branches of a row; the gate decides whether that is exact enough")
     t.add_argument("--plan", type=Path,
                    help=".npz with order [rows] and packet_offsets [packs + 1] to follow instead of the own packing")
-    t.add_argument("--watch", type=Path, action="append", default=[], metavar="FILE",
-                   help="write S of these rows to watch/NAME_step_N.json; .json names packs of the training rows, "
-                        ".npz holds rows of its own; repeatable")
-    t.add_argument("--watch-steps", type=_steps, default=(0,), metavar="N,N,...")
+    t.add_argument("--probe", type=Path,
+                   help=".json with packs of training rows whose S goes to watch/probe_step_N.json")
+    t.add_argument("--probe-steps", type=_steps, default=(0,), metavar="N,N,...")
+    t.add_argument("--held", type=Path, help=".npz of other rows whose S goes to watch/held_step_N.json")
+    t.add_argument("--held-plan", type=Path, help="as --plan, for --held")
+    t.add_argument("--held-steps", type=_steps, default=(0,), metavar="N,N,...")
     t.add_argument("--lr", type=float, required=True)
     t.add_argument("--lr-mult", type=_pair, action="append", default=[], metavar="REGEX=MULTIPLE")
+    t.add_argument("--beta-lr", type=float, help="peak rate of the learned beta, on the same schedule; default: --lr")
     t.add_argument("--warmup-steps", type=int, default=0)
     t.add_argument("--min-lr-ratio", type=float, default=0.1)
     t.add_argument("--weight-decay", type=float, default=0.02)
@@ -130,19 +134,24 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
     from myron.backends.torch_cuda.runner import CudaEngineRunner
     from myron.protocol import RunConfig
     from myron.recipes.author_writer import (
+        LOG_BETA,
         AuthorRows,
         AuthorWriterRecipe,
         WriterConfig,
         branch_tokens,
+        load_held,
         load_plan,
-        load_watch,
+        load_probe,
         plan_packs,
     )
 
     rows = AuthorRows.load(args.rows)
+    lr_mult = tuple(args.lr_mult)
+    if args.beta_lr is not None:
+        lr_mult = ((f"^{LOG_BETA}$", args.beta_lr / args.lr), *lr_mult)
     config = WriterConfig(
         max_tokens=args.max_tokens, epochs=args.epochs, alpha=args.alpha, beta=args.beta, learn_beta=args.learn_beta,
-        weighting=args.weighting, share_prefix=args.share_prefix, lr_mult=tuple(args.lr_mult), seed=args.seed,
+        weighting=args.weighting, share_prefix=args.share_prefix, lr_mult=lr_mult, seed=args.seed,
     )
     if args.dry_run:
         authors = rows.authors[:, None] if args.beta is None else rows.candidate_id
@@ -163,12 +172,16 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
             lora_rank_pattern={k: int(v) for k, v in args.rank_pattern} or None,
             lora_alpha_pattern=dict(args.lora_alpha_pattern) or None,
         )
+        watch = []
+        if args.probe:
+            watch.append(load_probe(args.probe, rows, args.probe_steps))
+        if args.held:
+            watch.append(load_held(args.held, args.held_plan, args.max_tokens, args.held_steps, args.share_prefix))
         recipe = AuthorWriterRecipe(
             wrapped, rows, config, world_size=ctx.world_size, grad_accum=args.grad_accum,
             eval_rows={name: AuthorRows.load(path) for name, path in evals.items()},
             fp8_backward=args.fp8_backward, checkpointed_layers=args.checkpointed_layers, plan=args.plan,
-            watch=[load_watch(f, rows, args.max_tokens, args.share_prefix) for f in args.watch],
-            watch_steps=args.watch_steps,
+            watch=watch,
         )
         plan = recipe.plans[0]
         total = args.steps or plan.steps * args.epochs
@@ -192,7 +205,7 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
             wrapped.model.load_state_dict({k: v for k, v in state.items() if k in final}, strict=False)
             adapters.append(saved.parent)
             _export(wrapped, recipe, saved.parent, int(saved.parent.name.removeprefix("step_")))
-        return {
+        result = {
             **asdict(receipt),
             "steps_per_pass": plan.steps,
             "unused_capacity": plan.unused_capacity,
@@ -203,6 +216,17 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
             "parity": asdict(recipe.parity) | {"passed": recipe.parity.passed},
             "adapters": [str(a) for a in adapters],
         }
+        names = ("rows", "plan", "init_adapter", "probe", "held", "held_plan")
+        inputs = {k: getattr(args, k) for k in names if getattr(args, k)}
+        files = {k: v / "adapter_model.safetensors" if v.is_dir() else v for k, v in inputs.items()}
+        record = {
+            "arguments": vars(args), "world_size": ctx.world_size, "total_steps": total, "result": result,
+            "sha256": {k: hashlib.sha256(f.read_bytes()).hexdigest() for k, f in files.items()},
+            "adamw": [{k: v for k, v in g.items() if k != "params"} | {"tensors": len(g["params"])}
+                      for g in recipe.optimizer.param_groups],
+        }
+        (args.run_dir / "receipt.json").write_text(json.dumps(record, indent=1, default=str) + "\n", encoding="utf-8")
+        return result
     finally:
         ctx.cleanup()
 

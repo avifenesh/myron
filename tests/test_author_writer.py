@@ -258,14 +258,19 @@ def test_two_ranks_train_what_one_does(tmp_path):
         cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", ranks,
                tmp_path / "rank.py", here, "train", "--model", tmp_path / "base", "--rows", tmp_path / "rows.npz",
                "--run-dir", run_dir, "--max-tokens", 1024, "--lr", 5e-3, "--rank", 4, "--beta", 0.5, "--learn-beta",
-               "--alpha", 0.1, "--grad-accum", 3 - ranks, "--plan", tmp_path / "plan.npz",
-               "--watch", tmp_path / "some.json", "--watch", tmp_path / "held.npz", "--watch-steps", "0,2"]
+               "--beta-lr", 0.05, "--alpha", 0.1, "--grad-accum", 3 - ranks, "--plan", tmp_path / "plan.npz",
+               "--probe", tmp_path / "some.json", "--probe-steps", "0,2",
+               "--held", tmp_path / "held.npz", "--held-steps", "2"]
         done = subprocess.run([str(c) for c in cmd], env=env, capture_output=True, text=True, timeout=180)
         assert done.returncode == 0, done.stderr[-3000:]
-        steps = ("step_0", "step_0_again", "step_2")
-        seen, held = ([json.loads((run_dir / "watch" / f"{name}_{k}.json").read_text()) for k in steps]
-                      for name in ("some", "held"))
-        assert sorted(held[2]["indices"]) == list(range(9)) and len(held[2]["scores"]) == 9
+        names = ("probe_step_0", "probe_step_0_again", "probe_step_2", "held_step_2")
+        assert sorted(f.stem for f in (run_dir / "watch").iterdir()) == sorted(names)
+        *seen, held = (json.loads((run_dir / "watch" / f"{k}.json").read_text()) for k in names)
+        assert held["indices"] == list(range(9)) and held["peak"] == 5e-3
+        np.testing.assert_allclose(held["scores"][3], seen[2]["scores"][0], atol=1e-3)
+        groups = json.loads((run_dir / "receipt.json").read_text())["adamw"]
+        found = {(round(g["lr_mult"], 6), g["weight_decay"], g["tensors"] > 1) for g in groups}
+        assert found == {(1.0, 0.02, True), (10.0, 0.0, False)}
         assert [s["step"] for s in seen] == [0, 0, 2] and seen[0]["log_beta"] == pytest.approx(math.log(0.5))
         assert seen[0]["scores"] == seen[1]["scores"] and seen[0]["indices"] == [3, 0, 1, 7, 5]
         scores.append(np.array([s["scores"] for s in (seen[0], seen[2])]))
