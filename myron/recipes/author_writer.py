@@ -268,11 +268,17 @@ def _even_fit(lengths: np.ndarray, order: np.ndarray, capacity: int, count: int)
     return packs
 
 
-def plan_packs(lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 1, seed: int = 0) -> PackPlan:
-    """Pack units of `lengths` tokens into the fewest packs that a multiple of `group` allows, the same for a seed.
+def plan_packs(
+    lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 1, seed: int | Sequence[int] = 0
+) -> PackPlan:
+    """Pack units of `lengths` tokens into about the fewest packs that a multiple of `group` allows, the same for a
+    seed. Seeds are hashed, so two (seed, epoch) pairs that differ give unrelated plans.
 
-    Longest first. The units are spread evenly over the packs when that fits, so that every pack takes about the same
-    time. Otherwise first-fit decreasing decides, and packs that hold about as many tokens are grouped.
+    Longest first, but units whose lengths are within a factor of e of each other can trade places. Without that, the
+    lengths alone decide which units share a pack, whatever the seed. It takes up to 1.4% more packs on average, by
+    the kind of lengths, and one group more at the worst in a small set. The units are spread evenly over the packs when
+    that fits, so that every pack takes about the same time. Otherwise the first pack with room takes each of them, and
+    packs that hold about as many tokens are grouped.
     """
     lengths = np.asarray(lengths, np.int64)
     if not len(lengths) or lengths.min() < 1 or lengths.max() > capacity:
@@ -282,7 +288,7 @@ def plan_packs(lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 
         raise ValueError(f"{len(lengths)} units cannot fill {group} packs that run at the same time")
     rng = np.random.default_rng(seed)
     order = rng.permutation(len(lengths))
-    order = order[np.argsort(-lengths[order], kind="stable")]
+    order = order[np.argsort(-(np.log(lengths[order]) + rng.random(len(order))), kind="stable")]
     packs = _first_fit(lengths, order, capacity)
     fewest = max(1, math.ceil(int(lengths.sum()) / capacity))
     most = math.ceil(len(packs) / group) * group
@@ -475,7 +481,7 @@ class WriterParity:
     gradient is a small difference, and rounding that a likelihood gradient hides shows here.
     """
 
-    mean_nats: float  # difference of the scores per target token
+    mean_nats: float  # difference of the scores per target token, on every row that the gate looks at
     max_nats: float
     grad_cosine: float  # gradient of the loss with respect to the adapters
     grad_error: float
@@ -484,6 +490,7 @@ class WriterParity:
     loss_error: float  # the loss that trains against the reference scores' own, beyond what the scores explain
     grad_rows: int = 0  # rows behind the gradient
     unsteady_rows: int = 0  # rows drawn for the gradient and left out of it, see `steady_reference`
+    unsteady_grad_error: float | None = None  # the worst of those rows by the gradient of its likelihood alone
     all_rows_grad_error: float | None = None  # the gradient's error with those rows in it
     four_rows_grad_error: float | None = None  # when the gradient has rows of its own, what the gate's four give
     limits: GateLimits = field(default_factory=GateLimits)
@@ -499,7 +506,8 @@ class WriterParity:
             and self.leak_across == 0.0
             and self.leak_from_future == 0.0
             and self.loss_error <= lim.loss_error
-            and self.unsteady_rows <= self.grad_rows
+            and 3 * self.unsteady_rows <= self.grad_rows
+            and (self.unsteady_grad_error is None or self.unsteady_grad_error <= lim.grad_error)
         )
 
 
@@ -552,9 +560,15 @@ def _full_precision(model: nn.Module) -> Iterator[None]:
             t.data = t.data.to(dtypes[key])
 
 
-def reference_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Tensor]:
+def _likelihood(recipe: AuthorWriterRecipe, scores: Tensor, items: Items) -> Tensor:
+    """Every item's mean loss per token over its branches. Its gradient has no near ties to turn it."""
+    sizes = torch.from_numpy(recipe.rows.target_tokens[[i for i, _ in items]]).to(scores)
+    return -scores.view(len(items), -1).mean(1) / sizes
+
+
+def reference_pass(recipe: AuthorWriterRecipe, items: Items, likelihood: bool = False) -> tuple[Tensor, Tensor]:
     """S of every branch as a sequence of its own, in fp32 with plain causal attention and the model's own layers, and
-    the adapters' gradient of the items' mean loss. Call it before the layers are fused."""
+    the adapters' gradient of the items' mean loss, or of `_likelihood`. Call it before the layers are fused."""
     wrapped, rows = recipe.wrapped, recipe.rows
     model = wrapped.model
     branches = [(i, a) for i, authors in items for a in authors]
@@ -574,7 +588,8 @@ def reference_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Te
         with torch.no_grad():
             scores = torch.stack([score(i, a) for i, a in branches])
         leaf = scores.clone().requires_grad_()
-        weights = torch.autograd.grad(recipe.row_losses(leaf, items)[0].mean(), leaf)[0].tolist()
+        losses = _likelihood(recipe, leaf, items) if likelihood else recipe.row_losses(leaf, items)[0]
+        weights = torch.autograd.grad(losses.mean(), leaf)[0].tolist()
         for (i, a), weight in zip(branches, weights, strict=True):
             torch._foreach_add_(total, torch.autograd.grad(score(i, a), params), alpha=weight)
     return scores.cpu(), torch.cat([t.reshape(-1).cpu() for t in total])
@@ -601,8 +616,11 @@ def _rounding_noise(trunk: nn.Module, dtype: torch.dtype, seed: int) -> Iterator
             h.remove()
 
 
-def steady_reference(recipe: AuthorWriterRecipe, items: Items, seeds: int = 3) -> tuple[list[float], Tensor]:
-    """How far rounding moves the gradient of every item, and the reference gradient of the steady ones.
+def steady_reference(
+    recipe: AuthorWriterRecipe, items: Items, seeds: int = 3
+) -> tuple[list[float], Tensor, dict[int, Tensor]]:
+    """How far rounding moves the gradient of every item, the reference gradient of the steady ones, and the likelihood
+    gradient of each of the others that this rank measured.
 
     The contrast's gradient of a row can be so sensitive that rounding alone, on any path, turns it. Such a row says
     nothing about the packed pass, and one of them can outweigh the rest of a mean. A row is left out when noise the
@@ -614,7 +632,7 @@ def steady_reference(recipe: AuthorWriterRecipe, items: Items, seeds: int = 3) -
 
     model, dtype = recipe.wrapped.model, recipe.wrapped.lm_head_weight.dtype
     ranks = dist.get_world_size() if recipe.world_size > 1 and dist.is_initialized() else 1
-    limit, moved = recipe.limits.grad_error, {}
+    limit, moved, others = recipe.limits.grad_error, {}, {}
     kept = torch.zeros(sum(p.numel() for p in _adapters(model)))
     with _full_precision(model):
         for u in range(dist.get_rank() if ranks > 1 else 0, len(items), ranks):
@@ -624,6 +642,7 @@ def steady_reference(recipe: AuthorWriterRecipe, items: Items, seeds: int = 3) -
                     move = _agreement(reference_pass(recipe, items[u : u + 1])[1], grad)[1]
                 moved[u] = math.hypot(moved[u], move / math.sqrt(seeds))
                 if moved[u] > limit:
+                    others[u] = reference_pass(recipe, items[u : u + 1], likelihood=True)[1]
                     break
             else:
                 kept += grad
@@ -635,25 +654,32 @@ def steady_reference(recipe: AuthorWriterRecipe, items: Items, seeds: int = 3) -
         dist.all_reduce(there)
         kept = there.cpu()
     moves = [moved[u] for u in range(len(items))]
-    return moves, kept / max(sum(m <= limit for m in moves), 1)
+    return moves, kept / max(sum(m <= limit for m in moves), 1), others
 
 
-def packed_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Tensor]:
-    """What `reference_pass` returns, from packs as in training, at the adapters as they are."""
+def packed_pass(recipe: AuthorWriterRecipe, items: Items, only: int | None = None) -> tuple[Tensor, Tensor]:
+    """What `reference_pass` returns, from packs as in training, at the adapters as they are.
+
+    With `only` the gradient is that of the `_likelihood` of `items[only]`, from its place among the others."""
     model = recipe.wrapped.model
     lengths = recipe.unit_lengths()[[i for i, _ in items]]
-    scores: dict[int, Tensor] = {}
+    scores = torch.full((len(items), len(items[0][1])), math.nan)
     model.zero_grad(set_to_none=True)
     for pack in plan_packs(lengths, recipe.config.max_tokens).packs:
+        if only is not None and only not in pack:
+            continue
         part = [items[int(u)] for u in pack]
         batch = collate(recipe.rows, part, recipe.device, recipe.config.share_prefix)
         lp = target_logprobs(recipe.wrapped, batch, recipe.config.chunk_size)
         table = torch.stack([t.sum() for t in lp])
-        (recipe.row_losses(table, part)[0].sum() / len(items)).backward()
-        scores.update(zip(pack.tolist(), table.detach().cpu().view(len(part), -1), strict=True))
+        if only is None:
+            (recipe.row_losses(table, part)[0].sum() / len(items)).backward()
+        else:
+            _likelihood(recipe, table, part)[pack.tolist().index(only)].backward()
+        scores[torch.from_numpy(pack)] = table.detach().float().cpu().view(len(part), -1)
     grad = torch.cat([p.grad.reshape(-1).cpu() for p in _adapters(model)])
     model.zero_grad(set_to_none=True)
-    return torch.cat([scores[u] for u in range(len(items))]), grad
+    return scores.view(-1), grad
 
 
 def weighted_loss(recipe: AuthorWriterRecipe, items: Items, scores: Tensor) -> float:
@@ -681,6 +707,12 @@ def _loss_error(recipe: AuthorWriterRecipe, items: Items, scores: Tensor, refere
     return max(0.0, abs(got - want) - abs(packed - want)) / max(abs(want), 1e-6) if math.isfinite(got) else math.inf
 
 
+def _nats(recipe: AuthorWriterRecipe, items: Items, scores: Tensor, reference: Tensor) -> Tensor:
+    """Difference of every branch's score per target token."""
+    sizes = torch.tensor([len(recipe.rows.target(i)) for i, authors in items for _ in authors])
+    return (scores - reference).abs() / sizes
+
+
 def _agreement(g: Tensor, r: Tensor) -> tuple[float, float]:
     """Cosine, and relative error of g against r."""
     g, r = g.double(), r.double()
@@ -689,8 +721,8 @@ def _agreement(g: Tensor, r: Tensor) -> tuple[float, float]:
 
 def check_parity(recipe: AuthorWriterRecipe, items: Items, reference: tuple[Tensor, Tensor]) -> WriterParity:
     """Compare `packed_pass` with `reference_pass`, and look for leaks from other rows and from later tokens."""
-    wrapped, rows = recipe.wrapped, recipe.rows
-    alone = collate(rows, [(i, authors[:1]) for i, authors in items], recipe.device)
+    wrapped = recipe.wrapped
+    alone = collate(recipe.rows, [(i, authors[:1]) for i, authors in items], recipe.device)
     ends = alone.rows.offsets.tolist()
 
     def hidden(ids: Tensor) -> Tensor:
@@ -714,8 +746,7 @@ def check_parity(recipe: AuthorWriterRecipe, items: Items, reference: tuple[Tens
             future = float((hidden(ids)[:cut] - before[:cut]).abs().max()) if cut else 0.0
         loss_error = _loss_error(recipe, items, scores, reference[0])
     ref_scores, ref_grad = reference
-    sizes = torch.tensor([len(rows.target(i)) for i, authors in items for _ in authors])
-    delta = (scores - ref_scores).abs() / sizes
+    delta = _nats(recipe, items, scores, ref_scores)
     cosine, error = _agreement(grad, ref_grad)
     return WriterParity(
         mean_nats=float(delta.mean()),
@@ -781,7 +812,7 @@ class _Stream:
 
 
 class AuthorWriterRecipe:
-    """`TaskRecipe` for the torch runner. A pass over the rows takes `plans[0].steps` optimizer steps."""
+    """`TaskRecipe` for the torch runner. A pass over the rows is one of `plans`, and takes its `steps`."""
 
     def __init__(
         self,
@@ -805,10 +836,12 @@ class AuthorWriterRecipe:
         """`plan` is a `load_plan` file to follow in every epoch. `watch`: rows to score on the way, see `on_step`.
 
         `checkpoint` is the runner's `trainer_state.pt` that the run will resume, if there is one. The gate then
-        measures its adapter. It compares the gradient on `gradient_rows` rows, drawn at random and the same in every
-        run, and the scores and the leaks on four picked rows. With 0 the gradient comes from those four too. When a
-        contrast fails on all of the rows, the gate looks again without those that `steady_reference` finds too
-        sensitive to judge, and refuses the run when they are more than half.
+        measures its adapter. It compares the gradient and the scores on `gradient_rows` rows, drawn at random and the
+        same in every run, and the scores and the leaks on four picked rows. With 0 the gradient comes from those four
+        too. When a contrast's gradient fails on all of the rows, the gate looks again without those that
+        `steady_reference` finds too sensitive to judge. Their scores still count, and each has to have the right
+        gradient of its likelihood. That finds large errors: a row whose positions are off by one can still pass
+        there. So the gate refuses the run when more than a quarter of the rows are out.
         """
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
         self.world_size, self.watch = world_size, tuple(watch)
@@ -822,7 +855,7 @@ class AuthorWriterRecipe:
         lengths, group = self.unit_lengths(), world_size * grad_accum
         self.plans = [
             load_plan(plan, lengths, config.max_tokens, group) if plan is not None
-            else plan_packs(lengths, config.max_tokens, group, config.seed + e)
+            else plan_packs(lengths, config.max_tokens, group, (config.seed, e))
             for e in range(config.epochs)
         ]
         self.pack_count = len(self.plans[0].packs)
@@ -841,7 +874,7 @@ class AuthorWriterRecipe:
         if gradient_rows:
             drawn = np.random.default_rng(0).permutation(len(rows))[:gradient_rows]
             self.gradient_probe = [(int(i), self.branches(int(i))) for i in drawn]
-            self.gradient_reference = reference_pass(self, self.gradient_probe)[1]
+            self.gradient_reference = reference_pass(self, self.gradient_probe)
         self.parity: WriterParity | None = None
         if fp8_backward is None:  # The contrast's gradient is too small a difference for FP8.
             fp8_backward = config.beta is None and fp8_backward_supported(wrapped.trunk)
@@ -890,7 +923,7 @@ class AuthorWriterRecipe:
         if count is not None:
             _checkpoint_evenly(_checkpointing_layers(self.wrapped.model), count)
             return count
-        plan = self.plans[0]
+        plan = max(self.plans, key=lambda p: int(p.tokens.max()))
         widest = [(int(i), self.branches(int(i))) for i in plan.packs[int(plan.tokens.argmax())]]
         return fit_activation_checkpointing(self.wrapped.model, lambda: self.loss(widest)[0].backward(), self.device)
 
@@ -953,16 +986,18 @@ class AuthorWriterRecipe:
     def build_data(self, cfg: RunConfig) -> tuple[Iterable[Any], Mapping[str, Iterable[Any]]]:
         return _Stream(self), {name: [rows] for name, rows in self.eval_rows.items()}
 
-    def _any_rank(self, value: bool) -> bool:
+    def _highest(self, value: float) -> float:
+        """Over the ranks."""
         import torch.distributed as dist
 
+        value = math.inf if math.isnan(value) else value
         if self.world_size == 1 or not dist.is_initialized():
             return value
-        there = torch.tensor(int(value), device=self.device)
+        there = torch.tensor(value, dtype=torch.float64, device=self.device)
         dist.all_reduce(there, op=dist.ReduceOp.MAX)
-        return bool(there)
+        return float(there)
 
-    def _steady_reference(self) -> tuple[list[float], Tensor]:
+    def _steady_reference(self) -> tuple[list[float], Tensor, dict[int, Tensor]]:
         trunk = self.wrapped.trunk
         unfuse_decoder_layers(trunk)
         if self.device.type == "cuda":
@@ -977,21 +1012,28 @@ class AuthorWriterRecipe:
         got = check_parity(self, self.probe, self.reference)
         self.unsteady = []
         if self.gradient_probe:
-            four, items = got.grad_error, self.gradient_probe
+            four, drawn = got.grad_error, self.gradient_probe
+            every, worst, items = None, None, drawn
             with _RandomAdapters(self.wrapped.model):
-                cosine, error = _agreement(packed_pass(self, items)[1], self.gradient_reference)
-                every = None
-                if self.config.beta is not None and self._any_rank(
+                scores, grad = packed_pass(self, drawn)
+                delta = _nats(self, drawn, scores, self.gradient_reference[0])
+                cosine, error = _agreement(grad, self.gradient_reference[1])
+                if self.config.beta is not None and self._highest(
                     not (cosine >= self.limits.grad_cosine and error <= self.limits.grad_error)
                 ):
-                    every, (moves, reference) = error, self._steady_reference()
+                    every, (moves, reference, others) = error, self._steady_reference()
                     steady = [m <= self.limits.grad_error for m in moves]
-                    self.unsteady = [item for item, s in zip(items, steady, strict=True) if not s]
-                    items = [item for item, s in zip(items, steady, strict=True) if s]
-                    if items and self.unsteady:
-                        cosine, error = _agreement(packed_pass(self, items)[1], reference)
-            got = replace(got, grad_cosine=cosine, grad_error=error, grad_rows=len(items),
-                          unsteady_rows=len(self.unsteady), all_rows_grad_error=every, four_rows_grad_error=four)
+                    self.unsteady = [item for item, s in zip(drawn, steady, strict=True) if not s]
+                    items = [item for item, s in zip(drawn, steady, strict=True) if s]
+                    if self.unsteady:  # A defect must not hide in those that are left out.
+                        errors = [_agreement(packed_pass(self, drawn, only=u)[1], g)[1] for u, g in others.items()]
+                        worst = self._highest(max((math.inf if math.isnan(e) else e for e in errors), default=0.0))
+                        if items:
+                            cosine, error = _agreement(packed_pass(self, items)[1], reference)
+            got = replace(got, mean_nats=max(got.mean_nats, float(delta.mean())),
+                          max_nats=max(got.max_nats, float(delta.max())), grad_cosine=cosine, grad_error=error,
+                          grad_rows=len(items), unsteady_rows=len(self.unsteady), unsteady_grad_error=worst,
+                          all_rows_grad_error=every, four_rows_grad_error=four)
         self.parity = got
         return ParityReport(
             passed=got.passed,

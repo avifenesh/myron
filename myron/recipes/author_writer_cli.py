@@ -194,7 +194,7 @@ def _train(args: argparse.Namespace) -> dict[str, Any] | None:
             checkpoint=args.run_dir / "ckpt" / "latest" / "trainer_state.pt", gradient_rows=args.gradient_rows,
         )
         plan = recipe.plans[0]
-        total = args.steps or plan.steps * args.epochs
+        total = args.steps or sum(p.steps for p in recipe.plans)  # Some may have a pack more than others.
         receipt = CudaEngineRunner(
             RunConfig(
                 run_dir=args.run_dir, total_steps=total, stop_at_step=args.stop_at_step, lr=args.lr,

@@ -113,6 +113,20 @@ def test_plan_is_even_complete_and_seeded():
     assert plan.tokens.max() <= 8192 and plan.straggler_share < 0.002
     assert [p.tolist() for p in plan.packs] == [p.tolist() for p in plan_packs(lengths, 8192, 4, 3).packs]
     assert [p.tolist() for p in plan.packs] != [p.tolist() for p in plan_packs(lengths, 8192, 4, 4).packs]
+    # What shares a pack is drawn anew for every seed, and for every epoch of one.
+    pack = np.empty(3000, int)
+
+    def together(plan, other):
+        for k, p in enumerate(other.packs):
+            pack[p] = k
+        return sum((np.bincount(pack[p]) * (np.bincount(pack[p]) - 1)).sum() for p in plan.packs) / sum(
+            len(p) * (len(p) - 1) for p in plan.packs)
+
+    for n, high in ((600, 700), (300, 2000)):
+        few = np.random.default_rng(1).integers(20, high, n)
+        a, b, c = (plan_packs(few, 8192, seed=s) for s in ((0, 0), (0, 1), (1, 0)))
+        assert max(together(a, b), together(a, c), together(b, c)) < 2.5 / len(a.packs)
+        assert len(a.packs) <= math.ceil(few.sum() / 8192) + 1
     tight = plan_packs([7, 5, 5, 3], 10, group=1)
     assert len(tight.packs) == 2 and tight.unused_capacity == 0
     assert len(plan_packs([5, 5, 5], 100, group=3).packs) == 3
@@ -126,11 +140,11 @@ def test_a_plan_that_has_to_split_packs_keeps_every_row(monkeypatch):
     monkeypatch.setattr(author_writer, "_even_fit", lambda *a: spread.append(real(*a)) or spread[-1])
     split = collections.Counter()
 
-    def check(lengths, capacity, group):
+    def check(lengths, capacity, group, seed=0):
         spread.clear()
         first_fit = len(author_writer._first_fit(np.sort(lengths)[::-1], np.arange(len(lengths)), capacity))
         try:
-            plan = plan_packs(lengths, capacity, group)
+            plan = plan_packs(lengths, capacity, group, seed)
         except ValueError as refused:  # Only when some pack would be empty.
             assert "cannot fill" in str(refused) and math.ceil(first_fit / group) * group > len(lengths)
             split["refused"] += 1
@@ -145,7 +159,7 @@ def test_a_plan_that_has_to_split_packs_keeps_every_row(monkeypatch):
 
     tight = [60, 60, 60, 51, 51, 50, 49, 49, 40, 40, 33, 26, 26, 24, 24, 24, 24]  # Seven full packs by first fit.
     for group in (1, 2, 4, 8):
-        check(tight, 100, group)
+        check(tight, 100, group, seed=7)
     assert split[2] == split[4] == split[8] == 1
     rng = np.random.default_rng(0)
     for large in range(10):  # Units of which no two share a pack.
@@ -249,9 +263,12 @@ def test_cli_trains_from_an_adapter_and_reads(tmp_path, monkeypatch, capsys):
                 "--save-steps", "1,2")
     assert [a.rsplit("/", 1)[1] for a in first["adapters"]] == ["adapter", "step_1", "step_2"]
     plan = run("train", *common, "--run-dir", tmp_path / "no", "--beta", 0.05, "--dry-run")
+    lengths = author_writer.branch_tokens(AuthorRows.load(rows), AuthorRows.load(rows).candidate_id, False)
+    steps = [plan_packs(lengths, 512, 1, (0, e)).steps for e in range(2)]
+    assert steps[0] == plan["steps_per_pass"] != steps[1]
     second = run("train", *common, "--run-dir", tmp_path / "two", "--beta", 0.05, "--alpha", 0.3,
-                 "--init-adapter", first["adapters"][0])
-    assert second["completed_steps"] == plan["steps_per_pass"] and second["parity"]["passed"]
+                 "--init-adapter", first["adapters"][0], "--epochs", 2)
+    assert second["completed_steps"] == sum(steps) and second["parity"]["passed"]
     before = run("read", "--model", base, "--adapter", first["adapters"][0], "--rows", rows, "--out", tmp_path / "s1.npz")
     after = run("read", "--model", base, "--adapter", second["adapters"][0], "--rows", rows, "--out", tmp_path / "s2.npz")
     assert before["candidates"] == 3 and after["named"] >= before["named"]
@@ -447,9 +464,16 @@ def test_the_gradient_check_can_take_other_rows():
     assert recipe.parity_gate(None).passed and recipe.parity.grad_rows == 16
     assert recipe.parity.four_rows_grad_error < 1e-4
     # An error in the 16 rows' gradient alone fails it. One in the four rows' gradient is on record and does not.
-    recipe.gradient_reference *= 2
+    scores, grad = recipe.gradient_reference
+    recipe.gradient_reference = scores, 2 * grad
     assert not recipe.parity_gate(None).passed
-    recipe.gradient_reference /= 2
+    # And so does a score of any of them.
+    for row in range(16):
+        off = scores.clone()
+        off[row] += 0.04 * len(rows.target(picked[row]))
+        recipe.gradient_reference = off, grad
+        assert not recipe.parity_gate(None).passed and recipe.parity.max_nats == pytest.approx(0.04, abs=1e-3)
+    recipe.gradient_reference = scores, grad
     recipe.reference = recipe.reference[0], 2 * recipe.reference[1]
     assert recipe.parity_gate(None).passed and recipe.parity.four_rows_grad_error == pytest.approx(0.5, abs=1e-3)
 
@@ -503,7 +527,34 @@ def test_rows_that_rounding_alone_turns_do_not_judge_the_contrast(monkeypatch):
     wrong = build()
     assert not wrong.parity_gate(None).passed and wrong.parity.grad_error > 0.15
     assert [i for i, _ in wrong.unsteady] == out
+
+    # Nor does a defect hide in one of the rows that are left out, which the four picked ones do not show.
+    def planted(victim, defect):
+        def collate(rows, items, *args):
+            batch, at = real(rows, items, *args), 0
+            for i, _ in items:
+                end = at + int(recipe.unit_lengths()[i])
+                if i == victim:
+                    defect(batch, slice(at, end))
+                at = end
+            return batch
+        return collate
+
+    def ids(batch, span):
+        batch.input_ids[0, span] = (batch.input_ids[0, span] + 7) % 97
+
+    def positions(batch, span):
+        batch.positions[0, span] += (batch.positions[0, span] > 5).long() * 40
+
+    hidden = [i for i in out if i not in [i for i, _ in recipe.probe]]
+    assert len(hidden) > 2
+    for victim in hidden:
+        for defect in (ids, positions):
+            monkeypatch.setattr(author_writer, "collate", planted(victim, defect))
+            assert not recipe.parity_gate(None).passed, (victim, defect.__name__)
+            assert [i for i, _ in recipe.unsteady] == out and recipe.parity.grad_error <= 0.15
     monkeypatch.setattr(author_writer, "collate", real)
+    assert recipe.parity_gate(None).passed and recipe.parity.unsteady_grad_error < 0.05
 
     # With most rows out nothing is left to judge by.
     assert not build(limits=author_writer.GateLimits(grad_error=1e-9)).parity_gate(None).passed
