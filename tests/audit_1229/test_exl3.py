@@ -262,6 +262,18 @@ def test_an_interrupted_save_does_not_block_the_next_run(corpus, monkeypatch):
     assert build_disjoint_cal_and_chat_eval(**corpus)["cal_ids"].shape == (8, 64)
 
 
+@pytest.mark.parametrize("keep", [0, 1000])
+def test_a_cache_that_an_older_version_left_cut_short_is_built_again(corpus, keep):
+    """Older versions wrote it in place, so a stop or a full disk could leave its first part."""
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    whole = build_disjoint_cal_and_chat_eval(**corpus)
+    os.truncate(corpus["out_cache_pt"], keep)
+    again = build_disjoint_cal_and_chat_eval(**corpus)
+    assert torch.equal(again["cal_ids"], whole["cal_ids"]) and again["inputs"] == whole["inputs"]
+    assert torch.load(corpus["out_cache_pt"])["decision_token_ids"] == whole["decision_token_ids"]
+
+
 @pytest.mark.parametrize("path", ["chat_cal.jsnol", ""])
 def test_a_chat_calibration_path_that_does_not_exist_is_an_error(corpus, path):
     from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval

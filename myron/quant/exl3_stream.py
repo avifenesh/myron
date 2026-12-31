@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import warnings
+import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
@@ -182,6 +183,17 @@ def _cal_eval_inputs(tok_dir: str, eval_jsonl: str, cal_chat_jsonl: Optional[str
     }
 
 
+def _decision_token_ids(cfg, exl_tok) -> List[int]:
+    """The tokens that end a turn, or open or close reasoning or a tool call."""
+    eos = cfg.eos_token_id if isinstance(cfg.eos_token_id, list) else [cfg.eos_token_id]
+    ids = {int(x) for x in eos if x is not None}
+    for marker in ("<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>", "<|endoftext|>"):
+        enc = exl_tok.encode(marker, add_bos=False, encode_special_tokens=True)
+        if enc.numel() == 1:
+            ids.add(int(enc.item()))
+    return sorted(ids)
+
+
 def build_disjoint_cal_and_chat_eval(
     tok_dir: str,
     eval_jsonl: str,
@@ -199,7 +211,8 @@ def build_disjoint_cal_and_chat_eval(
     `N_cal` is `cal_text_rows + cal_chat_rows`, or `cal_text_rows` alone when `cal_chat_jsonl` is None. A chat file that
     does not exist or cannot fill its rows is an error. The result is cached in `out_cache_pt` with a record of its
     inputs (`payload["inputs"]`), and a later call with other inputs raises instead of returning it. A cache from before
-    the record is used with a warning, unless it shows that it is not what this call would build."""
+    the record is used with a warning, unless it shows that it is not what this call would build. One that an older
+    version left cut short is built again."""
     import torch
     from exllamav3 import Config, Tokenizer
 
@@ -210,7 +223,7 @@ def build_disjoint_cal_and_chat_eval(
         tok_dir, eval_jsonl, cal_chat_jsonl, cal_text_rows=cal_text_rows, cal_chat_rows=cal_chat_rows,
         cal_cols=cal_cols, eval_per_domain=eval_per_domain, eval_max_len=eval_max_len,
     )
-    if os.path.exists(out_cache_pt):
+    if zipfile.is_zipfile(out_cache_pt):  # what torch.save writes, unless it is missing or cut short
         payload = torch.load(out_cache_pt, map_location="cpu")
         if payload.get("inputs") is None:
             # Older versions kept no record, passed over a missing or short chat file and wrote the control tokens of
@@ -220,22 +233,17 @@ def build_disjoint_cal_and_chat_eval(
             if "encoding_qwen4.py" not in inputs["tokenizer"]:
                 raise ValueError(f"Cannot verify {out_cache_pt}: it may hold ChatML markers as plain text; "
                                  "choose a fresh work directory")
+            # The ids stay as they are, because a build that has begun with them can only be finished with them.
+            cfg = Config.from_directory(tok_dir)
+            if missing := sorted({*_decision_token_ids(cfg, Tokenizer.from_config(cfg))} - {*payload["decision_token_ids"]}):
+                warnings.warn(f"The decision tokens in {out_cache_pt} are without {missing}, which older versions did not "
+                              "find. A fresh work directory has them", stacklevel=2)
         require_same_inputs(out_cache_pt, payload.get("inputs"), inputs)
         return payload
 
     cfg = Config.from_directory(tok_dir)
     exl_tok = Tokenizer.from_config(cfg)
     qwen4_enc = _load_qwen4_chat_encoder(tok_dir, exl_tok)
-
-    dec_ids = set()
-    if isinstance(cfg.eos_token_id, list):
-        dec_ids.update(int(x) for x in cfg.eos_token_id)
-    elif cfg.eos_token_id is not None:
-        dec_ids.add(int(cfg.eos_token_id))
-    for special_str in ("<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>", "<|endoftext|>"):
-        enc = exl_tok.encode(special_str, add_bos=False, encode_special_tokens=True)
-        if enc.numel() == 1:
-            dec_ids.add(int(enc.item()))
 
     # 1) Build stratified zero-leakage evaluation panel from eval_jsonl
     eval_seqs: List[torch.Tensor] = []
@@ -308,7 +316,7 @@ def build_disjoint_cal_and_chat_eval(
         "eval_seqs": eval_seqs,
         "eval_masks": eval_masks,
         "eval_domains": eval_domains,
-        "decision_token_ids": sorted(dec_ids),
+        "decision_token_ids": _decision_token_ids(cfg, exl_tok),
         "eval_domain_counts": dom_counts,
         "inputs": inputs,
     }

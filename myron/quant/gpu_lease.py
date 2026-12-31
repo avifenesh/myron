@@ -61,14 +61,19 @@ def lease_gpu(
     """Check GPU thermals, lock the card or fail at once, then check that no other process holds memory on it.
 
     The lock file is `~/.cache/myron/gpu-locks/<uuid>.lock`. DRINKME_GPU_UUID_LOCK_DIR names another directory, for
-    example one that several accounts or containers share, and an empty value turns this lock off. If the directory
-    DRINKME_GPU_INDEX_LOCK_DIR exists, `gpu<index>.lock` in it is locked too.
+    example one that several accounts or containers share: each of them must be able to add files to it. An empty value
+    turns this lock off. If the directory DRINKME_GPU_INDEX_LOCK_DIR exists, `gpu<index>.lock` in it is locked too.
     """
     uuid = _card(index, max_temp_c)["uuid"]
     fds = []
 
     def hold(path: str) -> None:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+        except PermissionError:  # a lock needs no write access, and the file of another account often gives none
+            if not os.path.exists(path):
+                raise
+            fd = os.open(path, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -94,7 +99,11 @@ def lease_gpu(
             held, failed = [], []
             for path in dict.fromkeys((mine, older)):
                 try:
-                    os.makedirs(path, mode=0o700 if path == mine else 0o777, exist_ok=True)
+                    if path == mine:
+                        os.makedirs(path, mode=0o700, exist_ok=True)
+                    elif not os.path.isdir(path):
+                        os.mkdir(path)
+                        os.chmod(path, 0o1777)  # whatever the umask: other accounts add the files of other cards
                     hold(os.path.join(path, f"{uuid}.lock"))
                     held.append(path)
                 except OSError as exc:

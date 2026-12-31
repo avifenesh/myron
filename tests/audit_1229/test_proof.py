@@ -142,11 +142,22 @@ def exl3(monkeypatch, tmp_path):
     mods["exllamav3.conversion.calibration_data"].__file__ = str(tmp_path / "exl3" / "calibration_data.py")
     package = mods["exllamav3"]
     stc = SimpleNamespace(begin_deferred_load=lambda: None, end_deferred_load=lambda: None, close=lambda: None)
-    package.Config = SimpleNamespace(from_directory=lambda d: SimpleNamespace(directory=d, stc=stc))
-    package.Tokenizer = SimpleNamespace(from_config=lambda cfg: None)
+    package.Config = SimpleNamespace(from_directory=lambda d: SimpleNamespace(directory=d, stc=stc, eos_token_id=2))
+    package.Tokenizer = SimpleNamespace(from_config=lambda cfg: Markers())
     package.Cache = lambda model, max_num_tokens: SimpleNamespace(get_all_tensors=lambda: [])
     package.Generator = None
     return package
+
+
+class Markers:
+    """A tokenizer with Qwen's control tokens. It writes those flagged special as text unless told otherwise."""
+
+    ids = {"<|endoftext|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4, "<tool_call>": 5, "</tool_call>": 6}
+
+    def encode(self, text, add_bos=False, encode_special_tokens=False):
+        if text in self.ids and (encode_special_tokens or "|" not in text):
+            return torch.tensor([[self.ids[text]]])
+        return torch.tensor([list(text.encode())])
 
 
 class LanguageModel:
@@ -311,7 +322,7 @@ def old_panel(exl3, tmp_path):
     seqs = [torch.arange(40), torch.arange(100, 150)]
     payload = {"cal_ids": torch.arange(144 * 2048).reshape(144, 2048) % 256, "eval_seqs": seqs,
                "eval_masks": [torch.ones(len(s) - 1, dtype=torch.uint8) for s in seqs], "eval_domains": ["prose", "code"],
-               "decision_token_ids": [2], "eval_domain_counts": {"prose": 1, "code": 1}}
+               "decision_token_ids": [2, 3, 4, 5, 6], "eval_domain_counts": {"prose": 1, "code": 1}}
     torch.save(payload, args["out_cache_pt"])
     return SimpleNamespace(args=args, payload=payload)
 
@@ -321,7 +332,19 @@ def test_a_panel_without_an_input_record_is_used_with_a_warning(old_panel):
 
     with pytest.warns(UserWarning, match="clean_cal144_and_chat_eval_qwen4.pt.*inputs"):
         panel = build_disjoint_cal_and_chat_eval(**old_panel.args)
-    assert torch.equal(panel["cal_ids"], old_panel.payload["cal_ids"]) and panel["decision_token_ids"] == [2]
+    assert torch.equal(panel["cal_ids"], old_panel.payload["cal_ids"])
+
+
+def test_a_panel_from_the_older_token_probe_is_used_and_the_warning_names_what_it_lacks(old_panel):
+    """A build that is under way in this directory is bound to the ids of the panel."""
+    from myron.quant.exl3_stream import build_disjoint_cal_and_chat_eval
+
+    with pytest.warns(UserWarning, match=r"decision tokens.*without \[1\].*fresh work directory"):
+        assert build_disjoint_cal_and_chat_eval(**old_panel.args)["decision_token_ids"] == [2, 3, 4, 5, 6]
+    torch.save({**old_panel.payload, "decision_token_ids": [1, 2, 3, 4, 5, 6]}, old_panel.args["out_cache_pt"])
+    with pytest.warns(UserWarning, match="inputs") as warned:
+        build_disjoint_cal_and_chat_eval(**old_panel.args)
+    assert not any("decision tokens" in str(w.message) for w in warned)
 
 
 def test_a_panel_without_an_input_record_is_refused_when_it_shows_other_inputs(old_panel):
@@ -809,6 +832,34 @@ def test_a_process_of_an_older_version_is_excluded_too(smi, session):
     with lease_gpu(0):
         assert busy(session.old_lock)
     assert not busy(session.old_lock)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to every file")
+@pytest.mark.parametrize("shared", [False, True], ids=["TMPDIR", "DRINKME_GPU_UUID_LOCK_DIR"])
+def test_a_card_that_another_account_uses_is_refused_until_it_is_free(smi, session, monkeypatch, tmp_path, shared):
+    lock = session.old_lock  # accounts have their own home and share /tmp
+    if shared:
+        lock = tmp_path / "shared" / "GPU-aaaa.lock"
+        monkeypatch.setenv("DRINKME_GPU_UUID_LOCK_DIR", str(lock.parent))
+    (tmp_path / "other").mkdir()
+    with other_session(tmp_path / "other"):
+        lock.chmod(0o444)  # what the usual umask leaves an account in the file of another one
+        with pytest.raises(RuntimeError, match=f"lock busy at .*{lock.parent.name}/GPU-aaaa.lock"):
+            leased()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert leased() == "GPU-aaaa"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to every file")
+def test_a_lock_directory_of_another_account_that_has_no_file_for_the_card(smi, session, monkeypatch, tmp_path):
+    (tmp_path / "shared").mkdir(mode=0o555)
+    monkeypatch.setenv("DRINKME_GPU_UUID_LOCK_DIR", str(tmp_path / "shared"))
+    with pytest.raises(PermissionError, match="GPU-aaaa.lock"):
+        leased()
+    monkeypatch.delenv("DRINKME_GPU_UUID_LOCK_DIR")
+    assert leased() == "GPU-aaaa"  # this version makes the place under TMPDIR, and other accounts can add files to it
+    assert stat.S_IMODE(session.old_lock.parent.stat().st_mode) == 0o1777
 
 
 def test_the_lock_directories_from_the_environment_are_used(smi, session, monkeypatch, tmp_path):
