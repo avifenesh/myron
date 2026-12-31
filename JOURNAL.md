@@ -4,6 +4,68 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2027-01-01 00:03 Jerusalem · Flash pack identity, long GDP rows and tool calls
+
+I reproduced a wrong key read in the last row of an eight-row batch on an NVIDIA RTX PRO 6000 Blackwell Server Edition. At 19,973 tokens, the row starts at element `7 × 19,973 × 40 × 3 × 128 = 2,147,496,960`. The stride fits in a signed 32-bit integer. The product overflows. I put zeroes before the key tensor so the old kernel could read the wrong location safely. At 20,000 tokens it read the zeroes.
+
+I cast the batch and time indices to 64 bits before multiplying, following [Triton's type rules](https://triton-lang.org/main/python-api/triton-semantics.html). All eight rows matched separate runs bit for bit at 3,072, 19,972, 19,973 and 20,000 tokens. Peak allocation at 20,000 was 32,132,726,784 bytes. Driver 595.112.07, PyTorch 2.15.0+cu132, CUDA 13.2, Triton 3.9.0 and Python 3.12.15.
+
+### What a repeat conversion verifies
+
+Both converters keep the first manifest when the shards and conversion settings match. A repeat can finish writing missing metadata and checksums. A changed plan fails before touching the saved widths. The new converter hashes require a fresh output directory for a new conversion from an older version. The reader checks are unchanged. The codec in `flash.py` is byte-identical to `c1eace8`.
+
+I checked 32 Gaussian inputs per expert on six synthetic eight-expert layers. Each started at width 7,168 with 1,536 latent channels. I used full, narrowed and mixed widths at 50% and 56% splits. The largest relative L2 error between the two ranks summed and the retained expert was below 1.32 × 10⁻⁷. The retained-weight limit is 0.002. For an expert that actually drops energy I also check its output against the original expert, with a limit of 0.002 plus the square root of the energy cap. The proxy alone cannot guarantee that error.
+
+The ledger counts one group byte per channel, two sets of offsets, padded down scales and sparse high rows. I check the actual bytes against both the upper bound and the user's budget. In these six layouts the upper bound exceeded the payload by less than 2.24%. The layer price can go up when an expert gets narrower. Moving the split can force one rank to pad a larger scale table for every expert. With an explicit budget, I walk the energy cutoffs in order, keep the cheapest layout seen per layer and check whether a wider expert can reduce the total. I spend spare tiles on the largest remaining tails. This search can miss combinations of width changes. The packer checks the resulting byte count before it writes a layer and checks it again on resume.
+
+I compared the predicted bytes with the actual partitions for 168 more synthetic layouts across all seven supported rank splits. Every count matched.
+
+I rebuilt both partitions in memory on the original 422B source at a 50% split and an energy cap of 1e-5. The width plan, both rank widths and both payloads matched the published pack in all 36 layers. Across 18,432 experts, the largest relative L2 error was 5.47e-07 against the retained weights and 0.004044 against the original. I wrote no new checkpoint.
+
+The conservative estimate was 163.10 GiB. The actual routed payload was 161.46 GiB. I used that exact byte count as the budget. The planner widened 35 experts across 14 layers, yet the partitions took 185,088 fewer bytes. The weights, channel maps and up scales grew by 11,396,352 bytes. The down scales shrank by 11,581,440 bytes because the two ranks needed less padding. The limit applies to both ranks together. Rank 0 shrank by 392,192 bytes and rank 1 grew by 207,104. The same plan fit one byte below the published payload. At 162 GiB it changed 1,543 experts in 22 layers.
+
+| At the same energy cap | Planned channels | After trimming | Payload in bytes |
+| --- | ---: | ---: | ---: |
+| Published widths | 108,880,896 | 108,817,792 | 173,367,301,216 |
+| Budget of 173,367,301,216 bytes | 108,889,856 | 108,825,088 | 173,367,116,128 |
+| Budget of 162 GiB | 109,275,904 | 109,194,496 | 173,946,128,224 |
+
+I rebuilt each changed layer and reused results only for identical width plans. All three prices matched the partition bytes exactly. The largest relative L2 errors against the source for the two new plans were 0.003719 and 0.001487. I also imported the 36 saved profiles on macOS without the source weights and got the same widths, prices and maximum energy losses. A separate calculation matched each rank in every layer. The allocator refused a budget of 166,812,062,207 bytes. The active 4-bit weights alone need at least 166,812,062,208 bytes. [Per-layer results and budgets](benchmarks/receipts/quant/flash-v2/pack-source-check.json).
+
+Each imported profile must match the revision, source, codec and file digest. Without a driver version file I try `nvidia-smi` and record a missing value if that also fails.
+
+### What the evaluation measured
+
+The 12 rows labeled `tool_calling_json` on December 27 encoded marker text as ordinary tokens. The reported 0.0157 and 0.0214 nats came from `eps1e5_balanced_mxfp8` and `eps0_full_trunk_mxfp8` on those JSON and instruction prompts. Those arms also had different energy caps. I cannot attribute the gap to a single projection change.
+
+I checked the [Mistral v15 call format](https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/tokens/tokenizers/instruct.py) against the pinned tokenizer. All 12 rebuilt rows include the tool definition, model settings, instruction, call name, arguments and EOS. They take 121 to 174 tokens each. My first version used the right call tokens and missed the model settings and an empty description in each tool definition. I then compared all 12 complete sequences with `mistral-common` 1.13.1 on the pinned v15 file. With `reasoning_effort=low`, every token matched. The default prompt also matched explicit high effort. I included two controls without a settings block.
+
+I ran all seven variants against the 422B source. The 60 rows cover the original 12 JSON prompts and four formats for the same 12 calls. The low-effort sequences have 1,711 next-token predictions. I scored the 364 call tokens separately, starting at `[TOOL_CALLS]` in each row and including EOS. Each prediction uses the supplied prior tokens. I did not generate or execute calls.
+
+At the same zero energy cap, balanced MXFP8 and full trunk MXFP8 differ in the attention and MoE latent projections. Here is the mean KL in nats per token.
+
+| Input | Balanced, whole row | Full trunk, whole row | Balanced, call | Full trunk, call |
+| --- | ---: | ---: | ---: | ---: |
+| Original JSON text | 0.015946 | 0.022813 | n/a | n/a |
+| Low effort | 0.160166 | 0.186125 | 0.007479 | 0.020676 |
+| High effort | 0.153227 | 0.194742 | 0.018038 | 0.037232 |
+| Omit settings | 0.170029 | 0.198653 | 0.037485 | 0.035409 |
+| Omit settings and description | 0.185140 | 0.211894 | 0.015060 | 0.023195 |
+
+The 949 tool definition tokens accounted for 94.0% of the whole sequence KL for balanced and 92.5% for full trunk. Within the calls, 25 function name tokens accounted for 77.6% and 89.1% of the KL. The 303 argument tokens averaged 0.002009 and 0.002697 nats.
+
+The two builds each agreed with the reference model's top prediction on 362 of 364 call tokens. A single position contributed 49.9% of the call KL for balanced and 84.5% for full trunk. The median per call was 0.002623 and 0.002913 nats per token. Omitting only the settings reversed the order of the means.
+
+The reference model assigned the opening tool marker a mean negative log likelihood of 11.03 nats at low effort. This test measures how closely two builds follow the reference when I supply the preceding tokens. It does not tell me whether the model would initiate the call or use the right arguments on its own.
+
+The selected balanced build at 1e-5 measured 0.174010 over the whole low-effort sequence and 0.016753 on the call. The 116-row result still describes the original corpus. I kept the same build. [All seven variants](benchmarks/receipts/quant/flash-v2/ablation-v2-tool-rows.json).
+
+The evaluator now applies the embedding policy to the rows it reads and records the source check, corpus digest, width digest, retained width, curve digests and cap. On a one-layer synthetic checkpoint, changing only the embedding policy from lossless to MXFP8 moved mean KL from 0 to 0.005067. All seven published arms used lossless embeddings.
+
+These ten fixes cover 11 of the 18 outstanding Flash findings. Seven findings remain in the serving benchmark. The audit now has 181 fixes across 197 confirmed findings. The nine findings about published figures remain on record.
+
+All 38 new tests failed on `c1eace8` and passed with the fixes. I also restored 18 errors one at a time. Each failed the intended check. The final Flash suite passed all 95 tests on the GPU. [GPU and tokenizer receipt](benchmarks/receipts/quant/flash-v2/pack-eval-checks.json).
+
 ## 2026-12-31 16:16 Jerusalem · The 62 smaller findings of the audit
 
 The audit entry of 30 December, 08:45, left 62 confirmed findings open, besides 18 in the Flash v2 files and 9 about published figures. All 62 are fixed, and so are defects of the same kind that turned up on the way. Fifteen fresh reviews in eight rounds ran the branch beside 34df2b2 and found defects in the first versions of these fixes. Those are fixed as well, apart from the limits named below. The tests are in `tests/audit_1229/` and `tests/test_dflash2_model.py`. Of 851 new cases, 690 fail on the code of `main` at b678864. 148 pass there, because they hold what has to stay as it was, and 13 did not run. Five scripts in `experiments/qwen_machine_code` read and write JSONL in another way now and have no test.
@@ -1427,7 +1489,9 @@ Ran a single-pass streaming 7-arm ablation on `spark-cb33` (NVIDIA GB10, CUDA 13
 - `eps1e5_balanced_mxfp8` (selected champion): mean KL `0.004003` (med `0.004252`), Top-1 `97.69%`, Top-5 `99.99%`, PPL `3.6198 -> 3.6198` (`+0.001%`).
 - `eps0_full_trunk_mxfp8`: mean KL `0.005100`, Top-1 `97.42%`; `+lmhead_mxfp8`: `0.005472`, Top-1 `97.17%`; `eps1e4_full_trunk_mxfp8`: `0.005429`, Top-1 `97.32%`.
 
-Keeping Sparse MQA and MoE latent projections lossless cuts structured tool-calling KL by 26.4% (`0.0157` vs `0.0214`; quantizing them raises tool-calling KL by `+35.9%`) while `eps=1e-5` saved ~3 GiB at `+0.00011` KL and `+0.001%` ΔPPL. Packed `checkpoint-v2-tp2` on `spark-cb33` (`190.64 GiB` total: `161.46 GiB` balanced 50/50 routed MXFP4 with zero-fallback lossless scale overflow, `20.17 GiB` dense, `5.84 GiB` MTP, `3.16 GiB` lossless Pixtral Vision). Verified bit-exact Vision parity (`275/275` tensors, `max_abs_error=0.0`), `4,443/4,443` Flare tensor inventory, and `SHA256SUMS`.
+**Correction, 1 January 2027.** The two values (`0.0157` and `0.0214`) measure JSON instruction text. The two builds also used different energy caps. The 1 January entry compares the rebuilt tool rows at the same cap.
+
+`eps=1e-5` saved ~3 GiB at `+0.00011` KL and `+0.001%` ΔPPL. I packed `checkpoint-v2-tp2` on a DGX Spark. The `190.64 GiB` pack holds `161.46 GiB` of 50/50 routed MXFP4 with lossless scale overflow, `20.17 GiB` of dense weights, `5.84 GiB` of MTP and `3.16 GiB` of lossless Pixtral Vision. I verified bit-exact Vision parity (`275/275` tensors, `max_abs_error=0.0`), `4,443/4,443` Flare tensor inventory, and `SHA256SUMS`.
 
 Rebased `01-balanced50` + `02-spark` (8 `gb10*.cu` kernels + `_gb10_lt.py`) onto `NVIDIA/hyperflare-inference@4264e26`, `local-inference-lab/hyperflare-recipes@47494bda`, and `local-inference-lab/flashinfer@94cd1e3c7`, integrating PR #743 (RoCE ABI-15) and PR #755 (`--dual-nvfp4-decode` + MXFP8 `lm_head`) and fixing two GB10 `b12x` bugs (`varlen/api.py` `SymInt` fake_impl for Vision AOT; `bf12_csr_gemv/_weight.py` TP2 padded `csr_col_val` validation). Verified 457/457 CPU tests + live GB10 CUDA tests (Vision AOT + 1540x1540 CUDA graphs, CSF, Packed Prefill, DCP, GB10 kernels) on `spark-b23d`. Measured GB10 `b23d` LPDDR5X read ceiling `236.7 GB/s`, TP2 `lm_head` at `M=4`: BF16 `6.33 ms`, lossless BF12+CSR `4.53 ms` (`1.39x`, `244 GB/s`), MXFP8-A16 `3.39 ms` (`1.87x`, `225 GB/s`).
 

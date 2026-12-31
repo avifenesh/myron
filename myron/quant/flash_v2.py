@@ -16,15 +16,16 @@ import json
 import math
 import os
 import re
-import shutil
 import time
-from dataclasses import dataclass, field
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 
 import torch
-from torch import Tensor
 from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+from torch import Tensor
 
 from .artifacts import FileIdentities, sha, verify_file
 from .flash import (
@@ -45,7 +46,20 @@ from .flash import (
     project,
     select,
 )
-from .flash_pack import GIB, SOURCE, Source, _commit, _layer_name, _resume, _write, check_memory, limit_cuda
+from .flash_pack import (
+    GIB,
+    SOURCE,
+    Source,
+    _commit,
+    _completed,
+    _copy_metadata,
+    _layer_name,
+    _publish_manifest,
+    _resume,
+    _write,
+    check_memory,
+    limit_cuda,
+)
 from .flash_probe import environment
 
 FORMAT_V2 = "myron.flash.mxfp4.2"
@@ -344,24 +358,217 @@ def energy_v2(bank: tuple[Tensor, ...]) -> Tensor:
     return scores * mask.to(scores.dtype)
 
 
-def curve_v2(bank: tuple[Tensor, ...], *, alignment: int = 256) -> tuple[Tensor, Tensor]:
-    """Discarded energy and exact TP2 resident bytes at each aligned width, using zero-fallback scales."""
+def _variable_bytes(su: Tensor, sd: Tensor, kept: Tensor, order: Tensor | None = None) -> Tensor:
+    """Codes, group map, up scales, sparse high rows and TP2 offsets, before down-scale padding."""
+    k = sd.shape[-2]
+    up_flags = (su.amax(-1) - su.amin(-1) > 15).long()
+    if order is None:
+        # An imported v1 curve does not say which selected up rows overflowed.
+        up_high = up_flags.sum(-1, keepdim=True).minimum(kept)
+    else:
+        up_high = up_flags.gather(-1, order).cumsum(-1)[..., kept - 1]
+    # Down scales are transposed before encoding. Each group has k/128 rows.
+    rows = sd.mT.unflatten(-1, (-1, 128))
+    overflow = (rows.amax(-1) - rows.amin(-1) > 15).sum(-1)
+    # Channels stay in order, so at most one source group crosses the cut.
+    down_high = overflow.sum(-1, keepdim=True) + overflow.amax(-1, keepdim=True)
+    # Charge two int32 offsets per rank even though neighbors share one.
+    return kept * (k + 1 + k // 64 + 1) + up_high * (k // 64 + 4) + down_high * (64 + 4) + 16
+
+
+def _padding_bytes(width: Tensor, n: int, k: int, percent: int | None = None) -> Tensor:
+    """Per-expert upper bound on two rank-local, layer-padded down scale tables.
+
+    The opposite rank consumes at least floor(share * width/128) tiles.
+    Those channels cannot belong to this rank's ordered source span. Where
+    the minimum is 256, either rank still has to take at least one tile.
+    """
+    tiles = width // 128
+    left = (tiles * (50 if percent is None else percent) // 100).clamp_min(1)
+    right = (tiles * (44 if percent is None else 100 - percent) // 100).clamp_min(1)
+    groups = 2 * (n // 32) - (left + right) * 4
+    return groups * (k // 128) * 65
+
+
+def _width_floor(loss: Tensor, alignment: int = 256) -> Tensor:
+    # A positive tail after j channels implies at least j+1 active columns.
+    # The first lossless width can shrink on the final 128-channel trim.
+    return ((loss > 0).sum(-1, keepdim=True) * alignment + 128).clamp_min(256)
+
+
+def _split_width(width: int, total: int, assigned: int, percent: int) -> int:
+    """Rank zero gets the next tiles up to the cumulative rounded cut."""
+    boundary = ((total * percent + 6400) // 12800) * 128 - assigned
+    return min(width - 128, 4096, max(128, width - 3584, boundary))
+
+
+def _layout_terms(bank: tuple[Tensor, ...], order: Tensor) -> tuple[Tensor, Tensor]:
+    """Retain the source ordering needed to price a budget without storing codes.
+
+    The low five bits are the first 256-channel tile count minus one at
+    which this channel survives. Keep the active and up-overflow bits too.
+    Down overflow counts belong to source groups, before the rank cut.
+    """
+    _, su, down, sd = bank
+    tiles = torch.arange(order.shape[-1], device=order.device) // 256
+    channels = torch.empty_like(order, dtype=torch.uint8)
+    channels.scatter_(-1, order, tiles.byte().expand_as(order))
+    channels |= active_down_mask(down).byte() << 5
+    channels |= (su.amax(-1) - su.amin(-1) > 15).byte() << 6
+    rows = sd.mT.unflatten(-1, (-1, 128))
+    high = (rows.amax(-1) - rows.amin(-1) > 15).sum(-1)
+    return channels.cpu(), high.byte().cpu()
+
+
+def _expert_layout(channels: Tensor, high: Tensor, index: int):
+    """One aligned width, before the cumulative rank cut for the layer."""
+    eligible = (channels & 31) <= index
+    zeros = eligible & ((channels & 32) == 0)
+    active = eligible & ~zeros
+    count = int(active.sum())
+    width = max(256, (count + 127) // 128 * 128)
+    use = active | (zeros & (zeros.cumsum(0) <= width - count))
+    groups = use.view(-1, 32).sum(-1)
+    used = groups > 0
+    ends = groups[used].cumsum(0).tolist()
+    if not ends or ends[-1] != width:
+        raise ValueError("invalid TP2 channel count")
+    up_high = int((use & ((channels & 64) != 0)).sum())
+    fixed = width * (LATENT + 1 + LATENT // 64 + 1) + up_high * (LATENT // 64 + 4)
+    return width, fixed, ends, [0, *high[used].cumsum(0).tolist()]
+
+
+def _layout_bytes(experts, percent: int) -> int:
+    """Each rank takes the groups intersecting its interval, then pads to its layer maximum."""
+    total = assigned = left = right = 0
+    size = 8 * (len(experts) + 1)
+    for width, fixed, ends, high in experts:
+        total += width
+        cut = _split_width(width, total, assigned, percent)
+        assigned += cut
+        # A source group crossing the cut contributes to both ranks.
+        a, b = bisect_left(ends, cut) + 1, bisect_right(ends, cut)
+        left = max(left, a)
+        right = max(right, len(ends) - b)
+        size += fixed + (high[a] + high[-1] - high[b]) * 68
+    return size + (left + right) * len(experts) * (LATENT // 128) * 65
+
+
+def _budget_plan(loss: Tensor, layouts, limit: float, budget: int, percent: int):
+    """Test common tail cutoffs in order. Padding can cost more at a smaller width."""
+    def placement(i, index):
+        layer, e = divmod(i, EXPERTS)
+        tiles, high = layouts[layer]
+        return _expert_layout(tiles[e], high[e], index)
+
+    indices = (loss > 0).sum(-1).tolist()
+    layers = [[placement(i, indices[i]) for i in range(start, start + EXPERTS)]
+              for start in range(0, len(indices), EXPERTS)]
+    prices = [_layout_bytes(layer, percent) for layer in layers]
+    tails = loss.tolist()
+    if sum(prices) > budget:
+        # Visit only widths the cap allows. Change equal tails together
+        # and keep the cheapest configuration seen for each layer. A layer
+        # can keep an earlier cutoff when another needs a looser one.
+        current = [layer.copy() for layer in layers]
+        active = indices.copy()
+        events = sorted((value, i, j) for i, row in enumerate(tails)
+                        for j, value in enumerate(row) if 0 < value <= limit)
+        for _, changes in groupby(events, key=lambda item: item[0]):
+            touched = set()
+            for _, i, j in changes:
+                if j < active[i]:
+                    layer, e = divmod(i, EXPERTS)
+                    current[layer][e] = placement(i, j)
+                    active[i] = j
+                    touched.add(layer)
+            for layer in touched:
+                size = _layout_bytes(current[layer], percent)
+                if size < prices[layer]:
+                    span = slice(layer * EXPERTS, (layer + 1) * EXPERTS)
+                    indices[span] = active[span]
+                    layers[layer] = current[layer].copy()
+                    prices[layer] = size
+            if sum(prices) <= budget:
+                break
+
+        def widen(i, j):
+            layer, e = divmod(i, EXPERTS)
+            trial = layers[layer].copy()
+            trial[e] = placement(i, j)
+            size = _layout_bytes(trial, percent)
+            if size < prices[layer] or sum(prices) - prices[layer] + size <= budget:
+                layers[layer], prices[layer], indices[i] = trial, size, j
+
+        # One expert can set a large scale-table stride for the whole
+        # layer. A wider cut can shrink that stride, even at the same cap.
+        if sum(prices) > budget:
+            for i in range(len(indices)):
+                if tails[i][indices[i]] == 0:
+                    continue
+                for j in range(indices[i] + 1, len(tails[i])):
+                    widen(i, j)
+                    if tails[i][j] == 0 or sum(prices) <= budget:
+                        break
+                if sum(prices) <= budget:
+                    break
+            if sum(prices) > budget:
+                raise ValueError(f"no TP2 layout found within the routed budget at energy cap {limit:g}")
+
+        # Give a spare tile to the largest remaining tails first, as in v1.
+        for i in sorted(range(len(indices)), key=lambda i: -tails[i][indices[i]]):
+            if tails[i][indices[i]] == 0:
+                break
+            widen(i, indices[i] + 1)
+    worst = max(row[j] for row, j in zip(tails, indices, strict=True))
+    return (torch.tensor(indices) + 1) * 256, worst, torch.tensor(prices)
+
+
+def _curve_terms(bank: tuple[Tensor, ...], alignment: int, layouts=None) -> tuple[Tensor, Tensor]:
     scores = energy_v2(bank)
     order = scores.argsort(dim=-1, descending=True, stable=True)
-    n, k = bank[0].shape[-2], bank[2].shape[-2]
+    if layouts is not None:
+        layouts.append(_layout_terms(bank, order))
+    n = bank[0].shape[-2]
     kept = torch.arange(alignment, n + 1, alignment, device=scores.device)
     tail = scores.gather(-1, order).flip(-1).double().cumsum(-1)
     total_e = tail[..., -1:].clamp_min(1e-300)
     loss = torch.nn.functional.pad(tail, (1, 0))[..., n - kept] / total_e
-    su, sd = bank[1], bank[3]
-    # Exact zero-fallback packed scale size (4-bit delta + base + sparse high rows)
-    up_ov = (su.amax(-1) - su.amin(-1) > 15).long().gather(-1, order)
-    down_ov = (sd.amax(-1) - sd.amin(-1) > 15).long().sum(-1, keepdim=True)
-    up_bytes = kept * (k // 64 + 1) + up_ov.cumsum(-1)[..., kept - 1] * (k // 64 + 4)
-    down_bytes = k * (n // 64 + 1) + down_ov * (n // 64 + 4)
-    # Full-width splits cleanly across ranks; narrowed experts carry per-rank down scales + 1B/ch groups
-    size = kept * k + up_bytes + down_bytes * (1 + (kept < n).long()) + kept * (kept < n)
-    return loss, size
+    return loss, _variable_bytes(bank[1], bank[3], kept, order)
+
+
+def curve_v2(bank: tuple[Tensor, ...], *, alignment: int = 256) -> tuple[Tensor, Tensor]:
+    """Energy loss and an upper bound for each uniform TP2 width in this batch."""
+    loss, variable = _curve_terms(bank, alignment)
+    n, k = bank[0].shape[-2], bank[2].shape[-2]
+    kept = torch.arange(alignment, n + 1, alignment, device=loss.device)
+    minimum = _width_floor(loss, alignment).amin().minimum(kept)
+    return loss, variable + _padding_bytes(minimum, n, k)
+
+
+def _layer_prices(loss: Tensor, variable: Tensor, limit: float, percent: int) -> Tensor:
+    """Reprice for mixed widths. Both ranks pad every expert to a layer maximum."""
+    feasible = ((loss > limit).sum(-1, keepdim=True) + 1) * 256
+    minimum = feasible.minimum(_width_floor(loss)).view(-1, EXPERTS).amin(-1, keepdim=True)
+    padding = _padding_bytes(minimum, WIDTH, LATENT, percent).repeat_interleave(EXPERTS, dim=0)
+    return variable + padding
+
+
+def plan_widths(loss: Tensor, sizes: Tensor, max_energy_loss: float, routed_gib: float | None):
+    """Respect the caller's cap even when the byte budget is tight."""
+    if not 0 <= max_energy_loss <= 1:
+        raise ValueError("max_energy_loss must be in [0, 1]")
+    if routed_gib is not None:
+        if not math.isfinite(routed_gib) or routed_gib <= 0:
+            raise ValueError("invalid routed budget")
+        return allocate(loss, sizes, int(routed_gib * GIB), max_loss=max_energy_loss)
+    idx = sizes.masked_fill(loss > max_energy_loss, torch.iinfo(torch.int64).max).argmin(-1)
+    return (idx + 1) * 256, float(loss.gather(1, idx[:, None]).max())
+
+
+def check_routed_bytes(written: int, budget: int | None) -> None:
+    if budget is not None and written > budget:
+        raise ValueError(f"routed payload {written} exceeds budget {budget}")
 
 
 def partition_v2(banks, percent: int = 50) -> list[dict[str, Tensor]]:
@@ -390,8 +597,7 @@ def partition_v2(banks, percent: int = 50) -> list[dict[str, Tensor]]:
 
         n = len(up)
         total += n
-        boundary = ((total * percent + 6400) // 12800) * 128 - assigned
-        boundary = min(n - 128, 4096, max(128, n - 3584, boundary))
+        boundary = _split_width(n, total, assigned, percent)
         assigned += boundary
         for rank, (a, b) in enumerate(((0, boundary), (boundary, n))):
             source_g, local_ids = torch.unique_consecutive(groups[a:b], return_inverse=True)
@@ -425,6 +631,79 @@ def partition_v2(banks, percent: int = 50) -> list[dict[str, Tensor]]:
             entry["down_scale_overflow_high"] = dn_sc["overflow_high"]
         result.append(entry)
     return result
+
+
+def _unpack_rank(piece: dict[str, Tensor], count: int, latent: int):
+    offsets = piece["offsets"]
+    width = len(piece["up"])
+    if (len(offsets) != count + 1 or offsets[0] != 0 or offsets[-1] != width
+            or (offsets.diff() <= 0).any() or (offsets % 128).any()
+            or piece["groups"].shape != (width,)
+            or piece["down"].shape != (width // 128, latent, 64)):
+        raise ValueError("invalid expert offsets or tensors")
+
+    def scales(name, shape, group):
+        encoded = {"packed": piece[name]}
+        for key in ("overflow_rows", "overflow_high"):
+            if f"{name}_{key}" in piece:
+                encoded[key] = piece[f"{name}_{key}"]
+        return decode_scales_v2(encoded, shape, group)
+
+    su = scales("up_scale", (width, latent // 32), 48)
+    sd = scales("down_scale", (count, piece["down_scale"].shape[1], latent), 128)
+    for i in range(count):
+        a, b = offsets[i:i + 2].tolist()
+        down = piece["down"][a // 128:b // 128].transpose(0, 1).flatten(1)
+        yield piece["up"][a:b], su[a:b], down, sd[i].mT, piece["groups"][a:b]
+
+
+_TP2_L2_LIMIT = 0.002  # Retained-weight parity limit used by the v1 converter.
+
+
+def verify_partitions(banks, pieces, x: Tensor, originals=None, *, max_energy_loss=0.0) -> tuple[float, float]:
+    """Compare every retained code, scale and map, then the FP32 sum against the unsplit source."""
+    from .flash_resident import trim
+
+    if len(pieces) != 2:
+        raise ValueError("expected two expert partitions")
+    ranks = [_unpack_rank(piece, len(banks), x.shape[-1]) for piece in pieces]
+    worst = worst_original = 0.0
+    for i, (bank, left, right) in enumerate(zip(banks, *ranks, strict=True)):
+        up, su, down, sd, groups = trim(bank)
+        halves = (left, right)
+        if len(left[0]) + len(right[0]) != len(up):
+            raise ValueError(f"expert {i}: changed width")
+        a = 0
+        for rank, (u, us, d, ds, local) in enumerate(halves):
+            b = a + len(u)
+            source_ids, inverse = torch.unique_consecutive(groups[a:b], return_inverse=True)
+            n = len(source_ids)
+            if (not torch.equal(u, up[a:b]) or not torch.equal(us, su[a:b])
+                    or not torch.equal(d, down[:, a // 2:b // 2])
+                    or not torch.equal(local, inverse.byte())
+                    or not torch.equal(ds[:, :n], sd.index_select(1, source_ids.long()))
+                    or (ds[:, n:] != 127).any()):
+                raise ValueError(f"expert {i} rank {rank}: retained channel or scale changed")
+            a = b
+
+        def forward(part):
+            return project(x, tuple(t.to(x.device) for t in part))
+
+        ref = forward(bank)
+        y = forward(left) + forward(right)
+        error = float((ref - y).norm() / ref.norm().clamp_min(1e-30))
+        if not error <= _TP2_L2_LIMIT:
+            raise ValueError(f"expert {i}: TP2 relative L2 error {error}")
+        worst = max(worst, error)
+        original, loss = (originals or {}).get(i, (ref, 0.0))
+        full_error = float((original - y).norm() / original.norm().clamp_min(1e-30))
+        # The energy proxy is not a bound on the output. Gate the actual
+        # relative norm against the corresponding RMS budget plus TP2 error.
+        limit = _TP2_L2_LIMIT + (math.sqrt(max_energy_loss) if loss > 0 else 0)
+        if not full_error <= limit:
+            raise ValueError(f"expert {i}: source relative L2 error {full_error}")
+        worst_original = max(worst_original, full_error)
+    return worst, worst_original
 
 
 def estimate_dense_bytes(mapping_shapes: dict[str, tuple[tuple[int, ...], str]], policy: DensePolicy) -> dict[str, int]:
@@ -519,25 +798,96 @@ def _pack_dense_v2(
     return result
 
 
-def _scan_v2(source: Source, out: Path, identity: dict) -> tuple[Tensor, Tensor]:
-    """Compute or resume exact zero-masked rate-distortion curves for all 36 MoE layers."""
-    losses, sizes = [], []
+def _read_curve(path: Path, identity: dict) -> tuple[dict[str, Tensor], str]:
+    """Verify an imported profile before it can influence any width decision."""
+    record = path.with_suffix(".json")
+    if not path.is_file() or not record.is_file():
+        raise ValueError(f"missing curve or sidecar: {path}")
+    info = json.loads(record.read_text())
+    for key in ("revision", "source_sha256", "codec"):
+        if info.get("identity", {}).get(key) != identity[key]:
+            raise ValueError(f"curve {key} mismatch: {path}")
+    pins = FileIdentities()
+    pins.pin(path)
+    if info.get("file_bytes") != path.stat().st_size or not info.get("sha256"):
+        raise ValueError(f"invalid curve size or SHA-256: {path}")
+    verify_file(path, info)
+    profile = load_file(path)
+    pins.check_unchanged()
+    loss, size = profile.get("loss"), profile.get("size")
+    if (loss is None or size is None or loss.shape != (EXPERTS, WIDTH // 256)
+            or not loss.is_floating_point() or not torch.isfinite(loss).all()
+            or (loss < 0).any() or (loss > 1).any() or (loss[:, -1] != 0).any()
+            or (loss.diff(dim=-1) > 0).any() or size.shape != loss.shape
+            or size.dtype != torch.int64 or (size <= 0).any()):
+        raise ValueError(f"invalid rate curve: {path}")
+    return profile, info["sha256"]
+
+
+def _import_prices(source: Source, layer: int) -> Tensor:
+    """Older curves priced v1 scales. Only reread the scale tensors, never the codes."""
+    kept = torch.arange(256, WIDTH + 1, 256)
+    def scales(first, part):
+        return torch.stack([source.get(f"layers.{layer}.experts.{e}.{part}")
+                            for e in range(first, min(EXPERTS, first + 8))])
+
+    rows = []
+    for first in range(0, EXPERTS, 8):
+        rows.append(_variable_bytes(scales(first, PARTS[1]), scales(first, PARTS[3]), kept))
+    return torch.cat(rows)
+
+
+def _scan_v2(source: Source, directory: Path, identity: dict, *, reuse: bool, layouts=None):
+    """Compute or import verified loss profiles and the variable portion of the TP2 cost."""
+    losses, costs, digests = [], [], {}
     for layer in source.layers:
-        path = out / "curves" / _layer_name(layer)
-        if not _resume(path, identity):
+        path = directory / _layer_name(layer)
+        fresh = not reuse and not _resume(path, identity)
+        profile = {}
+        if not fresh:
+            profile, digests[str(layer)] = _read_curve(path, identity)
+        # An older curve has no placement information. Reconstruct it only
+        # if a budget requires a real rank cut. Leave imported files intact.
+        need_layout = layouts is not None and (fresh or "channel_tiles" not in profile)
+        if fresh or need_layout:
             rows = []
+            parts = [] if need_layout else None
             for first in range(0, EXPERTS, 8):
                 check_memory(f"scan_v2 {layer}:{first}", report=first == 0)
-                batch = [source.bank(layer, e) for e in range(first, first + 8)]
-                rows.append(curve_v2(tuple(torch.stack(part) for part in zip(*batch))))
-                del batch
-            loss, size = [torch.cat(t).cpu() for t in zip(*rows)]
-            _commit(path, {"loss": loss, "size": size}, identity)
-        profile = load_file(path)
+                batch = [source.bank(layer, e) for e in range(first, min(EXPERTS, first + 8))]
+                banks = tuple(torch.stack(part) for part in zip(*batch, strict=True))
+                rows.append(tuple(t.cpu() for t in _curve_terms(banks, 256, parts)))
+                del banks, batch
+            loss, variable = [torch.cat(t) for t in zip(*rows, strict=True)]
+            if fresh:
+                kept = torch.arange(256, WIDTH + 1, 256)
+                size = variable + _padding_bytes(_width_floor(loss).amin().minimum(kept), WIDTH, LATENT)
+                profile = {"loss": loss, "size": size, "variable_bytes": variable}
+            if need_layout:
+                profile["channel_tiles"], profile["group_high"] = (
+                    torch.cat(column) for column in zip(*parts, strict=True)
+                )
+                profile["variable_bytes"] = variable
+            if fresh:
+                _commit(path, profile, identity)
+                profile, digests[str(layer)] = _read_curve(path, identity)
+        if layouts is not None:
+            tiles, high = profile.get("channel_tiles"), profile.get("group_high")
+            if (tiles is None or high is None or tiles.dtype != torch.uint8 or high.dtype != torch.uint8
+                    or tiles.shape != (EXPERTS, WIDTH) or high.shape != (EXPERTS, WIDTH // 32)
+                    or (tiles >= 128).any() or (tiles & 31).max() >= WIDTH // 256 or high.max() > LATENT // 128):
+                raise ValueError(f"invalid TP2 layout: {path}")
+            layouts.append((tiles, high))
+        variable = profile.get("variable_bytes")
+        if variable is None:
+            variable = _import_prices(source, layer)
+        if (variable.shape != profile["loss"].shape or variable.dtype != torch.int64
+                or (variable <= 0).any()):
+            raise ValueError(f"invalid curve byte counts: {path}")
         losses.append(profile["loss"])
-        sizes.append(profile["size"])
+        costs.append(variable)
         print("profiled_v2", layer, "experts", len(losses) * EXPERTS, flush=True)
-    return torch.cat(losses), torch.cat(sizes)
+    return torch.cat(losses), torch.cat(costs), digests
 
 
 @torch.inference_mode()
@@ -564,6 +914,14 @@ def convert_and_export_tp2_v2(
     """
     if out.resolve() == source_path.resolve():
         raise ValueError("choose a separate output directory")
+    if existing_curves is not None and not existing_curves.is_dir():
+        raise ValueError(f"expected an existing curves directory: {existing_curves}")
+    if not 50 <= percent <= 56:
+        raise ValueError("rank-zero share must be 50 to 56 percent")
+    if not 0 <= max_energy_loss <= 1:
+        raise ValueError("max_energy_loss must be in [0, 1]")
+    if routed_gib is not None and (not math.isfinite(routed_gib) or routed_gib <= 0):
+        raise ValueError("invalid routed budget")
     out.mkdir(parents=True, exist_ok=True)
     (out / "curves").mkdir(exist_ok=True)
     torch.set_num_threads(min(6, os.cpu_count() or 1))
@@ -575,57 +933,62 @@ def convert_and_export_tp2_v2(
         lock = stack.enter_context((out / ".lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         source = Source(source_path, stack)
-        base_id = dict(
-            format=FORMAT_V2,
-            revision=REVISION,
-            source_sha256=sha(SOURCE),
-            policy=policy.to_dict(),
-            codec=sha(Path(__file__).with_name("flash.py")),
-            converter=sha(Path(__file__)),
+        base_id = {
+            "format": FORMAT_V2, "revision": REVISION, "source_sha256": sha(SOURCE),
+            "policy": policy.to_dict(), "codec": sha(Path(__file__).with_name("flash.py")),
+            "converter": sha(Path(__file__)),
+        }
+
+        budget = None if routed_gib is None else int(routed_gib * GIB)
+        options = {
+            "model": MODEL, "percent": percent, "max_energy_loss": max_energy_loss,
+            "routed_budget_bytes": budget,
+        }
+        manifest = out / "myron-flash-v2.json"
+        previous = _completed(manifest, **base_id, **options)
+
+        # Price layer padding at each cap. Legacy v1 sizes cannot price a v2 layout.
+        layouts = [] if budget is not None else None
+        loss, variable, digests = _scan_v2(
+            source, existing_curves or out / "curves", base_id, reuse=existing_curves is not None,
+            layouts=layouts,
         )
-
-        # 1. Stream dense + vision + MTP directly in Flare-ready layout
-        files = _pack_dense_v2(source, out, base_id, policy, flare_direct=True)
-
-        # 2. Compute or reuse rate-distortion curves across all 36 MoE layers
-        if existing_curves is not None and existing_curves.is_dir():
-            losses_l, sizes_l = [], []
-            for layer in source.layers:
-                prof = load_file(existing_curves / _layer_name(layer))
-                losses_l.append(prof["loss"])
-                sizes_l.append(prof["size"])
-            loss, sizes = torch.cat(losses_l), torch.cat(sizes_l)
-        else:
-            loss, sizes = _scan_v2(source, out, base_id)
-
+        if previous is not None and previous["curves_sha256"] != digests:
+            raise ValueError("different curves from finished manifest")
         frontier = {}
         for tol in (0.0, 1e-12, 1e-10, 1e-8, 1e-6, 1e-5, 1e-4, 1e-3):
-            req = sizes.masked_fill(loss > tol, torch.iinfo(torch.int64).max).min(-1).values.sum()
+            costs = _layer_prices(loss, variable, tol, percent)
+            req = costs.masked_fill(loss > tol, torch.iinfo(torch.int64).max).min(-1).values.sum()
             frontier[str(tol)] = int(req)
-        _write(out / "frontier.json", frontier)
-
-        if routed_gib is not None:
-            budget_bytes = int(routed_gib * GIB)
-            chosen, actual_eps = allocate(loss, sizes, budget_bytes, max_loss=max_energy_loss)
+        if budget is None:
+            sizes = _layer_prices(loss, variable, max_energy_loss, percent)
+            chosen, actual_eps = plan_widths(loss, sizes, max_energy_loss, None)
+            prices = sizes.gather(1, chosen[:, None] // 256 - 1).view(-1, EXPERTS).sum(1)
         else:
-            # Choose minimum byte width meeting max_energy_loss for every expert
-            cost = sizes.masked_fill(loss > max_energy_loss, torch.iinfo(torch.int64).max)
-            idx = cost.argmin(-1)
-            chosen = (idx + 1) * 256
-            actual_eps = float(loss.gather(1, idx[:, None]).max())
-
-        plan = dict(zip(map(str, source.layers), chosen.view(-1, EXPERTS).tolist()))
+            chosen, actual_eps, prices = _budget_plan(loss, layouts, max_energy_loss, budget, percent)
+        plan = dict(zip(map(str, source.layers), chosen.view(-1, EXPERTS).tolist(), strict=True))
         plan_path = out / "widths.json"
-        _write(plan_path, plan)
-        layer_id = dict(**base_id, widths_sha256=sha(plan_path), percent=percent)
+        if plan_path.exists():
+            if json.loads(plan_path.read_text()) != plan:
+                raise ValueError("different plan: use a fresh output directory")
+        else:
+            _write(plan_path, plan)
+        # An interrupted layer must have passed the same full-source L2 gate,
+        # even if changing its energy cap would select identical widths.
+        layer_id = dict(**base_id, widths_sha256=sha(plan_path), percent=percent,
+                        max_energy_loss=max_energy_loss)
+        if previous is not None and previous["widths_sha256"] != layer_id["widths_sha256"]:
+            raise ValueError("different widths from finished manifest")
+        _write(out / "frontier.json", frontier)
+        files = _pack_dense_v2(source, out, base_id, policy, flare_direct=True)
 
-        # 3. Stream each MoE layer directly into TP2 compact banks with zero-fallback lossless scales
+        # Stream each layer into the two resident banks.
         ranks = [0, 0]
-        layout = dict(format=FORMAT_V2, manifest="", policy=policy.to_dict(), widths={}, partitions={})
+        layout = {"format": FORMAT_V2, "manifest": "", "policy": policy.to_dict(), "widths": {}, "partitions": {}}
         weight_map: dict[str, str] = {}
         total_bytes = 0
 
-        for layer in source.layers:
+        for layer, upper_bound in zip(source.layers, prices.tolist(), strict=True):
             name = _layer_name(layer)
             path = out / name
             info = _resume(path, layer_id)
@@ -635,56 +998,81 @@ def convert_and_export_tp2_v2(
                 x_test = torch.randn((32, LATENT), device="cuda", generator=rng)
                 layer_widths = plan[str(layer)]
                 banks_cpu = []
-                max_err = 0.0
+                originals = {}
                 for e_idx, w_target in enumerate(layer_widths):
                     bank_gpu = source.bank(layer, e_idx)
                     if w_target < WIDTH:
-                        ids = select(energy_v2(bank_gpu), w_target)
+                        scores = energy_v2(bank_gpu)
+                        ids = select(scores, w_target)
+                        tail = scores.clone()
+                        tail[ids] = 0
+                        dropped = float(tail.sum() / scores.sum())
+                        if not dropped <= max_energy_loss:
+                            raise ValueError(f"layer {layer} expert {e_idx}: energy loss {dropped} above cap")
+                        originals[e_idx] = (project(x_test, bank_gpu), dropped)
                         cand = compact(bank_gpu, ids)
+                        if (not torch.equal(decode(*cand[:2]), decode(*bank_gpu[:2])[ids])
+                                or not torch.equal(decode(*cand[2:]), decode(*bank_gpu[2:])[:, ids])):
+                            raise ValueError(f"layer {layer} expert {e_idx}: compacted channel changed")
                     else:
                         cand = bank_gpu
-                    # Quick parity spot-check on first 8 experts per layer
-                    if e_idx < 8:
-                        ref_y = project(x_test, bank_gpu)
-                        cand_y = project(x_test, cand)
-                        err = float((ref_y - cand_y).norm() / ref_y.norm().clamp_min(1e-30))
-                        max_err = max(max_err, err)
                     banks_cpu.append(tuple(t.cpu() for t in cand))
                     del bank_gpu, cand
                 torch.cuda.empty_cache()
                 tp2_banks = partition_v2(banks_cpu, percent=percent)
-                del banks_cpu
+                max_err, source_err = verify_partitions(
+                    banks_cpu, tp2_banks, x_test, originals, max_energy_loss=max_energy_loss,
+                )
+                measured_loss = max((d for _, d in originals.values()), default=0.0)
+                del banks_cpu, originals
                 tensors = {f"layers.{layer}.compact.{r}.{k}": v for r, b in enumerate(tp2_banks) for k, v in b.items()}
                 parts_desc = [
-                    dict(
-                        widths=b["offsets"].diff().tolist(),
-                        groups=int(b["down_scale"].shape[1]),
-                        up_bytes=int(b["up_scale"].shape[-1]),
-                        down_bytes=int(b["down_scale"].shape[-1]),
-                        up_overflow=int(len(b["up_scale_overflow_rows"])) if "up_scale_overflow_rows" in b else 0,
-                        down_overflow=int(len(b["down_scale_overflow_rows"])) if "down_scale_overflow_rows" in b else 0,
-                        payload=sum(v.nbytes for v in b.values()),
-                    )
+                    {
+                        "widths": b["offsets"].diff().tolist(),
+                        "groups": int(b["down_scale"].shape[1]),
+                        "up_bytes": int(b["up_scale"].shape[-1]),
+                        "down_bytes": int(b["down_scale"].shape[-1]),
+                        "up_overflow": len(b["up_scale_overflow_rows"]) if "up_scale_overflow_rows" in b else 0,
+                        "down_overflow": len(b["down_scale_overflow_rows"]) if "down_scale_overflow_rows" in b else 0,
+                        "payload": sum(v.nbytes for v in b.values()),
+                    }
                     for b in tp2_banks
                 ]
-                info = _commit(path, tensors, layer_id, partitions=parts_desc, max_spot_l2=max_err)
+                payload = sum(part["payload"] for part in parts_desc)
+                check_routed_bytes(total_bytes + payload, budget)
+                if payload > upper_bound or (budget is not None and payload != upper_bound):
+                    raise ValueError(f"layer {layer} differs from its TP2 ledger")
+                info = _commit(path, tensors, layer_id, partitions=parts_desc,
+                               max_tp2_relative_l2=max_err, max_source_relative_l2=source_err,
+                               worst_energy_fraction=measured_loss, verified_experts=len(layer_widths))
                 del tp2_banks, tensors
             files[name] = info
             parts = info["partitions"]
+            written = info["payload_bytes"]
+            if (written != sum(p["payload"] for p in parts) or written > upper_bound
+                    or (budget is not None and written != upper_bound)):
+                raise ValueError(f"layer {layer} exceeds or differs from its TP2 ledger")
+            check_routed_bytes(total_bytes + written, budget)
             for r_i, p_d in enumerate(parts):
                 ranks[r_i] += p_d["payload"]
             layout["partitions"][str(layer)] = parts
             layout["widths"][str(layer)] = [a + b for a, b in zip(*(p["widths"] for p in parts), strict=True)]
             with safe_open(path, framework="pt") as sh:
-                for k in sh.keys():
+                names = sh.keys()
+                for k in names:
                     weight_map[k] = name
             total_bytes += info["payload_bytes"]
             print(f"[v2] layer {layer:02d} packed: rank0={ranks[0]/GIB:.2f} GiB rank1={ranks[1]/GIB:.2f} GiB", flush=True)
 
+        measured_loss = max(files[_layer_name(i)]["worst_energy_fraction"] for i in source.layers)
+        if measured_loss > max_energy_loss:
+            raise ValueError(f"resumed expert energy loss {measured_loss} above cap")
+
         # Register dense, mtp, vision keys into weight_map
         for shard_name in ("dense.safetensors", "mtp.safetensors", "vision.safetensors"):
             with safe_open(out / shard_name, framework="pt") as sh:
-                for k in sh.keys():
+                names = sh.keys()
+                for k in names:
                     if k in weight_map:
                         raise ValueError(f"duplicate tensor key: {k}")
                     weight_map[k] = shard_name
@@ -692,15 +1080,14 @@ def convert_and_export_tp2_v2(
 
         # Copy static metadata files
         for static_name in ("tekken.json", "LICENSE.md"):
-            shutil.copyfile(source_path / static_name, out / static_name)
-            files[static_name] = {"sha256": sha(out / static_name), "file_bytes": (out / static_name).stat().st_size}
+            files[static_name] = _copy_metadata(source_path / static_name, out / static_name)
 
         params = json.loads((source_path / "params.json").read_text())
         # Record per-module MXFP8 metadata so Flare/Myron readers auto-detect exact dense dtypes
         params["myron_v2"] = {
             "format": FORMAT_V2,
             "policy": policy.to_dict(),
-            "worst_energy_fraction": actual_eps,
+            "worst_energy_fraction": measured_loss,
             "percent": percent,
             "routed_rank_bytes": ranks,
             "dense_bytes": files["dense.safetensors"]["payload_bytes"],
@@ -714,25 +1101,47 @@ def convert_and_export_tp2_v2(
             **layer_id,
             **environment(),
             model=MODEL,
+            routed_budget_bytes=budget,
+            routed_upper_bound_bytes=int(prices.sum()),
+            curves_sha256=digests,
+            retained_l2_limit=_TP2_L2_LIMIT,
+            lossy_source_l2_limit=_TP2_L2_LIMIT + math.sqrt(max_energy_loss),
+            max_tp2_relative_l2=max(files[_layer_name(i)]["max_tp2_relative_l2"] for i in source.layers),
+            max_source_relative_l2=max(files[_layer_name(i)]["max_source_relative_l2"] for i in source.layers),
             files=files,
-            worst_energy_fraction=actual_eps,
+            planned_energy_fraction=actual_eps,
+            worst_energy_fraction=measured_loss,
             routed_rank_bytes=ranks,
             total_payload_bytes=total_bytes,
             elapsed_seconds=time.monotonic() - start,
         )
-        _write(out / "myron-flash-v2.json", report)
-        layout["manifest"] = sha(out / "myron-flash-v2.json")
+        source.pins.check_unchanged()
+        report = _publish_manifest(manifest, report, previous)
+        layout["manifest"] = sha(manifest)
         _write(out / "params.json", params)
         _write(out / "config.json", {"architectures": ["Mistral5ForConditionalGeneration"]})
         _write(out / "consolidated.safetensors.index.json", {"metadata": {"total_size": total_bytes}, "weight_map": weight_map})
 
         # Write canonical SHA256SUMS for every deliverable file
+        outputs = FileIdentities()
+        expected = {name: record["sha256"] for name, record in files.items()}
+        expected[manifest.name] = layout["manifest"]
+        expected[plan_path.name] = layer_id["widths_sha256"]
         sha_lines = []
         for p in sorted(out.iterdir()):
             if p.is_file() and p.name not in (".lock", "SHA256SUMS") and not p.name.endswith(".partial"):
-                sha_lines.append(f"{sha(p)}  {p.name}")
-        (out / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n")
+                outputs.pin(p)
+                digest = sha(p)
+                if expected.pop(p.name, digest) != digest:
+                    raise ValueError(f"SHA-256 differs from manifest: {p.name}")
+                sha_lines.append(f"{digest}  {p.name}")
+        if expected:
+            raise ValueError(f"missing files from manifest: {sorted(expected)}")
+        outputs.check_unchanged()
         source.pins.check_unchanged()
+        tmp = out / "SHA256SUMS.partial"
+        tmp.write_text("\n".join(sha_lines) + "\n")
+        tmp.replace(out / "SHA256SUMS")
         print(f"[v2] DONE total={total_bytes/GIB:.2f} GiB (routed={sum(ranks)/GIB:.2f} GiB, "
               f"dense={files['dense.safetensors']['payload_bytes']/GIB:.2f} GiB, "
               f"mtp={files['mtp.safetensors']['payload_bytes']/GIB:.2f} GiB, "
@@ -761,4 +1170,3 @@ if __name__ == "__main__":
         percent=args.percent,
         existing_curves=args.existing_curves,
     )
-

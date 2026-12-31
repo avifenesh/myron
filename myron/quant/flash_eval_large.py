@@ -13,7 +13,6 @@ Supports:
 """
 from __future__ import annotations
 
-import argparse
 import contextlib
 import hashlib
 import json
@@ -24,20 +23,29 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor
 from safetensors import safe_open
+from torch import Tensor
 
-from .artifacts import sha, verify_file
-from .flash import EXPERTS, LATENT, REVISION, WIDTH, compact, decode, energy, project, select
+from .flash import (
+    EXPERTS,
+    LATENT,
+    REVISION,
+    compact,
+    project,
+    select,
+)
 from .flash_eval import read, recurrence, rms, route, tokenizer, write
-from .flash_pack import Source, _layer_name, _write, check_memory, expert_index, limit_cuda, read_expert
+from .flash_pack import (
+    Source,
+    _write,
+    check_memory,
+    limit_cuda,
+)
 from .flash_probe import environment
 from .flash_v2 import (
     E4M3_MAX,
-    PRESETS,
     DensePolicy,
     classify_dense_tensor,
-    decode_dense_tensor,
     dequantize_mxfp8,
     energy_v2,
     quantize_mxfp8,
@@ -199,7 +207,8 @@ def _get_triton_gdp_kernel():
         so_b, so_t, so_h,
         DK: tl.constexpr, DV: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        # A single K batch stride fits int32 but row 7 at 20K tokens does not.
+        pid = tl.program_id(0).to(tl.int64)
         b = pid // H
         h = pid % H
         dk = tl.arange(0, DK)
@@ -213,7 +222,8 @@ def _get_triton_gdp_kernel():
         d_base = decay_ptr + b * sd_b + h * sd_h
         o_base = out_ptr + b * so_b + h * so_h
 
-        for t in range(T):
+        for step in range(T):
+            t = step.to(tl.int64)
             dec = tl.load(d_base + t * sd_t)
             state = state * dec
             for j in tl.static_range(3):
@@ -326,7 +336,7 @@ def compute_row_metrics(native_logits: Tensor, cand_logits: Tensor, targets: Ten
     cand_top5 = cand_logits.topk(5, dim=-1).indices
     in_top5 = (cand_top5 == ref_top1.unsqueeze(-1)).any(-1)
     return {
-        "tokens": int(len(targets)),
+        "tokens": len(targets),
         "mean_kl": float(kl.mean()),
         "p95_kl": float(torch.quantile(kl, 0.95)) if len(kl) >= 2 else float(kl.max()),
         "max_kl": float(kl.max()),
@@ -369,6 +379,61 @@ class AblationArm:
     name: str
     policy: DensePolicy
     expert_widths: dict[str, list[int]] | None = None  # None = unpruned native experts
+    max_energy_loss: float | None = None
+    curves_sha256: dict[str, str] | None = None
+
+
+def _source_widths(source) -> dict[str, list[int]]:
+    """Use the header shapes even for unverified, nonstandard checkpoints."""
+    widths = {}
+    for layer in source.layers:
+        prefix = f"layers.{layer}.experts."
+        keys = [key for key in source.mapping if key.startswith(prefix) and key.endswith(".w1.weight")]
+        rows = []
+        for e in range(len(keys)):
+            key = f"{prefix}{e}.w1.weight"
+            shard = source.handles[source.mapping[key]]
+            rows.append(shard.get_slice(key).get_shape()[0])
+        widths[str(layer)] = rows
+    return widths
+
+
+def _width_receipt(arm: AblationArm, native: dict[str, list[int]]) -> dict:
+    plan = native if arm.expert_widths is None else arm.expert_widths
+    if plan.keys() != native.keys() or any(
+        len(plan[layer]) != len(full)
+        or any(type(w) is not int or w <= 0 or w % 32 or w > n for w, n in zip(plan[layer], full, strict=True))
+        for layer, full in native.items()
+    ):
+        raise ValueError(f"{arm.name}: expert widths do not match the source")
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    return {
+        "expert_widths_sha256": hashlib.sha256(canonical).hexdigest(),
+        "kept_width": sum(map(sum, plan.values())),
+        "max_energy_loss": arm.max_energy_loss,
+        "curves_sha256": arm.curves_sha256,
+    }
+
+
+def _initial_states(rows: Tensor, arms: list[AblationArm]) -> list[Tensor]:
+    """MXFP8 scales are row-local. Decode just the selected rows in the converter's block order."""
+    base = rows.unsqueeze(1).expand(-1, 3, -1).contiguous()
+    states = [base]
+    mx = None
+    for arm in arms:
+        if arm.policy.embeddings != "mxfp8":
+            states.append(base.clone())
+        elif mx is not None:
+            states.append(mx.clone())
+        else:
+            mx = torch.empty_like(base)
+            for start in range(0, len(rows), 16384):
+                chunk = rows[start:start + 16384]
+                q, scales = quantize_mxfp8(chunk)
+                decoded = dequantize_mxfp8(q, scales, dtype=rows.dtype)
+                mx[start:start + len(chunk)] = decoded.unsqueeze(1)
+            states.append(mx)
+    return states
 
 
 @torch.inference_mode()
@@ -385,20 +450,34 @@ def evaluate_arms(
     extra_lm_head_mxfp8_from: str | None = None,
 ) -> dict:
     """Single-pass streaming multi-arm evaluation against the unquantized native Flash teacher."""
+    names = {a.name for a in arms}
+    if len(names) != len(arms):
+        raise ValueError("duplicate ablation arm name")
+    if extra_lm_head_mxfp8_from is not None:
+        if extra_lm_head_mxfp8_from not in names:
+            raise ValueError("unknown base ablation arm")
+        if extra_lm_head_mxfp8_from + "+lmhead_mxfp8" in names:
+            raise ValueError("duplicate derived ablation arm name")
     limit_cuda(64)
     torch.set_float32_matmul_precision("highest")
     start = time.monotonic()
 
-    raw_rows = [json.loads(line) for line in dataset_jsonl.read_text().splitlines() if line.strip()]
+    raw = dataset_jsonl.read_bytes()
+    dataset_digest = hashlib.sha256(raw).hexdigest()
+    raw_rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    del raw
     if max_rows is not None:
         raw_rows = raw_rows[:max_rows]
     encode = tokenizer(native / "tekken.json")
-    seq_rows: list[tuple[str, str, list[int]]] = []
+    seq_rows: list[tuple[str, str, list[int], int | None]] = []
     for row in raw_rows:
         ids = row["token_ids"] if "token_ids" in row else [1] + encode(row["text"])
+        first = row.get("completion_start")
+        if first is not None and (type(first) is not int or not 0 < first < len(ids)):
+            raise ValueError(f"invalid completion_start for {row['id']}")
         if len(ids) < 2:
             continue
-        seq_rows.append((row["id"], row["domain"], ids))
+        seq_rows.append((row["id"], row["domain"], ids, first))
     if not seq_rows:
         raise ValueError("dataset produced zero valid rows")
 
@@ -421,22 +500,25 @@ def evaluate_arms(
 
     with contextlib.ExitStack() as stack:
         source = _FastSource(native, stack) if skip_verify else Source(native, stack)
-        seq_lens = [len(ids) for _, _, ids in seq_rows]
+        native_widths = _source_widths(source)
+        width_receipts = {a.name: _width_receipt(a, native_widths) for a in arms}
+        seq_lens = [len(ids) for _, _, ids, _ in seq_rows]
         seq_starts = []
         off = 0
         for sl in seq_lens:
             seq_starts.append(off)
             off += sl
         total_tok = off
-        flat_ids_all = torch.tensor([tok for _, _, ids in seq_rows for tok in ids], dtype=torch.long, device="cuda")
+        flat_ids_all = torch.tensor([tok for _, _, ids, _ in seq_rows for tok in ids], dtype=torch.long, device="cuda")
 
         # Keep each model's wide-residual state as ONE flat contiguous GPU tensor [total_tok, 3, H]
         # (3.6 GiB per 115K tokens -> ~25 GiB for 7 models, eliminating all pageable CPU<->GPU copies).
         emb_w = source.get("tok_embeddings.weight").cuda()
-        base_state = emb_w[flat_ids_all].unsqueeze(-2).expand(-1, 3, -1).contiguous()
+        rows = emb_w[flat_ids_all]
         del emb_w, flat_ids_all
         n_models = 1 + n_arms
-        all_states: list[Tensor] = [base_state] + [base_state.clone() for _ in range(n_arms)]
+        all_states = _initial_states(rows, arms)
+        del rows
         torch.cuda.empty_cache()
 
         # Precompute length-bucketed order once for vectorized Triton GDP
@@ -579,13 +661,15 @@ def evaluate_arms(
 
                 for e_idx in sorted(active_experts):
                     native_bank = source.bank(layer, e_idx)
-                    pruned_cache: dict[int, tuple[Tensor, ...]] = {WIDTH: native_bank}
+                    native_width = len(native_bank[0])
+                    pruned_cache: dict[int, tuple[Tensor, ...]] = {native_width: native_bank}
                     scores_e = None
                     for m in range(n_models):
                         pos = model_pos[m].get(e_idx)
                         if pos is None:
                             continue
-                        w_target = WIDTH if m == 0 or arms[m - 1].expert_widths is None else arms[m - 1].expert_widths[str(layer)][e_idx]
+                        plan = arms[m - 1].expert_widths if m else None
+                        w_target = native_width if plan is None else plan[str(layer)][e_idx]
                         if w_target not in pruned_cache:
                             if scores_e is None:
                                 scores_e = energy_v2(native_bank)
@@ -625,10 +709,24 @@ def evaluate_arms(
         norm_w = source.get("norm.weight").cuda()
         head_mxfp8 = None
 
-        arm_results: dict[str, dict] = {arm.name: {"rows": [], "by_domain": {}} for arm in arms}
+        arm_results = {arm.name: {"rows": [], "by_domain": {}, "by_completion": {}} for arm in arms}
         if extra_lm_head_mxfp8_from is not None:
-            arm_results[extra_lm_head_mxfp8_from + "+lmhead_mxfp8"] = {"rows": [], "by_domain": {}}
-        for seq_i, (row_id, domain, ids) in enumerate(seq_rows):
+            arm_results[extra_lm_head_mxfp8_from + "+lmhead_mxfp8"] = {
+                "rows": [], "by_domain": {}, "by_completion": {},
+            }
+
+        def record(name, domain, reference, candidate, targets, first):
+            result = arm_results[name]
+            row = compute_row_metrics(reference, candidate, targets)
+            result["rows"].append(row)
+            result["by_domain"].setdefault(domain, []).append(row)
+            if first is not None:
+                # Position zero predicts token one. Include the first call marker and EOS.
+                start_idx = first - 1
+                suffix = compute_row_metrics(reference[start_idx:], candidate[start_idx:], targets[start_idx:])
+                result["by_completion"].setdefault(domain, []).append(suffix)
+
+        for seq_i, (_, domain, ids, first) in enumerate(seq_rows):
             st_i, sl_i = seq_starts[seq_i], seq_lens[seq_i]
             targets = torch.tensor(ids[1:], dtype=torch.long, device="cuda")
             h_ref = read(all_states[0][st_i : st_i + sl_i - 1].unsqueeze(0), factors, norm_w).squeeze(0)
@@ -642,41 +740,27 @@ def evaluate_arms(
                     cand_logits = F.linear(h_cand, head_mxfp8)
                 else:
                     cand_logits = F.linear(h_cand, head_bf16)
-                m_row = compute_row_metrics(nat_logits, cand_logits, targets)
-                m_row["id"] = row_id
-                m_row["domain"] = domain
-                arm_results[arm.name]["rows"].append(m_row)
-                arm_results[arm.name]["by_domain"].setdefault(domain, []).append(m_row)
+                record(arm.name, domain, nat_logits, cand_logits, targets, first)
                 if extra_lm_head_mxfp8_from is not None and arm.name == extra_lm_head_mxfp8_from:
                     if head_mxfp8 is None:
                         q, sc = quantize_mxfp8(head_bf16)
                         head_mxfp8 = dequantize_mxfp8(q, sc, dtype=torch.bfloat16)
                     cand_logits_m = F.linear(h_cand, head_mxfp8)
-                    m_row_m = compute_row_metrics(nat_logits, cand_logits_m, targets)
-                    m_row_m["id"] = row_id
-                    m_row_m["domain"] = domain
-                    ename = extra_lm_head_mxfp8_from + "+lmhead_mxfp8"
-                    arm_results[ename]["rows"].append(m_row_m)
-                    arm_results[ename]["by_domain"].setdefault(domain, []).append(m_row_m)
+                    record(arm.name + "+lmhead_mxfp8", domain, nat_logits, cand_logits_m, targets, first)
 
         summary = {}
-        for arm in arms:
-            r = arm_results[arm.name]
-            summary[arm.name] = {
-                "policy": arm.policy.to_dict(),
-                "overall": aggregate_metrics(r["rows"]),
-                "by_domain": {d: aggregate_metrics(drows) for d, drows in sorted(r["by_domain"].items())},
-            }
+        policies = {a.name: (a.name, a.policy.to_dict()) for a in arms}
         if extra_lm_head_mxfp8_from is not None:
-            ename = extra_lm_head_mxfp8_from + "+lmhead_mxfp8"
-            base_arm = next(a for a in arms if a.name == extra_lm_head_mxfp8_from)
-            r = arm_results[ename]
-            pol = base_arm.policy.to_dict()
-            pol["lm_head"] = "mxfp8"
-            summary[ename] = {
-                "policy": pol,
+            parent = extra_lm_head_mxfp8_from
+            policies[parent + "+lmhead_mxfp8"] = (parent, {**policies[parent][1], "lm_head": "mxfp8"})
+        for name, (parent, policy) in policies.items():
+            r = arm_results[name]
+            summary[name] = {
+                **width_receipts[parent],
+                "policy": policy,
                 "overall": aggregate_metrics(r["rows"]),
-                "by_domain": {d: aggregate_metrics(drows) for d, drows in sorted(r["by_domain"].items())},
+                "by_domain": {d: aggregate_metrics(items) for d, items in sorted(r["by_domain"].items())},
+                "by_completion": {d: aggregate_metrics(items) for d, items in sorted(r["by_completion"].items())},
             }
 
         if source.pins is not None:
@@ -685,10 +769,11 @@ def evaluate_arms(
             **environment(),
             "model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
             "revision": REVISION,
-            "dataset_sha256": sha(dataset_jsonl),
+            "source_verified": not skip_verify,
+            "dataset_sha256": dataset_digest,
             "num_rows": len(seq_rows),
-            "total_tokens": sum(len(ids) - 1 for _, _, ids in seq_rows),
-            "long_context_rows_gt_2048": sum(1 for _, _, ids in seq_rows if len(ids) > DSA_TOPK),
+            "total_tokens": sum(len(ids) - 1 for _, _, ids, _ in seq_rows),
+            "long_context_rows_gt_2048": sum(1 for _, _, ids, _ in seq_rows if len(ids) > DSA_TOPK),
             "use_fp8_kv": use_fp8_kv,
             "elapsed_seconds": time.monotonic() - start,
             "arms": summary,

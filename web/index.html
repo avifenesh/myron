@@ -1802,6 +1802,27 @@
               <td><code>51d24cc910457e0b…</code></td>
             </tr>
             <tr>
+              <td><a href="#slice17-flash-checks"><code>quant/flash-v2/pack-eval-checks.json</code></a></td>
+              <td class="col-ours">NVIDIA RTX PRO 6000 Blackwell</td>
+              <td>96 GB</td>
+              <td>All 38 regression tests failed on the previous revision and passed after the fixes. The eight GDP rows matched separate runs exactly at four sequence lengths.</td>
+              <td><code>85d8709d42d1b1c9…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash-checks"><code>quant/flash-v2/pack-source-check.json</code></a></td>
+              <td class="col-ours">NVIDIA RTX PRO 6000 Blackwell</td>
+              <td>96 GB</td>
+              <td>The planner predicted all 173,367,301,216 routed bytes. Both rank widths and payloads matched the published pack in every layer.</td>
+              <td><code>fa8708e0f32f2ff7…</code></td>
+            </tr>
+            <tr>
+              <td><a href="#slice17-flash-checks"><code>quant/flash-v2/ablation-v2-tool-rows.json</code></a></td>
+              <td class="col-ours">NVIDIA RTX PRO 6000 Blackwell</td>
+              <td>96 GB</td>
+              <td>I scored 364 held-out call tokens on the 422B model at low effort. At zero energy loss, balanced MXFP8 measured 0.007479 nats per token and full trunk MXFP8 measured 0.020676.</td>
+              <td><code>9e77100175565609…</code></td>
+            </tr>
+            <tr>
               <td><a href="#slice17-flash-v2"><code>quant/flash-v2/ablation-v2-116rows.json</code></a></td>
               <td class="col-ours">NVIDIA GB10 (SM121)</td>
               <td>128 GB</td>
@@ -1918,6 +1939,17 @@
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="slice17-flash-checks">
+          <div class="journal-meta">
+            <span>1 January 2027 · Slice 17 · Flash pack and evaluation checks</span>
+            <span>Three receipts in <code>quant/flash-v2/</code></span>
+          </div>
+          <h3>The eighth row read the wrong keys at 20,000 tokens</h3>
+          <p>At 19,973 tokens, the eighth row of an eight-row batch starts at key element 2,147,496,960. The offset overflowed a signed 32-bit integer. I widened the batch and time indices before multiplication. All eight rows now match separate runs exactly at 3,072, 19,972, 19,973 and 20,000 tokens on an RTX PRO 6000.</p>
+          <p>Both packers keep the original manifest on a repeat run. I rebuilt the two partitions of all 18,432 routed experts in memory. The plan matched the published widths and the ledger matched all 173,367,301,216 payload bytes. With the same byte budget, the planner widened 35 experts and used 185,088 fewer bytes. I rebuilt every changed layer to check the count.</p>
+          <p>The 12 JSON instruction rows in the December 27 comparison encoded control markers as ordinary text. I rebuilt those rows with Tekken v15 control tokens and complete function calls. All 12 matched the official tokenizer at low reasoning effort. I ran seven variants of the 422B model on the original text, both reasoning settings and two controls.</p>
+          <p>On 364 held-out call tokens at low effort, balanced MXFP8 scored 0.007479 nats per token and full trunk MXFP8 scored 0.020676. Both used zero energy loss. Including the prompts gave 0.160166 and 0.186125. Both matched the reference model’s top prediction on 362 of 364 call tokens. A single position contributed 84.5% of the full trunk call KL. I supplied the calls and scored predictions one token at a time.</p>
+        </article>
         <article class="journal-entry" id="slice17-flash-v2">
           <div class="journal-meta">
             <span>27 December 2026 · Slice 17 v2 · Mistral 5 Flash on Two DGX Sparks</span>
@@ -1926,7 +1958,7 @@
           <h3>Mistral 5 Flash v2: Vision, 1M context, c=8 concurrency and the GB10 roofline</h3>
           <p>Download the <a href="https://huggingface.co/Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2">Myron v2 TP2 Spark checkpoint</a> (190.64 GiB). It ships the full 422B text model, bit-exact 1.70B Pixtral Vision (275 of 275 tensors, max abs error 0.0) and intact native 3-token MTP in one package for two NVIDIA DGX Sparks.</p>
           <p>Myron v2 (<code>myron.flash.mxfp4.2</code>) fixes three sources of waste from v1. First, exact zero-column trimming runs before ReLU² energy budgeting across all 18,432 routed experts. Second, lossless E8M0 scale packing uses 4-bit low deltas plus sparse overflow lists so outlier rows never force a 512-expert bank back to uncompressed uint8. Third, per-module OCP MXFP8 (normal UE8M0 scales clamped to [1, 254]) compresses GDP, shared experts, dense FFNs and MTP dense weights while keeping Sparse MQA, MoE latent matrices, embeddings, lm_head and Vision lossless on disk.</p>
-          <p>I evaluated seven variants in one streaming pass against the unquantized 422B teacher with exact 8-head FP8 Sparse-DSA (topk 2048) and FP8 block-128 KV on 116 held-out rows across nine domains (115,145 scored positions, 27 rows past 2,048 tokens). The selected balanced MXFP8 build scored 0.004003 nats mean KL (median 0.004252), 97.69% top-1 agreement, 99.99% top-5 agreement and 3.6198 perplexity against 3.6198 native (+0.001%). Quantizing Sparse MQA and MoE latent layers raised tool-calling KL by 35.9% (0.0157 to 0.0214), so those stay lossless.</p>
+          <p>I evaluated seven variants in one streaming pass against the unquantized 422B teacher with exact 8-head FP8 Sparse-DSA (topk 2048) and FP8 block-128 KV on 116 held-out rows across nine domains (115,145 scored positions, 27 rows past 2,048 tokens). The selected balanced MXFP8 build scored 0.004003 nats mean KL (median 0.004252), 97.69% top-1 agreement, 99.99% top-5 agreement and 3.6198 perplexity against 3.6198 native (+0.001%). The 12 JSON instruction rows scored 0.0157 nats for the selected build and 0.0214 for the full trunk at zero energy loss. The <a href="#slice17-flash-checks">tokenizer check</a> explains what those rows measured.</p>
           <p>I rebased our GB10 Spark kernels (8 <code>gb10*.cu</code> files and <code>_gb10_lt.py</code>) onto latest upstream Flare and <code>hyperflare-recipes</code>, added Myron v2 loading, restored RoCE ABI-15 support (PR #743), integrated Dual-NVFP4 decode and MXFP8 <code>lm_head</code> (PR #755), and fixed upstream GB10 AOT guards for Vision SymInt handles, TP2-padded BF12 CSR tables (merged upstream in flashinfer PR #805) and shared BF16 scratch buffers. Node-level <code>nsys</code> profiling (99.3% GPU busy) then exposed two final zero-training wins: pairing a screened exact-BF16 MTP draft head (<code>SplitProposal</code>) with the MXFP8 target <code>lm_head</code> and intact MXFP8/BF16 MTP dense layers, and extending <code>ordered_up</code>/<code>sparse_ordered</code> to M=24, 36 and 48. Every exported core fits Vision, 8 concurrent sessions, Contract 3 packed/mixed prefill and 1,048,576 KV tokens (4.7 GiB per Spark via DCP=2) inside 121 GiB per Spark.</p>
           <p>On two DGX Sparks linked by dual-rail 200GbE RoCE, Core 4 reaches up to 63.45 tok/s at c=1 (60.27 E2E agg, up to 60.32), up to 86.15 aggregate tok/s at c=2 (median 85.73), up to 57.03 tok/s at 10K context (median 53.82 fixed / 53.07 adaptive), and up to 53.84 tok/s on short reasoning (median 52.20). At 1M context, Core 2 decodes at 47.19 tok/s (1,005,302 tokens, PASS) while Core 3 and Core 4 cut 1M TTFT to 455.02 s and 455.21 s (2,215 tok/s sustained prefill, PASS). At c=8 fixed MTP k=5, Core 2 reaches up to 171.18 aggregate tok/s (median 166.22, 26.48 tok/s/user) and Core 4 reaches up to 167.30 agg (median 165.48, 199.85 pure GPU tok/s at 30.41 tok/round). Warmed GPU steps in <code>roofline-gb10.json</code> hit 35.58 ms at width 1 (92.1% of GB10's 234.27 GB/s read ceiling and 94.8% of memcpy ceiling), 53.34 ms at width 4 (1,190 rounds, 52.66 GPU tok/s), 63.87 ms at width 6 (1,425 rounds, -4.60 ms vs Core 2) and 200.51 GPU tok/s at batch 8 width 6.</p>
         </article>

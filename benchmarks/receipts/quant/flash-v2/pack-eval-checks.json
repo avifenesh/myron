@@ -1,0 +1,391 @@
+{
+  "baseline": "c1eace8c27ad18e1c8fc2dcf1acad24cf9039cb7",
+  "budget_payloads": {
+    "cpu_layouts": 168,
+    "experts_per_layer": 13,
+    "latent": 1536,
+    "max_abs_byte_difference": 0,
+    "rank_zero_percent": [
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56
+    ],
+    "reference": "Sum of all tensor bytes in partition_v2 after the final trim. Mixed widths with up and down high rows.",
+    "seeds": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "source_width": 1024
+  },
+  "completed": true,
+  "cuda": "13.2",
+  "driver": "595.112.07",
+  "files_sha256": {
+    "flash.py": "29440606851ff063d325defbb35da18d4658e7075dbe31b06a6ad56654f37dbc",
+    "flash_ablate_v2.py": "5aff195c3ac2b59d631f79e8be08181978b551eb14116face67d8ef135996fcc",
+    "flash_eval_corpus.py": "0fffba88b9769949fea5a9ef4cead317301ebdb3a71b37733df7e7d5abb9e4ac",
+    "flash_eval_large.py": "84119d4edc3865cbaa5f649fac6d77250b1e37d8239d4efc2d678148ae635fa6",
+    "flash_pack.py": "002dddb063c1bb40f52a729dabb5217ad1bc9f1c32232a25538f3a480ec1a2d7",
+    "flash_probe.py": "45758cbfa5e108c276713978613349958c8afe7054c65e7c4d765239d75de506",
+    "flash_v2.py": "e8e624587f983c13f50b01c04224d09c6c48b81763402d741d6e5cb077041dd8"
+  },
+  "gdp": [
+    {
+      "batch": 8,
+      "dk": 128,
+      "dv": 64,
+      "elements": 62914560,
+      "finite": true,
+      "heads": 40,
+      "key_stride": 47185920,
+      "last_row_start": 330301440,
+      "max_absolute_errors": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "peak_allocated_bytes": 4935647232,
+      "tokens": 3072
+    },
+    {
+      "batch": 8,
+      "dk": 128,
+      "dv": 64,
+      "elements": 409026560,
+      "finite": true,
+      "heads": 40,
+      "key_stride": 306769920,
+      "last_row_start": 2147389440,
+      "max_absolute_errors": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "peak_allocated_bytes": 32084185088,
+      "tokens": 19972
+    },
+    {
+      "batch": 8,
+      "dk": 128,
+      "dv": 64,
+      "elements": 409047040,
+      "finite": true,
+      "heads": 40,
+      "key_stride": 306785280,
+      "last_row_start": 2147496960,
+      "max_absolute_errors": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "peak_allocated_bytes": 32086394368,
+      "tokens": 19973
+    },
+    {
+      "batch": 8,
+      "dk": 128,
+      "dv": 64,
+      "elements": 409600000,
+      "finite": true,
+      "heads": 40,
+      "key_stride": 307200000,
+      "last_row_start": 2150400000,
+      "max_absolute_errors": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "peak_allocated_bytes": 32132726784,
+      "tokens": 20000
+    }
+  ],
+  "gdp_check": {
+    "baseline_guarded_row_7_equal": false,
+    "baseline_guarded_test": "test_gdp_last_row_matches_standalone_at_20k",
+    "comparison": "Each row of gdp_recurrence_fast at batch eight versus that row alone, including FP32 normalization.",
+    "fixed_guarded_row_7_equal": true,
+    "input": "Synthetic BF16 normal Q/K/V and FP32 uniform beta and decay from a CUDA generator reset to seed 1229 at each length.",
+    "key_offset_unit": "FP32 elements"
+  },
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "packing_check": {
+    "accounting": "Sum of tensor payloads for both partitions, including maps, offsets, padded scales and overflow rows.",
+    "experts_per_layer": 8,
+    "input": "Synthetic E2M1 codes and E8M0 scales with high rows in both projections. Seed 1229 for each layout.",
+    "latent": 1536,
+    "max_energy_loss": 0,
+    "relative_l2_limit": 0.002,
+    "samples_per_expert": 32,
+    "source_width": 7168,
+    "zero_columns": {
+      "full": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "mixed": [
+        0,
+        250,
+        300,
+        512,
+        1024,
+        2048,
+        3460,
+        5960
+      ],
+      "narrow": [
+        2100,
+        2100,
+        2100,
+        2100,
+        2100,
+        2100,
+        2100,
+        2100
+      ]
+    }
+  },
+  "python": "3.12.15",
+  "regressions": {
+    "extra_controls": {
+      "coverage": [
+        "Energy cap in the allocator and the full converter",
+        "Stop at expert eight",
+        "Skip output checks after pruning",
+        "Replace padded scale prices at 50 and 56 percent",
+        "Remove ablation cap and curve digests",
+        "Skip equal-tail upgrades",
+        "Reject cost-reducing upgrades",
+        "Forget cheaper layer layouts",
+        "Drop rank offsets or sparse high rows",
+        "Omit the function description",
+        "Change the requested reasoning effort",
+        "Shift the first scored call token",
+        "Take legacy curve sizes without repricing",
+        "Report source widths for a narrowed arm",
+        "Ignore the embedding policy"
+      ],
+      "mutations_caught": 18
+    },
+    "failed_before": 38,
+    "passed_after": 38,
+    "runs": {
+      "final_cpu_mac": {
+        "failed": 0,
+        "passed": 4447,
+        "skipped": 202
+      },
+      "final_pro6000_flash": {
+        "failed": 0,
+        "passed": 95,
+        "skipped": 0
+      },
+      "full_pro6000_before_layout_refinement": {
+        "failed": 0,
+        "passed": 4547,
+        "skipped": 170
+      }
+    },
+    "tests_sha256": {
+      "test_flash_eval_regression.py": "d466b9ced66d567cc171089d25a0556f437ccb58da7aad29c675e90592eaab71",
+      "test_flash_gdp_offsets.py": "60a35f3c40fd51f3c40c8f418f06a54a9443b0a54711c18b6432a1348954edbe",
+      "test_flash_pack_regression.py": "df4f48ad4113c58a8648515c5263ef517f8ec55553ac330591bd0cff840915ce"
+    }
+  },
+  "safetensors": "0.8.0",
+  "scope": "Regression checks, synthetic projections and tokenization. See pack-source-check.json for the 36 source layers.",
+  "seed": 1229,
+  "time_utc": "2026-12-31T21:41:46+00:00",
+  "tool_tokenization": {
+    "after": {
+      "completion_tokens": 364,
+      "control_ids": [
+        1,
+        5,
+        6,
+        36,
+        37,
+        3,
+        4,
+        9,
+        32,
+        2
+      ],
+      "held_out_calls": 12,
+      "max_tokens": 174,
+      "min_tokens": 121,
+      "reference": "mistral-common 1.13.1 with the pinned Tekken v15 and reasoning_effort low",
+      "reference_matches": 12,
+      "tekken_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+      "tiktoken": "0.14.0",
+      "tokenizer_version": "v15",
+      "tool_ids_sha256": "fededb15a6a65d912e9131a24b598ce43f91ac3ce0d96ab98ee8ccb74bb70e72",
+      "tool_rows": 12
+    },
+    "before": {
+      "control_ids": [
+        1
+      ],
+      "held_out_calls": 0,
+      "max_tokens": 169,
+      "min_tokens": 68,
+      "tekken_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+      "tiktoken": "0.14.0",
+      "tokenizer_version": "v15",
+      "tool_ids_sha256": "43d2d4b23065e2f62954d860f06eac46ce41c02ab3d308fd42b2dfaae318c90f",
+      "tool_rows": 12
+    },
+    "coverage": "Curated tool tokenization. See ablation-v2-tool-rows.json for the 422B measurements."
+  },
+  "torch": "2.15.0+cu132",
+  "total_memory_bytes": 101975851008,
+  "tp2": [
+    {
+      "mode": "full",
+      "peak_allocated_bytes": 168035840,
+      "rank_zero_percent": 50,
+      "retained_tp2_relative_l2": 1.2737113763705565e-07,
+      "routed_bytes": 90969928,
+      "source_relative_l2": 1.2737113763705565e-07,
+      "upper_bound_bytes": 91020448,
+      "widths": [
+        7168,
+        7168,
+        7168,
+        7168,
+        7168,
+        7168,
+        7168,
+        7168
+      ]
+    },
+    {
+      "mode": "full",
+      "peak_allocated_bytes": 168035840,
+      "rank_zero_percent": 56,
+      "retained_tp2_relative_l2": 1.2541853777747747e-07,
+      "routed_bytes": 90994888,
+      "source_relative_l2": 1.2541853777747747e-07,
+      "upper_bound_bytes": 91020448,
+      "widths": [
+        7168,
+        7168,
+        7168,
+        7168,
+        7168,
+        7168,
+        7168,
+        7168
+      ]
+    },
+    {
+      "mode": "narrow",
+      "peak_allocated_bytes": 166959616,
+      "rank_zero_percent": 50,
+      "retained_tp2_relative_l2": 1.226866004344629e-07,
+      "routed_bytes": 65403080,
+      "source_relative_l2": 1.2155777540101553e-07,
+      "upper_bound_bytes": 65828000,
+      "widths": [
+        5120,
+        5120,
+        5120,
+        5120,
+        5120,
+        5120,
+        5120,
+        5120
+      ]
+    },
+    {
+      "mode": "narrow",
+      "peak_allocated_bytes": 166959616,
+      "rank_zero_percent": 56,
+      "retained_tp2_relative_l2": 1.2060084486620326e-07,
+      "routed_bytes": 65434280,
+      "source_relative_l2": 1.1896405283096101e-07,
+      "upper_bound_bytes": 65828000,
+      "widths": [
+        5120,
+        5120,
+        5120,
+        5120,
+        5120,
+        5120,
+        5120,
+        5120
+      ]
+    },
+    {
+      "mode": "mixed",
+      "peak_allocated_bytes": 171244544,
+      "rank_zero_percent": 50,
+      "retained_tp2_relative_l2": 1.2855973352543515e-07,
+      "routed_bytes": 70207756,
+      "source_relative_l2": 1.2710968633200537e-07,
+      "upper_bound_bytes": 71775136,
+      "widths": [
+        7168,
+        7168,
+        6912,
+        6656,
+        6144,
+        5120,
+        3840,
+        1280
+      ]
+    },
+    {
+      "mode": "mixed",
+      "peak_allocated_bytes": 171244544,
+      "rank_zero_percent": 56,
+      "retained_tp2_relative_l2": 1.3114794228386017e-07,
+      "routed_bytes": 70263916,
+      "source_relative_l2": 1.2680284555699473e-07,
+      "upper_bound_bytes": 71775136,
+      "widths": [
+        7168,
+        7168,
+        6912,
+        6656,
+        6144,
+        5120,
+        3840,
+        1280
+      ]
+    }
+  ],
+  "triton": "3.9.0",
+  "validation": "Synthetic TP2 packing and batched GDP inference"
+}

@@ -17,8 +17,24 @@ from safetensors.torch import load_file, save_file
 
 from .artifacts import FileIdentities, sha, verify_file
 from .flash import (
-    EXPERTS, LATENT, MODEL, PARTS, REVISION, WIDTH, allocate, compact, curve, decode,
-    decode_bf16, encode_bf16, encode_expert, energy, load_expert, project, select, split,
+    EXPERTS,
+    LATENT,
+    MODEL,
+    PARTS,
+    REVISION,
+    WIDTH,
+    allocate,
+    compact,
+    curve,
+    decode,
+    decode_bf16,
+    encode_bf16,
+    encode_expert,
+    energy,
+    load_expert,
+    project,
+    select,
+    split,
 )
 from .flash_probe import environment
 
@@ -53,6 +69,53 @@ def _write(path, obj):
     tmp.replace(path)
 
 
+_RUN_FIELDS = frozenset({
+    "gpu", "torch", "cuda", "arch", "python", "driver", "elapsed_seconds",
+    "peak_cuda_allocated", "peak_cuda_reserved",
+})
+
+
+def _copy_metadata(src: Path, dst: Path) -> dict:
+    """Replace missing or damaged metadata without writing through a hard link."""
+    record = {"sha256": sha(src), "file_bytes": src.stat().st_size}
+    if not dst.is_file() or sha(dst) != record["sha256"]:
+        tmp = dst.with_suffix(".partial")
+        shutil.copyfile(src, tmp)
+        verify_file(tmp, record)
+        tmp.replace(dst)
+    return record
+
+
+def _completed(path: Path, **options) -> dict | None:
+    """Refuse a changed conversion before writing any plan or rebuilding shards."""
+    if not path.exists():
+        return None
+    previous = json.loads(path.read_text())
+    if any(k not in previous or previous[k] != v for k, v in options.items()):
+        raise ValueError(f"different manifest options: {path.name}")
+    for name, record in previous["files"].items():
+        if name.endswith(".safetensors"):
+            sidecar = (path.parent / name).with_suffix(".json")
+            if not sidecar.exists() or json.loads(sidecar.read_text()) != record:
+                raise ValueError(f"shard record differs from manifest: {name}")
+    return previous
+
+
+def _publish_manifest(path: Path, report: dict, previous: dict | None) -> dict:
+    """The manifest digest identifies the pack to readers and dependent exports."""
+    if previous is None:
+        _write(path, report)
+        return report
+
+    def stable(obj):
+        return {k: v for k, v in obj.items() if k not in _RUN_FIELDS}
+
+    if stable(previous) != stable(report):
+        raise ValueError(f"conversion differs from finished manifest: {path.name}")
+    print("pack already complete, keeping", path.name, flush=True)
+    return previous
+
+
 def _resume(path, identity):
     record = path.with_suffix(".json")
     if not record.exists():
@@ -85,7 +148,8 @@ def _layer_name(layer):
 def expert_index(shard):
     """Index a layer once instead of enumerating thousands of fields for every route."""
     keys = {}
-    for name in shard.keys():
+    names = shard.keys()
+    for name in names:
         prefix, sep, field = name.partition(".")
         if sep and prefix.isdecimal():
             keys.setdefault(int(prefix), {})[field] = name
@@ -102,10 +166,11 @@ def read_expert(shard, expert, rank=None, device="cpu", *, index=None):
 
 def read_dense(shard, key, device="cpu"):
     """Return the exact native tensor for one dense projection or control tensor."""
-    if key in shard.keys():
+    names = shard.keys()
+    if key in names:
         return shard.get_tensor(key).to(device)
     prefix = key + "::"
-    fields = {k[len(prefix):]: shard.get_tensor(k).to(device) for k in shard.keys() if k.startswith(prefix)}
+    fields = {k[len(prefix):]: shard.get_tensor(k).to(device) for k in names if k.startswith(prefix)}
     if not fields:
         raise KeyError(key)
     return decode_bf16(fields)
@@ -124,7 +189,8 @@ class Source:
             print("verified", name, flush=True)
         self.mapping = json.loads((path / INDEX).read_text())["weight_map"]
         self.layers = sorted({int(m[1]) for k in self.mapping if (m := ROUTED.fullmatch(k))})
-        actual = {k: name for name, handle in self.handles.items() for k in handle.keys()}
+        shard_keys = {name: handle.keys() for name, handle in self.handles.items()}
+        actual = {k: name for name, keys in shard_keys.items() for k in keys}
         if len(self.layers) != 36 or actual != self.mapping or len(actual) != 77432:
             raise ValueError("unexpected Flash index")
 
@@ -206,10 +272,11 @@ def _expert(bank, width, x):
     restored = load_expert(stored)
     if not all(torch.equal(a, b) for a, b in zip(candidate, restored, strict=True)):
         raise ValueError("scale encoding changed a projection")
-    if ids is not None:
-        if (not torch.equal(decode(*restored[:2]), decode(*bank[:2])[ids])
-                or not torch.equal(decode(*restored[2:]), decode(*bank[2:])[:, ids])):
-            raise ValueError("retained channel changed")
+    if ids is not None and (
+        not torch.equal(decode(*restored[:2]), decode(*bank[:2])[ids])
+        or not torch.equal(decode(*restored[2:]), decode(*bank[2:])[:, ids])
+    ):
+        raise ValueError("retained channel changed")
     error = 0.
     if x is not None:
         ref = project(x, bank)
@@ -259,17 +326,20 @@ def convert(source_path: Path, out: Path, text_gib: float):
         lock = stack.enter_context((out / ".lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         source = Source(source_path, stack)
-        base = dict(format=FORMAT, revision=REVISION, source_sha256=sha(SOURCE),
-                    codec=sha(Path(__file__).with_name("flash.py")), converter=sha(Path(__file__)))
+        base = {
+            "format": FORMAT, "revision": REVISION, "source_sha256": sha(SOURCE),
+            "codec": sha(Path(__file__).with_name("flash.py")), "converter": sha(Path(__file__)),
+        }
+        budget = int(text_gib * GIB)
+        manifest = out / "myron-flash.json"
+        previous = _completed(manifest, **base, model=MODEL, text_limit_bytes=budget)
         files = _backbone(source, out, base)
         dense = files["dense.safetensors"]["payload_bytes"]
         loss, sizes = _scan(source, out, base)
-        budget = int(text_gib * GIB)
         limits = {}
         for tol in (0., 1e-16, 1e-14, 1e-12, 1e-10, 1e-8):
             required = sizes.masked_fill(loss > tol, torch.iinfo(torch.int64).max).min(-1).values.sum()
             limits[str(tol)] = int(required) + dense
-        _write(out / "frontier.json", limits)
         print("minimum TP2 text bytes by tail limit", limits, flush=True)
         chosen, tolerance = allocate(loss, sizes, budget - dense)
         indexes = chosen[:, None] // 256 - 1
@@ -278,6 +348,7 @@ def convert(source_path: Path, out: Path, text_gib: float):
         plan_path = out / "widths.json"
         if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
             raise ValueError("different plan: use a fresh output directory")
+        _write(out / "frontier.json", limits)
         _write(plan_path, plan)
         identity = dict(**base, widths_sha256=sha(plan_path))
         for layer, expected in zip(source.layers, prices.tolist(), strict=True):
@@ -289,8 +360,7 @@ def convert(source_path: Path, out: Path, text_gib: float):
             print("packed", layer, info["payload_bytes"], info["max_tp2_relative_l2"], flush=True)
         source.pins.check_unchanged()
         for name in ("params.json", "tekken.json", "LICENSE.md"):
-            shutil.copyfile(source_path / name, out / name)
-            files[name] = {"sha256": sha(out / name), "file_bytes": (out / name).stat().st_size}
+            files[name] = _copy_metadata(source_path / name, out / name)
         for name, record in files.items():
             verify_file(out / name, record)
         report = dict(**identity, **environment(), model=MODEL, files=files, text_limit_bytes=budget,
@@ -300,5 +370,6 @@ def convert(source_path: Path, out: Path, text_gib: float):
                        elapsed_seconds=time.monotonic() - start, peak_cuda_allocated=torch.cuda.max_memory_allocated(),
                        peak_cuda_reserved=torch.cuda.max_memory_reserved(),
                       validation="64 Gaussian latent vectors per expert; language evaluation pending")
-        _write(out / "myron-flash.json", report)
+        source.pins.check_unchanged()
+        _publish_manifest(manifest, report, previous)
         print("verified", report["tp2_text_payload_bytes"], flush=True)

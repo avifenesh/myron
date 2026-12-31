@@ -1,0 +1,1635 @@
+{
+  "ablation_curves": {
+    "12": "9723ef3c2fe0178d0dc47725dda7fe2e4b51028769259283d039b2b4e2f0dd05",
+    "14": "10246bd32a069fd6a1a5212ba1bf83586c715898ce1a91fb94b3ef54d8e597a8",
+    "16": "1120776355f07fbe543c8f002a00dd6c3941308bd5dc779f1ceb5f15b8100ad1",
+    "19": "61a3e0dc77b817c5c6119e14d14e2685a98e82604f47cf77c66f26c8495e49db",
+    "21": "41f817073788e86e2657341d5111e65a1c6e49fa0b5054e4f20868d27bc2831d",
+    "23": "e3e2c879a521d72a1c0a5b6a2781a9b96120bda8893cb690178ff077662f23b2",
+    "26": "6a96d146fde97b3d46d8dbd6bf28103cfd37ab322c7d8d4b63387413ced86fda",
+    "28": "9d958c34facc48d79cbaf9e30945c6afe5299bd0ab613546a859e1592ce30cd7",
+    "30": "ba911e60fa0d0b1ec264f153ea6dc7354573ad52a981273994249e45ab7d03bb",
+    "33": "e625c6227b0d532f76817b58c559765faae181f6e9de4023d6bff7ed6fa19e21",
+    "35": "88a28fbe19cd059d9a0925155c07706066bfc880c754af20156f88dbe1721c68",
+    "37": "f58039fb8d5823876404aafe208f40c496721be81ee9dd777c7bcf2db342930f",
+    "40": "f0bfd7a6dad994f1da50460ee3853dbd6bead2ed95c776a973490ffc0866186b",
+    "42": "3b0cd4a0c2a71c954b6188806edc7f9575c18134e18bef99494c5ab17269be0d",
+    "44": "4d77cc7d27608e16d72886be4e5ea8e0bd9407235de80e40ecec29abc0b3ee31",
+    "47": "84db9aa069250f494ebda0f9ed3e0be3da64e639ace5bd0f12cd2fe68b9c9bf9",
+    "49": "c3da8f7ed60096dcfaed32384ea82e1b87a083cab246f7f3f1d1dab8ffcbcc5c",
+    "5": "171bcb22f396fa2074f229f5f5808fea0e47f933a257fcea851dc8cba921e308",
+    "51": "3004f3f35c36287b5b595cc735b198a8c090f6a07f43dcb3a43fbdd3b1177a21",
+    "53": "0bf32e2d6937217756c00f79dc767915981ab9035af27cbba559de1a09acb109",
+    "56": "39d33ffc4de02e5d340040cbf2d968e61b3311537aaade1ee3d56c6fdc74fb95",
+    "58": "a96866621953a2f3b94875ea1eff7aebf5c6b588d45f5104feb5878b92690132",
+    "60": "5a8b5ab4557b14337eb0547b463a20d2013b2fbb7952e9ce117ee60d76136739",
+    "63": "18838fcbc0434a5b946fc5741ba798bcadb914fb7824701572bcfc2d4c194d4b",
+    "65": "bad1df64b82b2c25955fa4175aa28bdc9ff37cf003d4b96dc96a5a6bffe14b67",
+    "67": "0cbb1ff699974a7ce9afba676493e33525e243d7078f70b38a643ce96ffafb80",
+    "7": "e78c52fdb7dc3bec8b23ac622dddf17c5a362a3403f34ab9201c5bfa4a5489f1",
+    "70": "387c384f2ef9dfa0ebcba40accf57df2d1af54bd97995acbaa35210b3067ac27",
+    "72": "608b4cc58894d24cc2e11567b5de51ecb5a083e1109bde1b4652f48e2ca3d0c3",
+    "74": "8b2ee4778c3a1803ad78d1a42ce24b0260857a305476f2a903c11da45dd25dd6",
+    "77": "e69d8eb6ef22d302d9fc2dec992460c3786e796ad4abd4e3da73e7330dda3452",
+    "79": "fc9eb566cb38231a90d4f8a0ed7b31bb0bb8145facc83361d7244b2a8b030398",
+    "81": "4033f73df1980d5f6f6260a266e68d676c5ff020ce5960bd3e2135a64c1d9e34",
+    "84": "c9e09748a0d9a6ea50a6199c70dfd786adef6f8bc76a6b1c17bbff6f0f0a04ca",
+    "86": "fd7e7d756a8ccabcb7acff17d7f81e6ddc4c3d716eacb5ec0db9013a48c724f9",
+    "9": "df0664d1a01c66188f1d8b2489e57592ba1f3baaffb2c3b82ca83c72902e20b3"
+  },
+  "accounting": "upper_bound_bytes quotes the conservative frontier before rank placement. budget_price_bytes uses the final rank cut. The 36 measured layers use the published width plan. For each distinct budget plan, budget_checks records both actual partition payloads, using the measured published plan for unchanged layers. Prior ablation profiles had identical loss and byte tensors without the extra layout fields.",
+  "budget_check_peak_bytes": 12526046720,
+  "budget_check_seconds_after_source_verification": 405.8113138080007,
+  "budget_checks": {
+    "380f40bba0c19cd2f83e209acd0b75e7c905a2851684f8cc1c037a232946fc0f": {
+      "changed_experts": 35,
+      "limits": [
+        173367301216,
+        173367301215
+      ],
+      "payload_bytes": 173367116128,
+      "plan_width": 108889856,
+      "rank_bytes": [
+        86667985328,
+        86699130800
+      ],
+      "rebuilt": [
+        7,
+        9,
+        12,
+        14,
+        16,
+        19,
+        21,
+        23,
+        26,
+        28,
+        30,
+        35,
+        37,
+        40
+      ],
+      "retained_width": 108825088,
+      "rows": [
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 7,
+          "max_energy_loss": 9.56717939993793e-06,
+          "max_retained_relative_l2": 4.888937041869212e-07,
+          "max_source_relative_l2": 0.002926548710092902,
+          "payload_bytes": [
+            2114863620,
+            2116061700
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2647040,
+          "retained_width": 2646528,
+          "upper_bound_bytes": 4294428672
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 9,
+          "max_energy_loss": 9.691488463327763e-06,
+          "max_retained_relative_l2": 4.5307223217605497e-07,
+          "max_source_relative_l2": 0.0026702964678406715,
+          "payload_bytes": [
+            2489342212,
+            2489142276
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3136000,
+          "retained_width": 3124352,
+          "upper_bound_bytes": 5058184192
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 12,
+          "max_energy_loss": 7.275730635156817e-06,
+          "max_retained_relative_l2": 4.938115694130829e-07,
+          "max_source_relative_l2": 0.003348683938384056,
+          "payload_bytes": [
+            802682832,
+            804479560
+          ],
+          "payload_matches_published": false,
+          "plan_width": 970240,
+          "retained_width": 965248,
+          "upper_bound_bytes": 1675267616
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 14,
+          "max_energy_loss": 9.686218214050423e-06,
+          "max_retained_relative_l2": 4.790838374901796e-07,
+          "max_source_relative_l2": 0.0030930377542972565,
+          "payload_bytes": [
+            2322798084,
+            2323596804
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2916352,
+          "retained_width": 2913792,
+          "upper_bound_bytes": 4715094016
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 16,
+          "max_energy_loss": 2.1370571661514136e-06,
+          "max_retained_relative_l2": 1.7815411013089033e-07,
+          "max_source_relative_l2": 0.0011807611444965005,
+          "payload_bytes": [
+            766494416,
+            767891988
+          ],
+          "payload_matches_published": false,
+          "plan_width": 921088,
+          "retained_width": 918912,
+          "upper_bound_bytes": 1598492600
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 19,
+          "max_energy_loss": 9.812745137845024e-06,
+          "max_retained_relative_l2": 4.499580654737656e-07,
+          "max_source_relative_l2": 0.002857570070773363,
+          "payload_bytes": [
+            1681601284,
+            1681401348
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2091008,
+          "retained_width": 2090624,
+          "upper_bound_bytes": 3425906688
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 21,
+          "max_energy_loss": 9.618531363319503e-06,
+          "max_retained_relative_l2": 4.033022378280293e-07,
+          "max_source_relative_l2": 0.0032954919151961803,
+          "payload_bytes": [
+            989025028,
+            991021896
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1206272,
+          "retained_width": 1206016,
+          "upper_bound_bytes": 2043949192
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 23,
+          "max_energy_loss": 9.742976201576556e-06,
+          "max_retained_relative_l2": 4.943540830026905e-07,
+          "max_source_relative_l2": 0.003167836694046855,
+          "payload_bytes": [
+            1440079620,
+            1441677128
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1783808,
+          "retained_width": 1782528,
+          "upper_bound_bytes": 2946060424
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 26,
+          "max_energy_loss": 9.845942974333925e-06,
+          "max_retained_relative_l2": 4.847089485338074e-07,
+          "max_source_relative_l2": 0.0034610356669873,
+          "payload_bytes": [
+            1336112900,
+            1338109700
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1650176,
+          "retained_width": 1649408,
+          "upper_bound_bytes": 2737327104
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 28,
+          "max_energy_loss": 9.867366950793277e-06,
+          "max_retained_relative_l2": 4.702839362380473e-07,
+          "max_source_relative_l2": 0.0035406386014074087,
+          "payload_bytes": [
+            1272131400,
+            1272330824
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1567744,
+          "retained_width": 1565312,
+          "upper_bound_bytes": 2608568592
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 30,
+          "max_energy_loss": 9.77276614920595e-06,
+          "max_retained_relative_l2": 4.967401423527917e-07,
+          "max_source_relative_l2": 0.0037187731359153986,
+          "payload_bytes": [
+            1623818312,
+            1623818244
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2017536,
+          "retained_width": 2015232,
+          "upper_bound_bytes": 3311143560
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 35,
+          "max_energy_loss": 9.12150164793614e-06,
+          "max_retained_relative_l2": 3.9383186845043383e-07,
+          "max_source_relative_l2": 0.0022964882664382458,
+          "payload_bytes": [
+            2676086532,
+            2679480836
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3375104,
+          "retained_width": 3367552,
+          "upper_bound_bytes": 5431664640
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 37,
+          "max_energy_loss": 9.838329634378229e-06,
+          "max_retained_relative_l2": 4.927574082103092e-07,
+          "max_source_relative_l2": 0.0035094076301902533,
+          "payload_bytes": [
+            2600109316,
+            2600308740
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3269120,
+          "retained_width": 3268736,
+          "upper_bound_bytes": 5266117632
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 40,
+          "max_energy_loss": 8.983904525583918e-06,
+          "max_retained_relative_l2": 4.649466518458212e-07,
+          "max_source_relative_l2": 0.0035711610689759254,
+          "payload_bytes": [
+            2811243268,
+            2811642628
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3545088,
+          "retained_width": 3540736,
+          "upper_bound_bytes": 5697179648
+        }
+      ],
+      "summary": {
+        "delta_bytes": -185088,
+        "delta_planned": 8960,
+        "delta_retained": 7296,
+        "peak_energy_loss": 9.867366950793277e-06,
+        "peak_retained_l2": 5.468441486300435e-07,
+        "peak_source_l2": 0.0037187731359153986
+      },
+      "unchanged": [
+        5,
+        33,
+        42,
+        44,
+        47,
+        49,
+        51,
+        53,
+        56,
+        58,
+        60,
+        63,
+        65,
+        67,
+        70,
+        72,
+        74,
+        77,
+        79,
+        81,
+        84,
+        86
+      ]
+    },
+    "a28ecc166a488faa10812d265b7c135a6772e14279ea3fc27197cfed0ec7d64b": {
+      "changed_experts": 1543,
+      "limits": [
+        173946175488
+      ],
+      "payload_bytes": 173946128224,
+      "plan_width": 109275904,
+      "rank_bytes": [
+        86955494832,
+        86990633392
+      ],
+      "rebuilt": [
+        5,
+        7,
+        9,
+        12,
+        14,
+        16,
+        19,
+        21,
+        23,
+        26,
+        28,
+        30,
+        33,
+        35,
+        37,
+        40,
+        42,
+        44,
+        47,
+        49,
+        53,
+        86
+      ],
+      "retained_width": 109194496,
+      "rows": [
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 5,
+          "max_energy_loss": 9.952517742463547e-07,
+          "max_retained_relative_l2": 4.117860896712955e-07,
+          "max_source_relative_l2": 0.0014871852472424507,
+          "payload_bytes": [
+            1034807812,
+            1035007236
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1263360,
+          "retained_width": 1261952,
+          "upper_bound_bytes": 2133120512
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 7,
+          "max_energy_loss": 1.0132320073854502e-06,
+          "max_retained_relative_l2": 4.888937041869212e-07,
+          "max_source_relative_l2": 0.0010059148771688342,
+          "payload_bytes": [
+            2126259972,
+            2127258116
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2662144,
+          "retained_width": 2660992,
+          "upper_bound_bytes": 4318021120
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 9,
+          "max_energy_loss": 9.791452977968043e-07,
+          "max_retained_relative_l2": 4.508284519033623e-07,
+          "max_source_relative_l2": 0.00108904333319515,
+          "payload_bytes": [
+            2499738884,
+            2500537604
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3152640,
+          "retained_width": 3137792,
+          "upper_bound_bytes": 5084175872
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 12,
+          "max_energy_loss": 8.773167274523861e-07,
+          "max_retained_relative_l2": 5.03459148148977e-07,
+          "max_source_relative_l2": 0.0012046840274706483,
+          "payload_bytes": [
+            806081744,
+            807878472
+          ],
+          "payload_matches_published": false,
+          "plan_width": 974848,
+          "retained_width": 969600,
+          "upper_bound_bytes": 1682465312
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 14,
+          "max_energy_loss": 9.708955995827344e-07,
+          "max_retained_relative_l2": 4.790838374901796e-07,
+          "max_source_relative_l2": 0.0008954498334787786,
+          "payload_bytes": [
+            2333194756,
+            2333993476
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2931712,
+          "retained_width": 2927104,
+          "upper_bound_bytes": 4739086336
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 16,
+          "max_energy_loss": 8.643570761987727e-07,
+          "max_retained_relative_l2": 1.7792659434689995e-07,
+          "max_source_relative_l2": 0.0007904779631644487,
+          "payload_bytes": [
+            766894288,
+            768691220
+          ],
+          "payload_matches_published": false,
+          "plan_width": 922112,
+          "retained_width": 919424,
+          "upper_bound_bytes": 1600092088
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 19,
+          "max_energy_loss": 1.019986709543015e-06,
+          "max_retained_relative_l2": 4.499580654737656e-07,
+          "max_source_relative_l2": 0.0009582253987900913,
+          "payload_bytes": [
+            1705996548,
+            1709390852
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2125824,
+          "retained_width": 2124928,
+          "upper_bound_bytes": 3480289280
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 21,
+          "max_energy_loss": 1.0403279360551714e-06,
+          "max_retained_relative_l2": 4.033022378280293e-07,
+          "max_source_relative_l2": 0.001113911159336567,
+          "payload_bytes": [
+            1015616004,
+            1018012232
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1240576,
+          "retained_width": 1239552,
+          "upper_bound_bytes": 2097532040
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 23,
+          "max_energy_loss": 1.0270430882560484e-06,
+          "max_retained_relative_l2": 4.968346161149384e-07,
+          "max_source_relative_l2": 0.001044648583047092,
+          "payload_bytes": [
+            1470070020,
+            1471467592
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1822464,
+          "retained_width": 1820800,
+          "upper_bound_bytes": 3006441096
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 26,
+          "max_energy_loss": 1.0329163349076054e-06,
+          "max_retained_relative_l2": 4.847089485338074e-07,
+          "max_source_relative_l2": 0.0010518358321860433,
+          "payload_bytes": [
+            1365303556,
+            1366900996
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1688320,
+          "retained_width": 1686784,
+          "upper_bound_bytes": 2796908032
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 28,
+          "max_energy_loss": 1.0402338076927761e-06,
+          "max_retained_relative_l2": 4.702839362380473e-07,
+          "max_source_relative_l2": 0.0011314509902149439,
+          "payload_bytes": [
+            1311318856,
+            1311518280
+          ],
+          "payload_matches_published": false,
+          "plan_width": 1617920,
+          "retained_width": 1615488,
+          "upper_bound_bytes": 2686943504
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 30,
+          "max_energy_loss": 1.0245249240053506e-06,
+          "max_retained_relative_l2": 4.995368385607435e-07,
+          "max_source_relative_l2": 0.0014301846968010068,
+          "payload_bytes": [
+            1650609736,
+            1650609668
+          ],
+          "payload_matches_published": false,
+          "plan_width": 2052096,
+          "retained_width": 2049536,
+          "upper_bound_bytes": 3365126280
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 33,
+          "max_energy_loss": 9.384326054216339e-07,
+          "max_retained_relative_l2": 4.690789694450359e-07,
+          "max_source_relative_l2": 0.0013411538675427437,
+          "payload_bytes": [
+            2671488004,
+            2673884164
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3374848,
+          "retained_width": 3361792,
+          "upper_bound_bytes": 5431264768
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 35,
+          "max_energy_loss": 9.06908462254461e-07,
+          "max_retained_relative_l2": 3.9454485545320495e-07,
+          "max_source_relative_l2": 0.0007357936119660735,
+          "payload_bytes": [
+            2683284228,
+            2686678532
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3386624,
+          "retained_width": 3376768,
+          "upper_bound_bytes": 5449658880
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 37,
+          "max_energy_loss": 1.0494450892108028e-06,
+          "max_retained_relative_l2": 4.926322390019777e-07,
+          "max_source_relative_l2": 0.0012271994492039084,
+          "payload_bytes": [
+            2631699204,
+            2631898628
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3309568,
+          "retained_width": 3309184,
+          "upper_bound_bytes": 5329297408
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 40,
+          "max_energy_loss": 9.294622789976821e-07,
+          "max_retained_relative_l2": 4.651346614537033e-07,
+          "max_source_relative_l2": 0.0011234353296458721,
+          "payload_bytes": [
+            2816641540,
+            2816840964
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3552512,
+          "retained_width": 3547520,
+          "upper_bound_bytes": 5708775936
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 42,
+          "max_energy_loss": 3.770472066934836e-07,
+          "max_retained_relative_l2": 4.313295107749582e-07,
+          "max_source_relative_l2": 0.0005781431682407856,
+          "payload_bytes": [
+            2886619652,
+            2887418372
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3638528,
+          "retained_width": 3637760,
+          "upper_bound_bytes": 5830353408
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 44,
+          "max_energy_loss": 8.234534778988762e-07,
+          "max_retained_relative_l2": 4.978106176167785e-07,
+          "max_source_relative_l2": 0.0008993668598122895,
+          "payload_bytes": [
+            2871624452,
+            2871424516
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3619072,
+          "retained_width": 3618432,
+          "upper_bound_bytes": 5809547776
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 47,
+          "max_energy_loss": 7.861223345566536e-08,
+          "max_retained_relative_l2": 4.567263829358126e-07,
+          "max_source_relative_l2": 0.00033586955396458507,
+          "payload_bytes": [
+            2900415748,
+            2901214468
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3656704,
+          "retained_width": 3655936,
+          "upper_bound_bytes": 5852354560
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 49,
+          "max_energy_loss": 5.6655588754885203e-14,
+          "max_retained_relative_l2": 5.181727829040028e-07,
+          "max_source_relative_l2": 3.977262963417161e-07,
+          "payload_bytes": [
+            2897415684,
+            2898014468
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3655424,
+          "retained_width": 3650944,
+          "upper_bound_bytes": 5853550080
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 53,
+          "max_energy_loss": 0.0,
+          "max_retained_relative_l2": 5.287226940708933e-07,
+          "max_source_relative_l2": 4.310164456455823e-07,
+          "payload_bytes": [
+            2901815300,
+            2903013380
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3658496,
+          "retained_width": 3657728,
+          "upper_bound_bytes": 5842374144
+        },
+        {
+          "experts": 512,
+          "final_widths_match_published": false,
+          "layer": 86,
+          "max_energy_loss": 9.792825460098156e-11,
+          "max_retained_relative_l2": 4.3860814002982806e-07,
+          "max_source_relative_l2": 1.599935785634443e-05,
+          "payload_bytes": [
+            2907811844,
+            2907212548
+          ],
+          "payload_matches_published": false,
+          "plan_width": 3664128,
+          "retained_width": 3663744,
+          "upper_bound_bytes": 5844781568
+        }
+      ],
+      "summary": {
+        "delta_bytes": 578827008,
+        "delta_planned": 395008,
+        "delta_retained": 376704,
+        "peak_energy_loss": 1.0494450892108028e-06,
+        "peak_retained_l2": 5.468441486300435e-07,
+        "peak_source_l2": 0.0014871852472424507
+      },
+      "unchanged": [
+        51,
+        56,
+        58,
+        60,
+        63,
+        65,
+        67,
+        70,
+        72,
+        74,
+        77,
+        79,
+        81,
+        84
+      ]
+    }
+  },
+  "budget_method": "Use the same verified checkpoint and 32 inputs per expert, seed 2026 + layer. Rebuild every layer with a changed width plan in memory and reuse the earlier partition checks for identical layers.",
+  "budgets": [
+    {
+      "common_widths": false,
+      "layers": [
+        2033426696,
+        4230925320,
+        4978484488,
+        1607162392,
+        4646394888,
+        1534386404,
+        3363002632,
+        1980046924,
+        2881756748,
+        2674222600,
+        2544462224,
+        3247636556,
+        5330376968,
+        5355567368,
+        5200418056,
+        5622885896,
+        5770839048,
+        5739050248,
+        5801230344,
+        5794030600,
+        5810626824,
+        5804229384,
+        5813224968,
+        5807226888,
+        5817024264,
+        5815424264,
+        5816625416,
+        5816624904,
+        5808227080,
+        5817625608,
+        5822225160,
+        5818022408,
+        5820024328,
+        5816026632,
+        5813625864,
+        5814025736
+      ],
+      "limit_bytes": 173367301216,
+      "planned_bytes": 173367116128,
+      "rejected": false,
+      "restricted_loss": 9.86736695079328e-06,
+      "width_sha256": "380f40bba0c19cd2f83e209acd0b75e7c905a2851684f8cc1c037a232946fc0f",
+      "width_sum": 108889856
+    },
+    {
+      "common_widths": false,
+      "layers": [
+        2069815048,
+        4253518088,
+        5000276488,
+        1613960216,
+        4667188232,
+        1535585508,
+        3415387400,
+        2033628236,
+        2941537612,
+        2732204552,
+        2622837136,
+        3301219404,
+        5345372168,
+        5369962760,
+        5263597832,
+        5633482504,
+        5774038024,
+        5743048968,
+        5801630216,
+        5795430152,
+        5810626824,
+        5804828680,
+        5813224968,
+        5807226888,
+        5817024264,
+        5815424264,
+        5816625416,
+        5816624904,
+        5808227080,
+        5817625608,
+        5822225160,
+        5818022408,
+        5820024328,
+        5816026632,
+        5813625864,
+        5815024392
+      ],
+      "limit_bytes": 173946175488,
+      "planned_bytes": 173946128224,
+      "rejected": false,
+      "restricted_loss": 1.0494450892108028e-06,
+      "width_sha256": "a28ecc166a488faa10812d265b7c135a6772e14279ea3fc27197cfed0ec7d64b",
+      "width_sum": 109275904
+    },
+    {
+      "common_widths": false,
+      "layers": [
+        2033426696,
+        4230925320,
+        4978484488,
+        1607162392,
+        4646394888,
+        1534386404,
+        3363002632,
+        1980046924,
+        2881756748,
+        2674222600,
+        2544462224,
+        3247636556,
+        5330376968,
+        5355567368,
+        5200418056,
+        5622885896,
+        5770839048,
+        5739050248,
+        5801230344,
+        5794030600,
+        5810626824,
+        5804229384,
+        5813224968,
+        5807226888,
+        5817024264,
+        5815424264,
+        5816625416,
+        5816624904,
+        5808227080,
+        5817625608,
+        5822225160,
+        5818022408,
+        5820024328,
+        5816026632,
+        5813625864,
+        5814025736
+      ],
+      "limit_bytes": 173367301215,
+      "planned_bytes": 173367116128,
+      "rejected": false,
+      "restricted_loss": 9.86736695079328e-06,
+      "width_sha256": "380f40bba0c19cd2f83e209acd0b75e7c905a2851684f8cc1c037a232946fc0f",
+      "width_sum": 108889856
+    }
+  ],
+  "cap": 1e-05,
+  "check": "In memory on the original experts. Seed 2026 + layer. 32 standard normal inputs per expert, FP32, retained weights then native. No checkpoint written.",
+  "comparison": "c5418a5926461c0bbe8fa061e9c67ab181e8e7b36fbb523e76b10e6c5a0e4d1e",
+  "component_method": "Independent CPU replay of the saved 50 percent split. Sum both ranks and compare each layer and rank to the materialized tensors. codes contains packed up and down weights. maps has one byte per retained channel. down_scales includes padding to the largest group count in each rank of each layer. Extra rows and offsets are separate. The payload field is the sum.",
+  "components_by_plan": {
+    "380f40bba0c19cd2f83e209acd0b75e7c905a2851684f8cc1c037a232946fc0f": {
+      "codes": 167155335168,
+      "down_extra": 1088,
+      "down_scales": 3382179840,
+      "maps": 108825088,
+      "offsets": 147744,
+      "payload": 173367116128,
+      "up_extra": 0,
+      "up_scales": 2720627200
+    },
+    "a28ecc166a488faa10812d265b7c135a6772e14279ea3fc27197cfed0ec7d64b": {
+      "codes": 167722745856,
+      "down_extra": 1088,
+      "down_scales": 3384176640,
+      "maps": 109194496,
+      "offsets": 147744,
+      "payload": 173946128224,
+      "up_extra": 0,
+      "up_scales": 2729862400
+    },
+    "ba84cd623f311aa5b8427283a9481570cac936accc6bd0b218bcc742a820ce5f": {
+      "codes": 167144128512,
+      "down_extra": 1088,
+      "down_scales": 3393761280,
+      "maps": 108817792,
+      "offsets": 147744,
+      "payload": 173367301216,
+      "up_extra": 0,
+      "up_scales": 2720444800
+    }
+  },
+  "cpu_infeasible_budget": {
+    "active_channels": 108601603,
+    "bytes_per_active_channel": 1536,
+    "cap": 1e-05,
+    "method": "For each expert, take the smallest width meeting the cap and count active down columns in that prefix. The two 4-bit projections cost at least 1,536 bytes per active channel before any scales or metadata.",
+    "reason": "no TP2 layout found within the routed budget at energy cap 1e-05",
+    "rejected": true,
+    "tested_limit_bytes": 166812062207
+  },
+  "curves": {
+    "12": "027f2b819288ab8da452d89e9262af724f200a1af478c8ff9127b554cdb977ac",
+    "14": "1763f28fbefdccbbd0ca4fd363673215d566f0514a894f0738492828a2b0d2d4",
+    "16": "17eb0bc58a0fabd1e726277a02ca9e6a30164bc4d2f96f5646c4dada3d705a4c",
+    "19": "937d841912337b439357311092292211bf55da1cf380cae75a42524275f116f9",
+    "21": "86f8ac489a28358862e9e867510d601b9beb422c837dc36feb4a54a16d3f0c0a",
+    "23": "8c58d16b049b1ebafb03a6004f83fbefb6803228647b666246fc301fb3d8f753",
+    "26": "1e5b6ce94289ce2efbc9c60caa1fb3384c58f5604384522803e7e6e0bdbd0907",
+    "28": "dc4ef087e26c00facf12bb0505c07e268db9e60d8d697e9a704420a8eb03e2ed",
+    "30": "2f10b5438653193952b93aacb9e0a8689e5a281297b652e64a3e776d1979fc81",
+    "33": "6230ece956dcf7cfa33bf49ee9124072c43c7a1ebec43c461bed112bb051dc16",
+    "35": "f173203f4fe88bbaed850b8754b7f404e442c98991e7a1714fd3bcc7715020e0",
+    "37": "9ba3ed5bb42504d9894f976109113d3ee602a9abe10b369793f5a1ceb755ff40",
+    "40": "c339a64c324d580fb923888793f81bbf87d915a01b2708e74a40eb0a675a3abf",
+    "42": "65cb1909b1e65169dc9476fb13b8a129b959aa313a62807e36889ebfd8ff7a63",
+    "44": "8709fb496973a02c0b785cb7b4cd1cf76b11afb02e1f07a6569b0c47f414c494",
+    "47": "ba2f51fb70a67027c5138f5d0e8944751d16df27b3bd70d02012f2f2de33e76a",
+    "49": "5db20edd54558b2655168f62d689a99ecaaa3a3e27e7c38d0d9d48348f207bd8",
+    "5": "dfff7520af46166efe0ea94091a32b197507e0a49b7cb83d752e4a4607a34b81",
+    "51": "d59c5bba53d29069aeaeb19ea88b2b9cf286a21808774eef9a9dce0335ac8686",
+    "53": "0952811678070ed99a148c3b8228c00cacb63fcd915feabba5c560ac4ac4e7e1",
+    "56": "483574f10f531c4295090d3030fadceb652e26ed6ab75aae0e69ccf76eec3f90",
+    "58": "dcb438c5c7c2068773c116280d65904d86513a1ec61f8266a4de87e6c8ab239f",
+    "60": "f2aff662c9765d286d3e92c152d4042ed4c9e4b816aa12f64a6b74c948b8aece",
+    "63": "35914511a98144b082fba4c8ca03667379c05dd481eee4e0eb10542a66a9abbd",
+    "65": "c5744b49cd646442a4577e9ffe9915ae36d3dbb8b9dc104529c3b7dcf074fd09",
+    "67": "6196d2ef1bf51c0aab48e9cdd6a271ea26db2c42adbc11c165cd4f7be9398c49",
+    "7": "975c1fafa5af2635eac9ae37175642a0f7b5e2bdf915ae417da0467acb62db0d",
+    "70": "61cb1a3a3092711ebf05b5e49fb7e1759017a24d79ce78daa43159359b042373",
+    "72": "e9091a8f8c68af161a6b5e847255fee36b890ca19c3c3292cb765a627f7def8d",
+    "74": "ea654d7b247cbc4856e9be18fce18ea61498f31b5d4206b97320a53b8ee6ea4d",
+    "77": "b496e0e9295fc684ce6882bbed61121c683a0fb8034048351b0f68c8c937b603",
+    "79": "2f00c7ac5476eebe55766721e20b2b832983aec310c1a3f14756b6ad168c2343",
+    "81": "bd19eefd50b7314144cc3a954da2e8003f2b2f8b7fdec9289717573b32fb189f",
+    "84": "a012f87b898a3a0c9f3f0a294ce5bc1c1857285bdeaf8de9ba4da8a1a36ee461",
+    "86": "6ccc60cff97fb8be5ea65df25ee9eaafc7067c0dafca4977e815bd7f247c69b0",
+    "9": "d479a1cb6f41a5a95f4fd4ff190c91565e4bb6138333679e058e42a8a1ee85d9"
+  },
+  "elapsed_seconds": 1237.5844031419997,
+  "environment": {
+    "arch": "x86_64",
+    "cuda": "13.2",
+    "driver": "595.112.07",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "python": "3.12.15",
+    "torch": "2.15.0+cu132",
+    "triton": "3.9.0"
+  },
+  "identity": {
+    "codec": "29440606851ff063d325defbb35da18d4658e7075dbe31b06a6ad56654f37dbc",
+    "converter": "e8e624587f983c13f50b01c04224d09c6c48b81763402d741d6e5cb077041dd8",
+    "format": "myron.flash.mxfp4.2",
+    "policy": {
+      "attention": "bf12",
+      "control": "bf16",
+      "dense_ffn": "mxfp8",
+      "embeddings": "bf12",
+      "gdp": "mxfp8",
+      "lm_head": "bf12",
+      "moe_latent": "bf12",
+      "mtp_dense": "mxfp8",
+      "shared_experts": "mxfp8",
+      "vision": "bf16"
+    },
+    "revision": "5941d164b2d55751022d52304750b9878eafac29",
+    "source_sha256": "907f8e558edf501751795638befaf4a0cd36bb8d0103d012dddc578c63e95d14"
+  },
+  "peak_bytes": 12492147712,
+  "percent": 50,
+  "plan_width": 108880896,
+  "profile_replay": "Without the source weights or GPU, independently imported all 36 saved profiles on macOS. Both versions had identical loss and variable byte tensors. Repeating the three allocations with the new profiles matched the width digests, loss, layer prices and budget decisions on Linux.",
+  "published_widths_sha256": "ba84cd623f311aa5b8427283a9481570cac936accc6bd0b218bcc742a820ce5f",
+  "rows": [
+    {
+      "budget_price_bytes": 2033426696,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 5,
+      "max_energy_loss": 9.456387031862258e-06,
+      "max_retained_relative_l2": 4.117860896712955e-07,
+      "max_source_relative_l2": 0.0034991162829101086,
+      "payload_bytes": [
+        1016613636,
+        1016813060
+      ],
+      "payload_matches_published": true,
+      "plan_width": 1239552,
+      "retained_width": 1238656,
+      "upper_bound_bytes": 2095932416
+    },
+    {
+      "budget_price_bytes": 4230525448,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 7,
+      "max_energy_loss": 9.56717939993793e-06,
+      "max_retained_relative_l2": 4.888937041869212e-07,
+      "max_source_relative_l2": 0.002926548710092902,
+      "payload_bytes": [
+        2114663684,
+        2115861764
+      ],
+      "payload_matches_published": true,
+      "plan_width": 2646784,
+      "retained_width": 2646272,
+      "upper_bound_bytes": 4294028800
+    },
+    {
+      "budget_price_bytes": 4978084616,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 9,
+      "max_energy_loss": 9.964775291344599e-06,
+      "max_retained_relative_l2": 4.5307223217605497e-07,
+      "max_source_relative_l2": 0.0032048264984041452,
+      "payload_bytes": [
+        2489142276,
+        2488942340
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3135744,
+      "retained_width": 3124096,
+      "upper_bound_bytes": 5057784320
+    },
+    {
+      "budget_price_bytes": 1608759320,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 12,
+      "max_energy_loss": 7.275730635156817e-06,
+      "max_retained_relative_l2": 4.938115694130829e-07,
+      "max_source_relative_l2": 0.003348683938384056,
+      "payload_bytes": [
+        804479696,
+        804279624
+      ],
+      "payload_matches_published": true,
+      "plan_width": 969728,
+      "retained_width": 964992,
+      "upper_bound_bytes": 1674467872
+    },
+    {
+      "budget_price_bytes": 4645795080,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 14,
+      "max_energy_loss": 9.706519847225128e-06,
+      "max_retained_relative_l2": 4.790838374901796e-07,
+      "max_source_relative_l2": 0.0030930377542972565,
+      "payload_bytes": [
+        2322598148,
+        2323196932
+      ],
+      "payload_matches_published": true,
+      "plan_width": 2915840,
+      "retained_width": 2913408,
+      "upper_bound_bytes": 4714294272
+    },
+    {
+      "budget_price_bytes": 1534785252,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 16,
+      "max_energy_loss": 7.24932050149382e-06,
+      "max_retained_relative_l2": 1.7792659434689995e-07,
+      "max_source_relative_l2": 0.0025420039892196655,
+      "payload_bytes": [
+        767093200,
+        767692052
+      ],
+      "payload_matches_published": true,
+      "plan_width": 920576,
+      "retained_width": 918656,
+      "upper_bound_bytes": 1597692856
+    },
+    {
+      "budget_price_bytes": 3362202888,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 19,
+      "max_energy_loss": 9.961121508886239e-06,
+      "max_retained_relative_l2": 4.499580654737656e-07,
+      "max_source_relative_l2": 0.002857570070773363,
+      "payload_bytes": [
+        1681201412,
+        1681001476
+      ],
+      "payload_matches_published": true,
+      "plan_width": 2090496,
+      "retained_width": 2090112,
+      "upper_bound_bytes": 3425106944
+    },
+    {
+      "budget_price_bytes": 1978847308,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 21,
+      "max_energy_loss": 9.919033428735253e-06,
+      "max_retained_relative_l2": 4.033022378280293e-07,
+      "max_source_relative_l2": 0.0032954919151961803,
+      "payload_bytes": [
+        988425220,
+        990422088
+      ],
+      "payload_matches_published": true,
+      "plan_width": 1205504,
+      "retained_width": 1205248,
+      "upper_bound_bytes": 2042749576
+    },
+    {
+      "budget_price_bytes": 2880157260,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 23,
+      "max_energy_loss": 9.998637969915768e-06,
+      "max_retained_relative_l2": 4.943540830026905e-07,
+      "max_source_relative_l2": 0.0031874366104602814,
+      "payload_bytes": [
+        1439279876,
+        1440877384
+      ],
+      "payload_matches_published": true,
+      "plan_width": 1782784,
+      "retained_width": 1781504,
+      "upper_bound_bytes": 2944460936
+    },
+    {
+      "budget_price_bytes": 2674821384,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 26,
+      "max_energy_loss": 9.845942974333925e-06,
+      "max_retained_relative_l2": 4.847089485338074e-07,
+      "max_source_relative_l2": 0.0034610356669873,
+      "payload_bytes": [
+        1336911620,
+        1337909764
+      ],
+      "payload_matches_published": true,
+      "plan_width": 1649920,
+      "retained_width": 1649280,
+      "upper_bound_bytes": 2736927232
+    },
+    {
+      "budget_price_bytes": 2544660624,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 28,
+      "max_energy_loss": 9.941702742117426e-06,
+      "max_retained_relative_l2": 4.702839362380473e-07,
+      "max_source_relative_l2": 0.0035406386014074087,
+      "payload_bytes": [
+        1272330312,
+        1272330312
+      ],
+      "payload_matches_published": true,
+      "plan_width": 1566976,
+      "retained_width": 1564672,
+      "upper_bound_bytes": 2607368976
+    },
+    {
+      "budget_price_bytes": 3246037068,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 30,
+      "max_energy_loss": 9.933632299056893e-06,
+      "max_retained_relative_l2": 4.967401423527917e-07,
+      "max_source_relative_l2": 0.004043626133352518,
+      "payload_bytes": [
+        1623018568,
+        1623018500
+      ],
+      "payload_matches_published": true,
+      "plan_width": 2016512,
+      "retained_width": 2014208,
+      "upper_bound_bytes": 3309544072
+    },
+    {
+      "budget_price_bytes": 5330376968,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 33,
+      "max_energy_loss": 9.729036483148547e-06,
+      "max_retained_relative_l2": 4.690789694450359e-07,
+      "max_source_relative_l2": 0.0023075120989233255,
+      "payload_bytes": [
+        2664090372,
+        2666286596
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3362304,
+      "retained_width": 3352192,
+      "upper_bound_bytes": 5411671040
+    },
+    {
+      "budget_price_bytes": 5357563656,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 35,
+      "max_energy_loss": 9.441067393691285e-06,
+      "max_retained_relative_l2": 3.9383186845043383e-07,
+      "max_source_relative_l2": 0.0022964882664382458,
+      "payload_bytes": [
+        2678282756,
+        2679280900
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3374592,
+      "retained_width": 3367296,
+      "upper_bound_bytes": 5430864896
+    },
+    {
+      "budget_price_bytes": 5200217608,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 37,
+      "max_energy_loss": 9.838329634378229e-06,
+      "max_retained_relative_l2": 4.927574082103092e-07,
+      "max_source_relative_l2": 0.0035094076301902533,
+      "payload_bytes": [
+        2598910724,
+        2601306884
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3268608,
+      "retained_width": 3268352,
+      "upper_bound_bytes": 5265317888
+    },
+    {
+      "budget_price_bytes": 5625080072,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 40,
+      "max_energy_loss": 9.989657075510481e-06,
+      "max_retained_relative_l2": 4.649466518458212e-07,
+      "max_source_relative_l2": 0.0037282207049429417,
+      "payload_bytes": [
+        2810443524,
+        2814636548
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3543552,
+      "retained_width": 3539584,
+      "upper_bound_bytes": 5694780416
+    },
+    {
+      "budget_price_bytes": 5770839048,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 42,
+      "max_energy_loss": 9.669696247376859e-06,
+      "max_retained_relative_l2": 4.313295107749582e-07,
+      "max_source_relative_l2": 0.0036474119406193495,
+      "payload_bytes": [
+        2885020164,
+        2885818884
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3636224,
+      "retained_width": 3635712,
+      "upper_bound_bytes": 5826754560
+    },
+    {
+      "budget_price_bytes": 5739050248,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 44,
+      "max_energy_loss": 7.251785067063717e-06,
+      "max_retained_relative_l2": 4.951700134370185e-07,
+      "max_source_relative_l2": 0.002751245629042387,
+      "payload_bytes": [
+        2869625092,
+        2869425156
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3616512,
+      "retained_width": 3615872,
+      "upper_bound_bytes": 5805549056
+    },
+    {
+      "budget_price_bytes": 5801230344,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 47,
+      "max_energy_loss": 1.3575563254419998e-06,
+      "max_retained_relative_l2": 4.567263829358126e-07,
+      "max_source_relative_l2": 0.0013902531936764717,
+      "payload_bytes": [
+        2900215812,
+        2901014532
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3656448,
+      "retained_width": 3655680,
+      "upper_bound_bytes": 5851954688
+    },
+    {
+      "budget_price_bytes": 5794030600,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 49,
+      "max_energy_loss": 8.406454297167914e-06,
+      "max_retained_relative_l2": 5.181727829040028e-07,
+      "max_source_relative_l2": 0.003057816531509161,
+      "payload_bytes": [
+        2896615940,
+        2897414660
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3654144,
+      "retained_width": 3650048,
+      "upper_bound_bytes": 5851550720
+    },
+    {
+      "budget_price_bytes": 5810626824,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 51,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 4.226575640586816e-07,
+      "max_source_relative_l2": 3.7132627994651557e-07,
+      "payload_bytes": [
+        2904814340,
+        2905812484
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3661824,
+      "retained_width": 3661440,
+      "upper_bound_bytes": 5834792960
+    },
+    {
+      "budget_price_bytes": 5804229384,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 53,
+      "max_energy_loss": 1.3114531365898048e-06,
+      "max_retained_relative_l2": 5.287226940708933e-07,
+      "max_source_relative_l2": 0.001121063600294292,
+      "payload_bytes": [
+        2901815300,
+        2902414084
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3658240,
+      "retained_width": 3657600,
+      "upper_bound_bytes": 5841974272
+    },
+    {
+      "budget_price_bytes": 5813224968,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 56,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 5.013263262299006e-07,
+      "max_source_relative_l2": 4.2546528788989235e-07,
+      "payload_bytes": [
+        2906013444,
+        2907211524
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3663360,
+      "retained_width": 3662592,
+      "upper_bound_bytes": 5849971712
+    },
+    {
+      "budget_price_bytes": 5807226888,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 58,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 4.5630548584085773e-07,
+      "max_source_relative_l2": 4.06306213562857e-07,
+      "payload_bytes": [
+        2903413764,
+        2903813124
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3659520,
+      "retained_width": 3658752,
+      "upper_bound_bytes": 5847168512
+    },
+    {
+      "budget_price_bytes": 5817024264,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 60,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 4.252872543020203e-07,
+      "max_source_relative_l2": 4.2424713342370524e-07,
+      "payload_bytes": [
+        2908212740,
+        2908811524
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3665920,
+      "retained_width": 3665280,
+      "upper_bound_bytes": 5831606272
+    },
+    {
+      "budget_price_bytes": 5815424264,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 63,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 4.938656275044195e-07,
+      "max_source_relative_l2": 4.4247744312997384e-07,
+      "payload_bytes": [
+        2907213060,
+        2908211204
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3664640,
+      "retained_width": 3664000,
+      "upper_bound_bytes": 5839191552
+    },
+    {
+      "budget_price_bytes": 5816625416,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 65,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 5.021069000576972e-07,
+      "max_source_relative_l2": 4.2062620764227177e-07,
+      "payload_bytes": [
+        2908013316,
+        2908612100
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3665920,
+      "retained_width": 3665536,
+      "upper_bound_bytes": 5834801152
+    },
+    {
+      "budget_price_bytes": 5816624904,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 67,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 5.23800622431736e-07,
+      "max_source_relative_l2": 4.1908344883268e-07,
+      "payload_bytes": [
+        2908212740,
+        2908412164
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3665664,
+      "retained_width": 3665280,
+      "upper_bound_bytes": 5840791040
+    },
+    {
+      "budget_price_bytes": 5808227080,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 70,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 5.1026358960371e-07,
+      "max_source_relative_l2": 4.166242604242143e-07,
+      "payload_bytes": [
+        2903814148,
+        2904412932
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3660032,
+      "retained_width": 3659648,
+      "upper_bound_bytes": 5854358016
+    },
+    {
+      "budget_price_bytes": 5817625608,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 72,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 4.764609116136853e-07,
+      "max_source_relative_l2": 3.8930176060603117e-07,
+      "payload_bytes": [
+        2908613124,
+        2909012484
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3666432,
+      "retained_width": 3666432,
+      "upper_bound_bytes": 5841990656
+    },
+    {
+      "budget_price_bytes": 5822225160,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 74,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 2.37473585684711e-07,
+      "max_source_relative_l2": 2.37473585684711e-07,
+      "payload_bytes": [
+        2911412228,
+        2910812932
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3670016,
+      "retained_width": 3669888,
+      "upper_bound_bytes": 5825224704
+    },
+    {
+      "budget_price_bytes": 5818022408,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 77,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 4.204860033496516e-07,
+      "max_source_relative_l2": 4.2154022139584413e-07,
+      "payload_bytes": [
+        2908012804,
+        2910009604
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3665408,
+      "retained_width": 3665152,
+      "upper_bound_bytes": 5856365568
+    },
+    {
+      "budget_price_bytes": 5820024328,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 79,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 5.468441486300435e-07,
+      "max_source_relative_l2": 4.3861646759069117e-07,
+      "payload_bytes": [
+        2909213444,
+        2910810884
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3667968,
+      "retained_width": 3667712,
+      "upper_bound_bytes": 5844389888
+    },
+    {
+      "budget_price_bytes": 5816026632,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 81,
+      "max_energy_loss": 0.0,
+      "max_retained_relative_l2": 3.827822183666285e-07,
+      "max_source_relative_l2": 3.8395859291995293e-07,
+      "payload_bytes": [
+        2907613956,
+        2908412676
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3665664,
+      "retained_width": 3665664,
+      "upper_bound_bytes": 5856765440
+    },
+    {
+      "budget_price_bytes": 5813625864,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 84,
+      "max_energy_loss": 3.043262204238833e-11,
+      "max_retained_relative_l2": 5.154611812940857e-07,
+      "max_source_relative_l2": 4.65481616629404e-06,
+      "payload_bytes": [
+        2906213892,
+        2907411972
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3663616,
+      "retained_width": 3663360,
+      "upper_bound_bytes": 5843981824
+    },
+    {
+      "budget_price_bytes": 5814025736,
+      "experts": 512,
+      "final_widths_match_published": true,
+      "layer": 86,
+      "max_energy_loss": 2.44351645868928e-06,
+      "max_retained_relative_l2": 4.3976848473903374e-07,
+      "max_source_relative_l2": 0.0008732514106668532,
+      "payload_bytes": [
+        2906813188,
+        2907212548
+      ],
+      "payload_matches_published": true,
+      "plan_width": 3663872,
+      "retained_width": 3663616,
+      "upper_bound_bytes": 5844381696
+    }
+  ],
+  "source_verified": true,
+  "summary": {
+    "experts": 18432,
+    "layers": 36,
+    "payload_bytes": 173367301216,
+    "peak_retained_l2": 5.468441486300435e-07,
+    "peak_source_l2": 0.004043626133352518,
+    "retained_limit": 0.002,
+    "source_limit_with_pruning": 0.00516227766016838,
+    "upper_bound_bytes": 175126556800
+  },
+  "widths_sha256": "ba84cd623f311aa5b8427283a9481570cac936accc6bd0b218bcc742a820ce5f"
+}

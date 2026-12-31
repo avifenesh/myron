@@ -52,20 +52,74 @@ _CODE_EDIT_ROWS = [
     ("edit_12", "Fix this SQLite WAL concurrent writer module in Go where SQLITE_BUSY triggers silent drops under batch inserts; add exponential jitter retry and explicit IMMEDIATE transactions."),
 ]
 
-_TOOL_JSON_ROWS = [
-    ("tool_01", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"query_metrics","description":"Query GPU telemetry","parameters":{"type":"object","properties":{"host":{"type":"string"},"metric":{"enum":["dram_bw","sm_util","roce_tx","temp_c"]},"window_sec":{"type":"integer"}},"required":["host","metric"]}}},{"type":"function","function":{"name":"restart_worker","description":"Restart rank worker","parameters":{"type":"object","properties":{"host":{"type":"string"},"rank":{"type":"integer"},"drain_timeout_sec":{"type":"integer"}},"required":["host","rank"]}}}][/AVAILABLE_TOOLS][INST]Check dram_bw and roce_tx over the last 60 seconds on both spark-cb33 and spark-b23d before deciding whether to restart rank 1.[/INST]'),
-    ("tool_02", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"search_code","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"regex":{"type":"boolean"}},"required":["pattern"]}}},{"type":"function","function":{"name":"read_lines","parameters":{"type":"object","properties":{"file":{"type":"string"},"start":{"type":"integer"},"limit":{"type":"integer"}},"required":["file","start","limit"]}}}][/AVAILABLE_TOOLS][INST]Locate where expert_scale_compression is validated in hyperflare_recipes/recipes/mistral5 and inspect the surrounding 40 lines.[/INST]'),
-    ("tool_03", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"run_benchmark","parameters":{"type":"object","properties":{"concurrency":{"type":"integer"},"prompt_len":{"type":"integer"},"trials":{"type":"integer"},"mtp_depth":{"type":"integer"}},"required":["concurrency","prompt_len"]}}}][/AVAILABLE_TOOLS][INST]Schedule three 3-trial benchmarks at 8192 tokens for concurrencies 1, 4, and 8 with MTP depth 3, and return a JSON schema summary plan.[/INST]'),
-    ("tool_04", '[INST]Return ONLY valid minified JSON with keys "checkpoint", "ranks", "kv_budget_gib", "checks" (array of {name, passed, value}) summarizing a 2-rank TP2 Spark deployment holding 182.4 GiB weights and 1048576 KV tokens.[/INST]'),
-    ("tool_05", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"sql_query","parameters":{"type":"object","properties":{"db":{"type":"string"},"sql":{"type":"string"},"readonly":{"type":"boolean"}},"required":["db","sql"]}}}][/AVAILABLE_TOOLS][INST]Query the readonly experiments DB for the top 5 runs in December 2026 ordered by mean_kl ascending where vision_passed=1 and context_len>=1048576.[/INST]'),
-    ("tool_06", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"hf_upload","parameters":{"type":"object","properties":{"repo_id":{"type":"string"},"local_dir":{"type":"string"},"commit_message":{"type":"string"},"verify_sha256":{"type":"boolean"}},"required":["repo_id","local_dir","commit_message"]}}}][/AVAILABLE_TOOLS][INST]Prepare the exact tool call to upload ~/flash-v2/export/v2-tp2 to Avifenesh/NemoChonk-Flash-422B-A24B-Preview-Myron-v2-Spark-TP2 with SHA-256 verification enabled.[/INST]'),
-    ("tool_07", '[INST]Parse this malformed invoice CSV and emit strict RFC 8259 JSON with decimal strings (never floats), ISO-8601 dates, and a reconciliation checksum:\n2026/12/01,INV-901,"GPU Rack, Phase 2",12450.50,USD\n2026/12/05,INV-902,"RoCE 200GbE DAC x2",389.00,USD\n2026/12/17,INV-903,"Credit Memo - Early Pay",-450.50,USD[/INST]'),
-    ("tool_08", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"acquire_lease","parameters":{"type":"object","properties":{"unit":{"enum":["cb33","b23d","both"]},"ttl":{"type":"string"},"reason":{"type":"string"}},"required":["unit","ttl","reason"]}}},{"type":"function","function":{"name":"release_lease","parameters":{"type":"object","properties":{"lease_id":{"type":"string"},"unit":{"enum":["cb33","b23d","both"]}},"required":["lease_id","unit"]}}}][/AVAILABLE_TOOLS][INST]Acquire a 2-hour lease on both Sparks for a 1M-context retrieval qualification run.[/INST]'),
-    ("tool_09", '[INST]Generate a JSON Schema (Draft 2020-12) validating a multi-domain quantization evaluation receipt containing model_id, revision (40-char hex), arms (object mapping arm names to overall metrics and per-domain breakdowns), and strict bounds (0 <= top1 <= 1, mean_kl >= 0).[/INST]'),
-    ("tool_10", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"git_rebase","parameters":{"type":"object","properties":{"repo":{"type":"string"},"onto":{"type":"string"},"branch":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["repo","onto","branch"]}}}][/AVAILABLE_TOOLS][INST]Dry-run rebasing branch feat/spark-v2 in hyperflare-recipes onto commit 47494bda96d2388df0e2592bbbdd2e01553aed95.[/INST]'),
-    ("tool_11", '[INST]Translate this OpenAPI 3.1 endpoint spec into a strict TypeScript discriminated union response type plus a runtime Zod validator: POST /v1/chat/completions supporting reasoning_effort ("low"|"high"|"max"), min_p (0..1), and multimodal content parts (text | image_url).[/INST]'),
-    ("tool_12", '[AVAILABLE_TOOLS][{"type":"function","function":{"name":"profile_kernel","parameters":{"type":"object","properties":{"kernel":{"type":"string"},"m_rows":{"type":"array","items":{"type":"integer"}},"metrics":{"type":"array","items":{"type":"string"}}},"required":["kernel","m_rows"]}}}][/AVAILABLE_TOOLS][INST]Profile compact_mxfp4_down across batch rows [1, 4, 8, 16, 32, 64] collecting dram__bytes_read, lts__t_sector_hit_rate, and sm__throughput.[/INST]'),
+# Request, available function, argument schema and held-out call. Every call
+# is complete, including EOS. Tool definitions never contain answer values.
+_TOOL_ROWS = [
+    ("Check the DRAM bandwidth of node-a over the last 60 seconds.",
+     "query_metrics", {"host": "string", "metric": "string", "window_sec": "integer"},
+     {"host": "node-a", "metric": "dram_bw", "window_sec": 60}),
+    ("Find the literal text expert_scale_compression under recipes/mistral5.",
+     "search_code", {"pattern": "string", "path": "string", "regex": "boolean"},
+     {"pattern": "expert_scale_compression", "path": "recipes/mistral5", "regex": False}),
+    ("Run three trials at concurrency eight with an 8192-token prompt and MTP depth three.",
+     "run_benchmark", {"concurrency": "integer", "prompt_len": "integer", "trials": "integer", "mtp_depth": "integer"},
+     {"concurrency": 8, "prompt_len": 8192, "trials": 3, "mtp_depth": 3}),
+    ("Check whether two ranks can hold 182.4 GiB of weights and 1048576 KV tokens.",
+     "check_capacity", {"ranks": "integer", "weights_gib": "number", "kv_tokens": "integer"},
+     {"ranks": 2, "weights_gib": 182.4, "kv_tokens": 1048576}),
+    ("Read the five lowest KL values from the runs table in the experiments database.",
+     "sql_query", {"db": "string", "sql": "string", "readonly": "boolean"},
+     {"db": "experiments", "sql": "SELECT mean_kl FROM runs ORDER BY mean_kl ASC LIMIT 5", "readonly": True}),
+    ("Check the SHA-256 digest of the checkpoint at export/tp2 before uploading.",
+     "verify_export", {"local_dir": "string", "algorithm": "string"},
+     {"local_dir": "export/tp2", "algorithm": "sha256"}),
+    ("Record invoice INV-901 dated 2026/12/01 for USD 12450.50. Use an ISO date and keep both decimals.",
+     "record_invoice", {"id": "string", "date": "string", "amount": "string", "currency": "string"},
+     {"id": "INV-901", "date": "2026-12-01", "amount": "12450.50", "currency": "USD"}),
+    ("Reserve two units for a 120-minute retrieval test.",
+     "reserve", {"units": "integer", "duration_minutes": "integer", "reason": "string"},
+     {"units": 2, "duration_minutes": 120, "reason": "retrieval test"}),
+    ("Check receipt.json against eval.schema.json with unknown fields forbidden.",
+     "validate_schema", {"document": "string", "schema": "string", "allow_extra": "boolean"},
+     {"document": "receipt.json", "schema": "eval.schema.json", "allow_extra": False}),
+    ("Preview rebasing feature/quant onto main without changing the branch.",
+     "git_rebase", {"branch": "string", "onto": "string", "dry_run": "boolean"},
+     {"branch": "feature/quant", "onto": "main", "dry_run": True}),
+    ("Generate a TypeScript client for POST /v1/chat/completions using Zod for validation.",
+     "generate_client", {"method": "string", "path": "string", "language": "string", "validator": "string"},
+     {"method": "POST", "path": "/v1/chat/completions", "language": "TypeScript", "validator": "Zod"}),
+    ("Profile compact_mxfp4_down with 16 rows and collect sm__throughput.",
+     "profile_kernel", {"kernel": "string", "rows": "integer", "metric": "string"},
+     {"kernel": "compact_mxfp4_down", "rows": 16, "metric": "sm__throughput"}),
 ]
+
+
+def _controls(path: Path) -> dict[str, int]:
+    data = json.loads(path.read_text())
+    ids = {t["token_str"]: t["rank"] for t in data["special_tokens"] if t["is_control"]}
+    required = ("<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[TOOL_CALLS]", "[ARGS]")
+    if (any(name not in ids or not 0 <= ids[name] < data["config"]["default_num_special_tokens"]
+            for name in required) or len({ids[name] for name in required}) != len(required)):
+        raise ValueError("invalid Tekken tool control ids")
+    return ids
+
+
+def _tool_ids(encode, ids, row):
+    """Match the Tekken v15 user turn at low effort and its completed assistant call."""
+    instruction, name, parameters, arguments = row
+    schema = {
+        "type": "object", "properties": {key: {"type": kind} for key, kind in parameters.items()},
+        "required": list(parameters),
+    }
+    tools = [{"type": "function", "function": {"name": name, "description": "", "parameters": schema}}]
+    return [
+        ids["<s>"], ids["[AVAILABLE_TOOLS]"], *encode(json.dumps(tools, ensure_ascii=False)),
+        ids["[/AVAILABLE_TOOLS]"], ids["[MODEL_SETTINGS]"], *encode(json.dumps({"reasoning_effort": "low"})),
+        ids["[/MODEL_SETTINGS]"], ids["[INST]"], *encode(instruction), ids["[/INST]"],
+        ids["[TOOL_CALLS]"], *encode(name), ids["[ARGS]"], *encode(json.dumps(arguments, ensure_ascii=False)),
+        ids["</s>"],
+    ]
 
 
 def _truncate_to_tokens(encode, text: str, max_tokens: int) -> list[int]:
@@ -152,15 +206,29 @@ def build_corpus(
         if he_taken >= 16:
             break
 
-    # 3. Math reasoning, Code edit/diff, Tool calling / JSON
+    # Ordinary text cannot stand in for control tokens.
+    controls = _controls(tekken_path)
+
+    def curated(text):
+        if any(marker in text for marker in controls):
+            raise ValueError("literal control marker in curated text")
+        return encode(text)
+
     for domain, items in (
         ("math_reasoning", _MATH_ROWS),
         ("code_edit", _CODE_EDIT_ROWS),
-        ("tool_calling_json", _TOOL_JSON_ROWS),
     ):
         for rid, text in items:
-            ids = _truncate_to_tokens(encode, text, short_tokens)
+            ids = _truncate_to_tokens(curated, text, short_tokens)
             rows.append({"id": rid, "domain": domain, "source": "heldout_curated", "token_ids": ids})
+
+    for i, row in enumerate(_TOOL_ROWS, 1):
+        ids = _tool_ids(curated, controls, row)
+        if len(ids) > short_tokens:
+            raise ValueError(f"tool_{i:02d} would truncate at the {short_tokens} token limit")
+        rows.append({"id": f"tool_{i:02d}", "domain": "tool_calling_json",
+                     "source": "heldout_curated_tekken_v15", "token_ids": ids,
+                     "completion_start": ids.index(controls["[TOOL_CALLS]"])})
 
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"

@@ -2,16 +2,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
-import torch
-from safetensors.torch import load_file
-
-from .flash import EXPERTS
+from .artifacts import sha
+from .flash import REVISION
 from .flash_eval_large import AblationArm, evaluate_arms
-from .flash_pack import _layer_name
-from .flash_v2 import PRESETS, DensePolicy
+from .flash_pack import SOURCE, _layer_name
+from .flash_v2 import PRESETS, _read_curve, plan_widths
 
 _MOE_LAYERS = [
     5, 7, 9, 12, 14, 16, 19, 21, 23, 26, 28, 30, 33, 35, 37, 40,
@@ -20,17 +17,25 @@ _MOE_LAYERS = [
 ]
 
 
-def widths_from_curves(curves_dir: Path, max_eps: float) -> dict[str, list[int]]:
-    """Select minimum TP2-aligned width per expert with discarded energy <= max_eps."""
-    plan: dict[str, list[int]] = {}
+def _plans(curves_dir: Path, caps: tuple[float, ...]):
+    identity = {
+        "revision": REVISION, "source_sha256": sha(SOURCE),
+        "codec": sha(Path(__file__).with_name("flash.py")),
+    }
+    plans: dict[float, dict[str, list[int]]] = {cap: {} for cap in caps}
+    digests = {}
     for layer in _MOE_LAYERS:
-        prof = load_file(curves_dir / _layer_name(layer))
-        loss = prof["loss"]
-        size = prof["size"]
-        cost = size.masked_fill(loss > max_eps, torch.iinfo(torch.int64).max)
-        idx = cost.argmin(-1)
-        plan[str(layer)] = ((idx + 1) * 256).tolist()
-    return plan
+        profile, digests[str(layer)] = _read_curve(curves_dir / _layer_name(layer), identity)
+        for cap in caps:
+            widths, _ = plan_widths(profile["loss"], profile["size"], cap, None)
+            plans[cap][str(layer)] = widths.tolist()
+    return plans, digests
+
+
+def widths_from_curves(curves_dir: Path, max_eps: float) -> dict[str, list[int]]:
+    """Select the cheapest aligned width at the specified loss cap."""
+    plans, _ = _plans(curves_dir, (max_eps,))
+    return plans[max_eps]
 
 
 def main() -> None:
@@ -43,17 +48,18 @@ def main() -> None:
     p.add_argument("--skip-verify", action="store_true")
     args = p.parse_args()
 
-    w_eps0 = widths_from_curves(args.curves_dir, 0.0)
-    w_eps1e5 = widths_from_curves(args.curves_dir, 1e-5)
-    w_eps1e4 = widths_from_curves(args.curves_dir, 1e-4)
+    plans, digests = _plans(args.curves_dir, (0.0, 1e-5, 1e-4))
+
+    def arm(name, preset, cap):
+        return AblationArm(name, PRESETS[preset], plans[cap], cap, digests)
 
     arms = [
-        AblationArm("eps0_lossless_dense", PRESETS["lossless-bf12"], w_eps0),
-        AblationArm("eps0_gdp_mxfp8", PRESETS["gdp-mxfp8"], w_eps0),
-        AblationArm("eps0_balanced_mxfp8", PRESETS["balanced-mxfp8"], w_eps0),
-        AblationArm("eps0_full_trunk_mxfp8", PRESETS["full-trunk-mxfp8"], w_eps0),
-        AblationArm("eps1e5_balanced_mxfp8", PRESETS["balanced-mxfp8"], w_eps1e5),
-        AblationArm("eps1e4_full_trunk_mxfp8", PRESETS["full-trunk-mxfp8"], w_eps1e4),
+        arm("eps0_lossless_dense", "lossless-bf12", 0.0),
+        arm("eps0_gdp_mxfp8", "gdp-mxfp8", 0.0),
+        arm("eps0_balanced_mxfp8", "balanced-mxfp8", 0.0),
+        arm("eps0_full_trunk_mxfp8", "full-trunk-mxfp8", 0.0),
+        arm("eps1e5_balanced_mxfp8", "balanced-mxfp8", 1e-5),
+        arm("eps1e4_full_trunk_mxfp8", "full-trunk-mxfp8", 1e-4),
     ]
 
     report = evaluate_arms(

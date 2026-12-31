@@ -851,11 +851,11 @@ figure.plate figcaption strong {
   margin-bottom: 0.7em;
   max-width: 75ch;
 }
-:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) {
+:is(#layby-audit, #qwen-style, #slice17-flash-checks, [id^="slice16-glimmer"]) {
   scroll-margin-top: 4rem;
   overflow-wrap: anywhere;
 }
-:is(#layby-audit, #qwen-style, [id^="slice16-glimmer"]) h3 {
+:is(#layby-audit, #qwen-style, #slice17-flash-checks, [id^="slice16-glimmer"]) h3 {
   font-size: 1.34rem;
   line-height: 1.28;
   margin: 0.75em 0 0.5em;

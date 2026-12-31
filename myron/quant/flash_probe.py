@@ -6,6 +6,7 @@ import hashlib
 import json
 import platform
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -13,15 +14,52 @@ import torch
 from safetensors.torch import load_file
 
 from .flash import (
-    LATENT, MODEL, PARTS, REVISION, UNIFORM, WIDTH, allocate, compact, curve, decode, encode_expert,
-    energy, load_expert, project, select, split, widths,
+    LATENT,
+    MODEL,
+    PARTS,
+    REVISION,
+    UNIFORM,
+    WIDTH,
+    allocate,
+    compact,
+    curve,
+    decode,
+    encode_expert,
+    energy,
+    load_expert,
+    project,
+    select,
+    split,
+    widths,
 )
 
 
+def _driver_version() -> str | None:
+    try:
+        version = Path("/proc/driver/nvidia/version").read_text().strip()
+        if version:
+            return version.splitlines()[0]
+    except (OSError, UnicodeError):
+        pass
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+        return next((line.strip() for line in result.stdout.splitlines() if line.strip()), None)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+
+
 def environment():
-    return dict(gpu=torch.cuda.get_device_name(), torch=str(torch.__version__), cuda=torch.version.cuda,
-                arch=platform.machine(), python=platform.python_version(),
-                driver=Path("/proc/driver/nvidia/version").read_text().splitlines()[0])
+    try:
+        gpu = torch.cuda.get_device_name()
+    except (AssertionError, OSError, RuntimeError):
+        gpu = None
+    return {
+        "gpu": gpu, "torch": str(torch.__version__), "cuda": torch.version.cuda,
+        "arch": platform.machine(), "python": platform.python_version(), "driver": _driver_version(),
+    }
 
 
 def _error(actual, ref):
@@ -54,9 +92,11 @@ def ablate(bank, layer, x, tolerance, matched=None):
             tp_err = _error(sum(project(x, split(restored, r)) for r in (0, 1)), out)
             if not (err < 1e-4 and bf_err < 0.005 and tp_err < 1e-5):
                 raise RuntimeError(f"expert {layer}: {err=}, {bf_err=}, {tp_err=}")
-        results[arm] = dict(width=width, discarded_energy=float(dropped.sum() / scores.sum()),
-                            relative_l2=err, bf16_relative_l2=bf_err,
-                            payload_bytes=sum(v.nbytes for v in stored.values()))
+        results[arm] = {
+            "width": width, "discarded_energy": float(dropped.sum() / scores.sum()),
+            "relative_l2": err, "bf16_relative_l2": bf_err,
+            "payload_bytes": sum(v.nbytes for v in stored.values()),
+        }
         extra = sum(v.nbytes for k, v in stored.items() if k.startswith("w2.") and k != "w2.weight")
         results[arm]["tp2_bytes"] = results[arm]["payload_bytes"] + (extra if width < WIDTH else 0)
         if arm == "adaptive":
