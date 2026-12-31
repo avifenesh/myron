@@ -35,6 +35,7 @@ import os
 import random
 import time
 from collections import Counter
+from dataclasses import replace
 from itertools import accumulate
 from operator import mul
 from pathlib import Path
@@ -163,18 +164,57 @@ def rows_of_earlier_run(rows: list[dict], trained: int, held: int, keep_length_c
     return later if len(later) == trained + held else earlier
 
 
-def drew_by_domain(out: Path) -> bool:
-    """Whether the run in `out` is from 30 or 31 December 2026, when the trainer drew the held-out rows by domain.
+def scores_in(path: Path) -> list[dict]:
+    """The lines with a tau in a train.jsonl or a receipt.json."""
+    return [r for r in map(json.loads, path.read_text().splitlines()) if "tau" in r] if path.is_file() else []
 
-    The tau of such a run is a mean over blocks. An older one follows from the mean acceptance of each slot.
+
+def drew_by_domain(checkpoint: Path, out: Path) -> bool:
+    """Whether `checkpoint` is from 30 or 31 December 2026, when the trainer drew the held-out rows by domain.
+
+    The tau of such a run is a mean over blocks. An older one follows from the mean acceptance of each slot. best/ has
+    its scores beside it. last/ is from the last run in the log of `out`.
     """
-    files = [out / "train.jsonl", out / "receipt.json", *sorted(out.glob("*/receipt.json"))]
-    logs = [[r for r in map(json.loads, path.read_text().splitlines()) if "tau" in r] for path in files if path.is_file()]
-    scores = [r for log in logs for r in log[-1:]]
+    files = [checkpoint / "receipt.json", out / "train.jsonl", *sorted(out.glob("*/receipt.json"))]
+    scores = next(filter(None, map(scores_in, files)), None)
     if not scores:
         raise ValueError(f"{out} has no train.jsonl or receipt.json of the run. The tau in it tells in which way the run "
                          "drew its held-out rows")
-    return any(not math.isclose(r["tau"], 1 + sum(accumulate(r["alpha"], mul)), rel_tol=1e-6) for r in scores)
+    return not math.isclose(scores[-1]["tau"], 1 + sum(accumulate(scores[-1]["alpha"], mul)), rel_tol=1e-6)
+
+
+def of_one_run(out: Path, unfinished: dict[Path, RowSplit | None], start: RowSplit) -> dict[Path, RowSplit | None]:
+    """The checkpoints in `unfinished` that a run from `start` can have made. The others are left out, and it says why.
+
+    A run that does not beat its start writes last/ alone, so best/ can be from an earlier one.
+    """
+    records = {d: old for d, old in unfinished.items() if old}
+    records = {d: old for d, old in records.items() if old.start == start.start} or records
+    before = all(old.both_sides for old in records.values())  # a run from before the change writes no record itself
+    own: dict[Path, RowSplit | None] = {}
+    for d, old in unfinished.items():
+        if d in records or (before and not old):
+            own[d] = old
+        elif old:
+            print(f"[d2] {d} is left out: the run that made it began {old.origin}")
+        else:
+            print(f"[d2] {d} is left out: it has no {SPLIT_FILE}, so it is from an earlier run. To record that one, move "
+                  f"{' and '.join(map(str, records))} away and repeat its command")
+    best, last = out / "best", out / "last"
+    kept = scores_in(best / "receipt.json")
+    began = [r["tau"] for r in scores_in(out / "train.jsonl") if r["step"] == 0]
+    if {best, last} <= own.keys():
+        written_best, written_last = ((d / "model.safetensors").stat().st_mtime for d in (best, last))
+        why = "last/ is older, and a run writes it at its end" if written_last < written_best else ""
+        if kept and began and kept[0]["tau_base"] != began[-1]:
+            why = f"that of best/ began at tau {kept[0]['tau_base']}, and the last one in train.jsonl at {began[-1]}"
+        if why:
+            raise ValueError(f"{best} and {last} are of two runs: {why}. Move the one that this command did not make away and "
+                             "repeat it")
+    if before and len(began) > 1:
+        print(f"[d2] {out / 'train.jsonl'} has the logs of {len(began)} runs. If another command than this one made "
+              f"{' and '.join(map(str, own))}, delete the {SPLIT_FILE} there and repeat that one")
+    return own
 
 
 def split_held(rows: list[dict], n: int, rng: random.Random, start: RowSplit) -> tuple[list[dict], list[dict]]:
@@ -577,36 +617,37 @@ def main() -> None:
 
     out = Path(args.out)
     if not recording:
+        cfg = D2Config.from_json(Path(args.init) / "config.json")
+        if not getattr(cfg, "causal", True):
+            raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
         out.mkdir(parents=True, exist_ok=True)
     elif not (unfinished := unfinished_records(out)):
         return
-    cfg = D2Config.from_json(Path(args.init) / "config.json")
-    if not getattr(cfg, "causal", True):
-        raise ValueError("This Qwen4 teacher uses causal drafts. Use 'myron dflash2 glimmer' for Glimmer.")
     rows, row_counts = load_rows(args.data, args.max_len, args.keep_length_cut or recording)
     print(f"[d2] data {json.dumps(row_counts)} (max_len {args.max_len}, keep_length_cut {args.keep_length_cut})",
           flush=True)
     rng = random.Random(args.seed)
-    start = RowSplit.of_checkpoint(args.init)
+    start = RowSplit.of_checkpoint(args.init, unfinished if recording else None)
     if recording:
-        if run := next(filter(None, unfinished.values()), None):  # a run of today, whose record has a gap
-            for d in [d for d, old in unfinished.items() if old is None]:
-                print(f"[d2] {d} is left out: it has no {SPLIT_FILE}, so it is from an earlier run")
-                del unfinished[d]
+        unfinished = of_one_run(out, unfinished, start)
+        made, run = next(((d, old) for d, old in unfinished.items() if old), (out, None))
+        if run and not run.both_sides:  # a run of today, whose record has a gap
             own = set(run.validation.tolist())
             rows = [r for r in rows if args.keep_length_cut or not r["length_cut"]]
             held, rows = [r for r in rows if r["group"] in own], [r for r in rows if r["group"] not in own]
             if len(rows) != args.record_split:
-                raise ValueError(f"--record-split {args.record_split}: with this data and these options the run had "
-                                 f"{len(rows)} training rows. It needs the command of the run, its data and the number of "
-                                 "rows in its log")
+                raise ValueError(f"--record-split {args.record_split}: with this data and these options the run that made "
+                                 f"{made} had {len(rows)} training rows. It needs the command of that run, its data and the "
+                                 "number of rows in its log")
         else:
-            if drew_by_domain(out):
+            if any(drew_by_domain(d, out) for d in unfinished):
                 raise ValueError(f"{out} is from 30 or 31 December 2026, when the trainer drew the held-out rows in "
-                                 "another way: nothing can be recorded")
+                                 "another way: nothing can be recorded. If only the last lines of train.jsonl are, from a "
+                                 "run that was stopped, delete them and repeat this command")
             drawn = rows_of_earlier_run(rows, args.record_split, args.eval_rows, args.keep_length_cut)
             rng.shuffle(drawn)
             held, rows = drawn[: args.eval_rows], drawn[args.eval_rows :]
+            start = replace(start, both_sides=True)  # it drew rows, not conversations
         trained = {r["group"] for r in rows}
         record_run(unfinished, start.with_run((r["group"] for r in held), trained), trained)
         return

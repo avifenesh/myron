@@ -446,12 +446,12 @@ GONE_AFTER_S = 300.0
 
 
 def show_life(store: Any, rank: int) -> threading.Event:
-    """Count up a number in the store for `meet`, in a thread, until the event is set or the main thread ends."""
+    """Count up a number in the store for `meet`, in a thread, until the event is set."""
     done = threading.Event()
 
     def count() -> None:
         with contextlib.suppress(RuntimeError):  # rank 0 holds the store, so the connection ends with it
-            while not done.wait(ALIVE_EVERY_S) and threading.main_thread().is_alive():
+            while not done.wait(ALIVE_EVERY_S):
                 store.add(f"{RANK_ALIVE}/{rank}", 1)
 
     threading.Thread(target=count, name="tether-alive", daemon=True).start()
@@ -541,6 +541,26 @@ def split_corpus(
         log(f"[train] Warning: no validation rows from {', '.join(sorted(missing))}, so best/ is chosen without them")
     record = start.with_run((rows[i][4] for i in val), (rows[i][4] for i in train))
     return [rows[i] for i in train], [rows[i] for i in val], record
+
+
+def best_raw_of_another_run(out_dir: Path, raw: RowSplit | None, start_dir: str) -> bool:
+    """Whether the best_raw/ in `out_dir`, with `raw` as its record, can be from an earlier run than latest/. A run that
+    never beats its start, which is `start_dir`, writes no best_raw/.
+
+    Two records tell it. When best_raw/ has none, the training state in latest/ has the best score of its run. An equal
+    score is no proof when it is that of the start: a run that goes on from best_raw/ begins with the score of best_raw/.
+    """
+    if raw and (out_dir / "latest").is_dir():
+        path = out_dir / "latest" / SPLIT_FILE
+        last = RowSplit.from_bytes(path.read_bytes()) if path.is_file() else None
+        return not last or (raw.start, raw.validation.tolist()) != (last.start, last.validation.tolist())
+    state, meta = out_dir / "latest" / TRAIN_STATE_FILE, out_dir / "best_raw" / "training_meta.json"
+    if not state.is_file() or not meta.is_file():
+        return bool(start_dir) and Path(start_dir).resolve() == meta.parent.resolve()
+    of_run = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)["extra"]
+    best = of_run.get("best_raw_exp_tok")
+    score = (json.loads(meta.read_text(encoding="utf-8")).get("val_summary") or {}).get("overall_expected_tokens_per_cycle")
+    return None not in (best, score) and (score != best or best == of_run.get("base_overall_exp"))
 
 
 def check_earlier_run(
@@ -1760,6 +1780,11 @@ def build_optimizer(
 
 
 def main() -> None:
+    with contextlib.ExitStack() as at_end:
+        train(at_end)
+
+
+def train(at_end: contextlib.ExitStack) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-path", default="Qwen/Qwen4-35B-A3B-FP8")
     ap.add_argument("--harvest-glob", default="/data/harvest/out_*.jsonl")
@@ -1808,9 +1833,19 @@ def main() -> None:
     ap.add_argument("--record-split", type=int, metavar="ROWS", help=f"Repeat the first command of a run with this flag to write {SPLIT_FILE} into the checkpoints in its --output-dir that have none, or one with a gap. Nothing is trained. ROWS is the number of training rows in its log: 7640 for \"Tokenized valid=8000 (train=7640\"")
     args = ap.parse_args()
     recording = args.record_split is not None
+    start_dir = args.resume_from or args.warm_start_v2
     if recording:
         args.dp_rank, args.dp_world_size, args.grad_accum_steps = 0, 1, 1
-        unfinished = unfinished_records(Path(args.output_dir))
+        out_dir = Path(args.output_dir)
+        unfinished = unfinished_records(out_dir)
+        best_raw = out_dir / "best_raw"
+        if best_raw in unfinished and best_raw_of_another_run(out_dir, unfinished[best_raw], start_dir):
+            del unfinished[best_raw]
+            print(
+                f"[train] {best_raw} is left out: an earlier run can have made it. To record it, move best/ and "
+                "latest/ away and repeat the command of that run",
+                flush=True,
+            )
         if not unfinished:
             return
 
@@ -1907,12 +1942,11 @@ def main() -> None:
     if dp_pg is not None and is_master:
         tell_ranks(dp_pg.store, args.dp_world_size, cache)
 
-    start_dir = args.resume_from or args.warm_start_v2
     resume = bool(args.resume_from) and (Path(args.resume_from) / TRAIN_STATE_FILE).is_file()
     if resume:
         start, warm_started, on_target_basis = interrupted_run(Path(args.resume_from))
     else:
-        start = RowSplit.of_checkpoint(start_dir) if start_dir else RowSplit()
+        start = RowSplit.of_checkpoint(start_dir, unfinished if recording else None) if start_dir else RowSplit()
     if recording:
         # The checkpoints with a record say how their run split its rows. One without any did it as all older runs did.
         run = next(filter(None, unfinished.values()), RowSplit(by_position=True, both_sides=True))
@@ -1964,12 +1998,13 @@ def main() -> None:
             print("[train] No validation rows: latest/ gets the weights, and no step is saved as best/", flush=True)
     if recording:
         options = {"max_seq_len": args.max_seq_len, "val_size": args.val_size, "tok_cache_id": tok_cache_id}
-        check_earlier_run(Path(args.output_dir), unfinished, start, len(train_rows), args.record_split, val_rows, options)
+        check_earlier_run(out_dir, unfinished, start, len(train_rows), args.record_split, val_rows, options)
         record_run(unfinished, split_record, {x[4] for x in train_rows})
         return
 
     if dp_pg is not None:
         loaded_all = show_life(dp_pg.store, args.dp_rank)
+        at_end.callback(loaded_all.set)  # after an error too, when a thread of a library keeps the process alive
     if args.max_batch_tokens > 0:
         max_batched = max(16384, args.max_seq_len + 256, args.max_batch_tokens + 1024)
     else:

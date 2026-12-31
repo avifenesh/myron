@@ -122,8 +122,8 @@ class RowSplit:
     by_position: Tether holds rows out by their place in the shuffled corpus, as in every run before 2026-12-31. That
         is for such a run when it is resumed, and for a run that starts from a checkpoint without a record: on the same
         corpus and with the same options it is then validated on the rows that the checkpoint was validated on.
-    both_sides: by position, a prompt can have one answer in the validation rows and others in the corpus. Runs before
-        2026-12-31 trained on those, and go on with them when they are resumed.
+    both_sides: a conversation can have one row in the validation rows and others in the corpus. Runs before 2026-12-31
+        trained on those, and Tether goes on with them when such a run is resumed.
     """
 
     validation: np.ndarray = field(default_factory=lambda: _digests(()))
@@ -146,13 +146,25 @@ class RowSplit:
                 "its first command with --record-split, then that of each run since")
 
     @classmethod
-    def of_checkpoint(cls, directory: str | Path) -> RowSplit:
-        """The record in a checkpoint directory, for a run that starts from its weights."""
-        path, start = Path(directory) / SPLIT_FILE, short_name(directory)
-        if not (Path(directory) / "model.safetensors").is_file():
+    def of_checkpoint(cls, directory: str | Path, made: Iterable[Path] | None = None) -> RowSplit:
+        """The record in a checkpoint directory, for a run that starts from its weights.
+
+        --record-split passes the checkpoints that the run has `made`. The start can be deleted by then. When it is newer
+        than one of them, another run can have replaced it, and its record is not used.
+        """
+        path, start, weights = Path(directory) / SPLIT_FILE, short_name(directory), Path(directory) / "model.safetensors"
+        if made is None and not weights.is_file():
             raise FileNotFoundError(f"{directory} has no model.safetensors to start from")
         if not path.is_file():
             return cls(gap=f"{start} had no {SPLIT_FILE}", start=start, by_position=True)
+        times = {d: (d / "model.safetensors").stat().st_mtime for d in made or ()}
+        first = min(times, key=times.__getitem__, default=None)
+        if first and weights.is_file() and not any(weights.samefile(d / "model.safetensors") for d in times) and (
+                weights.stat().st_mtime > times[first]):
+            print(f"{directory} is newer than {first}, so another run can have replaced it since, and its {SPLIT_FILE} is not "
+                  "used. If it is a copy of the weights that the run began from, repeat this command after\n"
+                  f"  touch -r {first / 'model.safetensors'} {weights}")
+            return cls(gap=f"{start} was written after it", start=start, by_position=True)
         return replace(cls.from_bytes(path.read_bytes()), start=start, by_position=False, both_sides=False)
 
     def with_run(self, validation: Iterable[int], trained: Iterable[int]) -> RowSplit:
@@ -211,8 +223,8 @@ def record_run(unfinished: Mapping[Path, RowSplit | None], split: RowSplit, trai
         if old is None:
             continue
         if old.start not in (split.start, UNKNOWN_START):
-            hint = ""
-            if old.start == short_name(d.parent / Path(old.start).name):
+            hint, began = "", d.parent / Path(old.start).name
+            if old.start == short_name(began) and unfinished.get(began):
                 hint = ". It replaced the checkpoint that it began from, so the rows of that one stay unknown"
             elif old.both_sides:  # it was written by such a command, from the start named there
                 hint = f". If this is the right command, delete {d / SPLIT_FILE} and repeat it"
