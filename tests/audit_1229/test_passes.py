@@ -8,18 +8,21 @@ files hold shapes only, so a layer of 384 experts takes kilobytes instead of gig
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -403,7 +406,8 @@ class Build:
                              for e in range(p, 384, nparts) for proj, t in trellis(3, 3).items()},
                             self.out / f"{name}.safetensors")
                 (self.out / f"{name}.json").write_text(json.dumps(
-                    {"layer": l, "part": p, "experts": {}, "tokens": tokens, "files": [f"{name}.safetensors"]}))
+                    {"layer": l, "part": p, "experts": {str(e): {} for e in range(p, 384, nparts)}, "tokens": tokens,
+                     "files": [f"{name}.safetensors"]}))
             if dense:
                 (self.dense / f"dense_L{l:02d}.safetensors").write_text("{}")
                 (self.dense / f"dense_L{l:02d}.json").write_text(json.dumps(
@@ -495,13 +499,29 @@ def test_a_part_number_outside_the_run_is_refused(build, part):
 
 def test_q3_1_another_number_of_parts_is_refused_as_long_as_the_record_is_there(build):
     build.finish(nparts=4)
+    for path in build.out.glob("layer_01.part0.*"):
+        path.unlink()
     assert build(part="0/4") == 0
-    with pytest.raises(ValueError, match="parts 4, now 3"):
+    assert len(Encoded.experts) == 96
+    with pytest.raises(ValueError, match=r"parts 4, now 3\..* delete .*\.pass1_experts"):
         build(part="0/3")
     assert len(Streamer.loaded) == 1
     (build.out / ".pass1_experts").unlink()
     assert build(part="0/3") == 0
-    assert not Encoded.experts
+    assert len(Encoded.experts) == 96
+
+
+def test_more_parts_do_not_overwrite_the_layers_of_fewer(build, clock):
+    """In a directory from before the records, only the layer files tell how many parts there were."""
+    build.finish(nparts=2)
+    before = {p.name: p.read_bytes() for p in build.out.iterdir()}
+    with pytest.raises(ValueError, match=r"layer_00\.part0\.json has 192 experts.* 96"):
+        build(part="0/4")
+    assert not Streamer.loaded and before.items() <= {p.name: p.read_bytes() for p in build.out.iterdir() if p.is_file()}.items()
+    for path in build.out.glob("layer_0*"):
+        path.unlink()
+    build.finish(nparts=4, parts=[1, 2, 3])
+    assert build(part="0/4") == 0
 
 
 @pytest.mark.parametrize("change", [
@@ -526,10 +546,72 @@ def test_q3_1_a_restart_with_the_same_settings_is_accepted(build, change):
 def test_q3_1_a_directory_without_a_record_is_used_with_a_warning(build, capsys):
     build.finish()
     assert build() == 0
-    warnings = re.findall(r"WARNING: (\S+) has files but no record", capsys.readouterr().out)
-    assert warnings == [str(build.out), str(build.dense)]
+    warned = lambda: re.findall(r"WARNING: (\S+) has files but no record", capsys.readouterr().out)
+    assert warned() == [str(build.out), str(build.dense)]
     assert build() == 0
-    assert "WARNING" not in capsys.readouterr().out
+    assert warned() == [str(build.out)]  # the first run wrote the heads, and nothing here
+    for path in build.out.glob("layer_01.*"):
+        path.unlink()
+    assert build() == 0 and warned() == [str(build.out)]
+    assert build() == 0 and not warned()
+
+
+WRONG = [
+    ("typo in --ckpt", lambda b: ["--ckpt", str(b.root / "typo")], FileNotFoundError, "--ckpt .*typo"),
+    ("typo in --index", lambda b: ["--index", str(b.root / "typo")], FileNotFoundError, "--index .*typo"),
+    ("stopped while it loads", lambda b: ["--tau", "64"], KeyboardInterrupt, ""),
+    ("ran to its end", lambda b: ["--tau", "64", "--head-k", "0", "--mtp-head-k", "0"], None, ""),
+]
+
+
+@pytest.mark.parametrize("wrong, error, message", [w[1:] for w in WRONG], ids=[w[0] for w in WRONG])
+def test_a_wrong_first_start_in_an_older_directory_can_be_corrected(build, monkeypatch, wrong, error, message):
+    """It has written nothing there, so nothing there has its settings."""
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    build.finish()
+    with monkeypatch.context() as m, pytest.raises(error, match=message) if error else contextlib.nullcontext():
+        if error is KeyboardInterrupt:
+            m.setattr(Streamer, "loading", interrupted)
+        assert build(*wrong(build)) == 0
+    if error is FileNotFoundError:
+        assert not Streamer.loaded
+    assert build() == 0
+    with pytest.raises(ValueError, match="tau 512.0, now 64.0"):
+        build("--tau", "64")
+
+
+def test_a_wrong_start_that_encoded_a_layer_again_binds_an_older_directory(build):
+    """The new layer file has the name and the size of the older one."""
+    build.finish(dense=False)
+    metrics = build.out / "layer_01.part0.json"
+    metrics.unlink()
+    assert build("--tau", "64", "--dense-out", "") == 0
+    metrics.unlink()
+    with pytest.raises(ValueError, match="tau 64.0, now 512.0"):
+        build("--dense-out", "")
+
+
+@pytest.mark.parametrize("text", ["", '{"attn.wq_a": {"k": 5}, "attn'])
+def test_metrics_that_an_older_version_left_cut_short_say_nothing(build, text):
+    build.finish()
+    (build.dense / "dense_L01.json").write_text(text)
+    for name, k in (("dense_head", 6), ("mtp_head", 4)):
+        (build.dense / f"{name}.safetensors").write_text("{}")
+        (build.dense / f"{name}.json").write_text(text)
+    assert build() == 0
+    assert not (Encoded.experts or Encoded.dense or Encoded.heads)
+    with pytest.raises(ValueError, match=r"dense_L00\.json .*dense_k 5, now 4"):
+        build("--dense-k", "4")
+
+
+def test_a_record_that_a_power_cut_left_empty_counts_as_none(build, capsys):
+    assert build() == 0
+    (build.out / ".pass1_experts").write_text("")
+    capsys.readouterr()
+    assert build() == 0
+    assert f"WARNING: {build.out} has files but no record" in capsys.readouterr().out
 
 
 def test_q3_1_an_older_file_that_names_another_setting_is_refused_before_any_work(build):
@@ -691,11 +773,13 @@ def clock(monkeypatch):
     return c
 
 
-def running(build, part):
-    """Hold the lock that a part holds as long as it runs. close() is the end of that part."""
+def running(build, part, host=None):
+    """Hold the lock that a part holds as long as it runs. close() is what SIGKILL leaves of that part."""
     path = build.out / f"work_p{part}" / "alive"
     path.parent.mkdir(parents=True, exist_ok=True)
-    f = path.open("a")
+    f = path.open("w")
+    f.write(host or socket.gethostname())
+    f.flush()
     fcntl.flock(f, fcntl.LOCK_EX)
     return f
 
@@ -739,6 +823,50 @@ def test_q3_4_a_part_restarted_in_time_is_used(build, clock):
     clock.at(590, lambda: build.finish(nparts=2, parts=[1]))
     pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
     assert clock.now == 590
+
+
+def test_a_part_on_another_host_is_waited_for_when_its_lock_was_never_seen(build, clock, capsys):
+    """NFS with nolock and Lustre with localflock show each host its own locks only."""
+    running(build, 1, host="node-b").close()
+    clock.at(7200, lambda: build.finish(nparts=2, parts=[1]))
+    pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert clock.now == 7200 and "part 1 may be running on node-b" in capsys.readouterr().out
+
+
+def test_a_part_on_another_host_whose_lock_was_seen_is_missed(build, clock):
+    lock = running(build, 1, host="node-b")
+    clock.at(3000, lock.close)
+    with pytest.raises(RuntimeError, match="[Pp]art 1 "):
+        pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert 3600 <= clock.now <= 3602
+
+
+@pytest.mark.parametrize("host", ["here", "node-b"])
+def test_a_part_that_stopped_with_an_error_is_missed_on_every_host(build, clock, monkeypatch, host):
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(socket, "gethostname", lambda: host)
+        m.setattr(Streamer, "loading", mock.Mock(side_effect=KeyboardInterrupt))
+        build(part="1/2")
+    with pytest.raises(RuntimeError, match="[Pp]art 1 "):
+        pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert 600 <= clock.now <= 602
+
+
+@pytest.mark.parametrize("code", [errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP])
+def test_a_file_system_without_locks_does_not_stop_a_build(build, clock, monkeypatch, capsys, code):
+    def flock(f, mode):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    assert build() == 0
+    assert re.search(rf"WARNING: {re.escape(str(build.out))} .*no file locks", capsys.readouterr().out)
+    with pytest.raises(ValueError, match="tau 512.0, now 64.0"):
+        build("--tau", "64")
+    (build.out / "work_p1").mkdir()
+    (build.out / "work_p1" / "alive").write_text(socket.gethostname())
+    clock.at(7200, lambda: build.finish(nparts=2, parts=[1]))
+    pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert clock.now == 7200
 
 
 PART = """

@@ -20,7 +20,8 @@ Files without a record are used with a warning. So a build can go on with fewer 
 `.pass1_experts` and the part files of the unfinished layer.
 
 While a part runs it holds an flock on `work_pP/alive` in --out, so that the others can tell a slow part from a dead
-one. Parts on several hosts need a file system that shares these locks.
+one. Where they cannot see that lock, because the file system has no locks or each host sees only its own, a part that
+was killed looks like a slow one, and they wait for it without a limit.
 """
 
 import argparse
@@ -29,6 +30,7 @@ import fcntl
 import glob
 import json
 import os
+import socket
 import sys
 import time
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -322,8 +324,7 @@ def encode_dense_layer_sauce(
         os.chmod(dpath + ".tmp", 0o644)
         os.replace(dpath + ".tmp", dpath)
         drop_page_cache(dpath)
-        with open(os.path.join(dense_out, f"dense_L{l:02d}.json"), "w") as f:
-            json.dump(metrics, f, indent=1)
+        write_json(os.path.join(dense_out, f"dense_L{l:02d}.json"), metrics)
         return metrics
     finally:
         torch.set_default_dtype(prev_dt)
@@ -379,10 +380,8 @@ def encode_heads_sauce(s, last_blk, dense_out: str, head_k: int = 5, mtp_head_k:
             save_file({f"{prefix}.{piece}": v.contiguous().cpu() for piece, v in td.items()}, p + ".tmp")
             os.chmod(p + ".tmp", 0o644)
             os.replace(p + ".tmp", p)
-            jpath = p.replace(".safetensors", ".json")
-            with open(jpath + ".tmp", "w") as fh:
-                json.dump({"k": kb, "rel_err": rel, "tokens": n, "seconds": round(time.time() - t1, 1)}, fh, indent=1)
-            os.replace(jpath + ".tmp", jpath)
+            write_json(p.replace(".safetensors", ".json"),
+                       {"k": kb, "rel_err": rel, "tokens": n, "seconds": round(time.time() - t1, 1)})
             log(f"[head] {prefix} K{kb} -> {fname}, rel_err={rel:.4f} in {time.time() - t1:.1f}s")
         log(f"[head] all heads done in {time.time() - t0:.1f}s")
     finally:
@@ -395,7 +394,7 @@ def missing_heads(dense_out: str, head_k: int, mtp_head_k: int) -> List[int]:
     for name, k in (("dense_head", head_k), ("mtp_head", mtp_head_k)):
         path = os.path.join(dense_out, name)
         if k > 0 and os.path.exists(path + ".safetensors"):
-            if os.path.exists(path + ".json") and (saved := json.load(open(path + ".json"))["k"]) != k:
+            if (saved := read_json(path + ".json").get("k", k)) != k:
                 raise ValueError(f"{path}.safetensors has K{saved} and this run asks for K{k}: ask for K{saved}, or "
                                  "delete the file to encode it again")
             k = 0
@@ -403,21 +402,39 @@ def missing_heads(dense_out: str, head_k: int, mtp_head_k: int) -> List[int]:
     return rates
 
 
-def try_lock(path: str, mode: int):
-    """Lock a file without waiting. Returns the open file, which holds the lock until it is closed or its process dies,
-    or None when another process has the lock."""
-    f = open(path, "a+")  # over NFS a shared lock needs a readable file, an exclusive one a writable file
+def write_json(path: str, value) -> None:
+    with open(path + ".tmp", "w") as f:
+        json.dump(value, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def read_json(path: str) -> dict:
+    """The contents of a file, or {} when it is missing or was cut short. Older versions wrote metrics in place."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def try_lock(f, mode: int) -> Optional[bool]:
+    """Lock an open file, without waiting, until it is closed or this process dies.
+
+    False when another process has the lock, None when the file system has no locks (NFS without its lock service, Lustre
+    with noflock). Open the file with "a+": over NFS a shared lock needs a readable file, an exclusive one a writable file.
+    """
     try:
         fcntl.flock(f, mode | fcntl.LOCK_NB)
     except BlockingIOError:
-        f.close()
+        return False
+    except OSError:
         return None
-    return f
+    return True
 
 
 def stated_settings(path: str) -> dict:
     """The settings that a file names: all of them in a record, else the token count or the rates in its metrics."""
-    found = json.load(open(path))
+    found = read_json(path)
     for name, tensor in (("dense_k", "attn.wq_a"), ("wqb_k", "attn.wq_b"), ("woa_k", "attn.wo_a.slice.0")):
         if tensor in found:
             found[name] = found[tensor]["k"]
@@ -427,68 +444,112 @@ def stated_settings(path: str) -> dict:
 def bind_settings(records, held: contextlib.ExitStack, log=print):
     """Tie each output directory to the settings of this run, or refuse it.
 
-    `records` lists (record path, settings, names of the files made with them). The first part writes the record. It
-    counts while a part runs under it or one of the files exists, so a start that wrote nothing can be corrected.
+    `records` lists (record path, settings, names of the files made with them). The first part writes the record, with a
+    list of the files that were there before it. It counts while a part runs under it, and once a part has written a file
+    under it. So a start that wrote nothing can be corrected.
     """
     with contextlib.ExitStack() as mutexes:
         for path, _, _ in records:
-            fcntl.flock(mutexes.enter_context(open(path + ".lock", "a")), fcntl.LOCK_EX)
+            with contextlib.suppress(OSError):  # no locks here, as hold_part has said
+                fcntl.flock(mutexes.enter_context(open(path + ".lock", "a")), fcntl.LOCK_EX)
         unrecorded = []
         for path, settings, patterns in records:
-            files = [f for p in patterns for f in sorted(glob.glob(os.path.join(os.path.dirname(path), p + ".*")))
-                     if f.endswith((".json", ".safetensors"))]
-            recorded = os.path.exists(path)
-            if recorded and not files and (unused := try_lock(path, fcntl.LOCK_EX)):
-                unused.close()
-                recorded = False
-            for source in [path] if recorded else [f for f in files if f.endswith(".json")]:
+            directory = os.path.dirname(path)
+            names = [n for p in patterns for n in sorted(glob.glob(p + ".*", root_dir=directory))
+                     if n.endswith((".json", ".safetensors"))]
+            files = {n: [(st := os.stat(os.path.join(directory, n))).st_size, st.st_mtime_ns] for n in names}
+            record = read_json(path)
+            older = record.get("older_files", {})
+            if record and all(older.get(n) == state for n, state in files.items()):
+                with open(path, "a+") as f:
+                    if try_lock(f, fcntl.LOCK_EX):  # no part runs under it
+                        record = {}
+            for name in [os.path.basename(path)] if record else [n for n in names if n.endswith(".json")]:
+                source = os.path.join(directory, name)
                 saved = stated_settings(source)
                 if changed := [f"{k} {saved[k]}, now {v}" for k, v in settings.items() if saved.get(k, v) != v]:
+                    hint = f". If the files there were made with the settings of this run, delete {path}" if record else ""
                     raise ValueError(f"{source} comes from a run with other settings: {'; '.join(changed)}. All parts "
-                                     "and restarts need the same ones: use those, or another output directory")
-            if not recorded:
+                                     f"and restarts need the same ones: use those, or another output directory{hint}")
+            if not record:
                 unrecorded.append((path, settings, files))
         for path, settings, files in unrecorded:
             if files:
                 log(f"WARNING: {os.path.dirname(path)} has files but no record of their settings (older versions wrote "
                     "none). This run uses them. It compared their token counts and dense rates, and nothing else")
-            with open(path + ".tmp", "w") as f:
-                json.dump(settings, f, indent=1)
-            os.replace(path + ".tmp", path)
+            write_json(path, {**settings, "older_files": files})
         for path, _, _ in records:
-            held.enter_context(try_lock(path, fcntl.LOCK_SH))
+            try_lock(held.enter_context(open(path, "a+")), fcntl.LOCK_SH)
+
+
+def check_split(out_dir: str, layers: int, nparts: int):
+    """Refuse part files of another number of parts in a layer that is still to be done: they would be written over."""
+    for l in range(layers):
+        parts = [os.path.join(out_dir, f"layer_{l:02d}.part{p}.json") for p in range(nparts)]
+        if all(map(os.path.exists, parts)):
+            continue
+        for p, path in enumerate(parts):
+            have, own = len(read_json(path).get("experts", ())), len(range(p, 384, nparts))
+            if have not in (0, own):
+                raise ValueError(f"{path} has {have} experts, and part {p}/{nparts} would write {own}: use as many parts as "
+                                 f"before, or delete the part files of layer {l} to encode it again")
 
 
 def alive_file(out_dir: str, part: int) -> str:
     return os.path.join(out_dir, f"work_p{part}", "alive")
 
 
-def hold_part(out_dir: str, part: int):
-    """Show that `part` runs in this directory, for as long as the returned file is open."""
+@contextlib.contextmanager
+def hold_part(out_dir: str, part: int, log=print):
+    """Show that `part` runs in this directory, until the block ends or the process dies.
+
+    The file of the part is locked and names the host. It is empty when the block has ended, with an error too.
+    """
     path = alive_file(out_dir, part)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    for _ in range(50):  # a waiting part holds the lock for a moment when it looks
-        if lock := try_lock(path, fcntl.LOCK_EX):
-            return lock
-        time.sleep(0.1)
-    raise RuntimeError(f"Part {part} already runs in {out_dir}. A second one would write the same files")
+    with open(path, "a+") as f:
+        for _ in range(50):  # a waiting part holds the lock for a moment when it looks
+            if (locked := try_lock(f, fcntl.LOCK_EX)) is not False:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"Part {part} already runs in {out_dir}. A second one would write the same files")
+        if locked is None:
+            log(f"WARNING: {out_dir} is on a file system with no file locks. This run cannot see whether another start of "
+                f"part {part} works there too, and it waits without a limit for a part that was killed")
+        f.truncate(0)
+        f.write(socket.gethostname())
+        f.flush()
+        try:
+            yield
+        finally:
+            f.truncate(0)
+
+
+_seen_running = set()  # alive files whose lock another process held, so this host sees it
 
 
 def part_state(out_dir: str, part: int) -> str:
     path = alive_file(out_dir, part)
     if not os.path.exists(path):
         return "has not started"
-    if lock := try_lock(path, fcntl.LOCK_SH):
-        lock.close()
-        return "is not running"
-    return "is running"
+    with open(path, "a+") as f:
+        locked = try_lock(f, fcntl.LOCK_SH)
+        f.seek(0)
+        host = f.read()
+    if locked is False:
+        _seen_running.add(path)
+        return "is running"
+    if host and path not in _seen_running and (locked is None or host != socket.gethostname()):
+        return f"may be running on {host}"
+    return "is not running"
 
 
 def wait_for(path: str, out_dir: str, part: int, log=print):
     """Wait for a file that another part writes.
 
-    There is no limit while that part runs, or if it never started here: parts may be started by hand, one by one. A
-    part that ran here and is gone has GONE_LIMIT seconds to come back.
+    There is no limit while that part runs or may run, or if it never started here: parts may be started by hand, one by
+    one. A part that ran here and is gone has GONE_LIMIT seconds to come back.
     """
     gone = logged = None
     while not os.path.exists(path):
@@ -604,6 +665,9 @@ def _run_part(args, part: int, nparts: int, held: contextlib.ExitStack) -> int:
     from .sauce_encoder import encode_swiglu_expert_sauce
 
     lo, hi = (int(x) for x in args.layers.split("-"))
+    for flag, path in (("--ckpt", args.ckpt), ("--index", args.index)):  # read only after the model is loaded
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{flag} {path} does not exist")
     if args.dense_out:
         os.makedirs(args.dense_out, exist_ok=True)
     work_dir = os.path.join(args.out, f"work_p{part}")
@@ -636,6 +700,7 @@ def _run_part(args, part: int, nparts: int, held: contextlib.ExitStack) -> int:
         records.append((os.path.join(args.dense_out, ".pass1_dense"), {**settings, **rates},
                         ["dense_*", "mtp_head"]))
     bind_settings(records, held, log)
+    check_split(args.out, hi + 1, nparts)
 
     s = Streamer(args.ckpt, seqs)
     tok_w, shares, n_dec = build_token_weights(seqs, args.index, args.domain_weights, args.decision_boost, s.device, args.scripts)
