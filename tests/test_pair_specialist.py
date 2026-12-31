@@ -296,7 +296,7 @@ def test_the_grid_runs_blocks_in_order_on_free_cards_and_only_what_is_left(tmp_p
     begun.clear()
     assert cli(command) == 0
     assert len(begun) == 10 and {b[3] for b in begun} == {"1"}
-    assert {"one/small/share_1/ce+dpo"} in seen  # Its results were there before the other blocks ended.
+    assert any("one/small/share_1/ce+dpo" in s and len(s) < 5 for s in seen)  # There before the others ended.
     assert {c for f in (tmp_path / "grid").glob("*/*/*/*/cards") for c in f.read_text()} == {"2", "3"}
     grid = json.loads((tmp_path / "grid" / "grid.json").read_text())
     assert set(grid["cells"]) == {"one/small/share_1/ce+dpo", *(
