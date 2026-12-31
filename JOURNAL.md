@@ -66,6 +66,10 @@ These ten fixes cover 11 of the 18 outstanding Flash findings. Seven findings re
 
 All 38 new tests failed on `c1eace8` and passed with the fixes. I also restored 18 errors one at a time. Each failed the intended check. The final Flash suite passed all 95 tests on the GPU. [GPU and tokenizer receipt](benchmarks/receipts/quant/flash-v2/pack-eval-checks.json).
 
+## 2026-12-31 22:20 Jerusalem · Slice 21 · Splitting packs never worked
+
+Three runs on four cards stopped in the pack planner. Several cards need a multiple of their number in packs. The planner first spreads the rows evenly, and when that does not fit it splits the packs with the most rows. The split wrote `big[1::2] = []`, which Python refuses for every pack of two rows or more. So this path had never run, and no test had reached it. It is `del big[1::2]` now. A test plans rows with 0 to 9 large units for 1, 2 and 4 cards. It checks that every row comes once, that no pack is empty or too long, and that every card gets as many packs as the others. Plans that worked before are the same as before.
+
 ## 2026-12-31 21:10 Jerusalem · Slice 21 · FP8 learns like bf16, and the gate takes 32 rows
 
 I trained the case that the four-row gate refused, with FP8 backward and with bf16, both fused. Rank 16, a learning rate of 1.5e-4, 200 updates of four packs, two random starts of the adapter, no contrast. The rows are real and not public, so the [receipt](benchmarks/receipts/author_writer_pro6000.json) has differences only.

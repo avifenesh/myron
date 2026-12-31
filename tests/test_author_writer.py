@@ -1,5 +1,6 @@
 """Author writer: packing, the packed and fused pass against plain rows, training with a pause, and reading."""
 
+import collections
 import json
 import math
 import os
@@ -117,6 +118,41 @@ def test_plan_is_even_complete_and_seeded():
     assert all(len(p) for p in plan_packs([10] * 9, 10, group=3).packs)
     with pytest.raises(ValueError, match="16 packs"):  # Nine full packs, and two groups of eight hold sixteen.
         plan_packs([10] * 9, 10, group=8)
+
+
+def test_a_plan_that_has_to_split_packs_keeps_every_row(monkeypatch):
+    real, spread = author_writer._even_fit, []
+    monkeypatch.setattr(author_writer, "_even_fit", lambda *a: spread.append(real(*a)) or spread[-1])
+    split = collections.Counter()
+
+    def check(lengths, capacity, group):
+        spread.clear()
+        first_fit = len(author_writer._first_fit(np.sort(lengths)[::-1], np.arange(len(lengths)), capacity))
+        try:
+            plan = plan_packs(lengths, capacity, group)
+        except ValueError as refused:  # Only when some pack would be empty.
+            assert "cannot fill" in str(refused) and math.ceil(first_fit / group) * group > len(lengths)
+            split["refused"] += 1
+            return
+        split[group] += not any(spread)  # No even spread, so first fit decided and packs were split up to the group.
+        ranks = [plan.packs[r::group] for r in range(group)]
+        assert {len(packs) for packs in ranks} == {plan.steps}
+        assert sorted(np.concatenate([p for packs in ranks for p in packs])) == list(range(len(lengths)))
+        assert all(len(p) for p in plan.packs)
+        assert plan.tokens.tolist() == [sum(lengths[i] for i in p) for p in plan.packs]
+        assert plan.tokens.max() <= capacity
+
+    tight = [60, 60, 60, 51, 51, 50, 49, 49, 40, 40, 33, 26, 26, 24, 24, 24, 24]  # Seven full packs by first fit.
+    for group in (1, 2, 4, 8):
+        check(tight, 100, group)
+    assert split[2] == split[4] == split[8] == 1
+    rng = np.random.default_rng(0)
+    for large in range(10):  # Units of which no two share a pack.
+        for group in (1, 2, 4):
+            for small in range(group, 40, 3):
+                lengths = [*rng.integers(51, 101, large), *rng.choice([24, 26, 33, 34, 40, 49, 50], small)]
+                check([int(n) for n in lengths], 100, group)
+    assert min(split[2], split[4]) > 5 and split["refused"] < 10
 
 
 def test_authors_weigh_the_same_and_companions_stop_at_the_budget():

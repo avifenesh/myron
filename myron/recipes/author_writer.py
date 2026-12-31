@@ -293,7 +293,7 @@ def plan_packs(lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 
     while len(packs) % group:  # Halve the pack with the most units.
         big = max(packs, key=len)
         packs.append(big[1::2])
-        big[1::2] = []
+        del big[1::2]
     totals = np.array([lengths[p].sum() for p in packs])
     ranked = np.lexsort((rng.permutation(len(packs)), totals)).reshape(-1, group)
     ranked = rng.permuted(ranked[rng.permutation(len(ranked))], axis=1).reshape(-1)
@@ -607,7 +607,7 @@ def _loss_error(recipe: AuthorWriterRecipe, items: Items, scores: Tensor, refere
     lengths = recipe.unit_lengths()[[i for i, _ in items]]
     pack = plan_packs(lengths, recipe.config.max_tokens).packs[0].tolist()
     part = [items[u] for u in pack]
-    got = float(recipe.loss(part)[0])  # With a graph, so that it takes the way the packed scores came.
+    got = float(recipe.loss(part)[0].detach())  # With a graph, so that it takes the way the packed scores came.
     want, packed = (weighted_loss(recipe, part, s.view(len(items), -1)[pack]) for s in (reference, scores))
     return max(0.0, abs(got - want) - abs(packed - want)) / max(abs(want), 1e-6) if math.isfinite(got) else math.inf
 
