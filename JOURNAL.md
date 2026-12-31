@@ -8,7 +8,9 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 pyarrow wheels before 26.0.1 carry the Brotli decoder of [CVE-2026-111497](https://github.com/advisories/GHSA-9v8h-qqgm-4m35), which writes out of bounds on a crafted stream. The [fixed wheel](https://arrow.apache.org/blog/2026/11/03/26.0.1-release) needs Python 3.11, so the lock gave 25.0.1 to Python 3.10, through `glimmer` and through the `datasets` package of `export`. The secret scan opens any Parquet file it is given, also inside an archive, and ran that decoder on a Brotli file.
 
-`glimmer` and `export` now ask for pyarrow 26.0.1 on Python 3.11 and newer. On 3.10 they install neither pyarrow nor `datasets`. The secret scan, the Glimmer archive reader and the Hub text loader of `quant export` refuse an older pyarrow that is already installed. On 3.10 a Parquet file is therefore a `not_scanned` finding and the check fails. It is never skipped. The three new tests failed on 4d0f904. On the Apple M5 Pro the ten related test files passed 688 tests on Python 3.12.16 with pyarrow 26.0.1 and 658 on 3.10.22 without pyarrow. No GPU ran.
+`glimmer` and `export` now ask for pyarrow 26.0.1 on Python 3.11 and newer. On 3.10 they install neither pyarrow nor `datasets`. The secret scan, the Glimmer archive reader and the Hub text loader of `quant export` refuse an older pyarrow that is already installed. On 3.10 a Parquet file is therefore a `not_scanned` finding and the check fails, unless `--accept-findings` names the file.
+
+The review found two ways around that, both older than this change. A Parquet file with a zip in its first cell, such as a `.docx`, was opened as the zip, and the rows passed unread. A file with an encrypted footer passed under any name that does not end in `.parquet`. The scan now looks for Parquet before zip and knows the magic of an encrypted footer. The new tests failed before the change. On the Apple M5 Pro the ten related test files passed 692 tests on Python 3.12.16 with pyarrow 26.0.1 and 661 on 3.10.22 without pyarrow. No GPU ran.
 
 ## 2026-12-31 05:13 Jerusalem · Counting the two sides of the Glimmer archive
 
