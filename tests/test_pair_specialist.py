@@ -287,6 +287,8 @@ def test_the_grid_runs_blocks_in_order_on_free_cards_and_only_what_is_left(tmp_p
                "--seeds", "17,29", "--out", str(tmp_path / "grid"), "--max-text-tokens", "288"]
     assert cli([*command, "--dry-run"]) == 0
     jobs = json.loads(capsys.readouterr().out)
+    cells = [c[c.index("--out") + 1] for c in jobs["commands"]]
+    assert len(set(cells)) == 5 and cells == [c for c in dict.fromkeys(cells) for _ in range(6)]  # Cell by cell.
     assert jobs["jobs"] == 5 * 6 and all("288" in c for c in jobs["commands"])
     with pytest.raises(RuntimeError, match="10 of 30"):
         cli(command)

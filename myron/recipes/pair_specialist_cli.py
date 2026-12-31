@@ -148,7 +148,6 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
               for x in (f"--{k.replace('_', '-')}", ",".join(map(str, v)) if isinstance(v, tuple) else str(v))]
     passed += ["--save"] if args.save else []
     for pairs, models, arms, shares in args.block:
-        begin, rest = [], []
         for share in _floats(shares):
             for model in _words(models):
                 for path in map(Path, _words(pairs)):
@@ -162,6 +161,7 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
                                    "scored": any(f != FULL for f in folds)}
                     command = [sys.executable, "-m", "myron.cli", "pair-specialist", "run", "--model", model,
                                "--pairs", str(path), "--arms", arms, "--share", str(share), "--out", str(home), *passed]
+                    begin, rest = [], []
                     for fold in folds:
                         search = home / f"fold_{fold}_search.json"
                         _finished(search, settings)
@@ -172,14 +172,14 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
                             (rest if n else begin).append({
                                 "home": home, "log": home / f"fold_{fold}_seed_{seed}.log", "search": search,
                                 "command": [*command, "--folds", fold, "--seeds", seed]})
-        # Without the first seed's job, the first of the others searches.
-        started = {j["search"] for j in begin}
-        for job in list(rest):
-            if job["search"] not in started and not job["search"].exists():
-                started.add(job["search"])
-                rest.remove(job)
-                begin.append(job)
-        jobs += [{**j, "searches": True} for j in begin] + [{**j, "searches": False} for j in rest]
+                    # Without the first seed's job, the first of the others searches.
+                    started = {j["search"] for j in begin}
+                    for job in list(rest):
+                        if job["search"] not in started and not job["search"].exists():
+                            started.add(job["search"])
+                            rest.remove(job)
+                            begin.append(job)
+                    jobs += [{**j, "searches": True} for j in begin] + [{**j, "searches": False} for j in rest]
     if args.dry_run:
         return {"jobs": len(jobs), "commands": [j["command"] for j in jobs]}
     cards = _free_cards()
