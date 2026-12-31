@@ -584,8 +584,10 @@ def _split(d2, monkeypatch, tmp_path, rows, eval_rows, seed=20261220):
     monkeypatch.setattr(d2, "load_export", lambda *a: None)
     monkeypatch.setattr(d2.D2Config, "from_json", lambda path: SimpleNamespace(taps=()))
     monkeypatch.setattr(safetensors.torch, "load_file", lambda path: {})
+    (tmp_path / "init").mkdir(exist_ok=True)
+    (tmp_path / "init" / "model.safetensors").touch()
     monkeypatch.setattr(sys, "argv", [
-        "train", "--target", "t", "--init", "i", "--data", str(tmp_path / "shard_*.jsonl"),
+        "train", "--target", "t", "--init", str(tmp_path / "init"), "--data", str(tmp_path / "shard_*.jsonl"),
         "--out", str(tmp_path / "out"), "--eval-rows", str(eval_rows), "--seed", str(seed)])
     with pytest.raises(Split):
         d2.main()

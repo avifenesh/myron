@@ -102,8 +102,12 @@ def _digests(rows: Iterable[int]) -> np.ndarray:
 
 
 def short_name(directory: str | Path) -> str:
-    """The last two names in its path. A record stays with a checkpoint that is published, and should not name a home."""
-    return str(Path(*Path(os.path.abspath(directory)).parts[-2:]))
+    """The last two names in its path, or one for a directory right in the home directory.
+
+    A record stays with a checkpoint that is published, and should not name an account.
+    """
+    path = Path(os.path.abspath(directory))
+    return str(Path(*path.parts[-1 if path.parent == Path(os.path.expanduser("~")) else -2:]))
 
 
 @dataclass
@@ -133,12 +137,22 @@ class RowSplit:
     def origin(self) -> str:
         return {"": "from scratch", UNKNOWN_START: "from an unknown start"}.get(self.start, f"from {self.start}")
 
+    @property
+    def missing(self) -> str:
+        """Why a run from this start can validate on rows that its weights have seen, and which commands help."""
+        if self.by_position:  # the start has no record
+            return f"{self.start} has no {SPLIT_FILE}. If this trainer made it, repeat its first command with --record-split"
+        return (f"the {SPLIT_FILE} of {self.start} can miss some, because {self.gap}. If this trainer made that one, repeat "
+                "its first command with --record-split, then that of each run since")
+
     @classmethod
     def of_checkpoint(cls, directory: str | Path) -> RowSplit:
         """The record in a checkpoint directory, for a run that starts from its weights."""
         path, start = Path(directory) / SPLIT_FILE, short_name(directory)
+        if not (Path(directory) / "model.safetensors").is_file():
+            raise FileNotFoundError(f"{directory} has no model.safetensors to start from")
         if not path.is_file():
-            return cls(gap=f"{start} has no {SPLIT_FILE}", start=start, by_position=True)
+            return cls(gap=f"{start} had no {SPLIT_FILE}", start=start, by_position=True)
         return replace(cls.from_bytes(path.read_bytes()), start=start, by_position=False, both_sides=False)
 
     def with_run(self, validation: Iterable[int], trained: Iterable[int]) -> RowSplit:
@@ -197,7 +211,12 @@ def record_run(unfinished: Mapping[Path, RowSplit | None], split: RowSplit, trai
         if old is None:
             continue
         if old.start not in (split.start, UNKNOWN_START):
-            raise ValueError(f"the run that made {d} began {old.origin}, and this command begins {split.origin}")
+            hint = ""
+            if old.start == short_name(d.parent / Path(old.start).name):
+                hint = ". It replaced the checkpoint that it began from, so the rows of that one stay unknown"
+            elif old.both_sides:  # it was written by such a command, from the start named there
+                hint = f". If this is the right command, delete {d / SPLIT_FILE} and repeat it"
+            raise ValueError(f"the run that made {d} began {old.origin}, and this command begins {split.origin}{hint}")
         if not np.array_equal(old.validation, split.validation) or not trained <= set(old.trained.tolist()):
             raise ValueError(f"the run that made {d} had other rows than this command, by its {SPLIT_FILE}")
     for d, old in unfinished.items():

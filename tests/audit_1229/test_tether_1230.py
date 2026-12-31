@@ -391,7 +391,8 @@ class Group:
     def create(cls, host, port, rank, world_size):
         cls.one = self = cls()
         self.rank, self.size, self.calls = rank, world_size, 0
-        self.store = TCPStore(host, port, world_size, rank == 0, timedelta(seconds=opt.get("limit", 60)), use_libuv=False)
+        self.store = TCPStore(host, port, world_size, rank == 0, timedelta(seconds=60), use_libuv=False)
+        self.store.set_timeout(timedelta(seconds=opt.get("limit", 60)))
         return self
 
     def all_gather_obj(self, obj):
@@ -606,6 +607,35 @@ def test_a_rank_notices_that_another_one_ended_while_it_loaded_its_teacher(ranks
     both[killed].proc.kill()
     assert ranks.ended(waits, seconds=20), f"still waits: {waits.said()}"
     assert waits.proc.returncode and f"rank {killed} has ended" in waits.said().splitlines()[-1]
+
+
+def test_a_rank_whose_main_thread_has_ended_shows_no_life():
+    """The threads of a library can keep its process alive after an error."""
+    code = """
+import threading, time
+import myron.tether.train as T
+
+class Store:
+    count = 0
+    def add(self, key, by):
+        self.count += by
+
+def library():
+    threading.main_thread().join()
+    time.sleep(0.5)
+    count = store.count
+    time.sleep(0.5)
+    print("still counts" if store.count > count else "stands still")
+
+T.ALIVE_EVERY_S, store = 0.02, Store()
+threading.Thread(target=library).start()
+T.show_life(store, 1)
+while not store.count:
+    time.sleep(0.01)
+raise SystemExit("the teacher did not load")
+"""
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=False)
+    assert run.stdout == "stands still\n" and "the teacher did not load" in run.stderr, run.stderr
 
 
 def test_two_single_gpu_runs_can_write_the_same_cache_at_once(ranks, tmp_path):
@@ -926,9 +956,11 @@ def test_a_start_from_before_the_change_keeps_its_validation_rows(tether, tmp_pa
     second = tether(range(700), "second", flag, tmp_path / "old" / "best", **options)
     third = tether(range(900), "third", flag, tmp_path / "second" / "best", **options)
     assert second.validated == old.validated and not set(third.validated) & {*old.trained, *second.trained}
-    for run in (second, third):  # what the old checkpoint had seen before its own run stays unknown
+    # What the old checkpoint had seen before its own run stays unknown.
+    for run, reason in ((second, "old/best has no row_split.npz"),
+                        (third, "the row_split.npz of second/best can miss some, because old/best had no row_split.npz")):
         warning, = run.warnings
-        assert "old/best has no row_split.npz" in warning and "--record-split" in warning
+        assert reason in warning and "--record-split" in warning
     with np.load(tmp_path / "third" / "best" / "row_split.npz") as record:  # a published checkpoint has this file
         assert not any(str(tmp_path) in str(record[name]) for name in record.files)
 
@@ -943,6 +975,7 @@ def test_the_split_of_an_earlier_run_can_be_recorded(tether, monkeypatch, tmp_pa
         without_vllm.setitem(sys.modules, "vllm", None)
         said = tether(range(700), "old", "--record-split", 665, "--grad-accum-steps", 2, domain=domain).said
     assert "Tokenized valid=700 (train=665, val=35" in said and ("Compare the line above" in said) == (not state)
+    assert "Recorded as a run from scratch. If it began from a checkpoint, delete" in said  # its files do not say it
     assert all((d / "row_split.npz").is_file() for d in (tmp_path / "old").iterdir())
     again = tether(range(700), "again", "--warm-start-v2", tmp_path / "old" / "best", domain=domain)
     assert set(again.validated) == set(old.validated) and not again.warnings
@@ -1019,6 +1052,70 @@ def test_a_command_that_is_not_that_of_the_run_completes_no_record(tether, tmp_p
     with pytest.raises(ValueError, match=message):
         tether(numbers, "run", "--record-split", 949 if "number" in change else 950, *start)
     assert len(records) == 3 and all(path.read_bytes() == record for path, record in records.items())
+
+
+def test_the_warning_names_the_commands_that_complete_the_record_of_a_start(tether, tmp_path):
+    """The gap can be older than the run that made the start, and then more than one command is missing."""
+    def run(numbers, out, start, *flags):
+        return tether(numbers, out, "--warm-start-v2", tmp_path / start / "best", *flags)
+
+    tether.before(range(700), "first")
+    warning, = run(range(700, 1700), "second", "first").warnings
+    assert "first/best has no row_split.npz. If this trainer made it, repeat its first command with --record-split" in warning
+    tether(range(700), "first", "--record-split", 665)
+    warning, = run(range(2700), "third", "second").warnings
+    assert "of second/best can miss some, because first/best had no row_split.npz" in warning
+    assert "repeat its first command with --record-split, then that of each run since" in warning
+    run(range(700, 1700), "second", "first", "--record-split", 950)
+    assert not run(range(2700), "third", "second").warnings
+
+
+@pytest.mark.parametrize("flag, message", [
+    ("--resume-from", "began from run/best, and this command begins from scratch. It replaced the checkpoint that"),
+    ("--warm-start-v2", "began from a checkpoint, and this command does not name it"),
+])
+def test_a_run_from_its_own_checkpoint_says_why_its_record_keeps_a_gap(tether, tmp_path, flag, message):
+    """It replaced the checkpoint that it began from, and nothing else names the rows of that one."""
+    own = (flag, tmp_path / "run" / "best")
+    tether.before(range(700), "run")
+    tether(range(700), "run", *own)
+    with pytest.raises(ValueError, match=message):
+        tether(range(700), "run", "--record-split", 665)
+    said = tether(range(700), "run", "--record-split", 665, *own).said
+    assert "can be others, because run/best had no row_split.npz" in said
+    warning, = tether(range(1400), "next", *own).warnings
+    assert "the row_split.npz of run/best can miss some, because run/best had no row_split.npz" in warning
+
+
+def test_a_record_with_the_wrong_start_can_be_written_again(tether, tmp_path):
+    """That of an earlier run, which does not say itself where it began."""
+    tether(range(5000, 5100), "start")
+    tether.before(range(700), "old")
+    latest, best = (("--warm-start-v2", tmp_path / "start" / name) for name in ("latest", "best"))
+    (tmp_path / "start" / "latest" / "row_split.npz").unlink()
+    assert "can be others, because start/latest had no" in tether(range(700), "old", "--record-split", 665, *latest).said
+    with pytest.raises(ValueError, match="and this command begins from start/best. If this is the right command, delete .*npz"):
+        tether(range(700), "old", "--record-split", 665, *best)
+    for path in (tmp_path / "old").glob("*/row_split.npz"):
+        path.unlink()
+    assert "can be others" not in tether(range(700), "old", "--record-split", 665, *best).said
+
+
+@pytest.mark.parametrize("flag", ["--warm-start-v2", "--resume-from"])
+@pytest.mark.parametrize("record", [False, True])
+def test_a_start_without_weights_is_refused_before_the_teacher_loads(tether, tmp_path, flag, record):
+    tether.before(range(700), "old")
+    loads = tether.llm.call_count
+    with pytest.raises(FileNotFoundError, match="typo/best has no model.safetensors"):
+        tether(range(700), "old", flag, tmp_path / "typo" / "best", *(["--record-split", 665] if record else []))
+    assert tether.llm.call_count == loads and not list(tmp_path.glob("*/*/row_split.npz"))
+
+
+def test_a_record_does_not_name_the_account(monkeypatch, tmp_path):
+    from myron.contracts.row_split import short_name
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert short_name(tmp_path / "Tether") == "Tether" and short_name(tmp_path / "runs" / "best") == "runs/best"
 
 
 @pytest.mark.parametrize("gap", ["a start without a record", "an interrupted run from before the change"])
@@ -1368,10 +1465,12 @@ def test_dflash2_takes_no_share_from_a_domain_of_one_conversation(dflash2):
 def test_dflash2_warns_about_a_start_without_a_record(dflash2, tmp_path):
     first = dflash2(dflash2.singles(range(100)), "old", "first", "--eval-rows", 10)
     second = dflash2(dflash2.singles(range(100)), "first/best", "second", "--eval-rows", 10)
-    for run in (first, second):
+    old = f"{tmp_path.name}/old"
+    for run, reason in ((first, f"{old} has no row_split.npz"),
+                        (second, f"the row_split.npz of first/best can miss some, because {old} had no row_split.npz")):
         assert run.trained and run.validated
         warning, = run.warnings
-        assert f"{tmp_path.name}/old has no row_split.npz" in warning and "--record-split" in warning
+        assert reason in warning and "If this trainer made" in warning and "--record-split" in warning
 
 
 def test_dflash2_records_the_split_of_an_earlier_run(dflash2, tmp_path):
@@ -1416,9 +1515,19 @@ def test_dflash2_completes_the_record_of_a_later_run(dflash2, tmp_path):
             dflash2(dflash2.singles(numbers), init, "second", "--record-split", trained)
         assert [path.read_bytes() for path in records] == with_gap
     said = dflash2(dflash2.singles(range(3000, 4000)), "run/best", "second", "--record-split", 840).said
-    assert said.count("wrote") == 2 and said.count(f"can be others, because {tmp_path.name}/old has no row_split.npz") == 2
+    assert said.count("wrote") == 2 and said.count(f"can be others, because {tmp_path.name}/old had no row_split.npz") == 2
     third = dflash2(dflash2.singles(range(4000)), "second/last", "third")
     assert set(second.validated) <= set(third.validated) and not set(third.validated) & {*old.trained, *second.trained}
+
+
+def test_dflash2_records_a_run_only_beside_its_own_weights(dflash2, tmp_path):
+    """A run that does not beat its start writes no best/, and one from an earlier run can be there."""
+    dflash2.before(dflash2.singles(range(2000)), "run")
+    dflash2.monkeypatch.setattr(dflash2.mod, "evaluate", lambda *a: ([0.5], 1.0, 1.0))
+    dflash2(dflash2.singles(range(3000, 4000)), "old", "run")
+    said = dflash2(dflash2.singles(range(3000, 4000)), "old", "run", "--record-split", 840).said
+    assert "run/best is left out" in said and said.count("wrote") == 1
+    assert [path.parent.name for path in (tmp_path / "run").glob("*/row_split.npz")] == ["last"]
 
 
 def test_dflash2_goes_on_from_an_earlier_run_that_was_recorded(dflash2, tmp_path):

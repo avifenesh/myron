@@ -590,6 +590,9 @@ def main() -> None:
     start = RowSplit.of_checkpoint(args.init)
     if recording:
         if run := next(filter(None, unfinished.values()), None):  # a run of today, whose record has a gap
+            for d in [d for d, old in unfinished.items() if old is None]:
+                print(f"[d2] {d} is left out: it has no {SPLIT_FILE}, so it is from an earlier run")
+                del unfinished[d]
             own = set(run.validation.tolist())
             rows = [r for r in rows if args.keep_length_cut or not r["length_cut"]]
             held, rows = [r for r in rows if r["group"] in own], [r for r in rows if r["group"] not in own]
@@ -609,7 +612,7 @@ def main() -> None:
         return
     if start.gap:
         print(f"[d2] Warning: the held-out rows can be rows that the --init weights were trained on, and tau is then too "
-              f"high: {start.gap}. If this trainer made it, see --record-split", flush=True)
+              f"high: {start.missing}", flush=True)
     seen = set(start.trained.tolist())
     n_seen = sum(r["group"] in seen for r in rows)
     held, rows = split_held(rows, args.eval_rows, rng, start)

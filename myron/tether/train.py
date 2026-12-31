@@ -40,7 +40,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -446,12 +446,12 @@ GONE_AFTER_S = 300.0
 
 
 def show_life(store: Any, rank: int) -> threading.Event:
-    """Count up a number in the store for `meet`, in a thread, until the event is set or this process ends."""
+    """Count up a number in the store for `meet`, in a thread, until the event is set or the main thread ends."""
     done = threading.Event()
 
     def count() -> None:
         with contextlib.suppress(RuntimeError):  # rank 0 holds the store, so the connection ends with it
-            while not done.wait(ALIVE_EVERY_S):
+            while not done.wait(ALIVE_EVERY_S) and threading.main_thread().is_alive():
                 store.add(f"{RANK_ALIVE}/{rank}", 1)
 
     threading.Thread(target=count, name="tether-alive", daemon=True).start()
@@ -544,8 +544,8 @@ def split_corpus(
 
 
 def check_earlier_run(
-    out_dir: Path, unfinished: Iterable[Path], start: RowSplit, n_train: int, n_train_in_log: int, val_rows: list[Row],
-    options: dict[str, Any],
+    out_dir: Path, unfinished: Mapping[Path, RowSplit | None], start: RowSplit, n_train: int, n_train_in_log: int,
+    val_rows: list[Row], options: dict[str, Any],
 ) -> None:
     """Raise when a run from `start` with `n_train` training rows and `val_rows` is not the one that left the
     checkpoints `unfinished` in `out_dir`. One row more or less changes the whole draw.
@@ -578,6 +578,12 @@ def check_earlier_run(
         print(
             f"[train] {out_dir} has no latest/{TRAIN_STATE_FILE} that could name the rows of the run. Compare the line above "
             "with the one in its log: the domains and the numbers of tokens have to be the same",
+            flush=True,
+        )
+    if not start.start and not any(unfinished.values()):
+        print(
+            f"[train] Recorded as a run from scratch. If it began from a checkpoint, delete the {SPLIT_FILE} files and repeat "
+            "this command with --warm-start-v2 or --resume-from",
             flush=True,
         )
 
@@ -1557,9 +1563,10 @@ def load_tether_train_state(
 
 
 def was_warm_started(state: dict[str, Any]) -> bool:
-    """Whether the run with this training state began from the weights of a checkpoint.
+    """Whether the run with this training state began from the weights of a checkpoint and measured them first.
 
-    Such a run measures a baseline before its first step, and no other run does.
+    One that began with --resume-from, from weights alone, and has neither a selector nor a GDN readout does not measure
+    them. So False can also stand for such a run.
     """
     return state["extra"].get("base_overall_exp") is not None
 
@@ -1914,7 +1921,7 @@ def main() -> None:
     elif is_master and start.gap and not resume:
         print(
             f"[train] Warning: validation can have rows that the start weights were trained on, and scores are then too "
-            f"high: {start.gap}. To avoid that, repeat the first command of the run that made it with --record-split",
+            f"high: {start.missing}",
             flush=True,
         )
     elif is_master and resume and start.by_position:
