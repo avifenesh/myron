@@ -4,6 +4,10 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-31 05:13 Jerusalem · Counting the two sides of the Glimmer archive
+
+I replayed all three training logs against the exact four input shards. Each arm's 128 batches accounted for 867,029 prompt tokens and 343,676 reply tokens. The new `compare --data` check follows the shuffle across partial batches and restarts. All three order digests match in the [M6 receipt](benchmarks/receipts/glimmer_dflash2_q24_m6.json). I added Glimmer to the delivery explorer as slice 20. The LoRA guard and automatic activation checkpointing occupy 18 and 19.
+
 ## 2026-12-31 05:07 Jerusalem · Identifying each update and turn
 
 A log from a different arm passed the cursor check. The trainer now hashes the exact bytes it writes, and comparison verifies that digest. For the three original CUDA arms it verified the original manifest against both the metrics and training log. The serving check now catches copying even one follow-up into another run. It reports the paired wall change separately from the difference of the two medians. I reran both checks on the saved data. The counts in the [M6 receipt](benchmarks/receipts/glimmer_dflash2_q24_m6.json) stand.

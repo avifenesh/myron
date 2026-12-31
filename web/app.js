@@ -3019,6 +3019,15 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       ships: "--grad-ckpt-fraction auto is the default. Before the first step Myron runs the widest micro-batch and checkpoints only the layers whose activations do not fit in free GPU memory. A tenth of the free memory stays unused. On a DGX Spark, where the CPU shares the memory, a fifth of all memory is left to the host. If a step still runs out of memory, every layer is checkpointed from then on and the step is repeated. The adapter EMA leaves the GPU in one queued copy: 1.3 ms per step instead of 13.",
       gate: "MEASURED with the default flags against fe53c33, r16 adapters, best of three runs, supervised tok/s. RTX PRO 6000: Qwen3-1.7B 15,089 to 22,068 (1.46x), Qwen3-8B 4,375 to 6,290 (1.44x). DGX Spark: Qwen3-1.7B 2,607 to 3,631 (1.39x). With 24 rows per micro-batch on the Spark, Myron checkpointed 6 of 28 layers, reached 3,280 instead of 2,607 and left 31.4 GiB to the host. Runs hold more GPU memory: 19.8 GiB instead of 6.0 for the 1.7B run. Receipts: benchmarks/receipts/auto_checkpointing_pro6000.json and auto_checkpointing_gb10.json.",
     },
+    {
+      id: 20,
+      status: "SHIPPED",
+      label: ["Glimmer Q24", "DFlash2 training"],
+      short: "20 · Glimmer DFlash2",
+      title: "Slice 20 · Train and measure the Glimmer Q24 assistant",
+      ships: "myron dflash2 glimmer checks the archive and MLX capture, trains three variants against the frozen Q24 target and exports the assistant for oMLX. Replaying each training log against the archive recovered 867,029 prompt and 343,676 reply tokens per arm.",
+      gate: "On the RTX PRO 6000, joint training lifted the accepted prefix from 3.6180 to 3.6233 at width 8 and tied stock at width 16. Two of 22 recomputed choices differed from MLX. On the 24 GiB M6 all 48 turn pairs matched. Joint won 6 of 12 fixed-session wall timings. I kept the stock assistant.",
+    },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);
   const compactSlices = window.matchMedia("(max-width: 760px)");

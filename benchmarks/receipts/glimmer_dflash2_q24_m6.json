@@ -1532,6 +1532,12 @@
   "cuda_training": {
     "joint": {
       "anchors": 8173,
+      "archive": {
+        "data_sha256": "141dd369d38edae166c351e89786355685f99fc4eb1d1fefb70f3c6843699ac5",
+        "order_sha256": "6df61a349e682b028364a61a22ddd808f8cc0fbc42ea5a1f966f1b3eb20c956b",
+        "prompt_tokens": 867029,
+        "reply_tokens": 343676
+      },
       "log_sha256": "7ebaae0ffc7302ce2e2a8ebf24ad7dc2d28efe6b5803ff6d8237b83dfc0f9c07",
       "per_width": {
         "16": {
@@ -1625,6 +1631,12 @@
     },
     "projection": {
       "anchors": 8173,
+      "archive": {
+        "data_sha256": "141dd369d38edae166c351e89786355685f99fc4eb1d1fefb70f3c6843699ac5",
+        "order_sha256": "6df61a349e682b028364a61a22ddd808f8cc0fbc42ea5a1f966f1b3eb20c956b",
+        "prompt_tokens": 867029,
+        "reply_tokens": 343676
+      },
       "log_sha256": "40fb6f4e4d56f56b0d3a3fde22a86eb467cf2f6d080f114fcecce258998022e6",
       "per_width": {
         "16": {
@@ -1718,6 +1730,12 @@
     },
     "selector": {
       "anchors": 8173,
+      "archive": {
+        "data_sha256": "141dd369d38edae166c351e89786355685f99fc4eb1d1fefb70f3c6843699ac5",
+        "order_sha256": "6df61a349e682b028364a61a22ddd808f8cc0fbc42ea5a1f966f1b3eb20c956b",
+        "prompt_tokens": 867029,
+        "reply_tokens": 343676
+      },
       "log_sha256": "a467d35a77909e7f8d478ec0e315ee812abed2d69c0e4882944b2f6400ab090d",
       "per_width": {
         "16": {

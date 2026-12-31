@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 
 from .paired import paired_summary
 
@@ -118,7 +119,22 @@ def _training_digest(directory, run, raw):
     raise ValueError("missing training log digest or unverified legacy metrics")
 
 
-def training_exposure(log, run, expected):
+def _replay(archive, contract, first):
+    """Recreate a resumed segment without the model, including partial batches."""
+    train = [r for r in archive.train if len(r.ids) > r.p0 + 1]
+    size = contract["batch_rows"]
+    if not train or size < 1:
+        raise ValueError("empty training archive or invalid batch size")
+    epoch, start = divmod(first, math.ceil(len(train) / size))
+    while True:
+        order = train.copy()
+        random.Random(contract["seed"] + epoch).shuffle(order)
+        for i in range(start * size, len(order), size):
+            yield order[i : i + size]
+        epoch, start = epoch + 1, 0
+
+
+def training_exposure(log, run, expected, archive=None):
     """Count anchors once and actual loss weight at each width in this segment.
 
     A resumed log starts after its checkpoint. Sampled prefixes have fractional
@@ -128,6 +144,10 @@ def training_exposure(log, run, expected):
     greedy = recipe["policy"] == "greedy"
     tolerance = 0.0 if greedy else 1e-6
     first = run["resumed_step"]
+    if archive is not None:
+        batches = _replay(archive, run["contract"], first)
+        prompts = replies = 0
+        order = hashlib.sha256()
     counts = {
         str(w): {k: [0] * (w - 1) for k in ("valid", "reached", "accepted")}
         for w in recipe["widths"]
@@ -143,6 +163,19 @@ def training_exposure(log, run, expected):
             if step["step"] != first + updates or blocks.keys() != counts.keys():
                 raise ValueError("training step or width mismatch")
             n = next(iter(blocks.values()))["anchors"]
+            if archive is not None:
+                batch = next(batches)
+                if (
+                    len(batch) != step["rows"]
+                    or sum(len(r.ids) for r in batch) != step["tokens"]
+                    or sum(min(recipe["anchors"], len(r.ids) - r.p0 - 1) for r in batch)
+                    != n
+                ):
+                    raise ValueError("training step differs from archive replay")
+                for r in batch:
+                    prompts += r.p0
+                    replies += len(r.ids) - r.p0
+                    order.update(bytes.fromhex(r.key))
             weight = 0
             for width, totals in counts.items():
                 block = blocks[width]
@@ -192,7 +225,7 @@ def training_exposure(log, run, expected):
         or rows != run["training_rows"]
     ):
         raise ValueError("training log disagrees with final cursor")
-    return {
+    result = {
         "log_sha256": digest.hexdigest(),
         "resumed_step": first,
         "updates": updates,
@@ -202,11 +235,20 @@ def training_exposure(log, run, expected):
         "reached": sum(sum(v["reached"]) for v in counts.values()),
         "per_width": counts,
     }
+    if archive is not None:
+        result["archive"] = {
+            "data_sha256": archive.digest,
+            "order_sha256": order.hexdigest(),
+            "prompt_tokens": prompts,
+            "reply_tokens": replies,
+        }
+    return result
 
 
-def compare(directories, primary):
+def compare(directories, primary, *, data=None):
     """Choose a serving diagnostic. A replay comparison cannot promote a model."""
     reference = None
+    archive = None
     arms = {}
     for directory in directories:
         raw = (directory / "metrics.json").read_bytes()
@@ -220,6 +262,19 @@ def compare(directories, primary):
             widths = [str(w) for w in recipe["widths"]]
             if str(primary) not in widths:
                 raise ValueError("primary width was not evaluated")
+            if data is not None:
+                from .data import Archive
+
+                contract = run["contract"]
+                archive = Archive(
+                    data,
+                    vocab=202048,
+                    holdout=contract["holdout"],
+                    seed=contract["seed"],
+                    diverse=contract["diverse"],
+                )
+                if archive.digest != contract["data"]:
+                    raise ValueError("training archive digest mismatch")
         elif _reference(run) != reference:
             raise ValueError(
                 f"baseline, contract, holdout or training cursor mismatch for {mode}"
@@ -241,7 +296,10 @@ def compare(directories, primary):
         summary = {
             "trainable": run["trainable"],
             "training": training_exposure(
-                directory / "train.jsonl", run, _training_digest(directory, run, raw)
+                directory / "train.jsonl",
+                run,
+                _training_digest(directory, run, raw),
+                archive,
             ),
             "bf16_changed": sum(x["changed"] for x in run["export_changes"].values()),
             "paired": stats,

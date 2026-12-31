@@ -91,6 +91,10 @@ def test_cli_resume_matches_an_uninterrupted_run_and_refuses_drift(
     assert trained["reached"] == pytest.approx(sum(s["weight"] for s in history))
     assert trained["anchors"] == sum(s["blocks"]["16"]["anchors"] for s in history)
     assert trained["sequence_tokens"] == report["training_sequence_tokens"]
+    replayed = compare([restored], 16, data=rows)["arms"]["joint"]["training"]
+    assert replayed["archive"]["reply_tokens"] == 4 * 6
+    assert replayed["archive"]["prompt_tokens"] == 4 * 4
+    assert replayed["archive"]["data_sha256"] == report["contract"]["data"]
     assert (
         sample["policy"] == "sampled" and "first_misses" not in sample["arms"]["joint"]
     )
@@ -235,6 +239,18 @@ def test_comparison_reuses_teacher_without_sharing_draft_or_optimizer(tmp_path, 
     result = json.loads(capsys.readouterr().out)
     assert result["candidate"] in {"projection", "joint"}
     assert result["steps"] == 2
+    assert main([*compare, "--data", str(rows)]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    inputs = replay["arms"]["joint"]["training"]["archive"]
+    assert inputs["reply_tokens"] == 12 and inputs["prompt_tokens"] == 6
+    assert inputs == replay["arms"]["projection"]["training"]["archive"]
+    other = tmp_path / "other-rows"
+    other.mkdir()
+    write(
+        other, [row(str(i), [1, i + 5, 2], [19, 4, i + 15, 9, 4, 2]) for i in range(6)]
+    )
+    with pytest.raises(ValueError, match="archive"):
+        main([*compare, "--data", str(other)])
     assert result["arms"]["joint"]["paired"] == b["paired_summary"]
     assert result["arms"]["joint"]["bf16_changed"] == sum(
         x["changed"] for x in b["export_changes"].values()

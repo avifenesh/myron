@@ -84,11 +84,13 @@ Ship only after live comparisons to the untouched assistant with the same target
 Compare the completed runs without loading either model.
 
 ```sh
-uv run myron dflash2 glimmer compare --primary 8 \
+uv run myron dflash2 glimmer compare --primary 8 --data "$ROWS" \
     "$OUT/projection" "$OUT/selector" "$OUT/joint" > comparison.json
 ```
 
 Myron checks the run contracts, training cursors, held-out groups, original predictions and per-slot counts. It recomputes intervals from paired observations. It favors improvements at all tested widths, then the largest gain at the primary width. The chosen export is a candidate for a serving test even if no arm improves on stock.
+
+With `--data`, Myron checks the archive digest and reconstructs the shuffled input order for the measured segment. It compares the row, sequence token and anchor counts at each update. It reports the prompt and reply counts separately. The order digest hashes the concatenated input and reply digests in that order. The [M6 receipt](../benchmarks/receipts/glimmer_dflash2_q24_m6.json) includes the replay for each arm under `cuda_training.<arm>.archive`. Each contains 867,029 prompt and 343,676 reply tokens. Omit `--data` to compare the logs without reopening the archive.
 
 Keep `train.jsonl` beside `metrics.json`. The trainer records the SHA-256 of its log in the final metrics. Comparison checks it before it attributes the counts to an arm. The first pilot used a separate `SHA256SUMS` manifest. Keep the original manifest with both files if the metrics lack the digest.
 

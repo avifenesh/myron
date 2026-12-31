@@ -43,6 +43,11 @@ def parser():
         "runs", type=Path, nargs="+", help="directories containing metrics.json"
     )
     report.add_argument(
+        "--data",
+        type=Path,
+        help="replay the original archive cursor to verify batches and count reply tokens",
+    )
+    report.add_argument(
         "--primary",
         type=int,
         choices=(8, 16),
@@ -187,7 +192,13 @@ def main(argv=None):
     if args.command == "compare":
         from .compare import compare
 
-        print(json.dumps(compare(args.runs, args.primary), indent=2, allow_nan=False))
+        print(
+            json.dumps(
+                compare(args.runs, args.primary, data=args.data),
+                indent=2,
+                allow_nan=False,
+            )
+        )
         return 0
     if args.command == "audit":
         from .data import Archive, strata
