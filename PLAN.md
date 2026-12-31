@@ -282,7 +282,7 @@
 - **Next:** a governor that reads request phase (not queue length) so one-session load stops losing 20%; NVFP4 serving (needs an FP4 decode path in the trainer); one process with token-level fusion instead of two processes time-slicing the GPU; MPS SM caps.
 
 ### Slice 15 — `myron tether`: the production Qwen4 Tether trainer in Myron
-- **Status:** `in_progress` (2026-12-18). Code moved in and a retrain is running on 2× A100 40 GB through `myron tether train`; no receipt yet.
+- **Status:** `in_progress` (2026-12-31). The code is in. The retrain on 2× A100 40 GB was stopped on 19 December: no checkpoint beat v4. It does not settle the gate below, because about nine in ten of its validation rows had been training rows of v4. Rows are held out by conversation since 2026-12-31.
 - **Why:** the Tether v4 drafter that serves Qwen4-35B-A3B (published as `Qwen4-35B-A3B-Tether-v4`) was trained by a script in the separate `tether-qwen4` repo. Slice 5's `drafter_tether.py` is a small generic block drafter (2 layers, d=512, cached teacher top-K) that cannot reproduce it: no live teacher, no reads of the target's GDN state and attention pages, no DAgger rollouts. Myron is the default trainer, so the real one lives here.
 - **Scope, first cut:**
   - `myron/tether/model.py`: Tether v1–v4 (v4: 393M dense trunk, rank-256 trilinear selector codebooks, zero draft KV, reads 5 QSA KV caches and 5 GDN states of the target, PLE 3-gram lookup).
@@ -291,7 +291,7 @@
   - `myron tether {train,patch-vllm}`.
 - **Files:** `myron/tether/`, `myron/cli.py`, `tests/tether/`.
 - **Gate:** the retrain (warm start from v4 mega-final, 184,927 conversations incl. 10,222 new multilingual + prose) must beat the published v4 on the per-domain validation (expected tokens per cycle) with no domain regressing, and on memra's 24-prompt Qwen4 4090 benchmark (Tether at depth 5 cutoff 0.3, 268.7 tok/s at 2.49 tokens per round) raise tokens per round.
-- **Next:** fold Slice 5's generic recipe onto this model or retire it; a GPU test that runs one training step on a tiny config; receipts into `benchmarks/receipts/tether/`.
+- **Next:** repeat the retrain on validation rows that v4 has not seen (v4 has no `row_split.npz`, and it takes the rows and the split of the `tether-qwen4` script to write one); fold Slice 5's generic recipe onto this model or retire it; a GPU test that runs one training step on a tiny config; receipts into `benchmarks/receipts/tether/`.
 
 
 ### Slice 17 — `myron dflash2`: fine-tune the Qwen4 DFlash2 drafter against the target as served
@@ -401,8 +401,8 @@
 - **measured & shipped · BF16 reader control · `benchmarks/receipts/quant/flash/native-reader-control.json`.** On the same signed BF16 core and two GB10s, both readers matched 92/92 cold replay choices. All 144 teacher observations matched across readers. This control does not identify which export change caused the losses on the other cores.
 - **measured & shipped · LoRA subspace guard (`--subspace-text`, off by default) · `myron/adapters/subspace.py`, `tests/test_lora_subspace.py`.** Over three seeds on Qwen3-1.7B-Base and tulu-3, the WikiText loss rise fell from 0.0176 to 0.0013 and the C4 rise from 0.0094 to 0.0014. Held-out task loss rose by 0.003. Random directions gave no gain. A two-seed repeat with calibration text from another split held (0.0189 to 0.0006 on WikiText). Not tested on MoE or larger models. See `benchmarks/receipts/lora_subspace_guard_gb10.json`.
 - **measured & shipped · automatic activation checkpointing (`--grad-ckpt-fraction auto`, the default) · `myron/hf.py`, `myron/cli.py`, `myron/backends/torch_cuda/{memory,runner}.py`, `tests/test_grad_ckpt_fraction.py`, `tests/test_out_of_memory.py`.** `myron train` runs the widest micro-batch first and checkpoints only the layers whose activations do not fit in free memory. With the default flags against fe53c33: Qwen3-1.7B 15,089 to 22,068 tok/s and Qwen3-8B 4,375 to 6,290 on an RTX PRO 6000, Qwen3-1.7B 2,607 to 3,631 on a DGX Spark. On the Spark a fifth of the shared memory stays free for the host. See `benchmarks/receipts/auto_checkpointing_pro6000.json` and `auto_checkpointing_gb10.json`.
-- **measured & shipped · correctness audit of the quantization, contract, command and tool code · `tests/audit_1229/`.** 108 of 197 confirmed findings are fixed. The table is in the `JOURNAL.md` entry of 2026-12-30 08:45.
-- **pending · the rest of that audit.** 58 findings of lower severity, and 18 in the Flash v2 files that wait for the work on those files.
+- **measured & shipped · correctness audit of the quantization, contract, command and tool code · `tests/audit_1229/`.** 170 of 197 confirmed findings are fixed. The tables are in the `JOURNAL.md` entries of 2026-12-30 08:45 and 2026-12-31. 9 are about published figures, which stay as they are.
+- **pending · the rest of that audit.** 18 findings in the Flash v2 files, which wait for the work on those files.
 
 ### Mistral 5 Flash v2 — 2× DGX Spark Full-Capability Quant (Vision + 1M Context + Concurrency + MTP) & Hardware-Ceiling Tuning
 - **measured & shipped · Slice F2-1 · `myron/quant/flash_v2.py`, `tests/quant/test_flash_v2.py`.** Built and verified `myron.flash.mxfp4.2` champion checkpoint `checkpoint-v2-tp2` (`190.64 GiB` total: `161.46 GiB` balanced 50/50 routed MXFP4 with zero-fallback lossless scales, `20.17 GiB` `balanced-mxfp8` dense, `5.84 GiB` native MTP, `3.16 GiB` bit-exact lossless Pixtral Vision; `4,443/4,443` Flare tensors validated, `SHA256SUMS` committed).

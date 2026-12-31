@@ -2543,8 +2543,8 @@ seal_asset(version_dir, remote_root="drive:ml-library", purge_local_payload=True
       code: `gate = ValDeltaGate(large_slice_tol=-0.012, small_slice_tol=-0.020, small_slice_cutoff=75)  # the defaults
 gate.evaluate(step0)        # SliceScores of step 0, which every later score is compared with
 decision = gate.evaluate(current)
-decision.promote_best       # the best primary score so far, and no slice below its tolerance
-decision.save_best_raw      # the best primary score so far, whatever the slices say
+decision.promote_best       # a primary score at least as good as that of best/, and no slice below its tolerance
+decision.save_best_raw      # a primary score at least as good as any before, whatever the slices say
 decision.breaches           # ((slice, delta, tolerance), ...)`,
       invariants: "Rank-0 decision broadcast via NCCL all_reduce so all ranks agree on early-stop / best state.",
       provenance: "Extracted directly from train_qwen4_tether_vllm.py [VAL-DELTA] gate.",
@@ -2980,7 +2980,7 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       short: "15 · myron tether",
       title: "Slice 15 [IN PROGRESS] · myron tether: the Production Qwen4 Tether Trainer in Myron",
       ships: "myron/tether/model.py (Tether v1 to v4; v4: 393M dense trunk, rank-256 trilinear selector codebooks, zero draft KV), myron/tether/train.py (online trainer with an in-process vLLM FP8 teacher, DPACE survival-weighted top-16 shortlist loss, top-128 soft KL, DAgger on-policy rollouts, per-domain non-regression guard), myron/tether/vllm_patch.py, myron tether {train,patch-vllm}.",
-      gate: "IN PROGRESS: a retrain is running on 2× A100 40 GB through myron tether train; no receipt yet. The retrain warm-starts from v4 over 184,927 conversations, 10,222 of them new multilingual and prose. It must beat the published v4 on the per-domain validation with no domain regressing, and raise tokens per round on the 24-prompt Qwen4 RTX 4090 benchmark (268.7 tok/s at 2.49 tokens per round).",
+      gate: "OPEN: a retrain from v4 on 2× A100 40 GB, over 184,927 conversations with 10,222 new multilingual and prose ones, was stopped on 19 December 2026. No checkpoint beat v4. About nine in ten of its validation rows had been training rows of v4, so the test has to be repeated. Rows are held out by conversation now, and a checkpoint records which ones it was trained on. A new drafter must beat the published v4 on the per-domain validation with no domain regressing, and raise tokens per round on the 24-prompt Qwen4 RTX 4090 benchmark (268.7 tok/s at 2.49 tokens per round).",
     },
     {
       id: 16,
