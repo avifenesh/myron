@@ -58,7 +58,9 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--held", type=Path, help=".npz of other rows whose S goes to watch/held_step_N.json")
     t.add_argument("--held-plan", type=Path, help="as --plan, for --held")
     t.add_argument("--held-steps", type=_steps, default=(0,), metavar="N,N,...")
-    t.add_argument("--lr", type=float, required=True)
+    t.add_argument("--lr", type=float, required=True,
+                   help="peak learning rate. Search for it, and choose with rows held back from training (--held). Start "
+                        "the search at 1.5e-4 for a fresh adapter and ten times lower with --init-adapter")
     t.add_argument("--lr-mult", type=_pair, action="append", default=[], metavar="REGEX=MULTIPLE")
     t.add_argument("--beta-lr", type=float, help="peak rate of the learned beta, on the same schedule; default: --lr")
     t.add_argument("--warmup-steps", type=int, default=0)
@@ -74,7 +76,8 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--ckpt-every", type=int, default=100)
     t.add_argument("--eval-every", type=int, default=0)
     t.add_argument("--fp8-backward", action=argparse.BooleanOptionalAction, default=None,
-                   help="carry the frozen matrices' backward in FP8; default: where supported, without a contrast")
+                   help="carry the frozen matrices' backward in FP8; default: where supported, without a contrast. The "
+                        "gate before the first step decides whether that is exact enough; if it fails, turn this off")
     t.add_argument("--fp32-sums", action="store_true",
                    help="add the residual stream, the adapters and the logits up in fp32; default: only the logits")
     t.add_argument("--checkpointed-layers", type=int, help="default: the fewest that fit")

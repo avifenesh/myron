@@ -636,7 +636,7 @@ class WriterConfig:
     learn_beta: train beta from there, as exp(`LOG_BETA`).
     weighting: "step" divides a step's weighted loss by the weights of all its rows on all ranks. "pass" divides by the
         mean weight of a step, so that a step counts by the weight it holds.
-    share_prefix: keep one copy of a row's prefix for all its candidates. In bf16 this misses the gradient gate.
+    share_prefix: keep one copy of a row's prefix for all its candidates. The gate decides whether that is exact enough.
     lr_mult: (regular expression on parameter names, multiple of the learning rate) pairs, first match wins.
     """
 
