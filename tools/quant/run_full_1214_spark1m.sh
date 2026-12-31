@@ -37,6 +37,11 @@ for _ in "${PIDS[@]}"; do
     status=$?
     echo "A Pass-1 part ended with status $status, stopping the others. See $RUN/logs/full_pass1_p*.log" >&2
     kill $(jobs -pr) 2>/dev/null || true
+    for _ in {1..60}; do
+      [[ -z $(jobs -pr) ]] && break
+      sleep 1
+    done
+    kill -KILL $(jobs -pr) 2>/dev/null || true  # one that hangs in the driver does not end by itself
     wait
     exit "$status"
   }

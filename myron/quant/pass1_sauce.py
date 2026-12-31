@@ -547,22 +547,24 @@ def parts_in(out_dir: str) -> list[int]:
     return sorted(int(n) for n in names if n.isdigit())
 
 
-def this_host() -> str:
-    """The name of this host and, on Linux, the id of its running kernel."""
+def this_host(alive) -> str:
+    """The name of this host. On Linux also the id of its running kernel, with the number of the file system that the open
+    `alive` file is on."""
     try:
         with open(BOOT_ID) as f:
-            return f"{socket.gethostname()} {f.read().strip()}"
+            return f"{socket.gethostname()} {f.read().strip()}:{os.fstat(alive.fileno()).st_dev}"
     except OSError:
         return socket.gethostname()
 
 
-def same_machine(host: str) -> bool:
-    """Whether the `host` in an `alive` file is this machine, which shows all its own locks.
+def same_machine(host: str, alive) -> bool:
+    """Whether the `host` that the open `alive` file names is this machine, which shows all its own locks.
 
     One match is enough. A new container has another name than the one before, and a machine that was restarted has
-    another kernel id.
+    another kernel id. Containers that mount a volume each for itself do not see each other's locks, and the file system
+    has another number in each.
     """
-    return not set(host.split()).isdisjoint(this_host().split())
+    return not set(host.split()).isdisjoint(this_host(alive).split())
 
 
 @contextlib.contextmanager
@@ -586,7 +588,7 @@ def hold_part(out_dir: str, part: int, log=print):
         if locked is None:
             log(f"WARNING: {out_dir} is on a file system with no file locks. This run cannot see whether another start of "
                 f"part {part} works there too, and it waits without a limit for a part that was killed")
-        elif earlier and not same_machine(earlier):
+        elif earlier and not same_machine(earlier, f):
             log(f"WARNING: part {part} was started on {earlier.split()[0]} before, and did not end in order. If it still runs "
                 "there, stop it: both write the same files")
         yield f
@@ -596,7 +598,7 @@ def hold_part(out_dir: str, part: int, log=print):
 def name_host(alive):
     """Name this host in the file of its part. The file is empty when the block has ended, with an error too."""
     alive.truncate(0)
-    alive.write(this_host())
+    alive.write(this_host(alive))
     alive.flush()
     with contextlib.suppress(OSError):
         os.fsync(alive.fileno())  # NFS sends it to the other hosts now, and not some time later
@@ -617,7 +619,7 @@ def state_of(alive, mode: int) -> str:
     if locked is False:
         _seen_running.add((alive.name, host))
         return "is running"
-    if host and (alive.name, host) not in _seen_running and (locked is None or not same_machine(host)):
+    if host and (alive.name, host) not in _seen_running and (locked is None or not same_machine(host, alive)):
         return f"may be running on {host.split()[0]}"
     return "is not running"
 
@@ -646,10 +648,11 @@ def unseen_parts(alive) -> str:
         try:
             with open(path) as f:
                 host = f.read()
+                seen = same_machine(host, f) and not no_locks
         except OSError as exc:
             state = f"cannot be seen ({exc.strerror})"
         else:
-            if not host or (same_machine(host) and not no_locks):
+            if not host or seen:
                 continue
             state = f"may be running on {host.split()[0]}"
         found.append(f". Part {part} {state}: if it has ended, delete {path}")
@@ -1062,7 +1065,11 @@ def main(argv=None) -> int:
 
 
 def end_in_order(signum, _):
-    """End as Ctrl-C does, so that the files of this part do not say that it may still run. A second signal ends it at once."""
+    """End as Ctrl-C does, so that the files of this part do not say that it may still run.
+
+    Python does this once the main thread is back from a call into a library, so a part that hangs in the driver needs
+    SIGKILL. A second signal ends a part at once that is ending in order.
+    """
     signal.signal(signum, signal.SIG_DFL)
     raise SystemExit(128 + signum)
 

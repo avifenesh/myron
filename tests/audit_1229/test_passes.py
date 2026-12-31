@@ -813,10 +813,12 @@ def running(build, part, host=None):
     return f
 
 
-def host(monkeypatch, tmp_path, name, boot_id):
-    """Give this process another host name, and the id that the kernel of a machine has until that starts again."""
+def host(monkeypatch, tmp_path, name, boot_id, device=7):
+    """Give this process another host name, and the id that the kernel of a machine has until that starts again. A volume
+    that a container mounts for itself has a `device` number of its own."""
     (tmp_path / "boot_id").write_text(boot_id + "\n")
     monkeypatch.setattr(socket, "gethostname", lambda: name)
+    monkeypatch.setattr(os, "fstat", lambda fd, real=os.fstat: os.stat_result([device if i == 2 else x for i, x in enumerate(real(fd))]))
     monkeypatch.setattr(pass1_sauce, "BOOT_ID", str(tmp_path / "boot_id"), raising=False)
 
 
@@ -942,6 +944,18 @@ def test_killed_parts_hold_a_build_only_against_another_machine(build, clock, mo
     host(monkeypatch, tmp_path, "c2", "boot-a")
     clock.at(60, lambda: build.finish(nparts=3, parts=[1, 2]))
     assert build(part="0/3") == 0
+
+
+def test_containers_with_a_mount_each_do_not_see_each_others_locks(build, clock, monkeypatch, tmp_path):
+    """As with a FUSE file system. The part in the other container still runs, and here its lock looks free."""
+    host(monkeypatch, tmp_path, "c1", "boot-a", device=51)
+    killed(build, "--tau", "64", part="1/2")
+    host(monkeypatch, tmp_path, "c2", "boot-a", device=52)
+    with pytest.raises(ValueError, match="tau 64.0, now 512.0.* Part 1 may be running on c1"):
+        build(part="0/2")
+    clock.at(7200, lambda: build.finish(nparts=2, parts=[1]))
+    pass1_sauce.wait_parts(str(build.out), 0, 0, 2)
+    assert clock.now == 7200
 
 
 @pytest.mark.parametrize("every", [1, 2])
@@ -1276,12 +1290,13 @@ def launch(tmp_path):
     calls = tmp_path / "calls"
     started = []
 
-    def run(case):
+    def run(case, **environment):
         python = tmp_path / "python"
         python.write_text(f'#!/bin/sh\necho "$$ $*" >> "{calls}"\ncase "$*" in\n{case}\nesac\n')
         python.chmod(0o755)
         env = {**os.environ, "PYTHON": str(python), "DRINKME_DSV41_CKPT": "ckpt",
-               "DRINKME_RUN_DIR": str(tmp_path / "run"), "DRINKME_DSV41_OUT_CKPT": str(tmp_path / "final" / "ckpt")}
+               "DRINKME_RUN_DIR": str(tmp_path / "run"), "DRINKME_DSV41_OUT_CKPT": str(tmp_path / "final" / "ckpt"),
+               **environment}
         started.append(subprocess.Popen([bash, str(LAUNCHER)], cwd=tmp_path, env=env, start_new_session=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
         output, _ = started[-1].communicate(timeout=30)
@@ -1312,6 +1327,17 @@ def test_q3_4_the_launcher_stops_every_part_when_one_fails(launch, end, status):
     assert "full_pass1_p" in output  # where to read why
     assert len(calls) == 4 and all("pass1_sauce" in arguments for arguments in calls.values())
     assert not any(map(alive, calls))
+
+
+def test_q3_4_the_launcher_kills_a_part_that_hangs(launch, tmp_path):
+    """One that is stuck in a call of the driver does not react to SIGTERM, and would keep its GPU."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.02\n")  # the launcher waits for a minute
+    (tmp_path / "bin" / "sleep").chmod(0o755)
+    begun = "until [ $(wc -l < calls) -ge 4 ]; do sleep 0.1; done"
+    code, _, calls = launch(f'*"--part 2/4"*) {begun}; exit 3 ;;\n*"--part 1/4"*) trap "" TERM; exec /bin/sleep 60 ;;\n'
+                            "*pass1_sauce*) exec /bin/sleep 60 ;;", PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    assert code == 3 and not any(map(alive, calls))
 
 
 def test_q3_4_the_launcher_goes_on_when_all_parts_are_done(launch):
