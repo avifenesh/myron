@@ -90,12 +90,21 @@ def is_packed_varlen_trunk(trunk: nn.Module) -> bool:
 
 @dataclass
 class _Rows:
+    """Rows of one packed sequence. With `keys` a row reads keys and values from other tokens as well as its own.
+
+    `keys` lists the key tokens of every row in order and `key_offsets` splits it by row. The last keys of a row are its
+    own tokens, so causal attention, aligned at the last token of both sides, sees all of the keys before them.
+    """
+
     offsets: Tensor
     maximum: int
     calls: int = 0
+    keys: Tensor | None = None
+    key_offsets: Tensor | None = None
+    key_maximum: int = 0
 
 
-def _kernel(q, k, v, offsets, maximum, scale):
+def _kernel(q, k, v, offsets, maximum, scale, key_offsets=None, key_maximum=0):
     from torch.nn.attention.varlen import varlen_attn
 
     return varlen_attn(
@@ -103,9 +112,9 @@ def _kernel(q, k, v, offsets, maximum, scale):
         k,
         v,
         offsets,
-        offsets,
+        offsets if key_offsets is None else key_offsets,
         maximum,
-        maximum,
+        maximum if key_offsets is None else key_maximum,
         scale=scale,
         window_size=(-1, 0),
         enable_gqa=q.shape[1] != k.shape[1],
@@ -134,7 +143,11 @@ def _attention(
     ):
         raise ValueError("Unsupported packed varlen attention layout")
     q, k, v = (t.squeeze(0).transpose(0, 1) for t in (query, key, value))
-    out = _kernel(q, k, v, rows.offsets, rows.maximum, scaling)
+    if rows.keys is None:
+        out = _kernel(q, k, v, rows.offsets, rows.maximum, scaling)
+    else:
+        k, v = (t.index_select(0, rows.keys) for t in (k, v))
+        out = _kernel(q, k, v, rows.offsets, rows.maximum, scaling, rows.key_offsets, rows.key_maximum)
     rows.calls += 1
     return out.unsqueeze(0), None
 
@@ -406,18 +419,17 @@ def packed_qwen3_states(
     return tuple(result)
 
 
-def packed_varlen_states(
+def packed_varlen_hidden(
     backbone: nn.Module,
-    ids: Tensor,
-    mask: Tensor,
-    depths: tuple[int, ...],
-    min_saved_fraction: float,
-) -> tuple[Tensor, ...] | None:
-    """Zero-pad causal varlen forward across dense & sparse-MoE HF trunks, supporting activation checkpointing.
+    packed_ids: Tensor,
+    positions: Tensor,
+    rows: _Rows,
+    depths: Sequence[int] = (),
+) -> dict[int, Tensor]:
+    """States [1, tokens, dim] of rows that lie end to end in one sequence, at `depths` and after the last layer.
 
-    Captures and repads only the requested readout depths (`output_hidden_states=False`),
-    so padded tokens never enter self-attention or MoE routers/experts and unused
-    layer activations are never retained across the trunk.
+    `packed_ids` and `positions` are [1, tokens]. Every row starts at position 0 and attends to itself only. Works with
+    activation checkpointing on any of the layers: attention is switched back on for the recomputation.
     """
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -433,11 +445,6 @@ def packed_varlen_states(
     stale_t = getattr(trunk, "_myron_varlen_cleanup", None)
     if callable(stale_t):
         stale_t()
-
-    packed = _validate_and_pack_mask(ids, mask, min_saved_fraction, "Packed varlen")
-    if packed is None:
-        return None
-    batch, width, index, positions, offsets, max_len = packed
 
     layers, emb_mod = _discover_block_list_and_embeddings(trunk)
     cfg = getattr(trunk, "config", None)
@@ -463,7 +470,6 @@ def packed_varlen_states(
     ):
         raise ValueError("Unrecognized causal self_attn layers for packed varlen")
 
-    rows = _Rows(offsets, max_len)
     implementation = f"myron_varlen_{id(rows)}"
     if implementation in ALL_ATTENTION_FUNCTIONS:
         raise RuntimeError("Packed varlen attention registration collision")
@@ -486,7 +492,6 @@ def packed_varlen_states(
     trunk._myron_varlen_cleanup = cleanup  # type: ignore[attr-defined]
     backbone._myron_varlen_cleanup = cleanup  # type: ignore[attr-defined]
 
-    packed_ids = ids.reshape(-1).index_select(0, index).unsqueeze(0)
     needed = sorted({min(max(0, int(d)), num_layers) for d in depths} | {num_layers})
     captured: dict[int, Tensor] = {}
     handles: list[Any] = []
@@ -499,7 +504,7 @@ def packed_varlen_states(
     try:
         raw_embeds = emb_mod(packed_ids)
         if checkpointed:
-            trigger = torch.zeros((), device=ids.device, dtype=raw_embeds.dtype, requires_grad=True)
+            trigger = torch.zeros((), device=packed_ids.device, dtype=raw_embeds.dtype, requires_grad=True)
             inputs_embeds = _EnterVarlen.apply(raw_embeds, trigger, cleanup)
         else:
             inputs_embeds = raw_embeds
@@ -517,8 +522,7 @@ def packed_varlen_states(
             call_kw["attention_mask"] = {"full_attention": None}
 
         out = trunk(**call_kw)
-        last = out.last_hidden_state
-        captured[num_layers] = last
+        captured[num_layers] = out.last_hidden_state
         if rows.calls != num_layers or any(d not in captured for d in needed):
             raise RuntimeError(
                 f"Packed varlen covered {rows.calls}/{num_layers} layers; captured={sorted(captured)}"
@@ -531,12 +535,40 @@ def packed_varlen_states(
     ordered_tensors = [captured[d] for d in needed]
     if checkpointed:
         ordered_tensors = list(_ExitVarlen.apply(activate, *ordered_tensors))
+    return dict(zip(needed, ordered_tensors, strict=True))
+
+
+def packed_varlen_states(
+    backbone: nn.Module,
+    ids: Tensor,
+    mask: Tensor,
+    depths: tuple[int, ...],
+    min_saved_fraction: float,
+) -> tuple[Tensor, ...] | None:
+    """Zero-pad causal varlen forward across dense & sparse-MoE HF trunks, supporting activation checkpointing.
+
+    Captures and repads only the requested readout depths (`output_hidden_states=False`),
+    so padded tokens never enter self-attention or MoE routers/experts and unused
+    layer activations are never retained across the trunk.
+    """
+    trunk = _unwrap_hf_trunk(backbone)
+    if not is_packed_varlen_trunk(trunk):
+        raise ValueError(
+            f"Packed varlen is not supported on {type(trunk).__name__}, only on {sorted(PACKED_VARLEN_TRUNKS)}"
+        )
+    packed = _validate_and_pack_mask(ids, mask, min_saved_fraction, "Packed varlen")
+    if packed is None:
+        return None
+    batch, width, index, positions, offsets, max_len = packed
+    packed_ids = ids.reshape(-1).index_select(0, index).unsqueeze(0)
+    states = packed_varlen_hidden(backbone, packed_ids, positions, _Rows(offsets, max_len), depths)
 
     repadded: dict[int, Tensor] = {}
-    for d, tensor in zip(needed, ordered_tensors, strict=True):
+    for d, tensor in states.items():
         part = tensor.squeeze(0)
         dense = part.new_zeros((batch * width, part.shape[-1])).index_copy_(0, index, part)
         repadded[d] = dense.view(batch, width, -1)
 
+    num_layers = max(states)
     fallback_ref = repadded[num_layers]
     return tuple(repadded.get(i, fallback_ref) for i in range(num_layers + 1))

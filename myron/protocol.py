@@ -58,6 +58,8 @@ class RunConfig:
     # Bind omitted frozen weights and validate the exact model state before loading.
     # For ordinary unsharded tensor states. Includes a base scan on startup and save.
     torch_strict_partial_resume: bool = False
+    # PyTorch only. Keep the weights of these completed steps under saves/step_N/weights.pt, each with a checkpoint.
+    torch_save_steps: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

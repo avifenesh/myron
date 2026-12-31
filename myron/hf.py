@@ -259,6 +259,8 @@ def wrap_hf_causal_lm(
     verify_split: bool = True,
     load_tokenizer: bool = True,
     from_pretrained_kwargs: Mapping[str, Any] | None = None,
+    lora_rank_pattern: Mapping[str, int] | None = None,
+    lora_alpha_pattern: Mapping[str, float] | None = None,
 ) -> WrappedCausalLM:
     """Load or wrap any HuggingFace CausalLM/VLM, auto-split trunk vs `lm_head` for chunked-vocab kernels, verify split parity, and inject LoRA/RsLoRA/DoRA."""
     if device is None:
@@ -398,6 +400,8 @@ def wrap_hf_causal_lm(
             use_rslora=use_rslora,
             use_dora=use_dora,
             exclude_modules=plain,
+            rank_pattern=lora_rank_pattern,
+            alpha_pattern=lora_alpha_pattern,
         )
         if n_inj == 0:
             raise ValueError(

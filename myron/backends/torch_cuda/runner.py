@@ -119,6 +119,8 @@ def _resume_signature(
         raise ValueError("torch_strict_optimizer_resume must be a bool")
     if cfg.torch_strict_optimizer_resume and not optimizer_key:
         raise ValueError("Strict optimizer resume needs a live optimizer identity")
+    if any(type(s) is not int or not 0 < s <= cfg.total_steps for s in cfg.torch_save_steps):
+        raise ValueError("torch_save_steps must be steps of the run, 1 to total_steps")
     if type(cfg.torch_cosine_at_step_end) is not bool:
         raise ValueError("torch_cosine_at_step_end must be a bool")
     DeviceEmaTracker.validate_warmup(cfg.torch_device_ema_warmup)
@@ -184,7 +186,7 @@ def _resume_signature(
         settings.pop("torch_device_ema_floor")
     else:
         settings["torch_device_ema_floor"] = float(cfg.torch_device_ema_floor) or 0.0
-    for key in ("run_dir", "stop_at_step", "deadline_minutes", "ckpt_every"):
+    for key in ("run_dir", "stop_at_step", "deadline_minutes", "ckpt_every", "torch_save_steps"):
         settings.pop(key)
     contract = {
         "version": 1,
@@ -979,7 +981,11 @@ class CudaEngineRunner:
                     ):
                         _run_isolated_eval(step, log_f)
 
-                    if self.cfg.ckpt_every > 0 and (
+                    listed = step in self.cfg.torch_save_steps
+                    if listed and dctx.is_main:
+                        saved_sd, _ = self._export(state.model)
+                        _atomic_torch_save(saved_sd, self.cfg.run_dir / "saves" / f"step_{step}" / "weights.pt")
+                    if listed or self.cfg.ckpt_every > 0 and (
                         step % self.cfg.ckpt_every == 0 or step == target_step
                     ):
                         _save_latest(log_f)
