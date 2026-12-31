@@ -333,14 +333,16 @@ class PairModel:
                         t.add_(g, alpha=weight)
         return scores, torch.cat([t.reshape(-1) for t in total])
 
-    def packed(self, rows: AuthorRows, units: np.ndarray, loss: Loss, pooled: bool = False) -> tuple[Tensor, Tensor]:
-        """What `reference` returns, from packs as in training."""
-        params = self._trained(pooled)
+    def packed(
+        self, rows: AuthorRows, units: np.ndarray, loss: Loss, pooled: bool = False, kept: np.ndarray | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """What `reference` returns, from packs as in training. The gradient is that of the units `kept`, a mask."""
+        params, kept = self._trained(pooled), np.ones(len(units), bool) if kept is None else kept
         scores = torch.empty(units.shape, device=self.device)
         self._clear(params)
         for pack in plan_packs(packed_tokens(rows, units).sum(1), self.config.max_tokens).packs:
             got = self.scores(rows, units[pack].reshape(-1), pooled).view(len(pack), -1)
-            (loss(got, units[pack]).sum() / len(units)).backward()
+            (loss(got, units[pack]) @ torch.from_numpy(kept[pack] / kept.sum()).to(got)).backward()
             scores[torch.from_numpy(pack).to(self.device)] = got.detach().float()
         grad = torch.cat([(torch.zeros_like(p) if p.grad is None else p.grad).float().reshape(-1) for p in params])
         self._clear(params)
@@ -364,32 +366,36 @@ class PairModel:
 
     def gate(self, rows: AuthorRows, units: np.ndarray, loss: Loss, pooled: bool = False) -> dict[str, Any]:
         """Take the fastest mode whose scores and gradient agree with `reference` and whose texts do not see each
-        other. When there is none, look again without the units that `_steady` finds too sensitive to judge, and keep
-        on record what all of them gave. Raise when that finds none either, or when most units are out."""
+        other. When there is none, look again at the gradient without the units that `_steady` finds too sensitive to
+        judge. Their scores still have to agree. An error that shows in the gradient of such a unit alone, as a shift
+        of its positions may, passes. So at most a quarter of the units can be out, and the result says how many are.
+        Raise when no mode passes."""
         self.wrapped.model.train()
         with _RandomAdapters(self.wrapped.model):
-            mode, tried = self._try(rows, units, loss, pooled, self.reference(rows, units, loss, pooled))
+            scores, grad = self.reference(rows, units, loss, pooled)
+            mode, tried = self._try(rows, units, loss, pooled, (scores, grad))
+            got = {"mode": mode, "units": len(units), "unsteady_units": 0, "tried": tried}
             if mode is not None:
-                return {"mode": mode, "units": len(units), "unsteady_units": 0, "tried": tried}
-            steady, scores, grad = self._steady(rows, units, loss, pooled)
-            kept = units[steady]
-            again: dict[str, Any] = {}
-            if 2 * len(kept) >= len(units):
-                mode, again = self._try(rows, kept, loss, pooled, (scores, grad))
-            got = {"mode": mode, "units": len(kept), "unsteady_units": len(units) - len(kept), "tried": again,
-                   "tried_with_all_units": tried}
+                return got
+            steady, grad = self._steady(rows, units, loss, pooled)
+            out = int((~steady).sum())
+            got |= {"units": len(units) - out, "unsteady_units": out}
+            if 0 < 4 * out <= len(units):
+                mode, again = self._try(rows, units, loss, pooled, (scores, grad), steady)
+                got |= {"mode": mode, "tried_with_steady_gradient": again}
         if mode is None:
             raise GateRefused(got)
         return got
 
     def _try(
-        self, rows: AuthorRows, units: np.ndarray, loss: Loss, pooled: bool, reference: tuple[Tensor, Tensor]
+        self, rows: AuthorRows, units: np.ndarray, loss: Loss, pooled: bool, reference: tuple[Tensor, Tensor],
+        kept: np.ndarray | None = None,
     ) -> tuple[str | None, dict[str, Any]]:
         lim, tried = self.limits, {}
         sizes = 1 if pooled else torch.from_numpy(rows.target_tokens[units.reshape(-1)]).to(self.device)
         for mode in self.modes():
             self.use(mode)
-            scores, grad = self.packed(rows, units, loss, pooled)
+            scores, grad = self.packed(rows, units, loss, pooled, kept)
             gap = (scores - reference[0]).abs() / sizes
             cosine, error = _agreement(grad, reference[1])
             leak = self._leak(rows, units.reshape(-1), pooled)
@@ -402,31 +408,21 @@ class PairModel:
 
     def _steady(
         self, rows: AuthorRows, units: np.ndarray, loss: Loss, pooled: bool, seeds: int = 3
-    ) -> tuple[np.ndarray, Tensor, Tensor]:
-        """Which units can be judged, and the reference for those. One is out when noise as small as bf16 rounding moves
-        its own fp32 scores or gradient by more than the limits allow a mode, as the root mean square over `seeds`
-        draws. The packed pass has no part in that."""
-        lim, out, scores, total = self.limits, np.zeros(len(units), bool), [], None
+    ) -> tuple[np.ndarray, Tensor]:
+        """Which units' gradients can be judged, and the reference gradient of those. One cannot when noise as small as
+        bf16 rounding moves its own fp32 gradient by more than the limit allows a mode, as the root mean square over
+        `seeds` draws. The packed pass has no part in that."""
+        kept, total = np.zeros(len(units), bool), torch.zeros(())
         for u in range(len(units)):
-            unit = units[u : u + 1]
-            sizes = 1 if pooled else torch.from_numpy(rows.target_tokens[unit[0]]).to(self.device)
-            score, grad = self.reference(rows, unit, loss, pooled)
-            gaps, errors = [], []
+            unit, errors = units[u : u + 1], []
+            grad = self.reference(rows, unit, loss, pooled)[1]
             for seed in range(seeds):
                 with _rounding_noise(self.wrapped.trunk, torch.bfloat16, seed):
-                    s, g = self.reference(rows, unit, loss, pooled)
-                gaps.append((s - score).abs() / sizes)
-                errors.append(_agreement(g, grad)[1])
-            moved = float(torch.stack(gaps).square().mean(0).sqrt().max())
-            turned = math.sqrt(sum(e * e for e in errors) / seeds)
-            out[u] = turned > lim.grad_error or (not pooled and moved > lim.max_nats)
-            if not out[u]:
-                scores.append(score)
-                total = grad if total is None else total.add_(grad)
-        kept = ~out
-        if total is None:
-            return kept, torch.empty(0), torch.empty(0)
-        return kept, torch.cat(scores), total / int(kept.sum())
+                    errors.append(_agreement(self.reference(rows, unit, loss, pooled)[1], grad)[1])
+            kept[u] = math.sqrt(sum(e * e for e in errors) / seeds) <= self.limits.grad_error
+            if kept[u]:
+                total = total.to(grad) + grad
+        return kept, total / max(int(kept.sum()), 1)
 
     @torch.no_grad()
     def _leak(self, rows: AuthorRows, texts: np.ndarray, pooled: bool) -> float:
@@ -465,7 +461,7 @@ class PairModel:
         With `progress` it goes on from there, up to the share `part` of all steps, and notes there where it paused."""
         c = self.config
         lengths = packed_tokens(rows, units).sum(1)
-        plans = [plan_packs(lengths, c.max_tokens, 1, seed + e) for e in range(epochs)]
+        plans = [plan_packs(lengths, c.max_tokens, 1, (seed, e)) for e in range(epochs)]
         packs = [pack for p in plans for pack in p.packs]
         ends = np.cumsum([p.steps for p in plans]).tolist()
         total, last = len(packs), ends[-1 if stop is None else stop - 1]
@@ -503,6 +499,7 @@ class PairModel:
             tokens += int(lengths[pack].sum())
             if step == last or step in ends:
                 if not math.isfinite(float(torch.stack(losses).sum())):  # This waits for the card: the clock is right.
+                    self.wrapped.model.eval()
                     raise FloatingPointError(f"the loss is not finite at a rate of {lr}")
                 spent += time.perf_counter() - began
                 if step in ends and on_epoch is not None:
@@ -511,7 +508,7 @@ class PairModel:
                     self.wrapped.model.train()
                 began = time.perf_counter()
         self.wrapped.model.eval()
-        if progress and step < total and step > first:
+        if progress and part < 1:  # The rest follows, even when it has no steps.
             progress.weights = [p.detach().cpu().clone() for p in trained]
             state = opt.state_dict()
             progress.optimizer = {**state, "state": {
@@ -591,7 +588,8 @@ class Search:
         """The best value. `start(value)` yields the scores after the first part of its steps, then every epoch's.
 
         All values run the first part and the best `keep` run the rest, if they are `above` what is given. When an end
-        of the values wins either stage, up to `further` more follow past it. `at_an_end` says that one won even so."""
+        of the values wins either stage, up to `further` more follow past it. `at_an_end` says that one won even so. A
+        value whose loss or scores are not finite is out, and the next best one takes its place. None when all are."""
         ratio = max(grid) / sorted(grid)[-2] if len(grid) > 1 else 1.0
         mine: list[dict[str, Any]] = []
         paused: list[tuple[Rank, dict[str, Any], Iterator[list[np.ndarray]]]] = []
@@ -599,8 +597,13 @@ class Search:
 
         def begin(value: float) -> None:
             trial = start(value)
-            first = quality(next(trial)[0], self.is_a)
-            mine.append({**fixed, name: value, "first_auc": first[0], "first_separation": first[1]})
+            mine.append({**fixed, name: value})
+            try:
+                first = quality(next(trial)[0], self.is_a)
+            except FloatingPointError:
+                mine[-1]["diverged"] = True
+                return
+            mine[-1] |= {"first_auc": first[0], "first_separation": first[1]}
             paused.append((first, mine[-1], trial))
             paused.sort(key=lambda x: x[0], reverse=True)
             for *_, trial in paused[keep:]:
@@ -611,7 +614,11 @@ class Search:
             for first, row, trial in paused:
                 if above is not None and first <= above:
                     continue
-                scores = next(trial)
+                try:
+                    scores = next(trial)
+                except FloatingPointError:
+                    row["diverged"] = True
+                    continue
                 curve = [quality(s, self.is_a) for s in scores]
                 epoch = max(range(len(curve)), key=curve.__getitem__)
                 row |= {"epochs": epoch + 1, "auc": curve[epoch][0], "separation": curve[epoch][1],
@@ -629,10 +636,17 @@ class Search:
 
         for value in sorted(grid):
             begin(value)
-        while further and (value := past(paused[0][1])) is not None:
+        while further and paused and (value := past(paused[0][1])) is not None:
             further -= 1
             begin(value)
         finish()
+        while not any("auc" in r for r in mine):
+            left = [(r["first_auc"], r["first_separation"], r[name]) for r in mine if "diverged" not in r]
+            if not left or (above is not None and max(left)[:2] <= above):
+                break
+            mine[:] = [r for r in mine if r[name] != max(left)[2]]
+            begin(max(left)[2])
+            finish()
         while done := [r for r in mine if "auc" in r]:
             best = max(done, key=lambda r: (r["auc"], r["separation"]))
             value = past(best)
@@ -813,7 +827,7 @@ class PairRun:
         def ce() -> dict[str, Any]:
             return rate("ce", lambda: self._ce_sides(inner), np.subtract)
 
-        def dpo() -> dict[str, Any]:
+        def dpo() -> dict[str, Any] | None:
             states = self.ce(inner, picks["ce"]["lr"], picks["ce"]["epochs"])
             middle = sorted(c.betas)[len(c.betas) // 2]
             refs = self.references(states, pairs, middle)
@@ -823,6 +837,8 @@ class PairRun:
                 return base + a - b
 
             best = rate("dpo", lambda: self._dpo_sides(states, refs, inner, middle), join, beta=middle)
+            if best is None:
+                return None
             if others := [b for b in c.betas if b != middle]:
                 other = search.run(
                     "beta", others, lambda b: self._trial("dpo", self._dpo_sides(states, refs, inner, b), best["lr"],
@@ -841,9 +857,12 @@ class PairRun:
             if arm == "dpo" and "ce" in refused:
                 refused[arm] = "it starts from the ce arm"
                 continue
-            try:
-                picks[arm] = pick()
-            except GateRefused as exc:  # The other arms go on. The caller has to report this one.
+            try:  # Without one arm the others go on. The caller has to report it.
+                if got := pick():
+                    picks[arm] = got
+                else:
+                    refused[arm] = "no rate kept the loss finite"
+            except GateRefused as exc:
                 refused[arm] = exc.args[0]
         calibration = {arm: calibrate(scores, is_a) for arm, (_, scores) in search.kept.items() if arm in picks}
         return {"picks": picks, "refused": refused, "calibration": calibration, "table": search.table,
@@ -867,7 +886,7 @@ class PairRun:
 
 def score_texts(
     model: PairModel, rows: AuthorRows, texts: np.ndarray, states: Mapping[str, Sequence[Tensor]],
-    beta: float | None = None,
+    modes: Mapping[str, str], beta: float | None = None,
 ) -> dict[str, np.ndarray]:
     """What the trained models say of single texts. Log-probabilities are per token. Above 0 means A.
 
@@ -877,21 +896,30 @@ def score_texts(
     dpo                     ce + residual_a - residual_b
     dpo_logit               the logit of A that the anchor trains, the mean over the two models
     classifier              the classifier's logit of A
+
+    `modes` holds the mode that each arm's gate took, and every arm is read in its own. The reference of the dpo arm is
+    the ce models in the dpo arm's mode, as in its training.
     """
-    n, got, out = rows.target_tokens[texts], {}, {}
-    for name in ("ce_a", "ce_b", "dpo_a", "dpo_b"):
-        if name in states:
-            model.load(states[name])
-            got[name] = model.read(rows, texts) / n
-    if "ce_a" in got:
-        out |= {"ce_a": got["ce_a"], "ce_b": got["ce_b"], "ce": got["ce_a"] - got["ce_b"]}
-    if "dpo_a" in got:
-        a, b = (got[f"dpo_{s}"] - got[f"ce_{s}"] for s in "ab")
-        out |= {"residual_a": a, "residual_b": b, "dpo": out["ce"] + a - b}
+    n, out = rows.target_tokens[texts], {}
+
+    def read(arm: str, name: str) -> np.ndarray:
+        model.use(modes[arm])
+        model.load(states[name])
+        return model.read(rows, texts) / n
+
+    if "ce_a" in states:
+        out = {name: read("ce", name) for name in ("ce_a", "ce_b")}
+        out["ce"] = out["ce_a"] - out["ce_b"]
+    if "dpo_a" in states:
+        same = modes["dpo"] == modes["ce"]
+        ref = [out[name] if same else read("dpo", name) for name in ("ce_a", "ce_b")]
+        a, b = (read("dpo", name) - r for name, r in zip(("dpo_a", "dpo_b"), ref, strict=True))
+        out |= {"residual_a": a, "residual_b": b, "dpo": ref[0] - ref[1] + a - b}
         if beta is not None:
             out["dpo_logit"] = 0.5 * beta * (a - b) * (n if model.config.margin == "sum" else 1)
     if "classifier" in states:
         *weights, w, bias = states["classifier"]
+        model.use(modes["classifier"])
         model.load(weights)
         with torch.no_grad():
             model.head.weight.copy_(w)

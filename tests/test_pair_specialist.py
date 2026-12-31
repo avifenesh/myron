@@ -35,7 +35,7 @@ def make_pairs(n=36, seed=0):
 
 
 def make(train="lora", tie=False, **kw):
-    config = ps.PairConfig(train=train, rank=4, max_tokens=300, max_text_tokens=30, **kw)
+    config = ps.PairConfig(train=train, rank=4, max_text_tokens=30, **{"max_tokens": 300, **kw})
     if train == "lora":
         wrapped = tiny()
     else:
@@ -190,6 +190,60 @@ def test_the_search_halves_and_goes_on_past_an_end_that_wins():
         assert len(lrs) >= 5 and max(lrs) / min(lrs) >= 30
 
 
+def test_a_rate_that_diverges_loses_only_itself(monkeypatch):
+    is_a, table = np.arange(8) % 2 == 0, {}
+
+    def trials(first, rest):
+        def start(lr):
+            for bad, gain in ((first, 5 + np.log10(lr)), (rest, 9 - np.log10(lr))):
+                if lr in bad:
+                    raise FloatingPointError("not finite")
+                yield [np.where(is_a, gain, 0.0) + np.arange(8) * 1e-3]
+        return start
+
+    def run(first, rest, **kw):
+        search = ps.Search(is_a)
+        best = search.run("lr", (1e-6, 1e-5, 1e-4, 1e-3), trials(first, rest), arm="ce", **kw)
+        table["diverged"] = {r["lr"] for r in search.table if r.get("diverged")}
+        return best and best["lr"]
+
+    assert run((1e-3,), ()) == 1e-5 and table["diverged"] == {1e-3}  # And nothing beyond it is tried.
+    assert run((), (1e-3, 1e-2, 1e-1), further=0) == 1e-4
+    assert run((), (1e-3, 1e-4), further=0) == 1e-5 and table["diverged"] == {1e-3, 1e-4}  # Both that were kept.
+    assert run((1e-6, 1e-5, 1e-4, 1e-3), ()) is None
+
+    model, texts = make(epochs=1, arms=("ce", "classifier"), lrs=(1e-3, 1e-2))
+    real = ps.PairModel.fit
+
+    def fit(self, *a, lr, pooled=False, **kw):
+        if lr > 5e-3 or not pooled:
+            raise FloatingPointError(f"the loss is not finite at a rate of {lr}")
+        return real(self, *a, lr=lr, pooled=pooled, **kw)
+
+    monkeypatch.setattr(ps.PairModel, "fit", fit)
+    got = ps.PairRun(model, texts, 0).choose(np.arange(24))
+    assert got["picks"].keys() == {"classifier"} and got["picks"]["classifier"]["lr"] == 1e-3
+    assert "finite" in got["refused"]["ce"]
+
+
+def test_a_first_part_that_is_all_of_the_steps():
+    model, texts = make(epochs=1, max_tokens=8192, arms=("ce",), lrs=(1e-3, 3e-3))
+    got = ps.PairRun(model, texts, 0).choose(np.arange(24))
+    assert got["picks"]["ce"]["epochs"] == 1 and sum("auc" in r for r in got["table"]) == 2
+
+
+def test_epochs_and_seeds_put_other_texts_together(monkeypatch):
+    model, texts = make(epochs=2)
+    units, plans, real = ps.both_texts(np.arange(36)), [], ps.plan_packs
+    monkeypatch.setattr(ps, "plan_packs", lambda *a: plans.append(real(*a)) or plans[-1])
+    for seed in (0, 1, 2):
+        model.reset(seed)
+        model.fit(texts.rows, units, ps.dpo_loss(texts.tokens, np.zeros(72), 0, 1.0, 1.0, "mean"), lr=1e-4, epochs=2,
+                  seed=seed, stop=1)
+    names = [{tuple(sorted(p.tolist())) for p in plan.packs} for plan in plans]
+    assert len(plans) == 6 and all(a != b for i, a in enumerate(names) for b in names[:i])
+
+
 def test_units_that_rounding_turns_are_left_out_only_after_all_were_tried():
     model, texts = make()
     model.reset(0)
@@ -200,7 +254,7 @@ def test_units_that_rounding_turns_are_left_out_only_after_all_were_tried():
     with pytest.raises(ps.GateRefused) as refusal:
         model.gate(texts.rows, units, loss)
     got = refusal.value.args[0]
-    assert got["mode"] is None and got["units"] == 0 and got["unsteady_units"] == 8 and got["tried_with_all_units"]
+    assert got["mode"] is None and got["units"] == 0 and got["unsteady_units"] == 8 and got["tried"]
     # Between the units' own noise levels some stay, with a reference of their own.
     with ps._RandomAdapters(model.wrapped.model):
         moves = []
@@ -209,10 +263,55 @@ def test_units_that_rounding_turns_are_left_out_only_after_all_were_tried():
             with ps._rounding_noise(model.wrapped.trunk, torch.bfloat16, 0):
                 moves.append(ps._agreement(model.reference(texts.rows, units[u : u + 1], loss)[1], base)[1])
         model.limits = ps.GateLimits(grad_error=float(np.median(moves)))
-        steady, scores, grad = model._steady(texts.rows, units, loss, False, seeds=1)
+        steady, grad = model._steady(texts.rows, units, loss, False, seeds=1)
         assert 0 < steady.sum() < 8 and steady.tolist() == [m <= np.median(moves) for m in moves]
-        want = model.reference(texts.rows, units[steady], loss)
-    assert torch.allclose(scores, want[0]) and (grad - want[1]).norm() < 1e-4 * want[1].norm()
+        want = model.reference(texts.rows, units[steady], loss)[1]
+    assert (grad - want).norm() < 1e-4 * want.norm()
+
+
+def test_a_text_left_out_of_the_gradient_still_has_to_score_right(monkeypatch):
+    model, texts = make()
+    model.reset(0)
+    units, loss = ps.both_texts(np.arange(8))[:, :1], ps.ce_loss(texts.tokens)
+    out = [2]
+
+    def steady(rows, units, loss, pooled):
+        keep = ~np.isin(np.arange(len(units)), out)
+        return keep, model.reference(rows, units[keep], loss, pooled)[1]
+
+    monkeypatch.setattr(model, "_steady", steady)
+    real, victim = ps.collate, int(units[2, 0])
+
+    def planted(defect):
+        def collate(rows, items, *a):
+            batch, at = real(rows, items, *a), 0
+            for i, _ in items:
+                n = int(ps.packed_tokens(rows, np.array([i]))[0])
+                if i == victim:
+                    defect(batch, slice(at + 2, at + n))
+                at += n
+            return batch
+        monkeypatch.setattr(ps, "collate", collate)
+
+    def ids(batch, span):
+        batch.input_ids[0, span] = (batch.input_ids[0, span] + 7) % 97
+
+    def gradient_only(batch, span):
+        batch.positions[0, span] += 1
+
+    planted(ids)
+    with pytest.raises(ps.GateRefused) as refusal:
+        model.gate(texts.rows, units, loss)
+    assert refusal.value.args[0]["tried_with_steady_gradient"]["fused"]["max_error"] > 0.03
+    # What the scores do not show is out with it, so few may be out.
+    planted(gradient_only)
+    model.limits = ps.GateLimits(mean_nats=1.0, max_nats=1.0, grad_error=1e-3)
+    got = model.gate(texts.rows, units, loss)
+    assert got["units"] == 7 and got["unsteady_units"] == 1
+    assert got["tried"]["fused"]["grad_error"] > 1e-3 > got["tried_with_steady_gradient"]["fused"]["grad_error"]
+    out[:] = [2, 3, 4]
+    with pytest.raises(ps.GateRefused):
+        model.gate(texts.rows, units, loss)
 
 
 def test_calibration_recovers_a_logit():
@@ -237,7 +336,28 @@ def test_a_refused_arm_does_not_stop_the_others(monkeypatch):
     assert set(got["picks"]) == set(got["calibration"]) == {"ce", "classifier"}
     assert got["refused"] == {"dpo": {"mode": None}}
     states = ps.PairRun(model, texts, 1, run.gates).train(pairs, got["picks"])
-    assert set(ps.score_texts(model, texts.rows, np.arange(4), states)) == {"ce_a", "ce_b", "ce", "classifier"}
+    modes = {arm: gate["mode"] for arm, gate in run.gates.items()}
+    got = ps.score_texts(model, texts.rows, np.arange(4), states, modes)
+    assert set(got) == {"ce_a", "ce_b", "ce", "classifier"}
+
+
+def test_every_arm_is_scored_in_the_mode_its_gate_took():
+    model, texts = make(epochs=1, lrs=(1e-3,), betas=(20.0,))
+    pairs, read = np.arange(24), np.arange(48, 72)
+    gates = {"ce": {"mode": "plain"}, "dpo": {"mode": "fp32_sums"}, "classifier": {"mode": "fused"}}
+    run = ps.PairRun(model, texts, 0, gates)
+    picks = {arm: {"lr": 1e-3, "epochs": 1, "beta": 20.0} for arm in ps.ARMS}
+    states = run.train(pairs, picks)
+    seen, real = [], model.read
+    model.read = lambda rows, t, pooled=False: (seen.append((model.mode, pooled)), real(rows, t, pooled))[1]
+    got = ps.score_texts(model, texts.rows, read, states, {arm: g["mode"] for arm, g in gates.items()}, 20.0)
+    # The dpo arm's reference is the ce models as dpo trained against them.
+    assert seen == [("plain", False)] * 2 + [("fp32_sums", False)] * 4 + [("fused", True)]
+    for name, mode in (("ce_a", "plain"), ("ce_b", "plain")):
+        model.use(mode)
+        model.load(states[name])
+        assert np.array_equal(got[name], real(texts.rows, read) / texts.tokens[read])
+    assert np.allclose(got["dpo"], got["ce"] + got["residual_a"] - got["residual_b"], atol=1e-5)
 
 
 def test_a_smaller_share_is_part_of_a_larger_one():
@@ -247,65 +367,124 @@ def test_a_smaller_share_is_part_of_a_larger_one():
     assert parts[0] < parts[1] < parts[2] == set(range(24)) and [len(p) for p in parts] == [6, 12, 24]
 
 
-def test_the_grid_runs_blocks_in_order_on_free_cards_and_only_what_is_left(tmp_path, monkeypatch, capsys):
-    """A stand-in for 'run' writes scores. The grid deals the jobs out, stops on a failure and goes on from there."""
-    worker = tmp_path / "worker.py"
-    worker.write_text(
-        "import json, os, sys\n"
-        "from pathlib import Path\n"
-        "from myron.recipes import pair_specialist_cli as c\n"
-        "a = c._parser().parse_args(sys.argv[1:])\n"
-        "fold, seed, search = a.folds[0], a.seeds[0], a.out / f'fold_{a.folds[0]}_search.json'\n"
-        "open(a.out / 'cards', 'a').write(os.environ['CUDA_VISIBLE_DEVICES'])\n"
-        "s = {'settings': c._settings(a, a.model, a.pairs, a.arms, a.share)}\n"
-        "assert search.exists() or not (a.out / f'{fold}_searching').exists()\n"
-        "(a.out / f'{fold}_searching').touch()\n"
-        "if fold == '1' and not (a.out / 'again').exists():\n"
-        "    (a.out / 'again').touch(); (a.out / '1_searching').unlink(); sys.exit(3)\n"
-        "if not search.exists():\n"
-        "    c._write(search, json.dumps({**s, 'refused': {'dpo': 1} if fold == '2' else {}}))\n"
-        "rows = [{'pair': f'{fold}-{i}', 'component': i, 'fold': fold, 'side': side, 'seed': int(seed),\n"
-        "         'ce': float(side == 'a'), 'length': 0.0} for i in range(4) for side in 'ab']\n"
-        "c._write(a.out / f'fold_{fold}_seed_{seed}.scores.jsonl', ''.join(json.dumps(r) + '\\n' for r in rows))\n"
-        "c._write(a.out / f'fold_{fold}_seed_{seed}.json', json.dumps(s))\n"
-    )
-    real, begun, seen = pair_specialist_cli.subprocess.Popen, [], []
+GRID_WORKER = """
+import json, os, sys
+from pathlib import Path
+from myron.recipes import pair_specialist_cli as c
+c._base_identity = lambda model: json.loads(os.environ["IDENTITY"])
+a = c._parser().parse_args(sys.argv[1:])
+fold, seed, search = a.folds[0], a.seeds[0], a.out / f"fold_{a.folds[0]}_search.json"
+open(a.out / "cards", "a").write(os.environ["CUDA_VISIBLE_DEVICES"])
+s = {"settings": c._settings(a, a.model, a.pairs, a.arms, a.share)}
+assert search.exists() or not (a.out / f"{fold}_searching").exists()
+(a.out / f"{fold}_searching").touch()
+if fold == os.environ.get("FAILS") and not (a.out / "again").exists():
+    (a.out / "again").touch(); (a.out / f"{fold}_searching").unlink(); sys.exit(3)
+gates = {"ce": {"mode": "fused", "units": 30, "unsteady_units": 2 if fold == "2" else 0}}
+if not search.exists():
+    c._write(search, json.dumps({**s, "refused": {"dpo": 1} if fold == "2" else {}, "gates": gates}))
+rows = [{"pair": f"{fold}-{i}", "component": i, "fold": fold, "side": side, "seed": int(seed),
+         "ce": float(side == "a") + len(a.arms), "length": 0.0} for i in range(4) for side in "ab"]
+c._write(a.out / f"fold_{fold}_seed_{seed}.scores.jsonl", "".join(json.dumps(r) + "\\n" for r in rows))
+c._write(a.out / f"fold_{fold}_seed_{seed}.json", json.dumps(s))
+"""
+
+
+@pytest.fixture
+def grid(tmp_path, monkeypatch, capsys):
+    """'grid' on two cards, with a stand-in for 'run' that writes scores. `begun` lists the jobs it started."""
+    (tmp_path / "worker.py").write_text(GRID_WORKER)
+    real, begun = pair_specialist_cli.subprocess.Popen, []
+    identity = {"start": [96, 10], "weights_sha256": "1"}
 
     def popen(command, **kw):
         begun.append([command[command.index(k) + 1] for k in ("--pairs", "--model", "--arms", "--folds", "--seeds")])
-        if (tmp_path / "grid" / "grid.json").exists():
-            seen.append(set(json.loads((tmp_path / "grid" / "grid.json").read_text())["cells"]))
-        return real([command[0], str(worker), *command[4:]], **kw)
+        kw["env"]["IDENTITY"] = json.dumps(identity)
+        return real([command[0], str(tmp_path / "worker.py"), *command[4:]], **kw)
 
     monkeypatch.setattr(pair_specialist_cli.subprocess, "Popen", popen)
+    monkeypatch.setattr(pair_specialist_cli, "_base_identity", lambda model: dict(identity), raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
     files = [tmp_path / f"{name}.jsonl" for name in ("one", "two")]
     for f in files:
         f.write_text("".join(json.dumps(r) + "\n" for r in make_pairs()))
-    both = ",".join(map(str, files))
-    command = ["grid", "--block", str(files[0]), "x/small", "ce,dpo", "1", "--block", both, "x/large", "ce", "1,0.5",
-               "--seeds", "17,29", "--out", str(tmp_path / "grid"), "--max-text-tokens", "288"]
-    assert cli([*command, "--dry-run"]) == 0
-    jobs = json.loads(capsys.readouterr().out)
+    out = tmp_path / "grid"
+
+    def run(*blocks, seeds="17", **options):
+        command = ["grid", "--seeds", seeds, "--out", str(out), "--max-text-tokens", "288"]
+        for pairs, *rest in blocks:
+            command += ["--block", ",".join(str(files[i]) for i in pairs), *rest]
+        for k, v in options.items():
+            command += [f"--{k.replace('_', '-')}", *([] if v is True else [v])]
+        begun.clear()
+        capsys.readouterr()
+        assert cli(command) == 0
+        printed = capsys.readouterr()
+        run.said = printed.err
+        return json.loads(printed.out[printed.out.index("{\n"):])
+
+    run.begun, run.out, run.identity, run.said = begun, out, identity, ""
+    run.report = lambda: json.loads((out / "grid.json").read_text())
+    return run
+
+
+def test_the_grid_runs_blocks_in_order_on_free_cards_and_only_what_is_left(grid, monkeypatch):
+    monkeypatch.setenv("FAILS", "1")
+    seen, real = [], pair_specialist_cli.subprocess.Popen
+    monkeypatch.setattr(pair_specialist_cli.subprocess, "Popen", lambda *a, **kw: (
+        seen.append(set(grid.report()["cells"]) if (grid.out / "grid.json").exists() else set()), real(*a, **kw))[1])
+    blocks = [(0,), "x/small", "ce,dpo", "1"], [(0, 1), "x/large", "ce", "1,0.5"]
+    jobs = grid(*blocks, seeds="17,29", dry_run=True)
     cells = [c[c.index("--out") + 1] for c in jobs["commands"]]
     assert len(set(cells)) == 5 and cells == [c for c in dict.fromkeys(cells) for _ in range(6)]  # Cell by cell.
     assert jobs["jobs"] == 5 * 6 and all("288" in c for c in jobs["commands"])
     with pytest.raises(RuntimeError, match="10 of 30"):
-        cli(command)
+        grid(*blocks, seeds="17,29")
+    begun = grid.begun
     assert begun[0][1:] == ["x/small", "ce,dpo", "0", "17"] and {b[1] for b in begun[-6:]} == {"x/large"}
-    begun.clear()
-    assert cli(command) == 0
+    grid(*blocks, seeds="17,29")
     assert len(begun) == 10 and {b[3] for b in begun} == {"1"}
     assert any("one/small/share_1/ce+dpo" in s and len(s) < 5 for s in seen)  # There before the others ended.
-    assert {c for f in (tmp_path / "grid").glob("*/*/*/*/cards") for c in f.read_text()} == {"2", "3"}
-    grid = json.loads((tmp_path / "grid" / "grid.json").read_text())
-    assert set(grid["cells"]) == {"one/small/share_1/ce+dpo", *(
+    assert {c for f in grid.out.glob("*/*/*/*/cards") for c in f.read_text()} == {"2", "3"}
+    report = grid.report()
+    assert set(report["cells"]) == {"one/small/share_1/ce+dpo", *(
         f"{d}/large/share_{s}/ce" for d in ("one", "two") for s in ("1", "0.5"))}
-    assert len(grid["refused"]) == 5 and grid["cells"]["two/large/share_1/ce"]["ce"]["auc"] == 1.0
-    rows = [json.loads(x) for x in (tmp_path / "grid" / "one" / "out_of_fold.jsonl").read_text().splitlines()]
-    assert len(rows) == 24 and rows[0]["small/1/ce"] == 1.0 and "large/0.5/length" in rows[0]
+    assert len(report["refused"]) == 5 and report["cells"]["two/large/share_1/ce"]["ce"]["auc"] == 1.0
+    # What a gate left out of its gradient is in the summary of the grid too.
+    assert len(report["unsteady_units"]) == 5
+    assert all(got == {"ce": "2 of 32"} for got in report["unsteady_units"].values())
+    rows = [json.loads(x) for x in (grid.out / "one" / "out_of_fold.jsonl").read_text().splitlines()]
+    assert len(rows) == 24 and rows[0]["small/1/ce+dpo/ce"] == 3.0 and "large/0.5/ce/length" in rows[0]
     with pytest.raises(ValueError, match="other settings"):
-        cli([*command, "--anchor", "2"])
+        grid(*blocks, seeds="17,29", anchor="2")
+
+
+def test_blocks_that_differ_in_their_arms_keep_their_own_columns(grid):
+    grid([(0,), "x/m", "ce", "1"], [(0,), "x/m", "ce,classifier", "1"])
+    row = json.loads((grid.out / "one" / "out_of_fold.jsonl").read_text().splitlines()[0])
+    assert row["m/1/ce/ce"] == 2.0 and row["m/1/ce+classifier/ce"] == 3.0
+
+
+@pytest.mark.parametrize("change", ({"start": [96]}, {"weights_sha256": "2"}))
+def test_a_cell_from_another_base_model_does_not_count_as_finished(grid, change):
+    block = [(0,), "x/m", "ce", "1"]
+    grid(block)
+    assert grid(block)["jobs"] == 0
+    grid.identity.update(change)
+    with pytest.raises(ValueError, match="other settings"):
+        grid(block)
+
+
+def test_a_cell_that_cannot_be_combined_does_not_stop_the_others(grid):
+    grid([(0,), "x/m", "ce", "1"])
+    with pytest.raises(RuntimeError, match="1 cells? .*one/m/share_1/ce.*same seeds"):
+        grid([(0,), "x/m", "ce", "1"], [(1,), "x/other", "ce", "1"], seeds="17,29", folds="0")
+    assert len(list((grid.out / "two").glob("other/share_1/ce/fold_0_seed_*.scores.jsonl"))) == 2
+    assert "two/other/share_1/ce" in grid.report()["cells"]
+    # And so with a cell whose jobs were all done before.
+    with pytest.raises(RuntimeError, match="same seeds"):
+        grid([(0,), "x/m", "ce", "1"], [(1,), "x/third", "ce", "1"], seeds="17,29", folds="0")
+    assert "two/third/share_1/ce" in grid.report()["cells"]
 
 
 def test_figures_and_splits():
@@ -356,7 +535,11 @@ def test_run_combine_and_score(tmp_path, monkeypatch, capsys, train):
         assert len(rates) >= 2 and any("curve" in r for r in rates)
     assert set(search["picks"]) == set(report["gates"]) == set(report["timing"]) == set(ps.ARMS)
     capsys.readouterr()
-    assert cli(command) == 0 and json.loads(capsys.readouterr().out)["done"] == []  # Finished folds stay.
+    assert cli(command) == 0 and json.loads(capsys.readouterr().out) == {"done": []}  # Finished folds stay.
+    # Weights that were not kept then are not there now, and the command says so.
+    assert cli([*command, "--save"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"done": [], "finished_without_weights": [
+        f"fold_{f}_seed_0" for f in range(3)]}
     with pytest.raises(ValueError, match="other settings"):
         cli([*command, "--anchor", "2"])
     assert cli(["combine", "--out", str(out), "--draws", "20"]) == 0
@@ -367,13 +550,32 @@ def test_run_combine_and_score(tmp_path, monkeypatch, capsys, train):
     with pytest.raises(ValueError, match="other settings"):
         cli([*command, "--share", "0.5"])
     assert all(got["ensemble"][k]["log_loss"] < 0.65 and got["ensemble"][k]["accuracy"] > 0.65 for k in ps.ARMS)
-    # Kept weights give a single text the score that the run gave it.
+    # Kept weights give a single text the score that the run gave it, in the mode the gate took. A forward pass with an
+    # FP8 backward is the one without, so a machine that lacks FP8 scores as the run did.
     assert cli([*command, "--folds", "1", "--save", "--out", str(tmp_path / "kept")]) == 0
+    capsys.readouterr()
+    assert cli([*command, "--folds", "1", "--save", "--out", str(tmp_path / "kept")]) == 0
+    assert "finished_without_weights" not in json.loads(capsys.readouterr().out)
+    settings = tmp_path / "kept" / "fold_1_seed_0" / "pair_specialist.json"
+    kept = json.loads(settings.read_text())
+    assert kept["modes"] == {arm: gate["mode"] for arm, gate in report["gates"].items()}
+    if train == "lora":
+        settings.write_text(json.dumps(kept | {"modes": {"ce": "plain", "dpo": "fp8_sums", "classifier": "fp8"}}))
+    read, modes = ps.PairModel.read, []
+    monkeypatch.setattr(ps.PairModel, "read", lambda self, *a, **k: (modes.append(self.mode), read(self, *a, **k))[1])
     (tmp_path / "texts.jsonl").write_text(json.dumps({"id": 7, "text": records[2]["a"]}) + "\n")
     assert cli(["score", "--run", str(tmp_path / "kept" / "fold_1_seed_0"), "--texts", str(tmp_path / "texts.jsonl"),
                 "--out", str(tmp_path / "scores.jsonl")]) == 0
     one = json.loads((tmp_path / "scores.jsonl").read_text())
     same = next(x for x in lines if x["pair"] == records[2]["pair"] and x["side"] == "a")
     assert one["id"] == 7
+    assert modes == (["plain"] * 2 + ["fp32_sums"] * 4 + ["fused"] if train == "lora" else ["plain"] * 5)
     for k in ("ce", "dpo", "dpo_logit", "classifier"):
         assert one[k] == pytest.approx(same[k], abs=1e-3)
+    # Other weights at the same place are another model.
+    config = tiny().model.config
+    torch.manual_seed(11)
+    transformers.AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path / "base")
+    pair_specialist_cli._base_identity.cache_clear()  # Every command has its own.
+    with pytest.raises(ValueError, match="other settings"):
+        cli(command)

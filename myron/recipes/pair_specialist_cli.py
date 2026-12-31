@@ -4,6 +4,7 @@ shares of the data, combine the seeds, and score texts."""
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -117,13 +119,40 @@ CONFIG = ("train", "rank", "max_text_tokens", "max_tokens", "margin", "anchor", 
           "betas")
 
 
+@functools.lru_cache
+def _base_identity(model: str) -> dict[str, Any]:
+    """What the scores depend on besides the name: the start of every text, and a SHA-256 of the model's config.json and
+    of every byte of its safetensors files. Sizes and headers would not tell a model from another one of its shape."""
+    from transformers import AutoTokenizer
+
+    from myron.recipes.pair_specialist import start_tokens
+
+    home = Path(model)
+    if not home.is_dir():
+        from huggingface_hub import snapshot_download
+
+        home = Path(snapshot_download(model, allow_patterns=["config.json", "*.safetensors"]))
+    files = sorted(home.glob("*.safetensors"))
+    if not files:
+        raise ValueError(f"{model} has no safetensors files")
+
+    def digest(path: Path) -> str:
+        with path.open("rb") as f:
+            return f"{path.name} {hashlib.file_digest(f, 'sha256').hexdigest()}"
+
+    with ThreadPoolExecutor(8) as pool:
+        every = "\n".join(pool.map(digest, [home / "config.json", *files]))
+    return {"start": start_tokens(AutoTokenizer.from_pretrained(model)),
+            "weights_sha256": hashlib.sha256(every.encode()).hexdigest()}
+
+
 def _settings(args: argparse.Namespace, model: str, pairs: Path, arms: Sequence[str], share: float) -> dict[str, Any]:
     """What must be the same for finished files to count."""
     from myron.recipes.pair_specialist import PairConfig
 
     config = PairConfig(arms=tuple(arms), **{k: getattr(args, k) for k in CONFIG})
-    return {"model": str(model), "share": share, "config": json.loads(json.dumps(asdict(config))),
-            "pairs_sha256": hashlib.sha256(pairs.read_bytes()).hexdigest()}
+    return {"model": str(model), **_base_identity(str(model)), "share": share,
+            "config": json.loads(json.dumps(asdict(config))), "pairs_sha256": hashlib.sha256(pairs.read_bytes()).hexdigest()}
 
 
 def _finished(path: Path, settings: dict[str, Any]) -> dict[str, Any] | None:
@@ -131,18 +160,29 @@ def _finished(path: Path, settings: dict[str, Any]) -> dict[str, Any] | None:
         return None
     got = json.loads(path.read_text(encoding="utf-8"))
     if any(got["settings"].get(k) != v for k, v in settings.items()):
-        raise ValueError(f"{path} is from other settings or pairs; use another --out")
+        raise ValueError(f"{path} is from other settings, pairs or model weights; use another --out")
     return got
+
+
+def _without_weights(finished: Sequence[Path]) -> dict[str, Any]:
+    """For --save: which finished runs kept none. They do not run again, and the caller has to know."""
+    names = [str(p.with_suffix("")) for p in finished if not (p.with_suffix("") / "pair_specialist.json").exists()]
+    if names:
+        print("These finished without --save and are not trained again, so they have no weights. Use another --out to "
+              f"keep them: {', '.join(names)}", file=sys.stderr, flush=True)
+    return {"finished_without_weights": [Path(n).name for n in names]} if names else {}
 
 
 def _grid(args: argparse.Namespace) -> dict[str, Any]:
     """A job is one seed of one fold. The first seed's job searches, and the other seeds wait for what it found.
 
     A free card takes the first job that can start, so a later block fills the cards that an earlier one leaves idle.
-    A cell is one block's model, share and pairs. When its last job ends, its scores and grid.json are written."""
+    A cell is one block's model, arms, share and pairs. When its last job ends, its scores and grid.json are written.
+    A job or a cell that fails does not stop the others. The command fails at its end."""
     import time
 
     cells: dict[Path, dict[str, Any]] = {}
+    finished: list[Path] = []
     jobs: list[dict[str, Any]] = []
     passed = [x for k in CONFIG if (v := getattr(args, k)) != ()
               for x in (f"--{k.replace('_', '-')}", ",".join(map(str, v)) if isinstance(v, tuple) else str(v))]
@@ -157,7 +197,7 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
                         raise ValueError(f"two cells have the directory {home}")
                     folds = args.folds or tuple(sorted({str(r["fold"]) for r in _jsonl(path)}))
                     settings = _settings(args, model, path, _words(arms), share)
-                    cells[home] = {"pairs": path.stem, "name": f"{Path(model).name}/{share:g}", "left": 0,
+                    cells[home] = {"pairs": path.stem, "name": f"{Path(model).name}/{share:g}/{kind}", "left": 0,
                                    "scored": any(f != FULL for f in folds)}
                     command = [sys.executable, "-m", "myron.cli", "pair-specialist", "run", "--model", model,
                                "--pairs", str(path), "--arms", arms, "--share", str(share), "--out", str(home), *passed]
@@ -167,6 +207,7 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
                         _finished(search, settings)
                         for n, seed in enumerate(args.seeds):
                             if _finished(home / f"fold_{fold}_seed_{seed}.json", settings) is not None:
+                                finished.append(home / f"fold_{fold}_seed_{seed}.json")
                                 continue
                             cells[home]["left"] += 1
                             (rest if n else begin).append({
@@ -180,16 +221,26 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
                             rest.remove(job)
                             begin.append(job)
                     jobs += [{**j, "searches": True} for j in begin] + [{**j, "searches": False} for j in rest]
+    said = _without_weights(finished) if args.save else {}
     if args.dry_run:
-        return {"jobs": len(jobs), "commands": [j["command"] for j in jobs]}
+        return {"jobs": len(jobs), "commands": [j["command"] for j in jobs], **said}
     cards = _free_cards()
     if not cards:
         raise RuntimeError("no card is free")
     count, waiting, running, failed = len(jobs), jobs, {}, []
-    report: dict[str, Any] = {"cells": {}, "refused": {}}
+    report: dict[str, Any] = {"cells": {}, "refused": {}, "unsteady_units": {}}
+    broken: dict[str, str] = {}
+
+    def finish(home: Path) -> None:
+        try:
+            _finish_cell(args.out, home, cells[home], report)
+        except Exception as exc:  # Of any kind: the other cells do not depend on this one.
+            broken[str(home)] = f"{type(exc).__name__}: {exc}"
+            print(json.dumps({"cell": str(home), "error": broken[str(home)]}), flush=True)
+
     for home, cell in cells.items():
         if not cell["left"]:
-            _finish_cell(args.out, home, cell, report)
+            finish(home)
     try:
         while waiting or running:
             for card in cards:
@@ -216,23 +267,32 @@ def _grid(args: argparse.Namespace) -> dict[str, Any]:
                                   "left": len(waiting) + len(running)}), flush=True)
             for home in dict.fromkeys(job["home"] for _, job, _ in ended):
                 if not cells[home]["left"]:
-                    _finish_cell(args.out, home, cells[home], report)
+                    finish(home)
             if not ended:
                 time.sleep(0.5)
     finally:
         for _, process in running.values():
             process.terminate()
+    problems = []
     if failed:
-        raise RuntimeError(f"{len(failed)} of {count} jobs failed; the same command runs only those again: {failed}")
-    return {"jobs": count, "cards": cards, "cells": report["cells"],
-            "refused": {k: sorted(v) for k, v in report["refused"].items()}}
+        problems.append(f"{len(failed)} of {count} jobs failed; the same command runs only those again: {failed}")
+    if broken:
+        problems.append(f"{len(broken)} cells have scores that could not be combined: {broken}")
+    if problems:
+        raise RuntimeError("; ".join(problems))
+    return {"jobs": count, "cards": cards, "cells": report["cells"], "unsteady_units": report["unsteady_units"],
+            "refused": {k: sorted(v) for k, v in report["refused"].items()}, **said}
 
 
 def _finish_cell(out: Path, home: Path, cell: dict[str, Any], report: dict[str, Any]) -> None:
     """Combine the seeds of a cell, add it to grid.json and to the scores of its pairs."""
     for f in sorted(home.glob("fold_*_search.json")):
-        if got := json.loads(f.read_text(encoding="utf-8"))["refused"]:
-            report["refused"][str(f)] = got
+        search = json.loads(f.read_text(encoding="utf-8"))
+        if search["refused"]:
+            report["refused"][str(f)] = search["refused"]
+        gates = {arm: (g["unsteady_units"], g["units"] + g["unsteady_units"]) for arm, g in search["gates"].items()}
+        if out_of := {arm: f"{n} of {m}" for arm, (n, m) in gates.items() if n}:  # out of the gradient check
+            report["unsteady_units"][str(f)] = out_of
     if cell["scored"]:
         _combine(argparse.Namespace(out=home, draws=1000))
         summary = json.loads((home / "summary.json").read_text(encoding="utf-8"))["ensemble"]
@@ -260,26 +320,26 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         encode_pairs,
         length_baseline,
         score_texts,
-        start_tokens,
         take_share,
     )
 
     if not 0 < args.share <= 1:
         raise ValueError("--share must be above 0 and at most 1")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    start = start_tokens(tokenizer)
-    settings = _settings(args, args.model, args.pairs, args.arms, args.share) | {"start": start}
+    settings = _settings(args, args.model, args.pairs, args.arms, args.share)
     config = PairConfig(**settings["config"])
-    texts = encode_pairs(_jsonl(args.pairs), tokenizer, start, config.max_text_tokens)
+    texts = encode_pairs(_jsonl(args.pairs), tokenizer, settings["start"], config.max_text_tokens)
     folds = np.array([str(r["fold"]) for r in texts.records])
     chosen = args.folds or tuple(sorted(set(folds)))
     if unknown := set(chosen) - set(folds) - {FULL}:
         raise ValueError(f"no pair is in folds {sorted(unknown)}")
     args.out.mkdir(parents=True, exist_ok=True)
-    model, done = None, []
+    model, done, finished = None, [], []
 
     for fold in chosen:
-        left = [int(s) for s in args.seeds if _finished(args.out / f"fold_{fold}_seed_{s}.json", settings) is None]
+        files = {int(s): args.out / f"fold_{fold}_seed_{s}.json" for s in args.seeds}
+        left = [s for s, path in files.items() if _finished(path, settings) is None]
+        finished += [path for s, path in files.items() if s not in left]
         if not left:
             continue
         model = model or _load(args.model, config)
@@ -299,9 +359,10 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             name = f"fold_{fold}_seed_{seed}"
             run = PairRun(model, texts, seed, search["gates"])
             states = run.train(train, search["picks"])
+            modes = {arm: gate["mode"] for arm, gate in run.gates.items()}
             if len(held):
                 picks, known = both_texts(held).reshape(-1), both_texts(train).reshape(-1)
-                got = score_texts(model, texts.rows, picks, states, beta)
+                got = score_texts(model, texts.rows, picks, states, modes, beta)
                 got |= {f"p_{arm}": 1 / (1 + np.exp(-(slope * got[arm] + shift)))
                         for arm, (slope, shift) in search["calibration"].items()}
                 got["length"] = length_baseline(texts.full_tokens[known], known % 2 == 0, texts.full_tokens[picks])
@@ -315,7 +376,8 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
                 kept.mkdir(exist_ok=True)
                 for arm, state in states.items():
                     save_file({f"{i:05d}": t.contiguous() for i, t in enumerate(state)}, kept / f"{arm}.safetensors")
-                _write(kept / "pair_specialist.json", json.dumps({**settings, "beta": beta}, indent=1) + "\n")
+                about = {**settings, "beta": beta, "modes": modes}
+                _write(kept / "pair_specialist.json", json.dumps(about, indent=1) + "\n")
             record = {
                 "settings": settings, "fold": fold, "seed": seed, "train_pairs": len(train), "held_pairs": len(held),
                 "picks": search["picks"], "refused": search["refused"], "gates": run.gates,
@@ -326,7 +388,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             _write(args.out / f"{name}.json", json.dumps(record, indent=1) + "\n")
             done.append(name)
             print(json.dumps({"done": name, "timing": record["timing"]}), flush=True)
-    return {"done": done}
+    return {"done": done, **(_without_weights(finished) if args.save else {})}
 
 
 def _speeds(timing: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
@@ -420,10 +482,12 @@ def _score(args: argparse.Namespace) -> dict[str, Any]:
     rows, full = encode_texts((r["text"] for r in records), AutoTokenizer.from_pretrained(base), kept["start"],
                               config.max_text_tokens)
     model = _load(base, config)
-    model.use(model.modes()[-1] if model.full else "fused")
     model.wrapped.model.eval()
+    # The mode of every arm's gate. FP8 is in the backward pass only, so a card without it scores the same.
+    same = {"fp8": "fused", "fp8_sums": "fp32_sums"}
+    modes = {arm: mode if mode in model.modes() else same[mode] for arm, mode in kept["modes"].items()}
     states = {f.stem: list(dict(sorted(load_file(f).items())).values()) for f in args.run.glob("*.safetensors")}
-    got = score_texts(model, rows, np.arange(len(records)), states, kept["beta"])
+    got = score_texts(model, rows, np.arange(len(records)), states, modes, kept["beta"])
     lines = ({"id": r["id"], "tokens": int(full[n]), "tokens_read": int(rows.target_tokens[n]),
               **{k: float(v[n]) for k, v in got.items()}} for n, r in enumerate(records))
     _write(args.out, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
