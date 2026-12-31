@@ -296,6 +296,17 @@ def test_an_older_export_without_pack_records_passes_with_a_warning(export, mark
         export.audit()
 
 
+def test_the_refusal_of_an_older_export_names_the_command_that_repairs_it(export):
+    export.finish()
+    export.rewrite_as_before()
+    with pytest.raises(ValueError, match=r"DONE\.json.*myron data mark"):
+        dg.assert_trainable_input(export.out)
+    export.mark()
+    dg.assert_trainable_input(export.out)
+    assert export.readable()
+    export.audit()
+
+
 def test_a_repeated_run_moves_an_older_export_to_the_new_layout(export):
     export.finish()
     export.rewrite_as_before()
@@ -706,6 +717,62 @@ def test_an_incomplete_build_is_not_grafted(tmp_path):
     with pytest.raises(ValueError, match=f"{shard.name}: {module}.weight"):
         glimmer.graft_vision(tmp_path / "language", tmp_path / "vision", tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+@pytest.fixture(params=[True, False], ids=["index", "no index"])
+def split(request):
+    """Split the one file of a release or a build into three, one tensor in each but the first, with an index or without:
+    `hf download` takes the files in the order of their names, and the index comes after the shards."""
+
+    def write(shard: Path) -> list[Path]:
+        root, ck = shard.parent, glimmer.Checkpoint(shard.parent)
+        rows = [(name, ck.dtype(name), ck.shape(name), np.array(ck.raw(name))) for name in ck.tensors]
+        shard.unlink()
+        parts = {root / f"model-0000{i + 1}-of-00003.safetensors": part for i, part in enumerate([rows[:-2], rows[-2:-1], rows[-1:]])}
+        for path, part in parts.items():
+            glimmer.write_safetensors(path, part)
+        if request.param:
+            (root / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {row[0]: path.name for path, part in parts.items() for row in part}}))
+        return list(parts)
+
+    return write
+
+
+def test_a_release_without_all_of_its_shards_is_refused(tmp_path, split):
+    src, out = tmp_path / "src", tmp_path / "out"
+    shards = split(_glimmer_release(src))
+    glimmer.import_checkpoint(src, out, workers=1)
+    shards[2].rename(tmp_path / "later")  # only the norm, which an import copies
+    with pytest.raises(ValueError, match=f"{shards[2].name}.*download"):
+        glimmer.import_checkpoint(src, tmp_path / "again", workers=1)
+    with pytest.raises(ValueError, match=f"{shards[2].name}.*download"):
+        glimmer.verify(src, out)
+    assert not (tmp_path / "again").exists()
+    (tmp_path / "later").rename(shards[2])
+    assert glimmer.verify(src, out)["copied_tensors"] == 1
+
+
+def test_a_graft_needs_every_language_shard_and_only_the_vision_tensors_of_the_other_build(tmp_path, split):
+    norm = [(f"language_model.model.norm{i}.weight", "BF16", (4,), np.arange(4, dtype=np.uint16)) for i in range(2)]
+    language = split(_mlx_build(tmp_path / "language", norm))
+    vision = split(_mlx_build(tmp_path / "vision", norm))
+    for shard in vision[1:]:  # only the shard with the tower was downloaded
+        shard.unlink()
+    glimmer.graft_vision(tmp_path / "language", tmp_path / "vision", tmp_path / "out")
+    assert len(glimmer.Checkpoint(tmp_path / "out").tensors) == 3
+    language[1].unlink()
+    with pytest.raises(ValueError, match=f"{language[1].name}.*download"):
+        glimmer.graft_vision(tmp_path / "language", tmp_path / "vision", tmp_path / "again")
+
+
+def test_shards_merged_into_one_file_need_no_other(tmp_path):
+    shard = _glimmer_release(tmp_path / "src")
+    names = glimmer.Checkpoint(tmp_path / "src").tensors
+    shard.rename(tmp_path / "src" / "model.safetensors")
+    (tmp_path / "src" / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {name: f"model-0000{i % 2 + 1}-of-00002.safetensors" for i, name in enumerate(names)}}))
+    glimmer.import_checkpoint(tmp_path / "src", tmp_path / "out", workers=1)
 
 
 def _container(path: Path, header: dict, data: bytes, padding: int = 0) -> None:

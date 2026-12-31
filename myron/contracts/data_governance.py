@@ -620,7 +620,8 @@ def verify_topk_shard_dir(
             if entry.is_symlink():
                 errors.append(f"Symlink not permitted in shard directory: {entry.name}")
             elif entry.is_file() and entry.name not in expected_files:
-                errors.append(f"Unlisted extra file in shard directory: {entry.name}")
+                hint = "" if entry.name.endswith((".safetensors", ".npz")) else " (`myron data mark` lists it in the manifest)"
+                errors.append(f"Unlisted extra file in shard directory: {entry.name}{hint}")
     except (KeyError, TypeError, ValueError, OSError) as exc:
         errors.append(f"Invalid shard_manifest.json: {exc}")
     return (len(errors) == 0), errors

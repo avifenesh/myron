@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -124,6 +125,22 @@ class Checkpoint:
 
     def shape(self, name):
         return self.tensors[name][2]
+
+
+def _require_every_shard(ck):
+    """Refuse a directory that a stopped download left without some of its shards.
+
+    The other files tell: model-00001-of-00003 is one of three. The index can be missing too, because it comes after them.
+    """
+    names = {path.name for path in ck.root.glob("*.safetensors")}
+    for name in sorted(names):
+        if part := re.fullmatch(r"(.*?)(\d+)(-of-(\d+)\.safetensors)", name):
+            head, number, tail, total = part.groups()
+            shards = [f"{head}{i:0{len(number)}d}{tail}" for i in range(int(total) + 1)]
+            shards = shards[:-1] if shards[0] in names else shards[1:]  # a few releases count from zero
+            if missing := [shard for shard in shards if shard not in names]:
+                raise ValueError(f"{ck.root}: {len(missing)} of {int(total)} shards are missing, the first is {missing[0]}. "
+                                 "Is the download complete?")
 
 
 def _header(rows):
@@ -370,6 +387,7 @@ def import_checkpoint(src, out, *, group=128, dtype="bf16", refit=True, workers=
     if marker.get("quant_method") != "fractional_q4":
         raise ValueError("config.json does not mark a fractional_q4 checkpoint")
     ck = Checkpoint(src)
+    _require_every_shard(ck)
     found, owned = modules(ck)
     if not found:
         raise ValueError("no packed modules in the checkpoint")
@@ -488,6 +506,7 @@ def verify(src, out, *, workers=8):
     quant = config["quantization"]
     dtype = {v: k for k, v in STORE.items()}
     ck, got = Checkpoint(src), Checkpoint(out)
+    _require_every_shard(ck)
     found, owned = modules(ck)
     model_type = config.get("model_type", "")
     seen, kinds = set(), {}
@@ -660,6 +679,7 @@ def graft_vision(language, vision, out, *, shard_bytes=5 << 30, language_id=None
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise FileExistsError(f"{out} is not an empty directory")
     base, donor = Checkpoint(language), Checkpoint(vision)
+    _require_every_shard(base)  # of the other build, only the vision tensors are used, and they are compared below
     config = json.loads((language / "config.json").read_text())
     other = json.loads((vision / "config.json").read_text())
     ours, _ = _vision_layout(base, _quantization(config), "language build")
