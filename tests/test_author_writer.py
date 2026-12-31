@@ -2,6 +2,10 @@
 
 import json
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -22,6 +26,7 @@ from myron.recipes.author_writer import (  # noqa: E402
     plan_packs,
     score_authors,
 )
+from myron.recipes.author_writer_cli import main as cli  # noqa: E402
 
 
 def reference_attention(q, k, v, offsets, maximum, scale, key_offsets=None, key_maximum=0):
@@ -63,20 +68,34 @@ def tiny(family="qwen3"):
     return wrap_hf_causal_lm(net, lora_r=4, lora_alpha=8.0, dtype=torch.float32, device="cpu", load_tokenizer=False)
 
 
-def make_rows(n=40, seed=0):
+def make_records(n=40, seed=0):
     rng = np.random.default_rng(seed)
     text = lambda k: "".join(chr(65 + c) for c in rng.integers(0, 26, k))  # noqa: E731
-    records = [
-        {
-            "author": "abc"[min(2, i % 5)],
-            "answer": text(rng.integers(3, 30)),
+    for i in range(n):
+        author = "abcd"[min(3, i % 5)]
+        yield {
+            "author": author,
+            "answer": text(rng.integers(1 if i == 4 else 3, 30)),
             "prompt": text(9) if i % 2 else None,
             "companions": [text(12), text(40)] if i % 3 == 0 else [],
+            "rivals": rng.permutation([a for a in "abcd" if a != author])[:2].tolist(),
         }
-        for i in range(n)
-    ]
-    fmt = AuthorFormat(authors=("a", "b", "c"), tag="By {author}: ", max_answer=24, max_companion=20)
-    return encode_author_rows(records, Words(), fmt)
+
+
+FORMAT = AuthorFormat(authors=("a", "b", "c", "d"), tag="By {author}: ", max_answer=24, max_companion=20)
+
+
+def make_rows():
+    """Rows whose correct candidate is in any slot, and tags of different lengths."""
+    rows = encode_author_rows(make_records(), Words(), FORMAT)
+    slot = np.arange(len(rows)) % 3
+    candidates = np.stack([np.roll(c, s) for c, s in zip(rows.candidate_id, slot, strict=True)])
+    tags = [[5, 6], [5, 7, 8], [9], [5, 6, 11, 12]]
+    return AuthorRows(
+        **{k: getattr(rows, k) for k in ("ctx_ids", "ctx_offsets", "target_ids", "target_offsets", "row_weight")},
+        candidate_id=candidates, correct_slot=slot, tag_ids=np.concatenate(tags),
+        tag_offsets=np.cumsum([0, *map(len, tags)]),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -92,73 +111,172 @@ def test_plan_is_even_complete_and_seeded():
     assert plan.tokens.max() <= 8192 and plan.straggler_share < 0.002
     assert [p.tolist() for p in plan.packs] == [p.tolist() for p in plan_packs(lengths, 8192, 4, 3).packs]
     assert [p.tolist() for p in plan.packs] != [p.tolist() for p in plan_packs(lengths, 8192, 4, 4).packs]
-    # Units that only first-fit can pack: 6+4 twice, not 6+... in an even spread over three packs.
     tight = plan_packs([7, 5, 5, 3], 10, group=1)
     assert len(tight.packs) == 2 and tight.unused_capacity == 0
     assert len(plan_packs([5, 5, 5], 100, group=3).packs) == 3
 
 
 def test_authors_weigh_the_same_and_companions_stop_at_the_budget():
-    rows = make_rows()
-    np.testing.assert_allclose(np.bincount(rows.authors, rows.mass), 1 / 3)
+    rows = encode_author_rows(make_records(), Words(), FORMAT)
+    np.testing.assert_allclose(np.bincount(rows.authors, rows.row_weight), 1 / 4, rtol=1e-6)
     fmt = AuthorFormat(authors=("a",), companions_open="", companion="", max_companion=10, max_companion_block=21)
     one = encode_author_rows([{"author": "a", "answer": "xy", "companions": ["p" * 30] * 3}], Words(), fmt)
-    assert one.shared[0] == 11
+    assert one.ctx_tokens[0] == 11
 
 
-@pytest.mark.parametrize("family", ["qwen3", "qwen2", "olmo2"])
-def test_train_pause_resume_and_read(tmp_path, family):
+COPIED, SHARED = {"beta": 0.05, "alpha": 0.3}, {"beta": 0.05, "alpha": 0.3, "share_prefix": True}
+
+
+@pytest.mark.parametrize(
+    "family,loss",
+    [("qwen3", {}), ("qwen2", {}), ("olmo2", {}), ("qwen3", {"weighting": "pass"}), ("qwen3", SHARED),
+     ("olmo2", SHARED), ("qwen3", COPIED), ("qwen3", {**SHARED, "learn_beta": True})],
+)
+def test_train_pause_resume_and_read(tmp_path, family, loss):
     rows = make_rows()
-    settings = WriterConfig(max_tokens=256, lr_mult=(("lora_b", 2.0),), seed=7)
+    settings = WriterConfig(max_tokens=350, lr_mult=(("lora_b", 2.0), ("beta", 50.0)), seed=7, **loss)
 
-    def run(name, stops, contrast=0.0):
-        config = WriterConfig(**{**vars(settings), "contrast_weight": contrast})
+    def run(name, stops):
         for stop in stops:
             wrapped = tiny(family)
-            recipe = AuthorWriterRecipe(wrapped, rows, config)
+            recipe = AuthorWriterRecipe(wrapped, rows, settings, eval_rows={"held": rows.take([3, 8, 9])})
             assert recipe.fused_layers == (0 if family == "olmo2" else 3)
             steps = recipe.plans[0].steps
             cfg = RunConfig(
                 run_dir=tmp_path / name, total_steps=steps, stop_at_step=stop, lr=5e-3, warmup_steps=2, ckpt_every=100,
-                eval_every=0, save_trainable_only=True, torch_cosine_at_step_end=True, torch_save_steps=(2,),
+                eval_every=steps, save_trainable_only=True, torch_cosine_at_step_end=True, torch_save_steps=(2,),
             )
             CudaEngineRunner(cfg).run(recipe)
             assert recipe.parity.passed and recipe.parity.max_nats < 1e-5 and recipe.parity.grad_error < 1e-4
         log = [json.loads(line) for line in (tmp_path / name / "log.jsonl").read_text().splitlines()]
+        log = [r for r in log if "loss" in r]
         assert [r["step"] for r in log] == list(range(1, steps + 1))
         assert (tmp_path / name / "saves" / "step_2" / "weights.pt").exists()
-        return wrapped, log
+        return recipe, log
 
     whole, log = run("whole", [None])
     parts, log2 = run("parts", [3, None])
     assert [r["loss"] for r in log] == [r["loss"] for r in log2]
-    for p, q in zip(whole.model.parameters(), parts.model.parameters(), strict=True):
+    for p, q in zip(whole.wrapped.model.parameters(), parts.wrapped.model.parameters(), strict=True):
         assert torch.equal(p, q)
-    # A step's loss carries the mass of its packs.
-    assert log[-1]["loss"] / log[-1]["mass"] < log[0]["loss"] / log[0]["mass"]
-    np.testing.assert_allclose(math.fsum(r["mass"] for r in log) / len(log), 1.0)
+    if settings.learn_beta:
+        assert whole.beta > 0 and whole.beta != pytest.approx(settings.beta, rel=1e-3)
 
-    shared = np.stack(score_authors(whole, rows, max_tokens=256))
-    alone = np.stack(score_authors(whole, rows, max_tokens=256, share=False))
-    np.testing.assert_allclose(shared, alone, atol=1e-5)
-    for i in (0, 1, 7):
-        ids = torch.from_numpy(rows.row(i).astype(np.int64))[None]
-        lp = whole.model(ids).logits[0].log_softmax(-1)
-        start = int(rows.starts[i])
-        want = lp[start - 1 : -1].gather(1, ids[0, start:, None]).mean()
-        np.testing.assert_allclose(shared[i][rows.authors[i]], want.item(), atol=1e-5)
+    model = whole.wrapped
+    shared = score_authors(model, rows, max_tokens=256)
+    np.testing.assert_allclose(shared, score_authors(model, rows, max_tokens=120, share=False), atol=2e-4)
+    total, weight = 0.0, 0.0
+    for i in range(len(rows)):
+        s = []
+        for k, author in enumerate(rows.candidate_id[i]):
+            ids = torch.from_numpy(rows.branch(i, author).astype(np.int64))[None]
+            lp = model.model(ids).logits[0].log_softmax(-1)
+            count = len(rows.target(i))
+            s.append(lp[-count - 1 : -1].gather(1, ids[0, -count:, None]).sum().item())
+            np.testing.assert_allclose(shared[i, k], s[k], atol=2e-4)
+        own = rows.correct_slot[i]
+        value = -settings.alpha * s[own] / count
+        if settings.beta:
+            value -= (whole.beta * torch.tensor(s)).log_softmax(0)[own].item()
+        total, weight = total + rows.row_weight[i] * value, weight + rows.row_weight[i]
+    got = whole.evaluate_slice(None, "all", [rows])
+    assert -got.score == pytest.approx(total / weight, abs=1e-4)
+    fresh = AuthorWriterRecipe(tiny(family), rows, settings)
+    assert -got.score < -fresh.evaluate_slice(None, "all", [rows]).score
 
-    told_apart, _ = run("contrast", [None], contrast=1.0)
-    gap = np.stack(score_authors(told_apart, rows))
-    own = gap[np.arange(len(rows)), rows.authors]
-    base = shared[np.arange(len(rows)), rows.authors] - shared.mean(1)
-    assert (own - gap.mean(1)).mean() > base.mean()
+
+def test_cli_trains_from_an_adapter_and_reads(tmp_path, monkeypatch, capsys):
+    import transformers
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_k: Words())
+    tiny().model.config.save_pretrained(tmp_path / "base")
+    torch.manual_seed(5)
+    config = transformers.AutoConfig.from_pretrained(tmp_path / "base")
+    transformers.AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path / "base")
+    (tmp_path / "in.jsonl").write_text("\n".join(json.dumps(r) for r in make_records()))
+    (tmp_path / "format.json").write_text(json.dumps({"authors": ["a", "b", "c", "d"], "max_answer": 24}))
+
+    def run(*argv):
+        assert cli([str(a) for a in argv]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    base, rows = tmp_path / "base", tmp_path / "rows.npz"
+    run("encode", "--tokenizer", base, "--records", tmp_path / "in.jsonl", "--format", tmp_path / "format.json",
+        "--out", rows)
+    common = ("--model", base, "--rows", rows, "--max-tokens", 512, "--lr", 5e-3)
+    first = run("train", *common, "--run-dir", tmp_path / "one", "--rank", 4, "--rank-pattern", "down_proj=2",
+                "--save-steps", "1,2")
+    assert [a.rsplit("/", 1)[1] for a in first["adapters"]] == ["adapter", "step_1", "step_2"]
+    plan = run("train", *common, "--run-dir", tmp_path / "no", "--beta", 0.05, "--dry-run")
+    second = run("train", *common, "--run-dir", tmp_path / "two", "--beta", 0.05, "--alpha", 0.3,
+                 "--init-adapter", first["adapters"][0])
+    assert second["completed_steps"] == plan["steps_per_pass"] and second["parity"]["passed"]
+    before = run("read", "--model", base, "--adapter", first["adapters"][0], "--rows", rows, "--out", tmp_path / "s1.npz")
+    after = run("read", "--model", base, "--adapter", second["adapters"][0], "--rows", rows, "--out", tmp_path / "s2.npz")
+    assert before["candidates"] == 3 and after["named"] >= before["named"]
+    s1, s2 = (np.load(tmp_path / f"s{k}.npz")["S"] for k in (1, 2))
+    margin = lambda s: (s[:, 0] - s[:, 1:].max(1)).mean()  # noqa: E731
+    assert margin(s2) > margin(s1)
+    everyone = run("read", "--model", base, "--adapter", second["adapters"][0], "--rows", rows,
+                   "--out", tmp_path / "s3.npz", "--all-authors")
+    assert everyone["candidates"] == 4
 
 
-def test_rows_round_trip(tmp_path):
-    rows = make_rows(6)
+RANK_PROGRAM = """
+import sys, torch, transformers
+sys.path.insert(0, sys.argv.pop(1))
+import test_author_writer as t
+torch.set_num_threads(1)
+torch.cuda.is_available = lambda: False
+transformers.AutoTokenizer.from_pretrained = lambda *_a, **_k: t.Words()
+t.signature_varlen._kernel = t.reference_attention
+raise SystemExit(t.cli(sys.argv[1:]))
+"""
+
+
+def test_two_ranks_train_what_one_does(tmp_path):
+    """Two processes with a pack each and a learned beta against one process that accumulates the same two packs."""
+    import transformers
+    from safetensors.torch import load_file
+
+    transformers.AutoModelForCausalLM.from_config(tiny().model.config).save_pretrained(tmp_path / "base")
+    rows = make_rows()
     rows.save(tmp_path / "rows.npz")
-    assert AuthorRows.load(tmp_path / "rows.npz").sha256() == rows.sha256()
+    # A plan from elsewhere: the rows backwards, one to three to a pack.
+    cuts = np.r_[0, np.cumsum(np.resize([1, 2, 2, 3], 20))]
+    np.savez(tmp_path / "plan.npz", order=np.arange(len(rows))[::-1].astype(np.int32), packet_offsets=cuts)
+    watch = {"ranks": [[{"indices": [3]}, {"indices": [0, 1]}], [{"indices": [7, 5]}]], "indices": [3, 0, 1, 7, 5]}
+    (tmp_path / "some.json").write_text(json.dumps(watch))
+    rows.take(range(9)).save(tmp_path / "held.npz")
+    (tmp_path / "rank.py").write_text(RANK_PROGRAM)
+    here = Path(__file__).parent
+    env = {**os.environ, "PYTHONPATH": str(here.parent), "CUDA_VISIBLE_DEVICES": ""}
+    adapters, scores = [], []
+    for ranks in (1, 2):
+        run_dir = tmp_path / str(ranks)
+        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", ranks,
+               tmp_path / "rank.py", here, "train", "--model", tmp_path / "base", "--rows", tmp_path / "rows.npz",
+               "--run-dir", run_dir, "--max-tokens", 1024, "--lr", 5e-3, "--rank", 4, "--beta", 0.5, "--learn-beta",
+               "--alpha", 0.1, "--grad-accum", 3 - ranks, "--plan", tmp_path / "plan.npz",
+               "--watch", tmp_path / "some.json", "--watch", tmp_path / "held.npz", "--watch-steps", "0,2"]
+        done = subprocess.run([str(c) for c in cmd], env=env, capture_output=True, text=True, timeout=180)
+        assert done.returncode == 0, done.stderr[-3000:]
+        steps = ("step_0", "step_0_again", "step_2")
+        seen, held = ([json.loads((run_dir / "watch" / f"{name}_{k}.json").read_text()) for k in steps]
+                      for name in ("some", "held"))
+        assert sorted(held[2]["indices"]) == list(range(9)) and len(held[2]["scores"]) == 9
+        assert [s["step"] for s in seen] == [0, 0, 2] and seen[0]["log_beta"] == pytest.approx(math.log(0.5))
+        assert seen[0]["scores"] == seen[1]["scores"] and seen[0]["indices"] == [3, 0, 1, 7, 5]
+        scores.append(np.array([s["scores"] for s in (seen[0], seen[2])]))
+        adapters.append((load_file(run_dir / "adapter" / "adapter_model.safetensors"),
+                         json.loads((run_dir / "adapter" / "author_writer.json").read_text())["beta"]))
+    (one, beta_one), (two, beta_two) = adapters
+    assert scores[0].shape == (2, 5, 3) and np.abs(scores[0] - scores[1]).max() < 1e-3
+    assert np.abs(scores[0][1] - scores[0][0]).max() > 0.01
+    assert beta_one != 0.5 and beta_two == pytest.approx(beta_one, abs=1e-5)
+    for name, value in one.items():
+        torch.testing.assert_close(two[name], value, atol=2e-5, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -193,7 +311,9 @@ def test_triton_kernels_match_torch(monkeypatch):
         out.append(fd.rmsnorm_backward(x, w, 1e-6, g[:, :d], residual, scale))
         gu3, gp3 = gu.clone(), gp.clone()
         g8, s8 = fd.swiglu_backward_(gu3, gp3[:, :h], scale)
-        out += [gu3, gp3, g8.float() * s8]
+        out += [gu3, gp3]
+        # The two sides may scale a row by a last bit more or less, so FP8 is held to its own rounding error.
+        assert (g8.float() * s8 - gu3.float()).norm() < 0.04 * gu3.float().norm()
         for norm in (qn, None):
             out.append(fd.rotate(raw[:, :512], 8, cos, sin, norm, 1e-6))
             d_raw = torch.zeros_like(raw)

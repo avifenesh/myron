@@ -94,6 +94,9 @@ class _Rows:
 
     `keys` lists the key tokens of every row in order and `key_offsets` splits it by row. The last keys of a row are its
     own tokens, so causal attention, aligned at the last token of both sides, sees all of the keys before them.
+
+    `tail` names the tokens, the last ones of each row, whose final states are wanted: their indices and their rows.
+    A last layer that knows it (`fused_decoder`) returns the states of those tokens only.
     """
 
     offsets: Tensor
@@ -102,6 +105,27 @@ class _Rows:
     keys: Tensor | None = None
     key_offsets: Tensor | None = None
     key_maximum: int = 0
+    # When tokens are keys of several rows: positions in `keys`, split so that no part holds a token twice.
+    key_parts: tuple[Tensor, ...] = ()
+    tail: tuple[Tensor, _Rows] | None = None
+
+
+class _ReadKeys(torch.autograd.Function):
+    """t[keys]. Backward adds the parts one after the other, so that the sum has the same bits every time."""
+
+    @staticmethod
+    def forward(ctx: Any, t: Tensor, keys: Tensor, *parts: Tensor) -> Tensor:
+        ctx.count = len(t)
+        ctx.save_for_backward(keys, *parts)
+        return t.index_select(0, keys)
+
+    @staticmethod
+    def backward(ctx: Any, g: Tensor) -> tuple[Tensor | None, ...]:
+        keys, *parts = ctx.saved_tensors
+        total = torch.zeros((ctx.count, *g.shape[1:]), dtype=torch.float32, device=g.device)
+        for part in parts:
+            total.index_add_(0, keys[part], g[part].float())
+        return (total.to(g.dtype), *(None,) * (1 + len(parts)))
 
 
 def _kernel(q, k, v, offsets, maximum, scale, key_offsets=None, key_maximum=0):
@@ -126,6 +150,7 @@ def _attention(
 ):
     """Consume [1, heads, tokens, dim] and return [1, tokens, heads, dim]."""
     rows = kwargs.pop("myron_varlen_rows", attention_mask)
+    in_tail = kwargs.pop("myron_varlen_tail", False)
     # Attention sinks (s_aux), sparse indices or a module's own mask change the result: refuse them, never drop them.
     ignored = sorted(k for k, v in kwargs.items() if v is not None and k not in _INERT_KWARGS)
     if attention_mask is not None and attention_mask is not rows:
@@ -139,15 +164,18 @@ def _attention(
         or sliding_window is not None
         or any(t.ndim != 4 or t.shape[0] != 1 for t in (query, key, value))
         or key.shape != value.shape
-        or query.shape[-2:] != key.shape[-2:]
+        or query.shape[-1] != key.shape[-1]
+        or (query.shape[-2] != key.shape[-2] and not in_tail)
     ):
         raise ValueError("Unsupported packed varlen attention layout")
     q, k, v = (t.squeeze(0).transpose(0, 1) for t in (query, key, value))
-    if rows.keys is None:
-        out = _kernel(q, k, v, rows.offsets, rows.maximum, scaling)
+    spans = rows.tail[1] if in_tail else rows
+    if spans.keys is not None:
+        k, v = (_ReadKeys.apply(t, spans.keys, *spans.key_parts) for t in (k, v))
+    if spans.key_offsets is None:
+        out = _kernel(q, k, v, spans.offsets, spans.maximum, scaling)
     else:
-        k, v = (t.index_select(0, rows.keys) for t in (k, v))
-        out = _kernel(q, k, v, rows.offsets, rows.maximum, scaling, rows.key_offsets, rows.key_maximum)
+        out = _kernel(q, k, v, spans.offsets, spans.maximum, scaling, spans.key_offsets, spans.key_maximum)
     rows.calls += 1
     return out.unsqueeze(0), None
 

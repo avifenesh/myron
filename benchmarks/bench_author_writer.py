@@ -35,7 +35,7 @@ from myron.adapters.lora import LoRALinear
 from myron.hf import wrap_hf_causal_lm
 from myron.protocol import RunConfig
 from myron.recipes import author_writer
-from myron.recipes.author_writer import AuthorRows, AuthorWriterRecipe, WriterConfig, equal_author_mass, score_authors
+from myron.recipes.author_writer import AuthorRows, AuthorWriterRecipe, WriterConfig, equal_author_weight, score_authors
 from myron.recipes.signature_varlen import packed_varlen_hidden
 
 
@@ -88,28 +88,36 @@ class Meter:
         self.thread.join()
 
 
-def make_rows(text: Path, tokenizer: Any, count: int, authors: int, seed: int) -> AuthorRows:
-    """Every author's answers come from a stretch of the text of its own, so there is something to learn."""
-    stream = np.asarray(tokenizer.encode(text.read_text()[: 40_000_000], add_special_tokens=False), np.int32)
+def make_rows(
+    text: Path, tokenizer: Any, count: int, authors: int, seed: int, candidates: int = 1, with_prefix: float = 0.31,
+    style: float = 0.04,
+) -> AuthorRows:
+    """Prefixes and answers from anywhere in the text. An author's style is three words of its own, which replace a
+    share `style` of its answers' tokens, so the tag carries information that the prefix does not."""
+    stream = np.asarray(tokenizer.encode(text.read_text()[:40_000_000], add_special_tokens=False), np.int32)
     rng = np.random.default_rng(seed)
-    tags = tuple(tuple(tokenizer.encode(f"Author: writer-{a}\n", add_special_tokens=False)) for a in range(authors))
-    stretch = len(stream) // authors
-    parts, shared, starts, owner = [], [], [], []
+    tags = [tokenizer.encode(f"Author: writer-{a}\n", add_special_tokens=False) for a in range(authors)]
+    common = np.argsort(-np.bincount(stream))[200 : 200 + 3 * authors]
+    words = rng.permutation(common).reshape(authors, 3)
+    prefixes, targets, table = [], [], []
     for _ in range(count):
         a = int(rng.integers(authors))
         answer = int(np.clip(rng.normal(150, 85), 8, 288))
-        context = int(rng.integers(290, 493)) if rng.random() < 0.31 else 0
-        at = int(a * stretch + rng.integers(stretch - answer - context))
-        piece = stream[at : at + context + answer]
-        parts += [piece[:context], np.asarray(tags[a], np.int32), piece[context:]]
-        shared.append(context)
-        starts.append(context + len(tags[a]))
-        owner.append(a)
-    lengths = [sum(len(p) for p in parts[3 * i : 3 * i + 3]) for i in range(count)]
-    return AuthorRows(
-        np.concatenate(parts), np.r_[0, np.cumsum(lengths)].astype(np.int64), np.asarray(shared, np.int32),
-        np.asarray(starts, np.int32), np.asarray(owner, np.int32), equal_author_mass(owner), tags,
-    )
+        context = int(rng.integers(290, 493)) if rng.random() < with_prefix else 0
+        at = int(rng.integers(len(stream) - answer - context))
+        prefixes.append(stream[at : at + context])
+        target = stream[at + context : at + context + answer].copy()
+        marked = rng.random(answer) < style
+        target[marked] = rng.choice(words[a], marked.sum())
+        targets.append(target)
+        table.append([a, *rng.permutation([b for b in range(authors) if b != a])[: candidates - 1]])
+    table = np.asarray(table)
+    parts = {}
+    for name, pieces in (("ctx", prefixes), ("target", targets), ("tag", tags)):
+        parts[f"{name}_ids"] = np.concatenate(pieces)
+        parts[f"{name}_offsets"] = np.cumsum([0, *map(len, pieces)])
+    return AuthorRows(candidate_id=table, correct_slot=np.zeros(count, np.int32),
+                      row_weight=equal_author_weight(table[:, 0]), **parts)
 
 
 def plain_lora_forward(self: LoRALinear, x: torch.Tensor) -> torch.Tensor:
@@ -161,6 +169,12 @@ def main() -> None:
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--beta", type=float, help="add the contrast between --candidates authors")
+    ap.add_argument("--alpha", type=float, default=1.0)
+    ap.add_argument("--candidates", type=int, default=6)
+    ap.add_argument("--copy-prefix", action="store_true")
+    ap.add_argument("--with-prefix", type=float, default=0.31, help="share of the rows that have a prefix")
+    ap.add_argument("--held", type=int, default=0, help="score this many rows that were not trained on, at the end")
     ap.add_argument("--read", type=int, default=0, help="also time reading this many rows under every author")
     ap.add_argument("--profile", type=Path, help="write a table of one step's kernels here")
     args = ap.parse_args()
@@ -169,16 +183,19 @@ def main() -> None:
     torch.cuda.manual_seed_all(args.seed)
     wrapped = wrap_hf_causal_lm(args.model, lora_r=args.rank, lora_alpha=2.0 * args.rank, dtype=torch.bfloat16,
                                 device="cuda", attn_implementation="sdpa")
-    rows = make_rows(args.text, wrapped.tokenizer, args.rows, 18, 0)
+    rows = make_rows(args.text, wrapped.tokenizer, args.rows + args.held, 18, 0, 1 if args.beta is None else args.candidates,
+                     args.with_prefix)
+    held, rows = rows.take(np.arange(args.rows, len(rows))) if args.held else None, rows.take(np.arange(args.rows))
     layers = len(wrapped.trunk.layers)
     count = args.checkpointed_layers
     fuse = args.variant in ("fused", "fp8")
     if not fuse:
         if args.variant == "plain":
             LoRALinear.forward = plain_lora_forward
-        author_writer.answer_logprobs = PlainHead(args.variant == "plain")
+        author_writer.target_logprobs = PlainHead(args.variant == "plain")
         count = math.ceil(layers / 3) if count is None else count
-    recipe = AuthorWriterRecipe(wrapped, rows, WriterConfig(max_tokens=args.pack, seed=args.seed),
+    recipe = AuthorWriterRecipe(wrapped, rows, WriterConfig(max_tokens=args.pack, seed=args.seed, beta=args.beta, alpha=args.alpha,
+                                                              share_prefix=not args.copy_prefix),
                                 fuse=fuse, fp8_backward=args.variant == "fp8", checkpointed_layers=count)
     steps = args.warmup + args.steps
     cfg = RunConfig(run_dir=args.out.parent, total_steps=max(steps, 1), lr=args.lr, weight_decay=0.02)
@@ -191,7 +208,14 @@ def main() -> None:
     losses: list[float] = []
     ramp = max(1, round(0.05 * steps))
 
-    def step(k: int) -> tuple[torch.Tensor, int]:
+    # Every branch as a full sequence, whatever the variant saves of it.
+    whole = rows.ctx_tokens + rows.target_tokens
+    if args.beta is None:
+        whole = whole + rows.tag_tokens[rows.authors]
+    else:
+        whole = whole * args.candidates + rows.tag_tokens[rows.candidate_id].sum(1)
+
+    def step(k: int) -> tuple[torch.Tensor, np.ndarray]:
         items = next(stream)
         for g in state.optimizer.param_groups:
             g["lr"] = args.lr * g["lr_mult"] * min(1.0, (k + 1) / ramp)
@@ -200,25 +224,32 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         state.optimizer.step()
         state.optimizer.zero_grad(set_to_none=True)
-        return loss.detach() / info["mass"], int(sum(rows.lengths[i] for i, _ in items))
+        picks = [i for i, _ in items]
+        return loss.detach(), np.asarray([whole[picks].sum(), recipe.unit_lengths()[picks].sum(), len(picks)])
 
     kept = [step(k)[0] for k in range(args.warmup)]
     torch.cuda.reset_peak_memory_stats()
     meter = Meter()
-    tokens = 0
+    done = np.zeros(3)
     with meter:
         for k in range(args.steps):
             loss, n = step(args.warmup + k)
             kept.append(loss)
-            tokens += n
+            done += n
     losses = torch.stack(kept).tolist()
+    tokens = done[0]
     result = {
         "variant": args.variant,
         "model": args.model,
         "pack": args.pack,
         "rows_per_pack": len(rows) / recipe.pack_count,
-        "mean_row_tokens": float(rows.lengths.mean()),
-        "scored_share": float((rows.lengths - rows.starts).sum() / rows.lengths.sum()),
+        "mean_row_tokens": float(whole.mean()),
+        "candidates": 1 if args.beta is None else args.candidates,
+        "beta": args.beta,
+        "alpha": args.alpha,
+        "copy_prefix": args.copy_prefix,
+        "rows_per_second": done[2] / meter.seconds,
+        "fed_tokens_per_second": done[1] / meter.seconds,
         "rank": args.rank,
         "checkpointed_layers": recipe.checkpointed_layers,
         "layers": layers,
@@ -249,23 +280,24 @@ def main() -> None:
             prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=45)
             + prof.key_averages(group_by_input_shape=True).table(sort_by="self_cuda_time_total", row_limit=45)
         )
+    if held is not None:
+        metric = recipe.evaluate_slice(state, "held", [held])
+        result["held"] = {"score": metric.score, **metric.aux}
     if args.read:
-        keep = np.arange(args.read)
-        cut = rows.offsets[args.read]
-        some = AuthorRows(rows.tokens[:cut], rows.offsets[: args.read + 1], rows.shared[keep], rows.starts[keep],
-                          rows.authors[keep], equal_author_mass(rows.authors[keep]), rows.tags)
+        some = rows.take(np.arange(args.read))
+        everyone = np.tile(np.arange(18), (args.read, 1))
         for share in (True, False):
-            score_authors(wrapped, some, share=share)
+            score_authors(wrapped, some, everyone, share=share)
             with meter:
-                got = np.stack(score_authors(wrapped, some, share=share))
-            result[f"read_shared_{share}".lower()] = {
+                got = score_authors(wrapped, some, everyone, share=share)
+            result["read_shared" if share else "read_copied"] = {
                 "answers_per_second": args.read / meter.seconds,
                 "joules_per_answer": meter.used / args.read,
                 "named": float((got.argmax(1) == some.authors).mean()),
+                "scores": got[:8].tolist(),
             }
-            result.setdefault("read_scores", []).append(got[:8].tolist())
     args.out.write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps({k: v for k, v in result.items() if k not in ("loss_per_answer", "read_scores")}))
+    print(json.dumps({k: v for k, v in result.items() if k != "loss_per_answer"}))
 
 
 if __name__ == "__main__":

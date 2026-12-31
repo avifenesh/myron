@@ -1120,6 +1120,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Regenerate data and fine-tune DFlash2 drafters against the served target; 'myron dflash2 --help'")
     sub.add_parser("tether", add_help=False,
                    help="Train Qwen4 Tether drafters against a live vLLM teacher; 'myron tether --help'")
+    sub.add_parser("author-writer", add_help=False,
+                   help="Train and read p(answer | author) on packed rows; 'myron author-writer --help'")
     sub.add_parser("coserve", add_help=False,
                    help="Serve a quantized model with vLLM and train QLoRA on the same base; 'myron coserve --help'")
 
@@ -1370,6 +1372,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:1] == ["dflash2"]:
         from myron.dflash2.cli import main as dflash2_main
         return int(dflash2_main(argv[1:]) or 0)
+    if argv[:1] == ["author-writer"]:
+        from myron.recipes.author_writer_cli import main as author_writer_main
+        return author_writer_main(argv[1:])
     if argv[:1] == ["tether"]:
         from myron.tether.cli import main as tether_main
         return int(tether_main(argv[1:]) or 0)

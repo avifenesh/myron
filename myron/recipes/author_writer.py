@@ -1,26 +1,31 @@
 """Author writer: a causal LM with LoRA that learns p(answer | author tag, optional request, optional companions).
 
-A row is `shared context | author tag | answer`. Only the answer tokens are scored, each row's loss is the mean over
-them, and rows are summed by mass, so that every author can weigh the same whatever their row count. Rows are packed end
-to end and attend to themselves only (`signature_varlen`). To name the author of an answer, the same answer is scored
-under every candidate tag. The candidates then share one copy of the context.
+A row is a shared prefix, a target and K candidate authors. Its branch under an author is `prefix | author tag | target`,
+and S, the branch's score, is the sum of the target's log-probabilities. The loss of a row is
+
+    cross_entropy(beta * S, correct slot) + alpha * (-S[correct slot] / target tokens)
+
+Without beta there is no contrast and only the correct branch runs. Rows are weighted, so that every author can weigh
+the same whatever their row count. Rows are packed end to end and attend to themselves only (`signature_varlen`), and
+the branches of a row share one copy of its prefix. To name the author of an answer, compare its candidates' scores.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import json
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from myron.backends.torch_cuda.kernels.chunked_head import chunked_frozen_head_logprobs
 from myron.backends.torch_cuda.kernels.fused_decoder import fp8_backward_supported, fuse_decoder_layers
@@ -34,7 +39,7 @@ from myron.recipes.signature_varlen import _Rows, packed_varlen_hidden
 
 @dataclass(frozen=True)
 class AuthorFormat:
-    """How a record becomes tokens. Each piece is tokenized on its own, so an answer has the same ids in every row."""
+    """How a record becomes tokens. Each piece is tokenized on its own, so a target has the same ids in every branch."""
 
     authors: tuple[str, ...]
     tag: str = "Author: {author}\n"
@@ -50,72 +55,119 @@ class AuthorFormat:
 
 @dataclass(frozen=True, eq=False)
 class AuthorRows:
-    """Rows end to end. Row i is tokens[offsets[i]:offsets[i + 1]]: `shared[i]` context tokens, tag, answer."""
+    """B rows with K candidate authors each. The file format is one .npz with these arrays under these names."""
 
-    tokens: np.ndarray  # int32
-    offsets: np.ndarray  # int64, rows + 1
-    shared: np.ndarray  # int32, context tokens before the author tag
-    starts: np.ndarray  # int32, first answer token within the row
-    authors: np.ndarray  # int32, index into tags
-    mass: np.ndarray  # float64, sums to 1
-    tags: tuple[tuple[int, ...], ...]  # token ids of every author's tag
+    ctx_ids: np.ndarray  # int32: shared prefixes end to end, without author tag or target
+    ctx_offsets: np.ndarray  # int64 [B + 1]
+    target_ids: np.ndarray  # int32
+    target_offsets: np.ndarray  # int64 [B + 1]
+    candidate_id: np.ndarray  # int32 [B, K]: authors, as rows of the tag table
+    correct_slot: np.ndarray  # int32 [B]: which candidate wrote the target
+    row_weight: np.ndarray  # float32 [B]
+    tag_ids: np.ndarray  # int32: the authors' tags end to end
+    tag_offsets: np.ndarray  # int64 [authors + 1]
 
     def __post_init__(self) -> None:
-        n = len(self.authors)
-        lengths = np.diff(self.offsets)
-        if n < 1 or len(self.offsets) != n + 1 or self.offsets[0] != 0 or self.offsets[-1] != len(self.tokens):
-            raise ValueError("offsets must split the tokens into the rows")
-        if (self.starts >= lengths).any() or (self.shared < 0).any() or (self.starts < 1).any():
-            raise ValueError("every row needs at least one token before its answer and one in it")
-        if not np.isfinite(self.mass).all() or (self.mass < 0).any() or abs(self.mass.sum() - 1) > 1e-9:
-            raise ValueError("row masses must be finite, not negative, and sum to 1")
-        for i in range(n):
-            tag = self.row(i)[self.shared[i] : self.starts[i]]
-            if tuple(tag.tolist()) != self.tags[self.authors[i]]:
-                raise ValueError(f"row {i} does not hold the tag of its author before its answer")
+        kinds = dict.fromkeys(("ctx_offsets", "target_offsets", "tag_offsets"), np.int64) | {"row_weight": np.float32}
+        for f in fields(self):
+            array = np.asarray(getattr(self, f.name))
+            kind = kinds.get(f.name, np.int32)
+            if kind is not np.float32 and array.size and not np.issubdtype(array.dtype, np.integer):
+                raise ValueError(f"{f.name} must hold integers, not {array.dtype}")
+            object.__setattr__(self, f.name, array.astype(kind, copy=False))
+        n, authors = len(self.correct_slot), len(self.tag_offsets) - 1
+        for name, count in (("ctx", n), ("target", n), ("tag", authors)):
+            offsets, ids = getattr(self, f"{name}_offsets"), getattr(self, f"{name}_ids")
+            if offsets.shape != (count + 1,) or offsets[0] != 0 or offsets[-1] != len(ids):
+                raise ValueError(f"{name}_offsets must split {name}_ids into {count} parts")
+            if (np.diff(offsets) < (0 if name == "ctx" else 1)).any():
+                raise ValueError(f"every {name} needs tokens")
+        c = self.candidate_id
+        if n < 1 or c.ndim != 2 or len(c) != n or c.min() < 0 or c.max() >= authors:
+            raise ValueError(f"candidate_id must be [{n} rows, K] indices into the {authors} tags")
+        if (np.diff(np.sort(c, 1), axis=1) == 0).any():
+            raise ValueError("a row names the same candidate twice")
+        if self.correct_slot.shape != (n,) or self.correct_slot.min() < 0 or self.correct_slot.max() >= c.shape[1]:
+            raise ValueError(f"correct_slot must be one of the {c.shape[1]} candidates of each row")
+        w = self.row_weight
+        if w.shape != (n,) or not np.isfinite(w).all() or (w < 0).any() or w.sum() <= 0:
+            raise ValueError("row_weight must be finite, not negative and not all 0")
 
     def __len__(self) -> int:
-        return len(self.authors)
+        return len(self.correct_slot)
 
     @property
-    def lengths(self) -> np.ndarray:
-        return np.diff(self.offsets)
+    def ctx_tokens(self) -> np.ndarray:
+        return np.diff(self.ctx_offsets)
 
-    def row(self, i: int) -> np.ndarray:
-        return self.tokens[self.offsets[i] : self.offsets[i + 1]]
+    @property
+    def target_tokens(self) -> np.ndarray:
+        return np.diff(self.target_offsets)
+
+    @property
+    def tag_tokens(self) -> np.ndarray:
+        return np.diff(self.tag_offsets)
+
+    @property
+    def authors(self) -> np.ndarray:
+        """The author of every row."""
+        return self.candidate_id[np.arange(len(self)), self.correct_slot]
+
+    def ctx(self, i: int) -> np.ndarray:
+        return self.ctx_ids[self.ctx_offsets[i] : self.ctx_offsets[i + 1]]
+
+    def target(self, i: int) -> np.ndarray:
+        return self.target_ids[self.target_offsets[i] : self.target_offsets[i + 1]]
+
+    def tag(self, author: int) -> np.ndarray:
+        return self.tag_ids[self.tag_offsets[author] : self.tag_offsets[author + 1]]
+
+    def branch(self, i: int, author: int) -> np.ndarray:
+        return np.concatenate((self.ctx(i), self.tag(author), self.target(i)))
+
+    def take(self, picks: Sequence[int] | np.ndarray) -> AuthorRows:
+        """The picked rows."""
+        parts = {}
+        for name in ("ctx", "target"):
+            pieces = [getattr(self, name)(int(i)) for i in picks]
+            parts[f"{name}_ids"] = np.concatenate(pieces)
+            parts[f"{name}_offsets"] = np.cumsum([0, *map(len, pieces)])
+        chosen = {k: getattr(self, k)[picks] for k in ("candidate_id", "correct_slot", "row_weight")}
+        return replace(self, **parts, **chosen)
 
     def sha256(self) -> str:
-        digest = hashlib.sha256(json.dumps(self.tags).encode())
-        for a in (self.tokens, self.offsets, self.shared, self.starts, self.authors, self.mass):
-            digest.update(f"{a.dtype} {a.shape}".encode())
-            digest.update(np.ascontiguousarray(a).tobytes())
+        digest = hashlib.sha256()
+        for f in fields(self):
+            array = getattr(self, f.name)
+            digest.update(f"{f.name} {array.dtype} {array.shape}".encode())
+            digest.update(np.ascontiguousarray(array).tobytes())
         return digest.hexdigest()
 
     def save(self, path: str | Path) -> None:
-        arrays = {k: getattr(self, k) for k in ("tokens", "offsets", "shared", "starts", "authors", "mass")}
         with Path(path).open("wb") as f:
-            np.savez(f, tags=np.array(json.dumps(self.tags)), **arrays)
+            np.savez(f, **{k.name: getattr(self, k.name) for k in fields(self)})
 
     @classmethod
     def load(cls, path: str | Path) -> AuthorRows:
         with np.load(path, allow_pickle=False) as z:
-            data = dict(z)
-        return cls(tags=tuple(tuple(t) for t in json.loads(data.pop("tags").item())), **data)
+            missing = [f.name for f in fields(cls) if f.name not in z.files]
+            if missing:
+                raise ValueError(f"{path} lacks {missing}")
+            return cls(**{f.name: z[f.name] for f in fields(cls)})
 
 
-def equal_author_mass(authors: Sequence[int] | np.ndarray) -> np.ndarray:
-    """Row masses that sum to 1 and give every author that has rows the same total."""
+def equal_author_weight(authors: Sequence[int] | np.ndarray) -> np.ndarray:
+    """Row weights that sum to 1 and give every author that has rows the same total."""
     a = np.asarray(authors)
     counts = np.bincount(a)
     return 1.0 / (counts[a] * np.count_nonzero(counts))
 
 
-def encode_author_rows(
-    records: Iterable[Mapping[str, Any]], tokenizer: Any, fmt: AuthorFormat, mass: Sequence[float] | None = None
-) -> AuthorRows:
-    """Rows from records `{"author", "answer", "prompt"?, "companions"?, "mass"?}`.
+def encode_author_rows(records: Iterable[Mapping[str, Any]], tokenizer: Any, fmt: AuthorFormat) -> AuthorRows:
+    """Rows from records `{"author", "answer", "prompt"?, "companions"?, "rivals"?, "weight"?}`.
 
-    A companion block stops before the first companion that would not fit. Without masses every author weighs the same.
+    `rivals` names the other candidates, as many in every record. A companion block stops before the first companion
+    that would not fit. Without weights every author weighs the same.
     """
 
     def ids(text: str) -> list[int]:
@@ -123,41 +175,38 @@ def encode_author_rows(
         return list(getattr(out, "ids", out))
 
     index = {name: i for i, name in enumerate(fmt.authors)}
-    tags = tuple(tuple(ids(fmt.tag.format(author=name))) for name in fmt.authors)
+    tags = [ids(fmt.tag.format(author=name)) for name in fmt.authors]
     opening, closing = ids(fmt.companions_open), ids(fmt.companion_close)
-    tokens: list[int] = []
-    offsets, shared, starts, authors, given = [0], [], [], [], []
+    prefixes: list[list[int]] = []
+    targets: list[list[int]] = []
+    candidates: list[list[int]] = []
+    weights: list[float | None] = []
     for n, rec in enumerate(records):
-        answer = ids(rec["answer"])[: fmt.max_answer]
-        if not answer:
-            raise ValueError(f"record {n} has an empty answer")
-        context = ids(fmt.request.format(prompt=rec["prompt"])) if rec.get("prompt") else []
+        prefix = ids(fmt.request.format(prompt=rec["prompt"])) if rec.get("prompt") else []
         block: list[int] = []
         for j, text in enumerate((rec.get("companions") or ())[: fmt.companions], 1):
             piece = ids(fmt.companion.format(n=j)) + ids(text)[: fmt.max_companion] + closing
             if len(block or opening) + len(piece) > fmt.max_companion_block:
                 break
             block = (block or list(opening)) + piece
-        context += block
-        author = index[rec["author"]]
-        tokens += [*context, *tags[author], *answer]
-        shared.append(len(context))
-        starts.append(len(context) + len(tags[author]))
-        offsets.append(len(tokens))
-        authors.append(author)
-        given.append(rec.get("mass"))
-    if mass is None and any(m is not None for m in given):
-        if any(m is None for m in given):
-            raise ValueError("give a mass to every record or to none")
-        mass = np.asarray(given, np.float64) / math.fsum(given)
+        prefixes.append(prefix + block)
+        targets.append(ids(rec["answer"])[: fmt.max_answer])
+        candidates.append([index[name] for name in (rec["author"], *(rec.get("rivals") or ()))])
+        if len(candidates[-1]) != len(candidates[0]):
+            raise ValueError(f"record {n} has {len(candidates[-1]) - 1} rivals, record 0 has {len(candidates[0]) - 1}")
+        weights.append(rec.get("weight"))
+    if any(w is None for w in weights) and any(w is not None for w in weights):
+        raise ValueError("give a weight to every record or to none")
+    given = bool(weights) and weights[0] is not None
+    arrays: dict[str, Any] = {}
+    for name, parts in (("ctx", prefixes), ("target", targets), ("tag", tags)):
+        arrays[f"{name}_ids"] = np.asarray([t for p in parts for t in p], np.int32)
+        arrays[f"{name}_offsets"] = np.cumsum([0, *map(len, parts)])
     return AuthorRows(
-        tokens=np.asarray(tokens, np.int32),
-        offsets=np.asarray(offsets, np.int64),
-        shared=np.asarray(shared, np.int32),
-        starts=np.asarray(starts, np.int32),
-        authors=np.asarray(authors, np.int32),
-        mass=equal_author_mass(authors) if mass is None else np.asarray(mass, np.float64),
-        tags=tags,
+        candidate_id=np.asarray(candidates, np.int32),
+        correct_slot=np.zeros(len(candidates), np.int32),
+        row_weight=np.asarray(weights if given else equal_author_weight([c[0] for c in candidates]), np.float32),
+        **arrays,
     )
 
 
@@ -247,28 +296,73 @@ def plan_packs(lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 
     return PackPlan(tuple(rng.permutation(packs[k]) for k in ranked), totals[ranked], capacity, group)
 
 
+def load_plan(path: str | Path, lengths: Sequence[int] | np.ndarray, capacity: int, group: int = 1) -> PackPlan:
+    """A plan made elsewhere: `order` holds every row once, `packet_offsets` where each pack begins and ends in it."""
+    with np.load(path, allow_pickle=False) as z:
+        order, offsets = z["order"].astype(np.int64), z["packet_offsets"].astype(np.int64)
+    lengths = np.asarray(lengths, np.int64)
+    if not np.array_equal(np.sort(order), np.arange(len(lengths))):
+        raise ValueError(f"{path} does not hold every one of the {len(lengths)} rows once")
+    if offsets[0] != 0 or offsets[-1] != len(order) or (np.diff(offsets) < 1).any() or (len(offsets) - 1) % group:
+        raise ValueError(f"{path} needs packs that cover its order, as many as a multiple of {group}")
+    packs = tuple(np.split(order, offsets[1:-1]))
+    tokens = np.array([lengths[p].sum() for p in packs])
+    if tokens.max() > capacity:
+        raise ValueError(f"{path} has a pack of {tokens.max()} tokens, over the {capacity} of a pack")
+    return PackPlan(packs, tokens, capacity, group)
+
+
+@dataclass(frozen=True, eq=False)
+class Watch:
+    """Packs of rows whose raw scores a run writes down at listed steps."""
+
+    name: str
+    digest: str  # SHA-256 of the file it was read from
+    rows: AuthorRows
+    ranks: tuple[tuple[tuple[int, ...], ...], ...]  # rows of every pack, for every rank
+
+    @property
+    def indices(self) -> list[int]:
+        return [i for packs in self.ranks for pack in packs for i in pack]
+
+
+def load_watch(path: str | Path, rows: AuthorRows, capacity: int, share: bool = False) -> Watch:
+    """From .json: `ranks`, a list of packs `{"indices": [row, ...]}` for every rank, and `indices`, all of them in that
+    order, which point into `rows`. From .npz: rows of its own, all of them, packed here."""
+    path = Path(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if path.suffix == ".npz":
+        rows = AuthorRows.load(path)
+        packs = plan_packs(branch_tokens(rows, rows.candidate_id, share), capacity).packs
+        return Watch(path.stem, digest, rows, tuple((tuple(pack.tolist()),) for pack in packs))
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    got = Watch(path.stem, digest, rows, tuple(tuple(tuple(p["indices"]) for p in packs) for packs in spec["ranks"]))
+    if got.indices != spec["indices"] or not all(0 <= i < len(rows) for i in got.indices):
+        raise ValueError(f"{path}: indices must be the packs' rows in order, each a row of the file they point into")
+    return got
+
+
+Items = Sequence[tuple[int, tuple[int, ...]]]  # rows, and the authors each one has a branch for
+
+
 @dataclass(frozen=True)
-class PackedRows:
-    """Rows, or candidate versions of rows, on the device."""
+class PackedBranches:
+    """Branches of rows on the device."""
 
     input_ids: Tensor  # int64 [1, tokens]
     positions: Tensor  # int64 [1, tokens]
     rows: _Rows
-    take: Tensor  # int64 [scored]: tokens whose next token is scored
+    take: Tensor  # int64 [scored]: tokens whose next token is scored, the last ones of every branch
+    tail: _Rows  # those tokens as rows of queries
     targets: Tensor  # int64 [scored]
-    counts: tuple[int, ...]  # scored tokens of every version, in order
+    counts: tuple[int, ...]  # scored tokens of every branch, in order
 
 
-def collate(
-    rows: AuthorRows,
-    items: Sequence[tuple[int, Sequence[int]]],
-    device: torch.device,
-    share: bool = True,
-) -> PackedRows:
-    """Pack `(row, authors)` items: the row's answer under each author's tag.
+def collate(rows: AuthorRows, items: Items, device: torch.device, share: bool = True) -> PackedBranches:
+    """Pack a branch for every author of every item, without its last token, which predicts nothing.
 
-    With `share` an item's context is in the pack once, and each version of the tag and the answer reads its keys and
-    values from there. An item with one author is one plain row.
+    With `share` an item's prefix is in the pack once, and each of its branches, now tag and target only, reads the
+    prefix's keys and values from there. An item with one author is one plain row either way.
     """
     ids: list[np.ndarray] = []
     positions: list[np.ndarray] = []
@@ -276,53 +370,67 @@ def collate(
     keys: list[np.ndarray] = []
     take: list[np.ndarray] = []
     targets: list[np.ndarray] = []
+    readers: list[int] = []  # rows that are branches, not a shared prefix
+    part: list[np.ndarray] = []  # of every key: 0 for a row's own token, j + 1 for a prefix token read by branch j
     at = 0
-    branched = False
 
-    def add(tokens: np.ndarray, first: int, context: tuple[int, int] | None) -> int:
+    def add(tokens: np.ndarray, first: int, borrowed: np.ndarray, branch: int) -> None:
         nonlocal at
-        own = np.arange(at, at + len(tokens))
         ids.append(tokens)
         positions.append(np.arange(first, first + len(tokens)))
         lengths.append(len(tokens))
-        keys.append(own if context is None else np.concatenate((np.arange(*context), own)))
+        keys.append(np.concatenate((borrowed, np.arange(at, at + len(tokens)))))
+        part.append(np.concatenate((np.full(len(borrowed), branch + 1), np.zeros(len(tokens), np.int64))))
         at += len(tokens)
-        return at - len(tokens)
 
+    nothing = np.zeros(0, np.int64)
     for i, authors in items:
-        row, shared, start = rows.row(i), int(rows.shared[i]), int(rows.starts[i])
-        answer = row[start:]
-        context = None
-        if share and shared and len(authors) > 1:
-            begin = add(row[:shared], 0, None)
-            context, branched = (begin, begin + shared), True
-        for a in authors:
-            version = np.concatenate((row[:shared] if context is None else row[:0], rows.tags[a], answer))
-            begin = add(version, 0 if context is None else shared, context)
-            take.append(np.arange(begin + len(version) - len(answer), begin + len(version)) - 1)
-            targets.append(answer)
+        prefix, target = rows.ctx(i), rows.target(i)
+        borrowed = nothing
+        if share and len(prefix) and len(authors) > 1:
+            borrowed = np.arange(at, at + len(prefix))
+            add(prefix, 0, nothing, 0)
+        for j, author in enumerate(authors):
+            skip = len(borrowed)
+            add(rows.branch(i, author)[skip:-1], skip, borrowed, j)
+            readers.append(len(keys) - 1)
+            take.append(np.arange(at - len(target), at))
+            targets.append(target)
 
     def put(parts: Sequence[np.ndarray], dtype: type = np.int64) -> Tensor:
         t = torch.from_numpy(np.concatenate(parts).astype(dtype))
         return t.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else t.to(device)
 
-    packed = _Rows(put([np.cumsum([0, *lengths])], np.int32), max(lengths))
-    if branched:
-        spans = [len(k) for k in keys]
-        packed.keys, packed.key_maximum = put(keys), max(spans)
-        packed.key_offsets = put([np.cumsum([0, *spans])], np.int32)
-    return PackedRows(put(ids)[None], put(positions)[None], packed, put(take), put(targets), tuple(map(len, targets)))
+    def splits(sizes: Sequence[int]) -> Tensor:
+        return put([np.cumsum([0, *sizes])], np.int32)
+
+    counts = [len(t) for t in targets]
+    packed = _Rows(splits(lengths), max(lengths))
+    tail = _Rows(splits(counts), max(counts), key_offsets=packed.offsets, key_maximum=packed.maximum)
+    if len(readers) < len(keys):
+        for spans, chosen in ((packed, range(len(keys))), (tail, readers)):
+            sizes = [len(keys[r]) for r in chosen]
+            spans.keys, spans.key_offsets, spans.key_maximum = put([keys[r] for r in chosen]), splits(sizes), max(sizes)
+            which = np.concatenate([part[r] for r in chosen])
+            spans.key_parts = tuple(put([np.flatnonzero(which == p)]) for p in range(which.max() + 1))
+    return PackedBranches(put(ids)[None], put(positions)[None], packed, put(take), tail, put(targets), tuple(counts))
+
+
+LOG_BETA = "author_writer_log_beta"  # the model's parameter for a learned beta
 
 
 # --- Model -----------------------------------------------------------------------------------------------------------
 
 
-def answer_logprobs(wrapped: WrappedCausalLM, batch: PackedRows, chunk_size: int = 1024) -> tuple[Tensor, ...]:
-    """fp32 log-probabilities of the answer tokens, one tensor per version. The logits stay in fp32."""
-    rows = batch.rows
-    rows.calls = 0
+def target_logprobs(wrapped: WrappedCausalLM, batch: PackedBranches, chunk_size: int = 1024) -> tuple[Tensor, ...]:
+    """fp32 log-probabilities of the target tokens, one tensor per branch. The logits stay in fp32."""
+    rows = replace(batch.rows, calls=0)
+    if "_myron_fused" in wrapped.trunk.layers[-1].__dict__:
+        rows.tail = (batch.take, batch.tail)
     states = packed_varlen_hidden(wrapped.trunk, batch.input_ids, batch.positions, rows)
-    hidden = states[max(states)][0].index_select(0, batch.take)
+    hidden = states[max(states)][0]
+    if rows.tail is None:
+        hidden = hidden.index_select(0, batch.take)
     lp = chunked_frozen_head_logprobs(
         hidden, wrapped.lm_head_weight, batch.targets, chunk_size=chunk_size, logit_softcap=wrapped.logit_softcap,
         fp32_logits=True,
@@ -340,11 +448,15 @@ class GateLimits:
 
 @dataclass(frozen=True)
 class WriterParity:
-    """Packed rows against the same rows one at a time through the unfused model."""
+    """The packed pass against every branch as a full sequence of its own through the unfused model in fp32.
 
-    mean_nats: float
+    The contrast adds the branches' gradients with weights that cancel, so while the author tags change little its
+    gradient is a small difference, and rounding that a likelihood gradient hides shows here.
+    """
+
+    mean_nats: float  # difference of the scores per target token
     max_nats: float
-    grad_cosine: float
+    grad_cosine: float  # gradient of the loss with respect to the adapters
     grad_error: float
     leak_across: float
     leak_from_future: float
@@ -364,9 +476,9 @@ class WriterParity:
 
 
 class _RandomAdapters:
-    """Give B random values, so that A has gradients to compare, and put the adapters back afterwards."""
+    """Add random values to B, so that A has gradients to compare, and put the adapters back afterwards."""
 
-    def __init__(self, model: torch.nn.Module, std: float = 1e-3) -> None:
+    def __init__(self, model: nn.Module, std: float = 1e-3) -> None:
         self.params = {n: p for n, p in model.named_parameters() if p.requires_grad}
         self.std = std
 
@@ -384,84 +496,122 @@ class _RandomAdapters:
                 p.copy_(self.saved[name])
 
 
-def _gradient(model: torch.nn.Module) -> Tensor:
-    grad = torch.cat([p.grad.float().reshape(-1).cpu() for p in model.parameters() if p.requires_grad])
-    model.zero_grad(set_to_none=True)
-    return grad
+def _adapters(model: nn.Module) -> list[nn.Parameter]:
+    return [p for n, p in model.named_parameters() if p.requires_grad and n != LOG_BETA]
 
 
 def probe_rows(rows: AuthorRows, count: int = 4) -> list[int]:
-    """The shortest and the longest row, and rows with and without context."""
-    picks = [int(rows.lengths.argmin()), int(rows.lengths.argmax())]
-    picks += [int(np.flatnonzero(m)[0]) for m in (rows.shared > 0, rows.shared == 0) if m.any()]
+    """The shortest and the longest row, and rows with and without a prefix."""
+    lengths = rows.ctx_tokens + rows.target_tokens
+    picks = [int(lengths.argmin()), int(lengths.argmax())]
+    picks += [int(np.flatnonzero(m)[0]) for m in (rows.ctx_tokens > 0, rows.ctx_tokens == 0) if m.any()]
     picks += range(min(count, len(rows)))
     return list(dict.fromkeys(picks))[:count]
 
 
-def reference_pass(wrapped: WrappedCausalLM, rows: AuthorRows, picks: Sequence[int]) -> tuple[Tensor, Tensor]:
-    """Loss of each row alone, with plain causal attention, the model's own layers and an fp32 head, and the gradient
-    of their mean. Call it before the layers are fused or their weights quantized."""
-    model, losses = wrapped.model, []
-    model.zero_grad(set_to_none=True)
-    head = wrapped.lm_head_weight.detach().float()
-    with _RandomAdapters(model):
-        for i in picks:
-            ids = torch.from_numpy(rows.row(i).astype(np.int64)).to(head.device)[None]
-            start = int(rows.starts[i])
-            logits = wrapped.backbone_fn(ids)[0, start - 1 : -1].float() @ head.t()
-            if wrapped.logit_softcap:
-                logits = torch.tanh(logits / wrapped.logit_softcap) * wrapped.logit_softcap
-            loss = torch.nn.functional.cross_entropy(logits, ids[0, start:])
-            (loss / len(picks)).backward()
-            losses.append(loss.detach().cpu())
-        return torch.stack(losses), _gradient(model)
+@contextlib.contextmanager
+def _full_precision(model: nn.Module) -> Iterator[None]:
+    """Run the model in fp32 and give it its own dtypes back. The way there and back changes no value."""
+    tensors = {id(t): t for t in (*model.parameters(), *model.buffers()) if t.is_floating_point()}
+    dtypes = {key: t.dtype for key, t in tensors.items()}
+    try:
+        for t in tensors.values():
+            t.data = t.data.float()
+        yield
+    finally:
+        for key, t in tensors.items():
+            t.data = t.data.to(dtypes[key])
 
 
-def check_parity(
-    wrapped: WrappedCausalLM,
-    rows: AuthorRows,
-    picks: Sequence[int],
-    reference: tuple[Tensor, Tensor],
-    limits: GateLimits = GateLimits(),
-) -> WriterParity:
-    """Compare the packed pass with `reference_pass`, and look for leaks from other rows and from later tokens."""
-    model, device = wrapped.model, wrapped.lm_head_weight.device
-    batch = collate(rows, [(i, (int(rows.authors[i]),)) for i in picks], device)
+def reference_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Tensor]:
+    """S of every branch as a sequence of its own, in fp32 with plain causal attention and the model's own layers, and
+    the adapters' gradient of the items' mean loss. Call it before the layers are fused."""
+    wrapped, rows = recipe.wrapped, recipe.rows
+    model = wrapped.model
+    branches = [(i, a) for i, authors in items for a in authors]
+
+    def score(i: int, author: int) -> Tensor:
+        ids = torch.from_numpy(rows.branch(i, author).astype(np.int64)).to(recipe.device)[None]
+        count = len(rows.target(i))
+        logits = wrapped.backbone_fn(ids)[0, -count - 1 : -1] @ wrapped.lm_head_weight.detach().t()
+        if wrapped.logit_softcap:
+            logits = torch.tanh(logits / wrapped.logit_softcap) * wrapped.logit_softcap
+        return -torch.nn.functional.cross_entropy(logits, ids[0, -count:], reduction="sum")
+
+    params = _adapters(model)
+    total = [torch.zeros_like(p) for p in params]
+    with _full_precision(model), _RandomAdapters(model):
+        # One branch's graph at a time: first every score, then each gradient times the loss's derivative by S.
+        with torch.no_grad():
+            scores = torch.stack([score(i, a) for i, a in branches])
+        leaf = scores.clone().requires_grad_()
+        weights = torch.autograd.grad(recipe.row_losses(leaf, items)[0].mean(), leaf)[0].tolist()
+        for (i, a), weight in zip(branches, weights, strict=True):
+            torch._foreach_add_(total, torch.autograd.grad(score(i, a), params), alpha=weight)
+    return scores.cpu(), torch.cat([t.reshape(-1).cpu() for t in total])
+
+
+def packed_pass(recipe: AuthorWriterRecipe, items: Items) -> tuple[Tensor, Tensor]:
+    """What `reference_pass` returns, from packs as in training, at the adapters as they are."""
+    model = recipe.wrapped.model
+    lengths = recipe.unit_lengths()[[i for i, _ in items]]
+    scores: dict[int, Tensor] = {}
     model.zero_grad(set_to_none=True)
+    for pack in plan_packs(lengths, recipe.config.max_tokens).packs:
+        part = [items[int(u)] for u in pack]
+        batch = collate(recipe.rows, part, recipe.device, recipe.config.share_prefix)
+        lp = target_logprobs(recipe.wrapped, batch, recipe.config.chunk_size)
+        table = torch.stack([t.sum() for t in lp])
+        (recipe.row_losses(table, part)[0].sum() / len(items)).backward()
+        scores.update(zip(pack.tolist(), table.detach().cpu().view(len(part), -1), strict=True))
+    grad = torch.cat([p.grad.reshape(-1).cpu() for p in _adapters(model)])
+    model.zero_grad(set_to_none=True)
+    return torch.cat([scores[u] for u in range(len(items))]), grad
+
+
+def _agreement(g: Tensor, r: Tensor) -> tuple[float, float]:
+    """Cosine, and relative error of g against r."""
+    g, r = g.double(), r.double()
+    return float(torch.dot(g, r) / (g.norm() * r.norm())), float((g - r).norm() / r.norm())
+
+
+def check_parity(recipe: AuthorWriterRecipe, items: Items, reference: tuple[Tensor, Tensor]) -> WriterParity:
+    """Compare `packed_pass` with `reference_pass`, and look for leaks from other rows and from later tokens."""
+    wrapped, rows = recipe.wrapped, recipe.rows
+    alone = collate(rows, [(i, authors[:1]) for i, authors in items], recipe.device)
+    ends = alone.rows.offsets.tolist()
 
     def hidden(ids: Tensor) -> Tensor:
-        batch.rows.calls = 0
-        states = packed_varlen_hidden(wrapped.trunk, ids, batch.positions, batch.rows)
-        return states[max(states)][0]
+        states = packed_varlen_hidden(wrapped.trunk, ids, alone.positions, replace(alone.rows, calls=0))
+        return states[max(states)][0].float()
 
-    with _RandomAdapters(model):
-        losses = torch.stack([-lp.mean() for lp in answer_logprobs(wrapped, batch)])
-        losses.mean().backward()
-        grad = _gradient(model)
+    with _RandomAdapters(wrapped.model):
+        scores, grad = packed_pass(recipe, items)
         with torch.no_grad():
-            before = hidden(batch.input_ids)
-            first = int(rows.lengths[picks[0]])
-            ids = batch.input_ids.clone()
+            before = hidden(alone.input_ids)
+            first = ends[1]
+            ids = alone.input_ids.clone()
             ids[0, :first] = (ids[0, :first] + 7) % 97
             other = hidden(ids)
             if torch.equal(other[:first], before[:first]):
                 raise RuntimeError("the leak check changed a row and its own states did not move")
-            across = float((other[first:].float() - before[first:].float()).abs().max()) if len(picks) > 1 else 0.0
-            cut = first + int(rows.lengths[picks[1]]) // 2 if len(picks) > 1 else first // 2
-            ids = batch.input_ids.clone()
+            across = float((other[first:] - before[first:]).abs().max()) if len(items) > 1 else 0.0
+            cut = (ends[-2] + ends[-1]) // 2
+            ids = alone.input_ids.clone()
             ids[0, cut:] = (ids[0, cut:] + 7) % 97
-            future = float((hidden(ids)[:cut].float() - before[:cut].float()).abs().max())
-    ref_loss, ref_grad = reference
-    delta = (losses.detach().cpu() - ref_loss).abs()
-    norm = float(ref_grad.norm())
+            future = float((hidden(ids)[:cut] - before[:cut]).abs().max()) if cut else 0.0
+    ref_scores, ref_grad = reference
+    sizes = torch.tensor([len(rows.target(i)) for i, authors in items for _ in authors])
+    delta = (scores - ref_scores).abs() / sizes
+    cosine, error = _agreement(grad, ref_grad)
     return WriterParity(
         mean_nats=float(delta.mean()),
         max_nats=float(delta.max()),
-        grad_cosine=float(torch.dot(grad.double(), ref_grad.double()) / (grad.double().norm() * ref_grad.double().norm())),
-        grad_error=float((grad - ref_grad).norm()) / norm,
+        grad_cosine=cosine,
+        grad_error=error,
         leak_across=across,
         leak_from_future=future,
-        limits=limits,
+        limits=recipe.limits,
     )
 
 
@@ -472,19 +622,35 @@ def check_parity(
 class WriterConfig:
     """What the recipe trains on top of `RunConfig`.
 
+    alpha: weight of the likelihood term.
+    beta: inverse temperature of the contrast between a row's candidates. None leaves the contrast out.
+    learn_beta: train beta from there, as exp(`LOG_BETA`).
+    weighting: "step" divides a step's weighted loss by the weights of all its rows on all ranks. "pass" divides by the
+        mean weight of a step, so that a step counts by the weight it holds.
+    share_prefix: keep one copy of a row's prefix for all its candidates. In bf16 this misses the gradient gate.
     lr_mult: (regular expression on parameter names, multiple of the learning rate) pairs, first match wins.
-    contrast_weight: adds, per answer, the cross-entropy of its author among `contrast_authors` other random authors by
-        the answer's mean log-probability times `contrast_scale`. 0 trains the likelihood alone.
     """
 
     max_tokens: int = 8192
     epochs: int = 1
     chunk_size: int = 1024
+    alpha: float = 1.0
+    beta: float | None = None
+    learn_beta: bool = False
+    weighting: str = "step"
+    share_prefix: bool = False
     lr_mult: tuple[tuple[str, float], ...] = ()
-    contrast_weight: float = 0.0
-    contrast_authors: int = 1
-    contrast_scale: float = 20.0
     seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.weighting not in ("step", "pass"):
+            raise ValueError('weighting must be "step" or "pass"')
+        if self.beta is not None and not self.beta > 0:
+            raise ValueError("beta must be positive")
+        if self.alpha < 0 or (self.alpha == 0 and self.beta is None):
+            raise ValueError("alpha must not be negative, and needs to be positive without a contrast")
+        if self.learn_beta and self.beta is None:
+            raise ValueError("learn_beta needs a beta to start from")
 
 
 class _Stream:
@@ -494,13 +660,13 @@ class _Stream:
         self.recipe = recipe
 
     def __iter__(self) -> Iterator[list[tuple[int, tuple[int, ...]]]]:
-        for epoch, plan in enumerate(self.recipe.plans):
+        for plan in self.recipe.plans:
             for pack in plan.packs:
-                yield [(int(i), self.recipe.versions(epoch, int(i))) for i in pack]
+                yield [(int(i), self.recipe.branches(int(i))) for i in pack]
 
 
 class AuthorWriterRecipe:
-    """`TaskRecipe` for the torch runner. One pass gives `plans[0].steps` optimizer steps."""
+    """`TaskRecipe` for the torch runner. A pass over the rows takes `plans[0].steps` optimizer steps."""
 
     def __init__(
         self,
@@ -515,80 +681,119 @@ class AuthorWriterRecipe:
         fuse: bool = True,
         fp8_backward: bool | None = None,
         checkpointed_layers: int | None = None,
+        plan: str | Path | None = None,
+        watch: Sequence[Watch] = (),
+        watch_steps: Sequence[int] = (0,),
     ) -> None:
+        """`plan` is a `load_plan` file to follow in every epoch. The packs of `watch` are scored after
+        `watch_steps` steps, see `on_step`."""
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
+        self.world_size, self.watch, self.watch_steps = world_size, tuple(watch), frozenset(watch_steps)
+        if len({w.name for w in self.watch}) < len(self.watch):
+            raise ValueError("two watched files have the same name")
         self.eval_rows = dict(eval_rows or {})
         self.device = wrapped.lm_head_weight.device
-        if config.contrast_weight and not 0 < config.contrast_authors < len(rows.tags):
-            raise ValueError("contrast_authors must be at least 1 and leave the author itself out")
+        if config.beta is not None and rows.candidate_id.shape[1] < 2:
+            raise ValueError("the contrast needs rows with at least 2 candidates")
+        if config.learn_beta:
+            start = torch.tensor(math.log(config.beta), dtype=torch.float32, device=self.device)
+            wrapped.model.register_parameter(LOG_BETA, nn.Parameter(start))
+        lengths, group = self.unit_lengths(), world_size * grad_accum
         self.plans = [
-            plan_packs(self.unit_lengths(), config.max_tokens, world_size * grad_accum, config.seed + e)
+            load_plan(plan, lengths, config.max_tokens, group) if plan is not None
+            else plan_packs(lengths, config.max_tokens, group, config.seed + e)
             for e in range(config.epochs)
         ]
         self.pack_count = len(self.plans[0].packs)
-        self.picks = probe_rows(rows)
-        self.reference = reference_pass(wrapped, rows, self.picks)
+        self.weights = rows.row_weight / rows.row_weight.sum(dtype=np.float64)
+        if config.weighting == "step":
+            self.loss_item_count = self._weight
+        self.probe = [(i, self.branches(i)) for i in probe_rows(rows)]
+        self.reference = reference_pass(self, self.probe)
         self.parity: WriterParity | None = None
-        self.fp8_backward = fuse and (fp8_backward_supported(wrapped.trunk) if fp8_backward is None else fp8_backward)
+        if fp8_backward is None:  # The contrast's gradient is too small a difference for FP8.
+            fp8_backward = config.beta is None and fp8_backward_supported(wrapped.trunk)
+        self.fp8_backward = fuse and fp8_backward
         self.fused_layers = fuse_decoder_layers(wrapped.trunk, self.fp8_backward) if fuse else 0
         self.checkpointed_layers = self._fit_checkpointing(checkpointed_layers)
 
-    def unit_lengths(self) -> np.ndarray:
-        lengths = self.rows.lengths
-        if not self.config.contrast_weight:
-            return lengths
-        # Other tags can be longer than the row's own.
-        longest = max(map(len, self.rows.tags))
-        return lengths + self.config.contrast_authors * (lengths - self.rows.starts + longest)
+    @property
+    def beta(self) -> float | None:
+        return math.exp(getattr(self.wrapped.model, LOG_BETA).item()) if self.config.learn_beta else self.config.beta
 
-    def versions(self, epoch: int, i: int) -> tuple[int, ...]:
-        """The row's author, then the authors it is told apart from in this pass."""
-        true = int(self.rows.authors[i])
-        if not self.config.contrast_weight:
-            return (true,)
-        rng = np.random.default_rng((self.config.seed, epoch, i))
-        others = rng.choice(len(self.rows.tags) - 1, self.config.contrast_authors, replace=False)
-        return (true, *(int(o) + (o >= true) for o in others))
+    def unit_lengths(self) -> np.ndarray:
+        """Tokens that every row puts into its pack."""
+        contrast = self.config.beta is not None
+        authors = self.rows.candidate_id if contrast else self.rows.authors[:, None]
+        return branch_tokens(self.rows, authors, self.config.share_prefix)
+
+    def branches(self, i: int) -> tuple[int, ...]:
+        """The authors that row i has a branch for in training."""
+        return (int(self.rows.authors[i]),) if self.config.beta is None else tuple(self.rows.candidate_id[i].tolist())
 
     def _fit_checkpointing(self, count: int | None) -> int:
         from myron.hf import _checkpoint_evenly, _checkpointing_layers
 
-        layers = _checkpointing_layers(self.wrapped.model)
         if count is not None:
-            _checkpoint_evenly(layers, count)
+            _checkpoint_evenly(_checkpointing_layers(self.wrapped.model), count)
             return count
         plan = self.plans[0]
-        widest = plan.packs[int(plan.tokens.argmax())]
-        items = [(int(i), self.versions(0, int(i))) for i in widest]
-        return fit_activation_checkpointing(self.wrapped.model, lambda: self.loss(items)[0].backward(), self.device)
+        widest = [(int(i), self.branches(int(i))) for i in plan.packs[int(plan.tokens.argmax())]]
+        return fit_activation_checkpointing(self.wrapped.model, lambda: self.loss(widest)[0].backward(), self.device)
 
-    def loss(self, items: Sequence[tuple[int, tuple[int, ...]]]) -> tuple[Tensor, dict[str, float]]:
-        """The pack's share of the pass, times the number of packs: its mean over the packs is the loss of the pass."""
-        logprobs = answer_logprobs(self.wrapped, collate(self.rows, items, self.device), self.config.chunk_size)
-        means = torch.stack([lp.mean() for lp in logprobs])
-        mass = torch.tensor([self.rows.mass[i] for i, _ in items], dtype=torch.float32, device=means.device)
-        per_row = means.view(len(items), -1)
-        loss = -torch.dot(per_row[:, 0], mass)
-        if self.config.contrast_weight:
-            scores = (per_row * self.config.contrast_scale).log_softmax(1)
-            loss = loss - self.config.contrast_weight * torch.dot(scores[:, 0], mass)
-        return loss * self.pack_count, {"mass": float(sum(self.rows.mass[i] for i, _ in items)) * self.pack_count}
+    def row_losses(
+        self, scores: Tensor, items: Items, rows: AuthorRows | None = None
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Loss of every item from S of its branches, and what it is made of."""
+        rows = self.rows if rows is None else rows
+        table = scores.view(len(items), -1)
+        picks = [i for i, _ in items]
+        sizes = torch.from_numpy(rows.target_tokens[picks]).to(table)
+        if self.config.beta is None:
+            nll = -table[:, 0] / sizes
+            return self.config.alpha * nll, {"nll": nll}
+        slot = torch.from_numpy(rows.correct_slot[picks].astype(np.int64)).to(table.device)
+        true = table.gather(1, slot[:, None])[:, 0]
+        beta = getattr(self.wrapped.model, LOG_BETA).exp() if self.config.learn_beta else self.config.beta
+        contrast = torch.nn.functional.cross_entropy(beta * table, slot, reduction="none")
+        nll = -true / sizes
+        named = (table.argmax(1) == slot).float()
+        return contrast + self.config.alpha * nll, {"nll": nll, "contrast": contrast, "named": named}
+
+    def _weight(self, state: Any, items: Items) -> float:
+        return float(sum(self.weights[i] for i, _ in items))
+
+    def loss(self, items: Items) -> tuple[Tensor, dict[str, float]]:
+        batch = collate(self.rows, items, self.device, self.config.share_prefix)
+        logprobs = target_logprobs(self.wrapped, batch, self.config.chunk_size)
+        losses, parts = self.row_losses(torch.stack([lp.sum() for lp in logprobs]), items)
+        held = self._weight(None, items)
+        w = torch.tensor([self.weights[i] for i, _ in items], dtype=torch.float32, device=losses.device)
+        # The runner weighs a pack by what it holds ("step"), or leaves that to the recipe ("pass").
+        share = held * self.pack_count
+        info = {"weight": share}
+        if self.config.beta is not None:
+            means = torch.stack([p.detach() for p in parts.values()]) @ w / max(held, 1e-30)
+            info |= dict(zip(parts, means.tolist(), strict=True))
+        return torch.dot(losses, w) * (self.pack_count if self.config.weighting == "pass" else 1 / max(held, 1e-30)), info
 
     # The runner's hooks.
 
     def build_state(self, cfg: RunConfig) -> TorchTrainState:
+        self.run_dir = Path(cfg.run_dir)
         model = self.wrapped.model
         model.train()
         names = {id(p): n for n, p in model.named_parameters()}
-        groups: list[dict[str, Any]] = []
+        groups: dict[tuple[float, float], list[nn.Parameter]] = {}
         for group in adamw_param_groups(model, cfg.weight_decay):
-            split: dict[float, list[Any]] = {}
             for p in group["params"]:
-                mult = next((m for pat, m in self.config.lr_mult if re.search(pat, names[id(p)])), 1.0)
-                split.setdefault(float(mult), []).append(p)
-            groups += [{**group, "params": ps, "lr_mult": m} for m, ps in split.items()]
+                name = names[id(p)]
+                mult = next((float(m) for pattern, m in self.config.lr_mult if re.search(pattern, name)), 1.0)
+                decay = 0.0 if name == LOG_BETA else group["weight_decay"]
+                groups.setdefault((mult, decay), []).append(p)
         optimizer = torch.optim.AdamW(
-            groups, lr=cfg.lr, betas=tuple(cfg.adam_betas), fused=self.device.type == "cuda"
+            [{"params": ps, "lr_mult": m, "weight_decay": d} for (m, d), ps in groups.items()],
+            lr=cfg.lr, betas=tuple(cfg.adam_betas), fused=self.device.type == "cuda",
         )
         return TorchTrainState(model=model, optimizer=optimizer)
 
@@ -596,7 +801,7 @@ class AuthorWriterRecipe:
         return _Stream(self), {name: [rows] for name, rows in self.eval_rows.items()}
 
     def parity_gate(self, state: TorchTrainState) -> ParityReport:
-        self.parity = got = check_parity(self.wrapped, self.rows, self.picks, self.reference, self.limits)
+        self.parity = got = check_parity(self, self.probe, self.reference)
         return ParityReport(
             passed=got.passed,
             max_state_abs_err=max(got.leak_across, got.leak_from_future),
@@ -609,68 +814,123 @@ class AuthorWriterRecipe:
     def forward_and_loss(self, state: TorchTrainState, batch: Any) -> tuple[Tensor, Mapping[str, float]]:
         return self.loss(batch)
 
+    def on_step(self, state: TorchTrainState, step: int) -> None:
+        """Score the watched packs. The runner calls this on every rank before the first step and after each one.
+
+        `watch/NAME_step_N.json` of the run directory gets S of the rows in the order of `indices`, from the pass that
+        training uses, in eval mode. Step 0 is scored twice, which shows the pass's own jitter.
+        """
+        if step not in self.watch_steps:
+            return
+        import torch.distributed as dist
+
+        rank = dist.get_rank() if self.world_size > 1 else 0
+        for watch, again in ((w, a) for w in self.watch for a in ("", "_again")[: 1 + (step == 0)]):
+            mine = {r: self._watched(watch, r) for r in range(rank, len(watch.ranks), self.world_size)}
+            parts: list[Any] = [mine]
+            if self.world_size > 1:
+                parts = [None] * self.world_size
+                dist.all_gather_object(parts, mine)
+            if rank == 0:
+                every = {r: scores for part in parts for r, scores in part.items()}
+                out = self.run_dir / "watch" / f"{watch.name}_step_{step}{again}.json"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps({
+                    "probe": watch.digest, "step": step, "indices": watch.indices,
+                    "scores": [row for r in sorted(every) for row in every[r]],
+                    "log_beta": None if self.beta is None else math.log(self.beta),
+                }) + "\n", encoding="utf-8")
+
+    @torch.no_grad()
+    def _watched(self, watch: Watch, rank: int) -> list[list[float]]:
+        model = self.wrapped.model
+        training = model.training
+        model.eval()
+        scores: list[list[float]] = []
+        for pack in watch.ranks[rank]:
+            items = [(i, tuple(watch.rows.candidate_id[i].tolist())) for i in pack]
+            batch = collate(watch.rows, items, self.device, self.config.share_prefix)
+            sums = [lp.sum() for lp in target_logprobs(self.wrapped, batch, self.config.chunk_size)]
+            scores += torch.stack(sums).view(len(items), -1).tolist()
+        model.train(training)
+        return scores
+
+    @torch.no_grad()
     def evaluate_slice(self, state: TorchTrainState, slice_name: str, batches: Iterable[AuthorRows]) -> SliceMetric:
-        """Score is minus the mass-weighted loss per answer token, in nats."""
+        """Score is minus the weighted loss."""
         (rows,) = batches
-        own = score_authors(self.wrapped, rows, [(int(a),) for a in rows.authors], self.config.max_tokens)
-        return SliceMetric(score=float(np.dot([s[0] for s in own], rows.mass)), count=len(rows))
+        contrast = self.config.beta is not None
+        authors = rows.candidate_id if contrast else rows.authors[:, None]
+        scores = score_authors(self.wrapped, rows, authors, self.config.max_tokens, share=self.config.share_prefix)
+        items = [(i, tuple(a)) for i, a in enumerate(authors.tolist())]
+        losses, parts = self.row_losses(torch.from_numpy(scores).to(self.device), items, rows)
+        w = torch.from_numpy(rows.row_weight / rows.row_weight.sum()).to(self.device)
+        return SliceMetric(
+            score=-float(losses @ w), count=len(rows), aux={k: float(v @ w) for k, v in parts.items()}
+        )
 
     def resume_identity(self) -> str:
         """Binds a checkpoint to the rows, their packing and the loss."""
-        return json.dumps({"rows": self.rows.sha256(), "packs": self.pack_count, **asdict(self.config)})
+        packs = hashlib.sha256()
+        for plan in self.plans:
+            for pack in plan.packs:
+                packs.update(np.r_[len(pack), pack].astype(np.int64).tobytes())
+        return json.dumps({"rows": self.rows.sha256(), "packs": packs.hexdigest(), **asdict(self.config)})
 
 
 # --- Reading ---------------------------------------------------------------------------------------------------------
+
+
+def branch_tokens(rows: AuthorRows, authors: np.ndarray, share: bool = True) -> np.ndarray:
+    """Tokens in a pack for every row with branches for `authors` [rows, any]."""
+    k = authors.shape[1]
+    prefixes = 1 if share else k
+    return prefixes * rows.ctx_tokens + rows.tag_tokens[authors].sum(1) + k * (rows.target_tokens - 1)
 
 
 @torch.no_grad()
 def score_authors(
     wrapped: WrappedCausalLM,
     rows: AuthorRows,
-    candidates: Sequence[Sequence[int]] | None = None,
+    authors: np.ndarray | None = None,
     max_tokens: int = 16384,
     *,
     share: bool = True,
     rank: int = 0,
     world_size: int = 1,
-) -> list[np.ndarray | None]:
-    """Mean log-probability per answer token of every row under each of its candidate authors (default: all).
+) -> np.ndarray:
+    """S, the summed log-probability of the target, of every row under each of `authors` [rows, any], fp32.
 
-    `share` keeps one copy of the context for all candidates of a row. With `world_size` a rank scores its share of the
-    packs and returns None for the other rows.
+    `authors` defaults to the rows' candidates. `share` keeps one copy of the prefix for all authors of a row. With
+    `world_size` a rank scores its share and leaves NaN for the rest.
     """
-    every = tuple(range(len(rows.tags)))
-    items = [(i, tuple(every if candidates is None else candidates[i])) for i in range(len(rows))]
-    lengths = rows.lengths
-
-    def cost(i: int, authors: Sequence[int]) -> int:
-        shared, answer = int(rows.shared[i]), int(lengths[i] - rows.starts[i])
-        copies = 1 if share else len(authors)
-        return copies * shared + sum(len(rows.tags[a]) + answer for a in authors)
-
-    # A row whose candidates do not fit in one pack is scored in several parts.
-    units: list[tuple[int, tuple[int, ...], int]] = []
-    for i, authors in items:
-        parts = 1
-        while max(cost(i, authors[p::parts]) for p in range(parts)) > max_tokens and parts < len(authors):
-            parts += 1
-        units += [(i, authors[p::parts], p * 65536 + parts) for p in range(parts)]
-    plan = plan_packs([cost(i, a) for i, a, _ in units], max_tokens, 1, 0)
-    out: list[np.ndarray | None] = [None] * len(rows)
+    authors = rows.candidate_id if authors is None else np.asarray(authors)
+    count = authors.shape[1]
+    # Split the authors of a row into n parts when a pack cannot hold them all.
+    units: list[tuple[int, int, int]] = []  # row, part, n
+    lengths: list[int] = []
+    left, n = np.arange(len(rows)), 1
+    while len(left):
+        sizes = np.stack([branch_tokens(rows, authors[:, p::n], share)[left] for p in range(n)], 1)
+        fits = (sizes.max(1) <= max_tokens) | (n == count)
+        units += [(int(i), p, n) for i in left[fits] for p in range(n)]
+        lengths += sizes[fits].reshape(-1).tolist()
+        left, n = left[~fits], n + 1
+    plan = plan_packs(lengths, max_tokens)
     training = wrapped.model.training
     wrapped.model.eval()
-    pending: list[tuple[list[tuple[int, tuple[int, ...], int]], Tensor]] = []
+    pending = []
     for pack in plan.packs[rank::world_size]:
         members = [units[int(u)] for u in pack]
-        batch = collate(rows, [(i, a) for i, a, _ in members], wrapped.lm_head_weight.device, share)
-        pending.append((members, torch.stack([lp.mean() for lp in answer_logprobs(wrapped, batch)])))
+        items = [(i, tuple(authors[i, p::n].tolist())) for i, p, n in members]
+        batch = collate(rows, items, wrapped.lm_head_weight.device, share)
+        pending.append((members, torch.stack([lp.sum() for lp in target_logprobs(wrapped, batch)])))
     wrapped.model.train(training)
+    out = np.full(authors.shape, np.nan, np.float32)
     for members, scores in pending:
         values, at = scores.cpu().numpy(), 0
-        for i, authors, code in members:
-            part, parts = divmod(code, 65536)
-            if out[i] is None:
-                out[i] = np.full(len(items[i][1]), np.nan, np.float32)
-            out[i][part::parts] = values[at : at + len(authors)]
-            at += len(authors)
+        for i, p, n in members:
+            size = len(range(p, count, n))
+            out[i, p::n] = values[at : at + size]
+            at += size
     return out

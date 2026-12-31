@@ -512,6 +512,7 @@ class FusedLayer:
         self.out = LinearGroup([attn.o_proj])
         self.gate_up = LinearGroup([mlp.gate_proj, mlp.up_proj])
         self.down = LinearGroup([mlp.down_proj])
+        self.last = False
 
     def __call__(self, hidden_states: Tensor, *args: Any, **kwargs: Any) -> Tensor:
         # transformers checkpoints a layer in the forward of its class, which this one replaces.
@@ -538,7 +539,12 @@ class FusedLayer:
         r = hidden_states.reshape(-1, width)
         cos, sin = (t.expand(batch, -1, -1).reshape(-1, self.head_dim) for t in position_embeddings)
         q, k, v, r = _Qkv.apply(r, self, cos, sin, *self.qkv.params)
-        q, k, v = (t.view(batch, length, -1, self.head_dim).transpose(1, 2) for t in (q, k, v))
+        rows = kwargs.get("myron_varlen_rows", attention_mask)
+        tail = getattr(rows, "tail", None) if self.last else None
+        if tail is not None:  # Nobody reads the other tokens after this layer, except as keys and values.
+            q, r = q.index_select(0, tail[0]), r.index_select(0, tail[0])
+            kwargs["myron_varlen_tail"], length = True, len(r)
+        q, k, v = (t.view(batch, -1, t.shape[1], self.head_dim).transpose(1, 2) for t in (q, k, v))
         attend = ALL_ATTENTION_FUNCTIONS[self.attn.config._attn_implementation]
         a, _ = attend(self.attn, q, k, v, attention_mask, dropout=0.0, scaling=self.attn.scaling,
                       sliding_window=getattr(self.attn, "sliding_window", None), **kwargs)
@@ -597,6 +603,7 @@ def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False) -> int:
             if fp8_backward:
                 for group in (fused.qkv, fused.out, fused.gate_up, fused.down):
                     group.fp8_backward()
+            fused.last = layer is trunk.layers[-1]
             count += 1
     return count
 

@@ -878,6 +878,9 @@ class CudaEngineRunner:
             with log_ctx as log_f:
                 if step == 0 and eval_streams:
                     _run_isolated_eval(0, log_f)
+                on_step = getattr(recipe, "on_step", None)
+                if step == 0 and on_step is not None:
+                    on_step(state, 0)
 
                 if modes is None:
                     state.model.train()
@@ -975,6 +978,9 @@ class CudaEngineRunner:
                             )
                             + "\n"
                         )
+
+                    if on_step is not None:
+                        on_step(state, step)
 
                     if self.cfg.eval_every > 0 and (
                         step % self.cfg.eval_every == 0 or step == self.cfg.total_steps
