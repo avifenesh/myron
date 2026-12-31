@@ -648,6 +648,8 @@ def _vision_layout(ck, table, build):
                 or (stem + ".biases" in ck.tensors and ck.shape(stem + ".biases") != grid):
             raise ValueError(f"{build}: the tensors of {stem} do not hold groups of {group} at {bits} bits, "
                              "as its config says")
+        if entry.get("mode", "affine") == "affine" and stem + ".biases" not in ck.tensors:
+            raise ValueError(f"{build}: {stem} has no biases. Is a shard missing? Finish the download first")
         layout[name] = ("packed", shape[:-1] + (columns,))
         own = table.get(stem)
         entries[stem] = dict(own) if isinstance(own, dict) else entry

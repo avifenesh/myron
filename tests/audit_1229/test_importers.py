@@ -766,6 +766,22 @@ def test_a_graft_needs_every_language_shard_and_only_the_vision_tensors_of_the_o
         glimmer.graft_vision(tmp_path / "language", tmp_path / "vision", tmp_path / "again")
 
 
+def test_a_graft_misses_the_biases_of_a_vision_module(tmp_path):
+    """The shard with the weight and the scales was downloaded, the one with the biases was not."""
+    module, grid = "vision_tower.a", np.ones((8, 2), np.uint16)
+    glimmer.write_safetensors(_mlx_build(tmp_path / "language", []),
+                              [(module + ".weight", "BF16", (8, 128), np.zeros((8, 128), np.uint16))])
+    weight, scales, biases = ((module + ".weight", "U32", (8, 16), np.arange(128, dtype=np.uint32)),
+                              (module + ".scales", "BF16", (8, 2), grid), (module + ".biases", "BF16", (8, 2), grid))
+    shard = _mlx_build(tmp_path / "vision", [])
+    glimmer.write_safetensors(shard, [weight, scales])
+    with pytest.raises(ValueError, match=f"vision build: {module} has no biases.*download"):
+        glimmer.graft_vision(tmp_path / "language", tmp_path / "vision", tmp_path / "out")
+    glimmer.write_safetensors(shard, [weight, scales, biases])
+    glimmer.graft_vision(tmp_path / "language", tmp_path / "vision", tmp_path / "out")
+    assert set(glimmer.Checkpoint(tmp_path / "out").tensors) == {row[0] for row in (weight, scales, biases)}
+
+
 def test_shards_merged_into_one_file_need_no_other(tmp_path):
     shard = _glimmer_release(tmp_path / "src")
     names = glimmer.Checkpoint(tmp_path / "src").tensors
