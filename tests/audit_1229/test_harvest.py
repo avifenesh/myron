@@ -548,6 +548,24 @@ def test_a_call_that_its_own_timeout_ends_counts_once_the_server_has_it(silent_s
     assert (receipt.call_failed, receipt.total_api_calls, receipt.total_prompt_tokens) == (1, counts, counts * asked)
 
 
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "one piece"])
+def test_a_call_whose_answer_breaks_off_counts(silent_server, streams):
+    """As behind a proxy that drops long answers."""
+
+    def serve():
+        connection, _ = silent_server.accept()
+        connection.recv(65536)
+        connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\ndata: {"choices": [{')
+        connection.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    teacher = hv.OpenAICompatibleHarvestClient(silent_server.url, "key", "teacher", max_http_retries=1, use_streaming=streams)
+    policy = hv.HarvestPolicyConfig(max_concurrency=1, temperature_ladder=(0.0,))
+    receipt = hv.VerifiedDistillHarvester(teacher, _ends_with_391, lambda *a: "retry", policy=policy).harvest(_items(1))[1]
+    asked = (len("sys") + len("question 0?")) // 4
+    assert (receipt.call_failed, receipt.total_api_calls, receipt.total_prompt_tokens) == (1, 1, asked)
+
+
 @pytest.mark.parametrize("hedge_after_s", [0.0, 0.2])
 def test_a_straggler_is_cut_when_its_answer_comes_in_one_piece(tmp_path, hedge_after_s):
     """A stop waits for such an answer, but here somebody asked for the worker."""

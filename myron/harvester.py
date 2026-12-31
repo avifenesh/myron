@@ -703,6 +703,7 @@ class OpenAICompatibleHarvestClient:
                         )
 
                     with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+                        est_stream_toks = 1  # as above
                         raw = json.loads(resp.read().decode("utf-8"))
                     dt_s = max(1e-4, time.perf_counter() - t0)
                     dt_ms = dt_s * 1000.0
