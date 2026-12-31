@@ -60,7 +60,8 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--held-steps", type=_steps, default=(0,), metavar="N,N,...")
     t.add_argument("--lr", type=float, required=True,
                    help="peak learning rate. Search for it, and choose with rows held back from training (--held). Start "
-                        "the search at 1.5e-4 for a fresh adapter and ten times lower with --init-adapter")
+                        "the search at 1.5e-4 for a fresh adapter and ten times lower with --init-adapter (seen in one "
+                        "search, without a receipt)")
     t.add_argument("--lr-mult", type=_pair, action="append", default=[], metavar="REGEX=MULTIPLE")
     t.add_argument("--beta-lr", type=float, help="peak rate of the learned beta, on the same schedule; default: --lr")
     t.add_argument("--warmup-steps", type=int, default=0)

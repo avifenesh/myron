@@ -66,6 +66,20 @@ These ten fixes cover 11 of the 18 outstanding Flash findings. Seven findings re
 
 All 38 new tests failed on `c1eace8` and passed with the fixes. I also restored 18 errors one at a time. Each failed the intended check. The final Flash suite passed all 95 tests on the GPU. [GPU and tokenizer receipt](benchmarks/receipts/quant/flash-v2/pack-eval-checks.json).
 
+## 2026-12-31 20:00 Jerusalem · Slice 21 · A review finds eight holes around the training loop
+
+An independent review read the author writer. It found no error in the gradients, the loss or the hand-written backward. It did find eight holes around them. Each fix has a test that fails without it, on the CPU. None of it has run on a GPU yet.
+
+- **A broken adapter read as perfect.** NaN scores became 0, which beats every log-probability, and ties went to slot 0. The encoder always puts the true author there. Now `read`, `--eval` and the watched rows stop when a score is not finite. A tie between n candidates counts as 1/n.
+- **Resume took a foreign checkpoint.** It accepted another LoRA alpha, another base model or another start adapter of the same shape. The checkpoint is now bound to the base model's id, every adapter's rank and scaling, and a digest of the start values. Checkpoints written before today do not resume with this version.
+- **The gate on resume measured the wrong adapter.** It took the start adapter. Now it takes the one from the checkpoint.
+- **The gate never called the loss that trains.** A loss seven times too large passed. The gate now compares the recipe's weighted loss on one pack with the same sum from the fp32 reference scores, worked out from the definition.
+- **Plans with empty packs.** Nine full rows in groups of eight gave seven empty packs, and one rank would crash alone. Such a plan is now refused with a message.
+- **`--eval` scored only the start.** Without `--eval-every` it now scores the start and the end.
+- **Smaller ones.** FP8 is no longer reported when no layer is fused. A helper without a caller is gone, and so is a copy of all adapters that only served their names.
+
+**A gradient check on more rows.** `--gradient-rows 32` lets the gate compare the gradient on 32 rows drawn at random, the same in every run. The four rows still judge the scores and the leaks, and their gradient error stays on record. It is off by default until loss curves show that a run it lets through learns like bf16.
+
 ## 2026-12-31 19:10 Jerusalem · Slice 21 · FP8 fails a gate at rank 16, and the shortest row explains why
 
 On a second set of real rows, FP8 backward failed the gate from a fresh adapter at rank 16. No contrast, four rows: the shortest, the longest, and the first with and without a prefix. One start each on an RTX PRO 6000 Max-Q.
@@ -83,7 +97,7 @@ My sets of up to 96 rows in the entry below did not show it. So there is no gene
 
 - **One row decides.** The gradient of a row grows as its answer gets shorter. The shortest row has 35 tokens and gives 73% of the mean of the four.
 - **That row is a lottery.** With 24 random starts of A, its error runs from .031 to .295 at rank 16 and from .030 to .390 at rank 64. The medians are .054 and .069. It is above .15 in 3 and 5 of the 24. So I put the pass at rank 64 down to the draw and not to the rank.
-- **The error sits on single tokens.** The states are off by about 1% or less at almost every token, as bf16 should be. But in the row I looked at most closely, one token with 0.2% of the gradient carried 42% of its error at layer 5. Between about layers 7 and 20, the gradient at such a token reacts strongly to tiny changes.
+- **The error sits on single tokens.** This is an observation without a receipt. The states are off by about 1% or less at almost every token, as bf16 should be. But in the row I looked at most closely, one token with 0.2% of the gradient carried 42% of its error at layer 5. Between about layers 7 and 20, the gradient at such a token reacts strongly to tiny changes.
 - **Length is not the cause.** A row of 422 tokens had an error of .57 in one draw and .13 in the next. Short rows only weigh more.
 
 The CPU did not repeat the failure itself. With the failed run's own A, the four rows gave .058 there. The CPU rounds differently, so this shows how often a bad draw comes, not that one.
@@ -92,7 +106,7 @@ The CPU did not repeat the failure itself. With the failed run's own A, the four
 
 So I propose to keep the four rows for tokens and leaks, and to compare the gradient on 32 rows from a fixed seed, with the same limits. I have not changed the gate. A looser check right after a failure needs a loss curve first.
 
-**Learning rate.** In a search of 200 updates from the base model on the same rows, 5e-5 was too low at rank 16, 1.5e-4 and 4.5e-4 were far better, and rank 64 at 1.5e-4 was best. The help now says to start at 1.5e-4 for a fresh adapter and ten times lower for a trained one, and to choose with rows held back from training.
+**Learning rate.** An observation without a receipt. In a search of 200 updates from the base model on the same rows, 5e-5 was too low at rank 16, 1.5e-4 and 4.5e-4 were far better, and rank 64 at 1.5e-4 was best. The help now says to start at 1.5e-4 for a fresh adapter and ten times lower for a trained one, and to choose with rows held back from training.
 
 Receipt: `benchmarks/receipts/author_writer_pro6000.json`, under `gate_at_the_start_of_a_run` and `why_the_gate_moves`.
 
@@ -233,7 +247,7 @@ All four pass the gate: at most 0.015 nats mean and 0.03 max per token against f
 | fused bf16 | .9919 to .9964 | .085 to .128 | 3 of 3 pass |
 | fused, FP8 backward | .9703 to .9849 | .176 to .246 | 0 of 3 pass |
 
-So a run with a contrast uses fused bf16 and copies the prefix. One update of four packs takes 7.79 s and peaks at 66.1 GiB. With one shared copy of the prefix, rows with a long prefix need about a third of the tokens. That fails the gate: with FP8 backward the cosine was .62 from fresh adapters, and unfused bf16 fails too (.937 from a weakly trained adapter).
+So a run with a contrast uses fused bf16 and copies the prefix. One update of four packs takes 7.79 s and peaks at 66.1 GiB. With one shared copy of the prefix, rows with a long prefix need about a third of the tokens. That fails the gate: with FP8 backward the cosine was .62 from fresh adapters, and unfused bf16 fails too (.937 from a weakly trained adapter, an observation without a receipt).
 
 `--fp32-sums` is my attempt at that. It adds up the residual stream, the adapters' products and the head's inputs in fp32. On a tiny model on a CPU a prototype cut the noise of the scores from .027 to .015 nats and the gradient error from .015 to .011. That model does not show the shared prefix's miss, so the question is open until it runs on a GPU.
 

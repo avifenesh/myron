@@ -14,14 +14,37 @@
   "gradient": "of the loss with respect to all adapters"
  },
  "runs_per_figure": "1, except training_speed_four_cards_busy with 3",
+ "code_versions": {
+  "what": "SHA-256 of the two files that decide a run. The final files differ: they check more, and train the same.",
+  "v1": {
+   "author_writer.py": "b56ba7de138e09cefc064ee4fdc7c21dd650f2b37964883f14d27b39efcb7478",
+   "fused_decoder.py": "f685740a3e6ce32965f608d358559deeda6f15650477eb6f4b1fa9bad271c030"
+  },
+  "v2": {
+   "author_writer.py": "ed861552d3c6f2c14ad8f10795d0400bfb31203e4eee1944a80e364dec6fe85f",
+   "fused_decoder.py": "7687ad6c237c83714d588a846c1a11de9998aaf13f682674eee81c445d8d36b9"
+  },
+  "v3": {
+   "author_writer.py": "b3c82d350a23e9728b8e9f39ee0c32a70c7bd77c553957ff150aec2cbb5f4295",
+   "fused_decoder.py": "be0614cb30d539c5ec88a458a7abeb7f0e99b6a064791367ab130817738eb59b"
+  },
+  "v4": {
+   "author_writer.py": "5b9e56e3304164b900d83f20f10154eb0051aa542061fba5891b1ff9bd1cf0ba",
+   "fused_decoder.py": "be0614cb30d539c5ec88a458a7abeb7f0e99b6a064791367ab130817738eb59b"
+  },
+  "v5": {
+   "author_writer.py": "195401d3a2584e5c32de03f690130e86faeed351ccc5acd3378366c903e9f1f4",
+   "fused_decoder.py": "19093cfa663e0817baa3cd54260202fc1c62f2b942788e304880e12700e26f24"
+  }
+ },
  "code": {
-  "training_speed_300w": "974eab4 or the working tree a few minutes before it",
-  "training_speed_600w and reading_600w": "a working tree between 9a2c52a and 974eab4",
-  "last_layer_answers_only and contrast_shared_prefix_fp8": "a working tree between 974eab4 and 1f5a4a7",
-  "contrast_from_a_trained_adapter": "90ee82b",
+  "training_speed_300w": "v2 or a few minutes before it",
+  "training_speed_600w and reading_600w": "between v1 and v2",
+  "last_layer_answers_only and contrast_shared_prefix_fp8": "between v2 and v3",
+  "contrast_from_a_trained_adapter": "v4",
   "bench": "benchmarks/bench_author_writer.py",
-  "bench_sha256_at_2178eec": "056efc93db00e001cfe756fc24bafc7c96a7fe759abb690c1bb8e745f5eb845f",
-  "later_runs": "training_speed_four_cards_busy, longer_packs, rank_64, last_layer and both 48-row and likelihood gates: the recipe of 5f11e20",
+  "bench_sha256_first_runs": "056efc93db00e001cfe756fc24bafc7c96a7fe759abb690c1bb8e745f5eb845f",
+  "later_runs": "training_speed_four_cards_busy, longer_packs, rank_64, last_layer and both 48-row and likelihood gates: v5",
   "bench_sha256_later_runs": "8651cb494e000f41df463c0a16fe908bf873c73d07b6efe191195a360899e327"
  },
  "rows": "Public encyclopedia text cut to the shape of a style corpus: 18 synthetic authors, 4,000 rows, 281 tokens on average, 53% scored. Packs of 8,192 tokens, rank 16 on all linears, 3 warm-up and 20 timed steps.",
@@ -2298,7 +2321,7 @@
  },
  "gate_at_the_start_of_a_run": {
   "what": "No contrast, fresh adapters, another set of real rows that is not public. The gate takes the shortest and the longest row and the first with and without a prefix.",
-  "code": "90ee82b",
+  "code": "v4",
   "gate": {
    "rank_16_fused_bf16": {
     "mean_nats": 0.0018081995658576488,
@@ -3104,7 +3127,7 @@
  },
  "four_cards_against_one": {
   "what": "Five updates on four cards against five on one card that accumulates the same packs. Real rows that are not public.",
-  "code": "90ee82b",
+  "code": "v4",
   "likelihood_fp8": {
    "loss_four": [
     1.620383620262146,
@@ -3624,7 +3647,7 @@
  "shared_prefix_from_a_trained_adapter": {
   "what": "The adapter and the first two sets of rows of contrast_from_a_trained_adapter. Fused bf16, one or six copies of the prefix, with and without --fp32-sums. A pass is forward and backward of the 24 rows, without an optimizer step.",
   "card": "RTX PRO 6000 Blackwell Max-Q, 300 W",
-  "code": "5f11e20",
+  "code": "v5",
   "third_set": "in contrast_gate_on_two_sets_of_24_rows",
   "gate": [
    {
@@ -4001,7 +4024,7 @@
   ]
  },
  "open": [
-  "a gradient check on 32 rows in the gate, against loss curves",
+  "the gradient check on 32 rows (--gradient-rows), against loss curves",
   "the shared prefix with a contrast: fresh adapters with --fp32-sums, and loss curves against copied prefixes",
   "the likelihood gate with FP8 backward from a trained adapter",
   "one card with the packs in another order, as a control for four_cards_against_one with a contrast",
