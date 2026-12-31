@@ -1856,6 +1856,8 @@ def main() -> None:
     if dp_pg is not None:
         splits = dp_pg.all_gather_obj((len(train_rows), split_record.validation.tolist()))
         if any(s != splits[0] for s in splits):
+            with contextlib.suppress(RuntimeError):
+                dp_pg.all_gather_obj("read")  # the store ends with rank 0, and another rank may still be reading
             raise RuntimeError(
                 "the ranks hold out different rows: every rank needs the same options, and all files of the checkpoint "
                 f"that the run starts from, {SPLIT_FILE} included"
@@ -1995,6 +1997,10 @@ def main() -> None:
     if dp_pg is not None:
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
+        try:
+            dp_pg.all_gather_obj("teacher loaded")  # NCCL has no time limit for a rank that has ended, the store has one
+        except RuntimeError as exc:
+            raise RuntimeError(f"rank {args.dp_rank} has waited in vain for another rank to load its teacher") from exc
         dp_nccl = PyNcclCommunicator(dp_pg, device=device)
         with torch.no_grad():
             for p in model.parameters():
