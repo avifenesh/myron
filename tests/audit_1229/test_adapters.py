@@ -1025,6 +1025,12 @@ def test_an_export_keeps_the_sub_centre_temperature_of_its_head(tmp_path: Path, 
     older = built(0.0)
     load_signature_pretrained(older, out)
     assert older.head.subcenter_temp == 0.0 and not _same(_outputs(older), _outputs(clf))
+    # One classifier that scores several exports, as for an ensemble, is each of them in turn.
+    exports = [(temp, save_signature_pretrained(built(temp), tmp_path / f"of {temp}")) for temp in (0.3, 0.0, 0.2)]
+    for temp, export in [*exports, (0.0, out), exports[0]]:
+        load_signature_pretrained(fresh, export)
+        load_signature_pretrained(other, export)
+        assert (fresh.head.subcenter_temp, other.head.subcenter_temp) == (temp, 0.2)
 
 
 def test_the_loader_builds_the_parts_of_the_head_that_the_loss_weights_need(olmoe_dir: Path) -> None:

@@ -314,6 +314,8 @@ def merged_lora(model: nn.Module) -> Iterator[None]:
 
 
 def extract_trainable_state_dict(model: nn.Module) -> dict[str, Tensor]:
-    """Return CPU state_dict containing only trainable parameters (e.g., LoRA/DoRA/Sidecar weights)."""
-    trainable_keys = {name for name, p in model.named_parameters() if p.requires_grad}
-    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k in trainable_keys}
+    """Return CPU state_dict containing only trainable parameters (e.g., LoRA/DoRA/Sidecar weights), and the buffer that
+    names the rule of a signature readout: without it, the weights are taken for those of an older version."""
+    keep = {name for name, p in model.named_parameters() if p.requires_grad}
+    keep |= {name for name, _ in model.named_buffers() if name.rpartition(".")[2] == "first_token_of_row"}
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k in keep}

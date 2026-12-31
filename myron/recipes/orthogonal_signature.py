@@ -215,6 +215,7 @@ class OrthogonalSignatureHead(nn.Module):
         self.prompt_dim = int(prompt_dim)
         self.sub_centers = int(sub_centers)
         self.subcenter_temp = float(subcenter_temp)
+        self.loaded_temp = 0.0  # what `load_signature_pretrained` has set subcenter_temp to
         self.n_routes = int(n_routes)
         self.meta_dim = int(meta_dim)
         self.prompt_purity_weight = float(prompt_purity_weight)

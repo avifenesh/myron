@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 import torch
 from torch import Tensor, nn
 
-from myron.weight_ops.wise_ft import merge_lora_pairs
+from myron.weight_ops.wise_ft import merge_lora_pairs, with_readout_rule
 
 
 class _EmaSwap:
@@ -159,6 +159,9 @@ class CpuEmaTracker(_EmaSwap):
     For adapters on CUDA, update() only queues a copy of the weights to pinned memory. The next update() averages
     them, at a point where the GPU still has the backward pass of its own step to run, so it does not stand idle.
     Reading `shadow` completes a queued average first.
+
+    `shadow` has the trainable parameters alone. export_merged_state_dict adds the rest of the state of a model, which
+    says for a signature head how it reads its rows.
     """
 
     # Queued weights need the same amount of pinned memory, and one more temporary copy on the GPU. That is little for
@@ -269,6 +272,7 @@ def uniform_swa_soup(
     """
     if not state_dicts:
         raise ValueError("state_dicts must be non-empty")
+    state_dicts = with_readout_rule(state_dicts)
     ref_keys = set(state_dicts[0].keys())
     acc: dict[str, Tensor] = {}
     for idx, sd in enumerate(state_dicts):

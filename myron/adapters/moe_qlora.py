@@ -1715,6 +1715,7 @@ def load_signature_pretrained(
     classifier.head.load_state_dict(ortho_sd, strict=True)
     with safe_open(str(head_path), framework="pt", device="cpu") as f:
         temp = json.loads((f.metadata() or {}).get(_SUBCENTER_TEMP, "0.0"))
-    classifier.head.subcenter_temp = classifier.head.subcenter_temp or temp
+    if classifier.head.subcenter_temp == classifier.head.loaded_temp:
+        classifier.head.subcenter_temp = classifier.head.loaded_temp = temp
     loaded += len(readout_sd) + len(ortho_sd)
     return loaded

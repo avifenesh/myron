@@ -6,6 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from myron.adapters import extract_trainable_state_dict  # noqa: E402
 from myron.contracts import ValDeltaGate  # noqa: E402
 from myron.contracts.val_delta import check_slices_measured  # noqa: E402
 from myron.protocol import SliceMetric, SliceScores  # noqa: E402
@@ -17,6 +18,8 @@ from myron.recipes.orthogonal_signature import (  # noqa: E402
     compute_orthogonal_signature_loss,
 )
 from myron.recipes.signature_varlen import selective_trunk_states  # noqa: E402
+from myron.weight_ops.ema_swa import uniform_swa_soup  # noqa: E402
+from myron.weight_ops.wise_ft import layerwise_wise_ft  # noqa: E402
 
 
 class Backbone(torch.nn.Module):
@@ -262,6 +265,45 @@ def test_weights_from_before_the_change_leave_out_the_token_that_they_were_train
     fresh = classifier()
     fresh.load_state_dict({k: v for k, v in saved.items() if k.startswith("backbone.")}, strict=False)
     assert fresh.readout.first_token_of_row
+
+
+def left_padded():
+    data = batch(rows=4)
+    return data.input_ids, (torch.arange(16)[None] >= torch.tensor([0, 3, 6, 9])[:, None]).long()
+
+
+@pytest.mark.parametrize("rule", ["of today", "from before the change"])
+def test_a_snapshot_of_the_trained_weights_keeps_the_rule_of_its_head(rule):
+    """Without it, the weights were taken for those of a run from before the change."""
+    model, fresh = classifier(), classifier()
+    model.readout.first_token_of_row.fill_(rule == "of today")
+    with torch.no_grad():
+        model.head.sig_proj.weight.mul_(1.5)
+    snapshot = extract_trainable_state_dict(model)
+    assert snapshot.keys() == model.state_dict().keys()
+    fresh.load_state_dict(snapshot, strict=False)
+    assert torch.equal(fresh(*left_padded())[0], model(*left_padded())[0])
+
+
+def test_states_from_before_and_after_the_change_can_be_averaged():
+    """As at the end of a chain of stages that went on with a newer version."""
+    old = classifier(seed=1).state_dict()
+    del old["readout.first_token_of_row"]
+    next_stage = classifier()
+    next_stage.load_state_dict(old)
+    new, base = next_stage.state_dict(), classifier(seed=2).state_dict()
+    for states in ([old, new], [new, old], [old, old]):
+        soup = uniform_swa_soup(states)
+        assert all(torch.equal(soup[k], old[k]) for k in old)
+        assert not soup.get("readout.first_token_of_row", False)
+    for tuned in (old, new):  # the older rule is that of the weights which are mixed into the base
+        mixed = layerwise_wise_ft(base, tuned, {"all": 1.0}, lambda key: "all")
+        model = classifier()
+        model.load_state_dict(mixed)
+        assert torch.equal(model(*left_padded())[0], next_stage(*left_padded())[0])
+    del new["head.sig_proj.weight"]
+    with pytest.raises(ValueError, match="keys do not match"):
+        uniform_swa_soup([old, new])
 
 
 @pytest.mark.parametrize("name, options", [
