@@ -731,13 +731,13 @@ class AuthorWriterRecipe:
         plan: str | Path | None = None,
         watch: Sequence[Watch] = (),
         checkpoint: str | Path | None = None,
-        gradient_rows: int | None = None,
+        gradient_rows: int = 32,
     ) -> None:
         """`plan` is a `load_plan` file to follow in every epoch. `watch`: rows to score on the way, see `on_step`.
 
         `checkpoint` is the runner's `trainer_state.pt` that the run will resume, if there is one. The gate then
-        measures its adapter. `gradient_rows` compares the gradient on that many rows, drawn at random and the same in
-        every run. Without it the gradient comes from the gate's four rows, as the scores and the leaks always do.
+        measures its adapter. It compares the gradient on `gradient_rows` rows, drawn at random and the same in every
+        run, and the scores and the leaks on four picked rows. With 0 the gradient comes from those four too.
         """
         self.wrapped, self.rows, self.config, self.limits = wrapped, rows, config, limits
         self.world_size, self.watch = world_size, tuple(watch)
@@ -764,9 +764,9 @@ class AuthorWriterRecipe:
         self.probe = [(i, self.branches(i)) for i in probe_rows(rows)]
         self.reference = reference_pass(self, self.probe)
         self.gradient_probe: list[tuple[int, tuple[int, ...]]] = []
-        if gradient_rows is not None:
-            if gradient_rows < 1:
-                raise ValueError("gradient_rows must be positive")
+        if gradient_rows < 0:
+            raise ValueError("gradient_rows must be 0 or more")
+        if gradient_rows:
             drawn = np.random.default_rng(0).permutation(len(rows))[:gradient_rows]
             self.gradient_probe = [(int(i), self.branches(int(i))) for i in drawn]
             self.gradient_reference = reference_pass(self, self.gradient_probe)

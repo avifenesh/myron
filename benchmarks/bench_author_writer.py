@@ -225,7 +225,7 @@ def main() -> None:
     recipe = AuthorWriterRecipe(wrapped, rows, WriterConfig(max_tokens=args.pack, seed=args.seed, beta=args.beta, alpha=args.alpha,
                                                               share_prefix=not args.copy_prefix),
                                 world_size=ctx.world_size, fuse=fuse, fp8_backward=args.variant == "fp8",
-                                fp32_sums=args.fp32_sums, checkpointed_layers=count)
+                                fp32_sums=args.fp32_sums, checkpointed_layers=count, gradient_rows=0)
     if args.compile:
         for layer in wrapped.trunk.layers:
             layer.compile(dynamic=True)

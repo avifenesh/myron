@@ -81,9 +81,9 @@ def _parser() -> argparse.ArgumentParser:
                         "gate before the first step decides whether that is exact enough; if it fails, turn this off")
     t.add_argument("--fp32-sums", action="store_true",
                    help="add the residual stream, the adapters and the logits up in fp32; default: only the logits")
-    t.add_argument("--gradient-rows", type=int, metavar="N",
-                   help="let the gate compare the gradient on N rows drawn at random, the same in every run; default: on "
-                        "its four rows, where a single row can decide")
+    t.add_argument("--gradient-rows", type=int, default=32, metavar="N",
+                   help="rows, drawn at random and the same in every run, on which the gate compares the gradient; 0 "
+                        "takes its four rows, where a single row can decide")
     t.add_argument("--checkpointed-layers", type=int, help="default: the fewest that fit")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--dry-run", action="store_true", help="print the packing and stop")

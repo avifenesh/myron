@@ -874,7 +874,8 @@ class CudaEngineRunner:
                     torch.cuda.reset_peak_memory_stats()
                 eval_seconds_total += time.perf_counter() - t_ev0
 
-            log_ctx = log_path.open("a", encoding="utf-8") if dctx.is_main else contextlib.nullcontext(None)
+            # Line by line on disk, so that a healthy run does not look hung.
+            log_ctx = log_path.open("a", encoding="utf-8", buffering=1) if dctx.is_main else contextlib.nullcontext(None)
             with log_ctx as log_f:
                 if step == 0 and eval_streams:
                     _run_isolated_eval(0, log_f)

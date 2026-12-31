@@ -109,6 +109,18 @@ def run(cfg, task):
     return runner.CudaEngineRunner(cfg).run(task)
 
 
+def test_every_step_is_on_disk_before_the_next_begins(tmp_path):
+    seen = []
+
+    class Watched(Trial):
+        def on_step(self, _state, step):
+            records = map(json.loads, (tmp_path / "log.jsonl").read_text().splitlines())
+            seen.append((step, [r["step"] for r in records if r["event"] == "step"]))
+
+    run(config(tmp_path, ckpt_every=0), Watched())
+    assert [s for s in seen if s[0]] == [(1, [1]), (2, [1, 2]), (3, [1, 2, 3])]
+
+
 @pytest.mark.parametrize("fault", ["derivative", "loss", "nan", "norm"])
 @pytest.mark.parametrize("clip", [0.0, 1.0])
 @pytest.mark.parametrize("microbatch", [1, 2])

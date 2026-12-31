@@ -389,7 +389,19 @@ def test_fp8_is_not_reported_without_a_fused_layer(monkeypatch):
     assert AuthorWriterRecipe(tiny("olmo2"), make_rows(), WriterConfig(max_tokens=700)).fp8_backward is False
 
 
-def test_the_gradient_check_can_take_more_rows():
+def test_the_gradient_check_takes_32_rows_by_default(tmp_path, small_run):
+    rows = make_rows()
+    rows = rows.take(np.resize(np.arange(len(rows)), 40))
+    recipe = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700))
+    assert recipe.parity_gate(None).passed and recipe.parity.grad_rows == 32
+    recipe = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700), gradient_rows=0)
+    assert recipe.parity_gate(None).passed and recipe.parity.grad_rows == len(recipe.probe)
+    assert recipe.parity.four_rows_grad_error is None
+    small_run("train", "--run-dir", tmp_path / "run")
+    assert json.loads((tmp_path / "run" / "receipt.json").read_text())["arguments"]["gradient_rows"] == 32
+
+
+def test_the_gradient_check_can_take_other_rows():
     rows = make_rows()
     recipe = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700), gradient_rows=16)
     again = AuthorWriterRecipe(tiny(), rows, WriterConfig(max_tokens=700), gradient_rows=16)
