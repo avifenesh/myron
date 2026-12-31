@@ -1272,7 +1272,10 @@ def _sync_tree(root: Path) -> None:
     for above in root.parents:
         if not os.access(above, os.W_OK):  # no seal has made a directory in there
             break
-        _sync(above)
+        if os.access(above, os.R_OK):
+            _sync(above)
+        else:  # a directory that cannot be listed cannot be opened for an fsync either
+            os.sync()
     _sync(root, drive=True)
 
 

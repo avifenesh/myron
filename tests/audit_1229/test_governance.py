@@ -944,6 +944,21 @@ def test_a_local_archive_is_on_disk_before_the_payload_goes(tmp_path, monkeypatc
     assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list every directory")
+def test_an_archive_in_a_directory_that_cannot_be_listed_is_on_disk_too(tmp_path, monkeypatch):
+    ds, inbox, left = tmp_path / "ds", tmp_path / "inbox", []
+    before = _three_part_dataset(ds)
+    inbox.mkdir()
+    inbox.chmod(0o333)
+    try:
+        monkeypatch.setattr(os, "sync", lambda: left.append(sorted(p.name for p in (ds / "data").iterdir())))
+        dg.seal_asset(ds, remote_root=str(inbox / "archive"), purge_local_payload=True)
+    finally:
+        inbox.chmod(0o755)
+    assert left == [[f"part{i}.jsonl" for i in range(3)]]
+    assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="elsewhere fsync empties the cache of the drive as well")
 def test_a_local_archive_leaves_the_cache_of_the_drive_before_the_payload_goes(tmp_path, monkeypatch):
     import fcntl
