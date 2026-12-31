@@ -936,11 +936,29 @@ def test_a_local_archive_is_on_disk_before_the_payload_goes(tmp_path, monkeypatc
     monkeypatch.setattr(os, "unlink", record_unlink)
     dg.seal_asset(ds, remote_root=str(archive), purge_local_payload=True)
     [copy] = (p.parent for p in archive.rglob("MANIFEST.json"))
-    needed = {p.stat().st_ino for p in (copy, copy.parent, *copy.rglob("*"), ds, ds / dg.SEALED_MARKER) if p.exists()}
+    above = [p for p in copy.parents if p.is_relative_to(tmp_path)]  # the first seal makes the archive and its directories
+    needed = {p.stat().st_ino for p in (copy, *above, *copy.rglob("*"), ds, ds / dg.SEALED_MARKER) if p.exists()}
     needed.discard((ds / dg.SEALED_MARKER).stat().st_ino)  # it is written once more at the end, with the totals
     assert len(order) == 3 and all(needed <= seen for seen in order)
     monkeypatch.undo()
     assert _assert_whole_or_restorable(ds, before) == "sealed_stub"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="elsewhere fsync empties the cache of the drive as well")
+def test_a_local_archive_leaves_the_cache_of_the_drive_before_the_payload_goes(tmp_path, monkeypatch):
+    import fcntl
+
+    ds, steps = tmp_path / "ds", []
+    _three_part_dataset(ds)
+    payload = {(ds / "data" / f"part{i}.jsonl").stat().st_ino for i in range(3)}
+    fsync, control, unlink = os.fsync, fcntl.fcntl, os.unlink
+    monkeypatch.setattr(os, "fsync", lambda fd: steps.append("fsync") or fsync(fd))
+    monkeypatch.setattr(fcntl, "fcntl", lambda fd, cmd, *arg: steps.append(cmd) or control(fd, cmd, *arg))
+    monkeypatch.setattr(os, "unlink", lambda path, **kw: (steps.append("purge") if os.lstat(path).st_ino in payload else None) or unlink(path, **kw))
+    dg.seal_asset(ds, remote_root=str(tmp_path / "archive"), purge_local_payload=True)
+    before = steps[:steps.index("purge")]
+    flushed = before.index(fcntl.F_FULLFSYNC)
+    assert "fsync" in before[:flushed] and steps.count("purge") == 3
 
 
 def test_an_archive_that_does_not_reach_the_disk_keeps_the_payload(tmp_path, monkeypatch):

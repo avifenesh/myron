@@ -5,6 +5,7 @@ ceiling relief, and post-use cleanup of ephemeral distillation shards.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import filecmp
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -1245,12 +1247,18 @@ def _file_states(root: Path) -> dict[str, tuple[int, int]]:
     return {fp.relative_to(root).as_posix(): ((st := fp.lstat()).st_size, st.st_mtime_ns) for fp in files}
 
 
-def _sync(path: Path) -> None:
+def _sync(path: Path, drive: bool = False) -> None:
+    """fsync a file or a directory. `drive` also empties the cache of the drive, which macOS leaves out of fsync."""
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
+        if drive and sys.platform == "darwin":
+            import fcntl
+
+            with contextlib.suppress(OSError):  # not every file system has it
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
     except OSError as exc:  # some network file systems have no fsync for a directory
-        if exc.errno != errno.EINVAL or not path.is_dir():
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP) or not path.is_dir():
             raise
     finally:
         os.close(fd)
@@ -1261,7 +1269,11 @@ def _sync_tree(root: Path) -> None:
     for base, _, names in os.walk(root):
         for path in (*(Path(base) / name for name in names), Path(base)):
             _sync(path)
-    _sync(root.parent)
+    for above in root.parents:
+        if not os.access(above, os.W_OK):  # no seal has made a directory in there
+            break
+        _sync(above)
+    _sync(root, drive=True)
 
 
 def _stage_for(root: Path, use: str) -> Path:
@@ -1305,7 +1317,7 @@ def _purge_to_stub(root: Path, seal_doc: Mapping[str, Any], archived: Mapping[st
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(stage / SEALED_MARKER, root / SEALED_MARKER)
-        _sync(root)
+        _sync(root, drive=True)
         return doc
 
     try:
