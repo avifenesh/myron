@@ -570,6 +570,8 @@ def of_another_run(out_dir: Path, start_dir: str) -> dict[Path, str]:
     known = next(iter(written))
     records = {d: RowSplit.from_bytes((d / SPLIT_FILE).read_bytes()) for d in written if (d / SPLIT_FILE).is_file()}
     rows = {d: (record.start, record.validation.tolist()) for d, record in records.items()}
+    # When an older run was resumed since, latest/ has a record from then, and best/ and best_raw/ can still have none.
+    resumed = known in records and records[known].start == UNKNOWN_START
     steps, scores = ({d: scores_of(d)[i] for d in written} for i in (0, 1))
     state = latest / TRAIN_STATE_FILE
     of_run = torch.load(str(state), map_location="cpu", weights_only=False, mmap=True)["extra"] if state.is_file() else {}
@@ -578,7 +580,7 @@ def of_another_run(out_dir: Path, start_dir: str) -> dict[Path, str]:
     others = {}
     if best in written and best != known:
         kept = of_run.get("best_exp_tok")
-        if {best, known} & rows.keys():
+        if best in rows or (known in rows and not resumed):
             other = rows.get(best) != rows.get(known)
         elif None not in (kept, scores[best]):
             other = not equal(kept, scores[best]) or (steps[best] == 0 and not equal(kept, began))
@@ -589,7 +591,7 @@ def of_another_run(out_dir: Path, start_dir: str) -> dict[Path, str]:
     if raw in written and raw != known:
         kept = of_run.get("best_raw_exp_tok")
         own = [d for d in (latest, best) if d in written and d not in others]
-        if {raw, known} & rows.keys():
+        if raw in rows or (known in rows and not resumed):
             other = rows.get(raw) != rows.get(known)
         elif None not in (kept, scores[raw]):
             other = not equal(kept, scores[raw]) or equal(kept, began)

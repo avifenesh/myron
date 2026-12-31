@@ -216,15 +216,18 @@ def of_one_run(out: Path, unfinished: dict[Path, RowSplit | None], start: str) -
                   f"{' and '.join(map(str, records))} away and repeat its command")
     best, last, log = out / "best", out / "last", out / "train.jsonl"
     kept, (began, runs) = scores_in(best / "receipt.json"), runs_in(log)
-    if {best, last} <= own.keys() and not (own[best] and own[last]):
-        why = ""
-        if kept and runs and kept[0]["tau_base"] != runs[-1][0]["tau"]:
+    if {best, last} <= own.keys():
+        why = hint = ""
+        if own[best] and own[last]:  # a run writes the same one to both
+            why = f"their {SPLIT_FILE} files differ" if own[best].to_bytes() != own[last].to_bytes() else ""
+        elif kept and runs and kept[0]["tau_base"] != runs[-1][0]["tau"]:
             why = f"that of best/ began at tau {kept[0]['tau_base']}, and the last one in train.jsonl at {runs[-1][0]['tau']}"
+            hint = ". If the last run in train.jsonl was stopped before it wrote last/, delete its lines instead"
         elif len(runs) > 1 and (last / "model.safetensors").stat().st_mtime < (best / "model.safetensors").stat().st_mtime:
             why = "last/ is older, and a run writes it at its end"
         if why:
             raise ValueError(f"{best} and {last} are of two runs: {why}. Move the one that this command did not make away and "
-                             "repeat it")
+                             f"repeat it{hint}")
     if before and began != 1:
         print(f"[d2] {log} has the scores of {f'{began} runs' if began else 'no run'}. If another command than this one "
               f"made {' or '.join(map(str, own))}, delete the {SPLIT_FILE} there and repeat that one")
@@ -655,7 +658,7 @@ def main() -> None:
                                  f"{made} had {len(rows)} training rows. It needs the command of that run, its data and the "
                                  "number of rows in its log")
         else:
-            if any(drew_by_domain(d, out) for d in unfinished):
+            if any(drew_by_domain(d, out) for d, old in unfinished.items() if not old):  # one with a record was checked then
                 raise ValueError(f"{out} is from 30 or 31 December 2026, when the trainer drew the held-out rows in "
                                  "another way: nothing can be recorded. If only the last lines of train.jsonl are, from a "
                                  "run that was stopped, delete them and repeat this command")
