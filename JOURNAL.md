@@ -4,6 +4,12 @@ Chronological lab notebook tracking SOTA research, architectural decisions, hard
 
 ---
 
+## 2026-12-31 13:10 Jerusalem · Parquet needs pyarrow 26.0.1
+
+pyarrow wheels before 26.0.1 carry the Brotli decoder of [CVE-2026-111497](https://github.com/advisories/GHSA-9v8h-qqgm-4m35), which writes out of bounds on a crafted stream. The [fixed wheel](https://arrow.apache.org/blog/2026/11/03/26.0.1-release) needs Python 3.11, so the lock gave 25.0.1 to Python 3.10, through `glimmer` and through the `datasets` package of `export`. The secret scan opens any Parquet file it is given, also inside an archive, and ran that decoder on a Brotli file.
+
+`glimmer` and `export` now ask for pyarrow 26.0.1 on Python 3.11 and newer. On 3.10 they install neither pyarrow nor `datasets`. The secret scan, the Glimmer archive reader and the Hub text loader of `quant export` refuse an older pyarrow that is already installed. On 3.10 a Parquet file is therefore a `not_scanned` finding and the check fails. It is never skipped. The three new tests failed on 4d0f904. On the Apple M5 Pro the ten related test files passed 688 tests on Python 3.12.16 with pyarrow 26.0.1 and 658 on 3.10.22 without pyarrow. No GPU ran.
+
 ## 2026-12-31 05:13 Jerusalem · Counting the two sides of the Glimmer archive
 
 I replayed all three training logs against the exact four input shards. Each arm's 128 batches accounted for 867,029 prompt tokens and 343,676 reply tokens. The new `compare --data` check follows the shuffle across partial batches and restarts. All three order digests match in the [M6 receipt](benchmarks/receipts/glimmer_dflash2_q24_m6.json). I added Glimmer to the delivery explorer as slice 20. The LoRA guard and automatic activation checkpointing occupy 18 and 19.
