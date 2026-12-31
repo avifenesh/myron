@@ -66,6 +66,52 @@ These ten fixes cover 11 of the 18 outstanding Flash findings. Seven findings re
 
 All 38 new tests failed on `c1eace8` and passed with the fixes. I also restored 18 errors one at a time. Each failed the intended check. The final Flash suite passed all 95 tests on the GPU. [GPU and tokenizer receipt](benchmarks/receipts/quant/flash-v2/pack-eval-checks.json).
 
+## 2026-12-31 17:30 Jerusalem · Slice 21 · FP8 passes at rank 64, and long packs lose
+
+Four RTX PRO 6000 Max-Q cards, one process per card, Qwen3-14B-Base, PyTorch 2.15.0+cu132, CUDA 13.2. The session ended early, so half of the list is still open.
+
+**Speed, three runs each.** Rank 16, packs of 8,192 tokens of public text, no contrast. The power limits moved between 274 and 294 W, and all cards were busy. The table has the best run of each. The spread within a variant is at most 1.3%.
+
+| Layers | tok/s | | mJ per token | peak GiB | gradient error |
+| --- | --- | --- | --- | --- | --- |
+| unfused, the baseline | 2,315 | | 126.2 | 83.1 | .034 |
+| unfused, Myron's LoRA and head kernels | 2,446 | 1.06x | 112.1 | 82.9 | .033 |
+| fused | 3,956 | 1.71x | 74.2 | 68.2 | .033 |
+| fused, FP8 backward | 4,813 | 2.08x | 61.0 | 80.5 | .087 |
+
+The rates are 1 to 4% below the single runs of 14:30, which had the machine to themselves. The ratios hold.
+
+**Rank 64 costs little.** On one card at 284 W: 3,886 tok/s and 70.9 GiB fused, 4,676 tok/s and 83.2 GiB with FP8 backward. One run each.
+
+**FP8 backward passes from fresh adapters without a contrast.** Real rows, sets of 4, 24, 24 and 96. At rank 16 the gradient error is .060 to .075, at rank 64 .061 to .081. The limit is .15. Fused bf16 has .021 to .030. `--fp32-sums` lowers the mean loss error by 29 to 65% but does not help the FP8 gradient, so the error there most likely comes from FP8 itself. I have not run this gate from a trained adapter.
+
+**Dropped: longer packs.** They no longer fit without checkpointing, and that costs more than the packing saves. One run each.
+
+| Pack | fused | fused, FP8 backward | layers checkpointed |
+| --- | --- | --- | --- |
+| 8,192 | 3,956 | 4,813 | 0 and 0 |
+| 16,384 | 3,294 | 3,655 | 13 and 20 |
+| 32,768 | not run | 3,161 | 33 |
+
+**Kept: the last layer for scored positions only.** Computing it for every token gives 4,682 and 4,725 tok/s, against 4,793 and 4,813 on the same two cards. That is 2% for the same gradient error.
+
+**The contrast, third set of rows.** From the trained adapter, gradient error on the two sets of 24 rows:
+
+| | copied prefix | shared prefix | |
+| --- | --- | --- | --- |
+| fused bf16 | .127, .083 | .124, .081 | pass |
+| fused bf16, fp32 sums | .080, .050 | .079, .049 | pass |
+| FP8 backward | .243, .197 | .242, .173 | fail |
+| FP8 backward, fp32 sums | .223, .161 | .214, .157 | fail |
+
+The shared prefix now passes on all three sets, and it is as exact as six copies. FP8 backward stays off with a contrast.
+
+**Four cards against one.** Five updates on four cards, and five on one card that accumulates the same packs. Without a contrast and with FP8 backward, the losses agree within .0007. With a contrast the first loss agrees within 1e-8 and the later ones differ by up to .024. The adapters end 15% of the distance moved apart. I think that is rounding: the bf16 copy of the adapters turns small differences in the reduced gradient into other scores. One card that takes the same packs in another order would show it. That control has not run, so with a contrast this stays open.
+
+**Open.** That control. Throughput on four cards and the cost of the all-reduce. `torch.compile`. Three runs for the contrast speeds. Fresh adapters with a shared prefix and `--fp32-sums`. 200-step loss curves: unfused against FP8 backward, and shared against copied prefixes. Stop and resume on a GPU with a contrast. The likelihood gate with FP8 backward from a trained adapter.
+
+Receipt: `benchmarks/receipts/author_writer_pro6000.json`.
+
 ## 2026-12-31 16:16 Jerusalem · The 62 smaller findings of the audit
 
 The audit entry of 30 December, 08:45, left 62 confirmed findings open, besides 18 in the Flash v2 files and 9 about published figures. All 62 are fixed, and so are defects of the same kind that turned up on the way. Fifteen fresh reviews in eight rounds ran the branch beside 34df2b2 and found defects in the first versions of these fixes. Those are fixed as well, apart from the limits named below. The tests are in `tests/audit_1229/` and `tests/test_dflash2_model.py`. Of 851 new cases, 690 fail on the code of `main` at b678864. 148 pass there, because they hold what has to stay as it was, and 13 did not run. Five scripts in `experiments/qwen_machine_code` read and write JSONL in another way now and have no test.

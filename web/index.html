@@ -1049,8 +1049,8 @@
               <td><a href="#slice21-author-writer"><code>author_writer_pro6000.json</code></a></td>
               <td class="col-ours">RTX PRO 6000 Blackwell</td>
               <td>96 GB</td>
-              <td>Author writer on Qwen3-14B-Base, in progress. Fused layers with FP8 backward train 2.05x faster than the unfused baseline and pass the gate. With a contrast, FP8 backward fails it and fused bf16 passes, also with a shared prefix from a trained adapter.</td>
-              <td><code>6bb497abf087...</code></td>
+              <td>Author writer on Qwen3-14B-Base, in progress. Fused layers with FP8 backward train 2.08x faster than the unfused baseline and pass the gate. With a contrast, FP8 backward fails it and fused bf16 passes, also with a shared prefix from a trained adapter.</td>
+              <td><code>127544e3940a...</code></td>
             </tr>
             <tr>
               <td><a href="#glimmer-dflash2-q24"><code>glimmer_dflash2_q24_cuda.json</code></a></td>
@@ -1953,23 +1953,25 @@
           </div>
           <h3>How fast can a 14B model learn to write as its authors?</h3>
           <p><code>myron author-writer</code> trains LoRA on a causal LM to write as each of its authors. To name the author of an answer, it scores the answer under every candidate.</p>
-          <p>I trained Qwen3-14B-Base at rank 16 on one RTX PRO 6000 at 300 W, in packs of 8,192 tokens of public text. Fused layers run projections with the same input as one matrix product and rebuild cheap activations in backward. The frozen matrices can carry the gradient back in FP8. Without a contrast between authors, all four variants pass the gate. Each row is one run.</p>
+          <p>I trained Qwen3-14B-Base at rank 16 on one RTX PRO 6000 Max-Q, in packs of 8,192 tokens of public text. Fused layers run projections with the same input as one matrix product and rebuild cheap activations in backward. The frozen matrices can carry the gradient back in FP8. Without a contrast between authors, all four variants pass the gate. Each row is the best of three runs with four cards busy, at 274 to 294 W.</p>
           <div class="table-wrap" style="margin-bottom:18px;">
             <table class="matrix-table">
               <thead>
                 <tr><th scope="col">Layers</th><th scope="col">Tokens/s</th><th scope="col">mJ per token</th><th scope="col">Peak GiB</th><th scope="col">Gradient error</th></tr>
               </thead>
               <tbody>
-                <tr><th scope="row">Unfused, the baseline</th><td>2,398</td><td>124.3</td><td>83.0</td><td>0.036</td></tr>
-                <tr><th scope="row">Unfused, Myron's LoRA and head kernels</th><td>2,527</td><td>117.9</td><td>82.8</td><td>0.036</td></tr>
-                <tr><th scope="row">Fused</th><td>4,011</td><td>74.3</td><td>68.6</td><td>0.039</td></tr>
-                <tr><th scope="row">Fused, FP8 backward</th><td>4,912</td><td>60.6</td><td>80.9</td><td>0.091</td></tr>
+                <tr><th scope="row">Unfused, the baseline</th><td>2,315</td><td>126.2</td><td>83.1</td><td>0.034</td></tr>
+                <tr><th scope="row">Unfused, Myron's LoRA and head kernels</th><td>2,446</td><td>112.1</td><td>82.9</td><td>0.033</td></tr>
+                <tr><th scope="row">Fused</th><td>3,956</td><td>74.2</td><td>68.2</td><td>0.033</td></tr>
+                <tr><th scope="row">Fused, FP8 backward</th><td>4,813</td><td>61.0</td><td>80.5</td><td>0.087</td></tr>
               </tbody>
             </table>
           </div>
+          <p>With one card at work and 300 W, FP8 backward reached up to 4,935 tokens per second, against 2,398 for the baseline. Rank 64 trains at 4,676. Packs of 16,384 and 32,768 tokens were slower, because layers then have to be checkpointed.</p>
           <p>The gate compares the loss gradient with fp32 and allows an error of 0.15. A loss that also compares candidate authors is harder, because its gradient is a small difference of large ones. From a trained adapter, fused bf16 passed on all three sets of rows, unfused bf16 on one and FP8 backward on none. Such runs use fused bf16.</p>
-          <p>The candidates of a row can also share one copy of its prefix. From the trained adapter that passed on both sets of rows I had time for. 24 rows took 8.2 seconds instead of 19.1. Adding up in fp32 cut the gradient error on the 24 rows from 0.123 to 0.079 and took 9.5 seconds. From fresh adapters with FP8 backward the shared prefix failed.</p>
-          <p>Open: the third set of rows, four cards, 200-step loss curves, longer packs and three runs per figure. Copied prefixes stay the default until then.</p>
+          <p>The candidates of a row can also share one copy of its prefix. From the trained adapter that passed on all three sets of rows. 24 rows took 8.2 seconds instead of 19.1. Adding up in fp32 cut the gradient error on the 24 rows from 0.123 to 0.079 and took 9.5 seconds. From fresh adapters with FP8 backward the shared prefix failed.</p>
+          <p>Four cards gave the losses of one card within 0.0007 over five updates without a contrast. With one, the adapters drift apart, and I have not shown yet that rounding explains it.</p>
+          <p>Open: that check, the throughput of four cards, 200-step loss curves and torch.compile. Copied prefixes stay the default until the loss curves are in.</p>
         </article>
         <article class="journal-entry" id="slice17-flash-checks">
           <div class="journal-meta">
