@@ -1050,14 +1050,14 @@
               <td class="col-ours">RTX PRO 6000 Blackwell</td>
               <td>96 GB</td>
               <td>Author writer on Qwen3-14B-Base, in progress. Fused layers with FP8 backward train 2.08x faster than the unfused baseline and pass the gate on public text. Four cards reach up to 19,075 tokens/s. On real rows FP8 has also failed at rank 16, so the gate decides at the start of each run. With a contrast between authors, one shared prefix and sums in fp32 train 2.3x faster than copied prefixes with the same sums.</td>
-              <td><code>a42564f7f485...</code></td>
+              <td><code>076e59142460...</code></td>
             </tr>
             <tr>
               <td><a href="#slice21-author-writer"><code>pair_specialist_pro6000.json</code></a></td>
               <td class="col-ours">RTX PRO 6000 Blackwell</td>
               <td>96 GB</td>
               <td>Small models that tell two authors apart, in progress. On 308 pairs of public text the classifier trains at up to 73,917 tokens/s at 0.6B and 13,768 at 4B. The gate refused the models of single authors at 1.7B and 4B. With the cause fixed they pass on pairs that are not public. The speed after the fix is still open.</td>
-              <td><code>21c584b9a144...</code></td>
+              <td><code>83055d073c04...</code></td>
             </tr>
             <tr>
               <td><a href="#glimmer-dflash2-q24"><code>glimmer_dflash2_q24_cuda.json</code></a></td>
@@ -1982,11 +1982,12 @@
           <p>A loss that also compares candidate authors is harder, because its gradient is a small difference of large ones. From a trained adapter, fused bf16 passed on all three sets of rows, unfused bf16 on one and FP8 backward on none. Such runs use fused bf16.</p>
           <p>The candidates of a row can also share one copy of its prefix. From the trained adapter, that passed on all three sets of rows. A pass over 24 rows took 8.2 seconds instead of 19.1. Adding up in fp32 cut the gradient error on the 24 rows from 0.123 to 0.079 and took 9.5 seconds. In training with six candidates that setting reached up to 2.48 rows per second, against 1.10 with copied prefixes.</p>
           <p>Then the gate refused it from another adapter, with an error of 0.475. One row of 32 held 94% of that. The gradients of its six candidates largely cancel, and noise as small as bf16 rounding turns what is left, even in plain fp32. Such a row cannot judge the fast path. When the gate fails on all rows, it now finds these rows on the fp32 reference alone and judges the rest. Three draws of 32 rows then passed at 0.111 or less. Runs with wrong positions in every row were still refused.</p>
-          <p>A review found the hole in that: an error in the left-out rows alone passed. Their scores now count like all others, and each of them must have the right gradient of its likelihood, where nothing cancels. At most a quarter of the rows can be left out. On a CPU with Qwen3-0.6B, ten correct rows had an error of at most 0.041. With their positions moved by 40 it was at least 0.183, over the limit of 0.15. A shift of one or three positions in a left-out row still passes. These checks have not run on a GPU yet.</p>
+          <p>A review found the hole in that: an error in the left-out rows alone passed. Their scores now count like all others, and each of them must have the right gradient of its likelihood, where nothing cancels. At most a quarter of the rows can be left out. On a CPU with Qwen3-0.6B, ten correct rows had an error of at most 0.041. With their positions moved by 40 it was at least 0.183, over the limit of 0.15. A shift of one or three positions in a left-out row still passes.</p>
+          <p>On a GPU with Qwen3-14B, six fresh adapters and a trained one pass without a contrast. With a contrast, a trained adapter passes, and wrong token ids in one row are refused. A shift of 40 positions in one row passes there, at 0.140 in the left-out row. A fresh adapter with a contrast is refused. Four of 32 rows are left out, and the worst has a likelihood gradient that is off by 0.37 to 0.57. We do not know yet whether the limit or the measurement is wrong, so the limits stay. The second look takes 18 minutes on one GPU.</p>
           <p>For a fresh adapter, start the search for a learning rate at 1.5e-4. For one that is already trained, start ten times lower. Choose with rows that were held back from training. This comes from one search and has no receipt.</p>
           <p>Four cards train at up to 19,075 tokens per second without a contrast and 10.87 rows per second with one. After ten updates with a contrast, their adapter was 20% of the distance moved away from that of one card. The same command run twice on one card ended 21% apart, so this is rounding.</p>
           <p>A second command, <code>myron pair-specialist</code>, trains small models on pairs of texts by two authors: one model per author, preference training from there, and a classifier. The gate refused the models of single authors at 1.7B and 4B. The error sat on the first token of short texts, which was predicted from the very first position. A line break after the start token fixes it at 0.6B on a CPU: the worst error fell from 0.158 nats to 0.022. On a GPU, all three sizes then passed with FP8 on pairs that are not public.</p>
-          <p>Open: loss curves with a contrast, the final gate on a GPU, the speed with the new start, and full fine-tuning of the small models. Copied prefixes stay the default until those curves are in.</p>
+          <p>Open: loss curves with a contrast, a contrast from a fresh adapter, the speed of most small models with the new start, and their full fine-tuning. Copied prefixes stay the default until those curves are in.</p>
         </article>
         <article class="journal-entry" id="slice17-flash-checks">
           <div class="journal-meta">

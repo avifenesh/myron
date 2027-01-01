@@ -15,7 +15,7 @@
  },
  "code": {
   "first": "pair_specialist.py d720e6dde791597e40c0999ac0944fde5407a4f39b5ec0ac5fa3639a7c9460d2 or a few minutes before it. It starts a text with one token.",
-  "final": "pair_specialist.py f94b821a631133fffbcefbe6c850ac9febab191ed41fc12bcb5a286154eb0acd. It starts a text with two, see start_of_a_text. The speed with it has no receipt on public text."
+  "final": "pair_specialist.py f94b821a631133fffbcefbe6c850ac9febab191ed41fc12bcb5a286154eb0acd. It starts a text with two, see start_of_a_text. The speed with it is in final_start_on_public_text, for one arm."
  },
  "speed": {
   "Qwen3-0.6B-Base, LoRA rank 64": [
@@ -967,8 +967,66 @@
    "4B": 36.2
   }
  },
+ "final_start_on_public_text": {
+  "what": "The first arm only, at 0.6B with LoRA rank 64. The pairs, packs and card of speed. The gate takes FP8 with fp32 sums here, because one token error is over the limit without them. speed has the same arm with the first start.",
+  "code": "pair_specialist.py f76f7a89f719187997f9a424409f710dc37ec4abdad8a650312a5398ce51f13f",
+  "row": {
+   "arm": "ce",
+   "pack": 8192,
+   "tokens_per_second": [
+    35408,
+    35564,
+    35522
+   ],
+   "ms_per_step": [
+    211.9,
+    211.0,
+    211.3
+   ],
+   "busy": [
+    95.1,
+    96.7,
+    99.3
+   ],
+   "watt": [
+    272,
+    278,
+    279
+   ],
+   "peak_gib": 11.3,
+   "gate": {
+    "mode": "fp8_sums",
+    "units": 32,
+    "unsteady_units": 0,
+    "tried": {
+     "fp8": {
+      "mean_error": 0.003134336555376649,
+      "max_error": 0.03590965270996094,
+      "grad_cosine": 0.9976719658952454,
+      "grad_error": 0.06850525292897812,
+      "leak": 0.0
+     },
+     "fused": {
+      "mean_error": 0.003134336555376649,
+      "max_error": 0.03590965270996094,
+      "grad_cosine": 0.9995166867565579,
+      "grad_error": 0.03201753807038417,
+      "leak": 0.0
+     },
+     "fp8_sums": {
+      "mean_error": 0.002510522259399295,
+      "max_error": 0.021503448486328125,
+      "grad_cosine": 0.9977019674221352,
+      "grad_error": 0.07033530292379608,
+      "leak": 0.0
+     }
+    }
+   },
+   "checkpointed": 0
+  }
+ },
  "open": [
-  "speed and gate with the final start on public text",
+  "speed and gate with the final start on public text for the preference arm, the classifier, 1.7B and 4B",
   "full fine-tuning with fp32 weights on a card"
  ]
 }

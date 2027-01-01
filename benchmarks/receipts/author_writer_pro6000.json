@@ -5313,7 +5313,7 @@
  },
  "rows_that_rounding_turns": {
   "what": "The contrast gate on 32 random rows of public text, two trained adapters. A row is left out of the gradient when noise of bf16 size, added to every layer of the fp32 reference, moves the row's own gradient by more than the limit of .15 (root mean square of three draws). The rule was fixed before these runs. The planted error shifts the positions of every row. all_rows_grad_error is with every row.",
-  "code": "v8. The final version applies the rule only when the gate fails on all rows. It also compares the scores of all 32 rows and the likelihood gradient of every row left out, and refuses more than a quarter left out. That has run on a CPU only.",
+  "code": "v8. The final version applies the rule only when the gate fails on all rows. It also compares the scores of all 32 rows and the likelihood gradient of every row left out, and refuses more than a quarter left out. That version is measured in final_gate_on_a_card.",
   "all_rows_before_the_rule": {
    "shared_sums": {
     "gate_packed": 0.4760282635688782,
@@ -5793,9 +5793,592 @@
  },
  "open": [
   "loss curves with a contrast, shared against copied prefixes: the old gate refused all six runs at the start",
-  "the final gate on a GPU: all rows first, then the rule, and its checks of the rows left out",
+  "a contrast from a fresh adapter: the gate refuses it, see final_gate_on_a_card",
+  "the second look takes 18 minutes on one card",
   "an exact resume with a contrast: a repeat of the whole run as control",
   "FP8 backward at 600 W",
   "reading speed on a 300 W card"
- ]
+ ],
+ "final_gate_on_a_card": {
+  "what": "The gate as it is in the branch: 32 rows, scores of all of them, the second look when a contrast fails on all rows, and the checks of the rows left out. Real rows that are not public, rank 16, packs of 8,192 tokens, one RTX PRO 6000 Blackwell Max-Q.",
+  "code": "author_writer.py cd5979ad6c9fc0261ffc9f3e492f70fa83c67d2a7dae8af020548e6133975355",
+  "without_a_contrast": [
+   {
+    "start": "fresh, seed 20261231",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.002149144420400262,
+    "max_nats": 0.00537959486246109,
+    "grad_cosine": 0.9981023989727491,
+    "grad_error": 0.062076230258676694,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.2330705477587155e-08,
+    "seconds": {
+     "four_and_32_row_references": 34.5,
+     "gate": 5.0,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 20261231",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.002149144420400262,
+    "max_nats": 0.00537959486246109,
+    "grad_cosine": 0.9996869433017629,
+    "grad_error": 0.025025060436941356,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.2330705477587155e-08,
+    "seconds": {
+     "four_and_32_row_references": 34.5,
+     "gate": 4.6,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 1",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.0015507779316976666,
+    "max_nats": 0.00474978145211935,
+    "grad_cosine": 0.9977999741488226,
+    "grad_error": 0.06669329299689006,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 4.127679568807275e-08,
+    "seconds": {
+     "four_and_32_row_references": 34.6,
+     "gate": 4.2,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 1",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.0015507779316976666,
+    "max_nats": 0.00474978145211935,
+    "grad_cosine": 0.9994364318735174,
+    "grad_error": 0.03367009121490963,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 4.127679568807275e-08,
+    "seconds": {
+     "four_and_32_row_references": 34.6,
+     "gate": 4.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 2",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.0017233112594112754,
+    "max_nats": 0.004279532004147768,
+    "grad_cosine": 0.9977851239722204,
+    "grad_error": 0.06715974429518329,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 34.5,
+     "gate": 4.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 2",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.0017233112594112754,
+    "max_nats": 0.004279532004147768,
+    "grad_cosine": 0.9994845657855612,
+    "grad_error": 0.03213907179207329,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 34.5,
+     "gate": 4.6,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 3",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.0015570305986329913,
+    "max_nats": 0.004589682910591364,
+    "grad_cosine": 0.9977310424049315,
+    "grad_error": 0.06796131103099129,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 34.7,
+     "gate": 4.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 3",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.0015570305986329913,
+    "max_nats": 0.004589682910591364,
+    "grad_cosine": 0.9994235665992598,
+    "grad_error": 0.033958780429075755,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 34.7,
+     "gate": 4.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 4",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.002334418473765254,
+    "max_nats": 0.00606580451130867,
+    "grad_cosine": 0.9979205915208501,
+    "grad_error": 0.06512687918353315,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 35.1,
+     "gate": 4.8,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 4",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.002334418473765254,
+    "max_nats": 0.00606580451130867,
+    "grad_cosine": 0.9996902334382728,
+    "grad_error": 0.024914369931654717,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 35.1,
+     "gate": 4.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 5",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.0019210727186873555,
+    "max_nats": 0.008003906346857548,
+    "grad_cosine": 0.997948223317568,
+    "grad_error": 0.06502800155149807,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 6.1969320702224e-08,
+    "seconds": {
+     "four_and_32_row_references": 35.5,
+     "gate": 4.8,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "fresh, seed 5",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.0019210727186873555,
+    "max_nats": 0.008003906346857548,
+    "grad_cosine": 0.9996992942581211,
+    "grad_error": 0.02452199520456141,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 6.1969320702224e-08,
+    "seconds": {
+     "four_and_32_row_references": 35.5,
+     "gate": 4.8,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained for 200 updates",
+    "layers": "fused, FP8 backward",
+    "passed": true,
+    "mean_nats": 0.002150054322555661,
+    "max_nats": 0.004536874126642942,
+    "grad_cosine": 0.9978603481940869,
+    "grad_error": 0.06561203217377926,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 4.327969434777735e-08,
+    "seconds": {
+     "four_and_32_row_references": 35.4,
+     "gate": 4.8,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained for 200 updates",
+    "layers": "fused bf16",
+    "passed": true,
+    "mean_nats": 0.002150054322555661,
+    "max_nats": 0.004536874126642942,
+    "grad_cosine": 0.9996788471894575,
+    "grad_error": 0.02534359167224801,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 4.327969434777735e-08,
+    "seconds": {
+     "four_and_32_row_references": 35.4,
+     "gate": 4.6,
+     "of_it_second_look": null
+    }
+   }
+  ],
+  "with_a_contrast": [
+   {
+    "start": "the end of that run",
+    "layers": "fused bf16, copied prefixes",
+    "passed": true,
+    "mean_nats": 0.0016024844953790307,
+    "max_nats": 0.008025242947041988,
+    "grad_cosine": 0.9922219216114876,
+    "grad_error": 0.12643398288397803,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 293.7,
+     "gate": 30.9,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, copied prefixes",
+    "passed": true,
+    "mean_nats": 0.0018017200054600835,
+    "max_nats": 0.007393511477857828,
+    "grad_cosine": 0.9903463731830792,
+    "grad_error": 0.14143358366291453,
+    "all_rows_grad_error": 0.15682378532595603,
+    "grad_rows": 31,
+    "unsteady_rows": 1,
+    "unsteady_grad_error": 0.03565816334205966,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.614715979915909e-08,
+    "seconds": {
+     "four_and_32_row_references": 296.4,
+     "gate": 1123.2,
+     "of_it_second_look": 1064.4
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, copied prefixes",
+    "planted_in_one_row": "wrong token ids",
+    "that_row_is": "left out",
+    "passed": false,
+    "mean_nats": 0.2872788906097412,
+    "max_nats": 9.208637237548828,
+    "grad_cosine": 0.9903607340216021,
+    "grad_error": 0.14125603009797758,
+    "all_rows_grad_error": 0.4790512595444941,
+    "grad_rows": 31,
+    "unsteady_rows": 1,
+    "unsteady_grad_error": 2.284163253678402,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.614715979915909e-08,
+    "seconds": {
+     "four_and_32_row_references": null,
+     "gate": 58.8,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, copied prefixes",
+    "planted_in_one_row": "positions after the fifth moved by 40",
+    "that_row_is": "left out",
+    "passed": true,
+    "mean_nats": 0.0019716343376785517,
+    "max_nats": 0.009156005457043648,
+    "grad_cosine": 0.9903359557192392,
+    "grad_error": 0.14151768146556531,
+    "all_rows_grad_error": 0.14832191494398092,
+    "grad_rows": 31,
+    "unsteady_rows": 1,
+    "unsteady_grad_error": 0.13956885191587676,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.614715979915909e-08,
+    "seconds": {
+     "four_and_32_row_references": null,
+     "gate": 58.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, copied prefixes",
+    "planted_in_one_row": "wrong token ids",
+    "that_row_is": "judged",
+    "passed": false,
+    "mean_nats": 0.31344738602638245,
+    "max_nats": 10.138350486755371,
+    "grad_cosine": 0.9732582190047125,
+    "grad_error": 0.23858540700227027,
+    "all_rows_grad_error": 0.24858855166782998,
+    "grad_rows": 31,
+    "unsteady_rows": 1,
+    "unsteady_grad_error": 0.036086559715602776,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.614715979915909e-08,
+    "seconds": {
+     "four_and_32_row_references": null,
+     "gate": 58.7,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, copied prefixes",
+    "planted_in_one_row": "positions after the fifth moved by 40",
+    "that_row_is": "judged",
+    "passed": true,
+    "mean_nats": 0.0019463103963062167,
+    "max_nats": 0.016503727063536644,
+    "grad_cosine": 0.9902298007193854,
+    "grad_error": 0.14214138530089032,
+    "all_rows_grad_error": 0.1589681780336206,
+    "grad_rows": 31,
+    "unsteady_rows": 1,
+    "unsteady_grad_error": 0.035455587390551956,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 5.614715979915909e-08,
+    "seconds": {
+     "four_and_32_row_references": null,
+     "gate": 58.4,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, shared prefix, fp32 sums",
+    "passed": true,
+    "mean_nats": 0.0010012967977672815,
+    "max_nats": 0.003270897548645735,
+    "grad_cosine": 0.995733557351783,
+    "grad_error": 0.09323302535450806,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 0.0,
+    "seconds": {
+     "four_and_32_row_references": 296.4,
+     "gate": 17.1,
+     "of_it_second_look": null
+    }
+   },
+   {
+    "start": "trained, the start of a run with a contrast",
+    "layers": "fused bf16, copied prefixes, fp32 sums",
+    "passed": true,
+    "mean_nats": 0.0012713613687083125,
+    "max_nats": 0.004002355970442295,
+    "grad_cosine": 0.9951828680183733,
+    "grad_error": 0.10585393216746976,
+    "all_rows_grad_error": null,
+    "grad_rows": 32,
+    "unsteady_rows": 0,
+    "unsteady_grad_error": null,
+    "leak_across": 0.0,
+    "leak_from_future": 0.0,
+    "loss_error": 8.298776219846823e-09,
+    "seconds": {
+     "four_and_32_row_references": 296.4,
+     "gate": 35.9,
+     "of_it_second_look": null
+    }
+   }
+  ],
+  "with_a_contrast_from_a_fresh_adapter": {
+   "result": "Refused, and open. Four of 32 rows are left out, and the worst of them has a likelihood gradient that is off by .37 to .57 in the three settings. The limit is .15. With copied prefixes and no fp32 sums the 28 judged rows miss it as well. The token errors pass.",
+   "not_settled": "Whether the limit or the measurement is wrong. That needs the error of plain unpacked bf16 on the same rows, which has not run. The limits did not change.",
+   "seeds": "One. A second seed did not run, the card was not available.",
+   "how": "The fp32 gradients of the rows were kept from the first reference and used again in the second look, so its seconds are fewer than those of the recipe.",
+   "gates": [
+    {
+     "start": "fresh, seed 1",
+     "layers": "fused bf16, copied prefixes",
+     "passed": false,
+     "mean_nats": 0.0021085392218083143,
+     "max_nats": 0.008768863044679165,
+     "grad_cosine": 0.9859010576520535,
+     "grad_error": 0.1686726435407216,
+     "all_rows_grad_error": 0.3610786530616583,
+     "grad_rows": 28,
+     "unsteady_rows": 4,
+     "unsteady_grad_error": 0.5738128361044303,
+     "leak_across": 0.0,
+     "leak_from_future": 0.0,
+     "loss_error": 0.0,
+     "seconds": {
+      "four_and_32_row_references": 309.2,
+      "gate": 796.2,
+      "of_it_second_look": 733.8
+     }
+    },
+    {
+     "start": "fresh, seed 1",
+     "layers": "fused bf16, shared prefix, fp32 sums",
+     "passed": false,
+     "mean_nats": 0.0010828537633642554,
+     "max_nats": 0.00833987258374691,
+     "grad_cosine": 0.9946589385558906,
+     "grad_error": 0.10392275809026147,
+     "all_rows_grad_error": 0.5166731763749081,
+     "grad_rows": 28,
+     "unsteady_rows": 4,
+     "unsteady_grad_error": 0.3668145321636269,
+     "leak_across": 0.0,
+     "leak_from_future": 0.0,
+     "loss_error": 1.0140471214109575e-08,
+     "seconds": {
+      "four_and_32_row_references": 309.2,
+      "gate": 38.8,
+      "of_it_second_look": null
+     }
+    },
+    {
+     "start": "fresh, seed 1",
+     "layers": "fused bf16, copied prefixes, fp32 sums",
+     "passed": false,
+     "mean_nats": 0.0011034873314201832,
+     "max_nats": 0.004988762550055981,
+     "grad_cosine": 0.9959124274931743,
+     "grad_error": 0.09077915697101183,
+     "all_rows_grad_error": 0.41845769851959436,
+     "grad_rows": 28,
+     "unsteady_rows": 4,
+     "unsteady_grad_error": 0.4381247207274628,
+     "leak_across": 0.0,
+     "leak_from_future": 0.0,
+     "loss_error": 1.0689279306783362e-07,
+     "seconds": {
+      "four_and_32_row_references": 309.2,
+      "gate": 71.3,
+      "of_it_second_look": null
+     }
+    }
+   ],
+   "gradient_sizes": {
+    "what": "Fp32 reference of the 32 rows, one at a time. size is the norm of a row's gradient, parts_over_size the norms of its candidates' shares added up, over that size: the candidates largely cancel. noise is how far bf16-size noise moves the gradient, relative to its size. likelihood_size is the norm of the gradient of its likelihood.",
+    "all_rows": {
+     "size": {
+      "smallest": 2.693,
+      "median": 7.596,
+      "largest": 26.96
+     },
+     "parts_over_size": {
+      "smallest": 3.832,
+      "median": 11.98,
+      "largest": 39.52
+     },
+     "noise": {
+      "smallest": 0.03487,
+      "median": 0.06732,
+      "largest": 1.126
+     },
+     "likelihood_size": {
+      "smallest": 0.4814,
+      "median": 0.9753,
+      "largest": 1.558
+     }
+    },
+    "rows_left_out": 4,
+    "their_sizes": [
+     2.808,
+     5.194,
+     21.63,
+     23.74
+    ],
+    "their_share_of_the_squared_noise": 0.8956
+   }
+  }
+ }
 }
