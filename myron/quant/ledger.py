@@ -25,6 +25,8 @@ def exl3_overhead_bpw(hidden_size: int, interm_size: int, tp_ranks: int = 1) -> 
 
 
 def routed_overhead_bpw(door: DoorSpec, model: ModelSpec) -> float:
+    if not model.is_moe or model.single_expert_params <= 0:
+        return 0.0
     door = memra.resolve(door, model)
     ranks = door.tp_ranks if door.expert_granularity == "per_expert" else 1
     overhead = exl3_overhead_bpw(model.hidden_size, model.moe_interm_size, ranks)
@@ -122,7 +124,7 @@ def lookup_placement(door: DoorSpec, model: ModelSpec, offload_embed: bool, offl
 
 def kv_resident_gib(door: DoorSpec, model: ModelSpec, include_drafter: bool = False) -> float:
     door = memra.resolve(door, model)
-    target = door.kv_pool_gib_per_rank
+    target = None if model.use_model_kv_budget else door.kv_pool_gib_per_rank
     if door.executor == "memra":
         layout = memra.state_layout(door, model, include_drafter)
         count = door.max_concurrent_seqs
@@ -132,7 +134,14 @@ def kv_resident_gib(door: DoorSpec, model: ModelSpec, include_drafter: bool = Fa
         target = max(target or 0.0, (base + idx) * count / GIB)
         return target + (mtp + layout["mtp_indexer_bytes"] + layout["block_kv_bytes"]) * count / GIB
     if target is None:
-        target = model.kv_bytes_per_token_fp8 * door.context_tokens * door.max_concurrent_seqs / (door.tp_ranks * GIB)
+        full_kv_bp_tok = max(0, model.kv_bytes_per_token_fp8 - model.sliding_kv_bytes_per_token_fp8)
+        swa_ctx = min(door.context_tokens, model.sliding_window) if model.sliding_window else door.context_tokens
+        seq_bytes = (
+            full_kv_bp_tok * door.context_tokens
+            + model.sliding_kv_bytes_per_token_fp8 * swa_ctx
+            + model.recurrent_state_bytes_fp32
+        )
+        target = seq_bytes * door.max_concurrent_seqs / (door.tp_ranks * GIB)
     draft = model.block_draft.kv_bytes(door) if include_drafter and model.block_draft else 0
     return target + draft / (door.tp_ranks * GIB)
 
@@ -165,7 +174,7 @@ def evaluate_recipe(
         prune_reasons.append(f"scheme {recipe.scheme} not in door {door.id} allowed {door.allowed_schemes}")
 
     tp = float(door.tp_ranks)
-    ov_bpw = routed_overhead_bpw(door, model) if recipe.scheme == "exl3" else 0.50
+    ov_bpw = (routed_overhead_bpw(door, model) if recipe.scheme == "exl3" else 0.50) if model.is_moe else 0.0
     if recipe.scheme == "exl3" and (reason := exl3_bank_error(door, model)):
         prune_reasons.append(reason)
 
@@ -257,6 +266,11 @@ def evaluate_recipe(
             prune_reasons.append(reason)
         usage_bpw = decode_rate + ov_bpw
         mean_distinct_k = distinct_sum / float(max(1, len(recipe.per_layer_k)))
+    elif not model.is_moe or model.total_routed_params <= 0:
+        mean_k = 0.0
+        usage_bpw = 0.0
+        mean_distinct_k = 1.0
+        routed_kl = 0.0
     else:
         mean_k = recipe.routed_target_bpw
         if model.is_moe and recipe.scheme == "exl3":
@@ -350,18 +364,19 @@ def evaluate_recipe(
     expert_bytes_one_per_rank = (model.single_expert_params * (usage_bpw / 8.0)) / tp
     workspace = memra.blas_workspace(door) if native else 0
     static_step_bytes_per_rank = (dense_bytes - workspace + head_bytes) / tp
+    routed_n_layers = len(model.routed_layer_ids)
     if not recipe.per_layer_k:
-        extra_launches = model.num_layers * max(0.0, mean_distinct_k - 1.0)
+        extra_launches = routed_n_layers * max(0.0, mean_distinct_k - 1.0)
     comm_and_launch_ms = (
         model.num_layers * 2.0 * door.allreduce_us_per_layer
         + extra_launches * door.launch_overhead_us_per_k_bucket
     ) / 1000.0
 
-    m1_bytes = static_step_bytes_per_rank + model.num_layers * m1_unique * expert_bytes_one_per_rank
+    m1_bytes = static_step_bytes_per_rank + routed_n_layers * m1_unique * expert_bytes_one_per_rank
     layer_launch_floor_ms = 0.70 + 0.048 * float(model.num_layers)
     est_m1_ms = (m1_bytes / eff_bw_bytes_per_ms) + comm_and_launch_ms + layer_launch_floor_ms
 
-    verify_bytes = static_step_bytes_per_rank + model.num_layers * verify_unique * expert_bytes_one_per_rank
+    verify_bytes = static_step_bytes_per_rank + routed_n_layers * verify_unique * expert_bytes_one_per_rank
     drafter_round_ms = 0.0
     if recipe.include_drafter and model.drafter_layers > 0 and eff_verify_tokens > 1:
         draft_steps = 1 if model.block_draft else eff_verify_tokens - 1

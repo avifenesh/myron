@@ -236,14 +236,20 @@ def load_alpha_json(path: str) -> Dict[int, float]:
     return _unique((int(k), _nonnegative(v)) for k, v in _read_mapping(path, "alpha").items())
 
 
-def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, ExpertLayerStats]:
+def load_real_pass0_stats(
+    stats_dir: str,
+    num_layers: int = 40,
+    *,
+    layer_ids: Sequence[int] | None = None,
+) -> dict[int, ExpertLayerStats]:
     """Load real pass-0 layer_XX.json statistics (including agentic/code/decision domain shares if present).
 
     All layers must come from one run: files without an input digest (older ones) are compared by token count alone.
     """
+    target_layers = tuple(layer_ids) if layer_ids is not None else tuple(range(num_layers))
     out: Dict[int, ExpertLayerStats] = {}
     runs: Dict[Tuple[Optional[str], int], List[int]] = {}
-    for l in range(num_layers):
+    for l in target_layers:
         p = os.path.join(stats_dir, f"layer_{l:02d}.json")
         d = _read_mapping(p)
         if "layer" in d and d["layer"] != l:
@@ -289,7 +295,12 @@ def load_real_pass0_stats(stats_dir: str, num_layers: int = 40) -> Dict[int, Exp
 
 def validate_routing_counts(stats: Dict[int, ExpertLayerStats], model: ModelSpec) -> None:
     """Every routed slot must contribute once to usage-weighted costs."""
-    if set(stats) != set(range(model.num_layers)) or any(type(l) is not int for l in stats):
+    if not model.is_moe or model.num_routed_experts <= 0:
+        if stats:
+            raise ValueError("dense model cannot carry routed expert statistics")
+        return
+    expected_layers = set(model.routed_layer_ids)
+    if set(stats) != expected_layers or any(type(l) is not int for l in stats):
         raise ValueError("statistics must cover exactly the model layers")
     for layer, row in stats.items():
         if (type(row.layer) is not int or row.layer != layer
@@ -328,13 +339,15 @@ def _slot_counts(weights: List[int], tokens: int, top_k: int) -> List[int]:
 def synthetic_calibration_stats(model: ModelSpec, seed: int = 42) -> Dict[int, ExpertLayerStats]:
     """Deterministic realistic pass-0 distribution (with 1 super-expert/layer + ~2% RTAQ termination experts)
     used for Tier-0 dry-run planning and unit testing before real pass-0 calibration finishes."""
+    if not model.is_moe or model.num_routed_experts <= 0:
+        return {}
     import random
 
     rng = random.Random(seed)
     out: Dict[int, ExpertLayerStats] = {}
     E = model.num_routed_experts
     total_tokens = 131_072
-    for l in range(model.num_layers):
+    for l in model.routed_layer_ids:
         counts: List[int] = []
         energies: List[float] = []
         tshares: List[float] = []
@@ -425,8 +438,9 @@ def _expert_floors(recipe, model, stats, alpha):
     energy = _nonnegative(recipe.super_expert_min_k) if threshold else 0
     decision = _nonnegative(recipe.rtaq_min_k) if fraction else 0
     n = model.num_routed_experts
+    routed_layers = model.routed_layer_ids
     floors, ranking = [], []
-    for l in range(model.num_layers):
+    for pos, l in enumerate(routed_layers):
         floor = tap if l in model.drafter_reads_layers else 0
         floors.extend([floor] * n)
         if stats is None:
@@ -439,11 +453,11 @@ def _expert_floors(recipe, model, stats, alpha):
             total = fsum(st.out_energy)
             for e, value in enumerate(st.out_energy):
                 if total and value / total >= threshold:
-                    floors[l * n + e] = max(floor, energy)
+                    floors[pos * n + e] = max(floor, energy)
         if fraction:
             total = max(fsum(st.decision_share), 1e-12)
             weight = _nonnegative(alpha[l]) ** 0.25
-            ranking.extend((value / total * weight, l * n + e) for e, value in enumerate(st.decision_share))
+            ranking.extend((value / total * weight, pos * n + e) for e, value in enumerate(st.decision_share))
     if ranking:
         ranking.sort(reverse=True)
         for _, i in ranking[:round(fraction * len(ranking))]:
@@ -454,9 +468,11 @@ def _expert_floors(recipe, model, stats, alpha):
 def expert_floor_error(recipe, model, stats, alpha, gu, down):
     """Check even a caller-supplied bank against its applicable protections."""
     n = model.num_routed_experts
+    routed_layers = model.routed_layer_ids
     for i, minimum in enumerate(_expert_floors(recipe, model, stats, alpha)):
         if minimum:
-            l, e = divmod(i, n)
+            pos, e = divmod(i, n)
+            l = routed_layers[pos]
             if pair_bpw(gu[l][e], down[l][e]) < minimum:
                 return f"expert {l}:{e} below mandatory floor {minimum!r} bpw"
     return None
@@ -507,7 +523,7 @@ def projection_error(recipe, model, gu, down, *, layerwise):
         return str(exc)
     taps = set(model.drafter_reads_layers) if recipe.include_drafter else set()
     tap_floor = _nonnegative(recipe.drafter_Tap_min_k) if taps else 0
-    for l in range(model.num_layers):
+    for l in model.routed_layer_ids:
         used = set(zip(gu[l], down[l], strict=True))
         if not used <= legal:
             return f"layer {l} projection {min(used - legal)} outside the allowed grid or below a floor"
@@ -532,13 +548,14 @@ def allocate_routed_experts_2d(
         raise ValueError("invalid expert distortion")
     alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
     n = model.num_routed_experts
+    routed_layers = model.routed_layer_ids
     total = model.total_routed_experts
     floors = _expert_floors(recipe, model, stats, alpha)
     groups = {}
     for i, floor in enumerate(floors):
         groups.setdefault(floor, []).append(i)
     weights, counts = [], []
-    for l in range(model.num_layers):
+    for l in routed_layers:
         weights.extend(expert_importance(recipe, alpha[l], stats[l], n))
         counts.extend(stats[l].counts)
     if len(weights) != total or any(not isfinite(v) or v < 0 for v in weights):
@@ -712,8 +729,8 @@ def allocate_routed_experts_2d(
         w * tbl[pairs[cost]] for w, cost in zip(weights, bank, strict=True)))
     if sum(picks) > capacity or traffic(picks) > cap:
         raise LayerBudgetError("expert allocation exceeds routed target or decode cap")
-    k_gu_out = {i // n: [pairs[c][0] for c in picks[i:i+n]] for i in range(0, total, n)}
-    k_d_out = {i // n: [pairs[c][1] for c in picks[i:i+n]] for i in range(0, total, n)}
+    k_gu_out = {routed_layers[pos]: [pairs[c][0] for c in picks[pos * n : (pos + 1) * n]] for pos in range(len(routed_layers))}
+    k_d_out = {routed_layers[pos]: [pairs[c][1] for c in picks[pos * n : (pos + 1) * n]] for pos in range(len(routed_layers))}
     return k_gu_out, k_d_out
 
 
@@ -737,7 +754,7 @@ def exl3_banks(recipe: CandidateRecipe, model: ModelSpec, door: Optional[DoorSpe
         raise ValueError("Recipe must be allocated before exporting exl3_moe_plan.json")
     k_gu_map = recipe.per_layer_k
     k_d_map = recipe.per_layer_k_down if recipe.per_layer_k_down is not None else k_gu_map
-    expected = set(range(model.num_layers))
+    expected = set(model.routed_layer_ids)
     if (set(k_gu_map) != expected or set(k_d_map) != expected
             or any(type(l) is not int for bank in (k_gu_map, k_d_map) for l in bank)):
         raise ValueError("EXL3 plan does not cover the model layers exactly")
@@ -745,7 +762,7 @@ def exl3_banks(recipe: CandidateRecipe, model: ModelSpec, door: Optional[DoorSpe
         if model.drafter_layers < 1 or model.drafter_routed_experts % model.drafter_layers:
             raise ValueError("Unequal drafter expert banks cannot be represented")
         k_to_char(recipe.drafter_expert_k)
-    for l in range(model.num_layers):
+    for l in model.routed_layer_ids:
         for row in (k_gu_map[l], k_d_map[l]):
             if not isinstance(row, (list, tuple)) or len(row) != model.num_routed_experts:
                 raise ValueError(f"Incomplete EXL3 expert bank at layer {l}")
@@ -815,7 +832,7 @@ def export_exl3_moe_plan(
     total_exp = 0
     usage_num = usage_den = 0
 
-    for l in range(model.num_layers):
+    for l in model.routed_layer_ids:
         gu_row = k_gu_map[l]
         kd_row = k_d_map[l]
         k_str = "".join(map(KCHAR.__getitem__, gu_row))
@@ -1075,8 +1092,9 @@ def allocate_routed_layers_2d(
     for p in sorted(raw_pairs, key=lambda p: (projection_units(*p), tbl[p], p)):
         pairs.setdefault(projection_units(*p), p)
     raw_alpha = alpha_per_layer or default_v41_alpha(model.num_layers)
+    routed_layers = model.routed_layer_ids
     options, counts = [], []
-    for l in range(model.num_layers):
+    for l in routed_layers:
         st = stats[l]
         counts.append(sum(st.counts))
         importance = layer_importance(recipe, raw_alpha[l], st, model=model)
@@ -1093,6 +1111,6 @@ def allocate_routed_layers_2d(
             raise LayerBudgetError(f"no executable rate meets the floor at layer {l}")
         options.append(tuple(row))
     picks = _layer_path(tuple(options), counts, target, cap)
-    k_gu_out = {l: [pairs[c][0]] * model.num_routed_experts for l, c in enumerate(picks)}
-    k_d_out = {l: [pairs[c][1]] * model.num_routed_experts for l, c in enumerate(picks)}
+    k_gu_out = {l: [pairs[c][0]] * model.num_routed_experts for l, c in zip(routed_layers, picks, strict=True)}
+    k_d_out = {l: [pairs[c][1]] * model.num_routed_experts for l, c in zip(routed_layers, picks, strict=True)}
     return k_gu_out, k_d_out

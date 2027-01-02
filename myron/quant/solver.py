@@ -118,6 +118,98 @@ def minimum_projection_pair(door: DoorSpec, constraints: Constraints) -> tuple[f
     return first(constraints.min_gate_up_k), first(constraints.min_down_k)
 
 
+def _seed_dense_candidates_for_door(
+    door: DoorSpec,
+    model: ModelSpec,
+) -> list[CandidateRecipe]:
+    """Generate Round-0 dense quantization candidates sweeping backbone, wo_a, head, and placement tiers."""
+    scheme = "exl3"
+    off_embed_default = door.host_ram_offload_gib > 4.0
+    inc_drafter = door.verify_tokens > 1 and model.drafter_layers > 0
+    seeds: list[CandidateRecipe] = [
+        CandidateRecipe(
+            name="ctrl_dense_bf16head_d8h16",
+            scheme=scheme,
+            routed_target_bpw=0.0,
+            decode_bpw_cap=0.0,
+            allowed_k_grid=(8.0,),
+            dense_k=8.0,
+            wo_a_k=8.0,
+            head_k=16.0,
+            drafter_dense_k=8.0,
+            drafter_expert_k=0.0,
+            super_expert_energy_share=0.0,
+            super_expert_min_k=4.0,
+            rtaq_top_fraction=0.0,
+            rtaq_min_k=4.0,
+            drafter_Tap_min_k=4.0,
+            k_bucket_penalty=0.0,
+            offload_embed_host=False,
+            drop_vision_tower=False,
+            include_drafter=inc_drafter,
+        ),
+        CandidateRecipe(
+            name="ctrl_dense_4bpw_d4h6",
+            scheme=scheme,
+            routed_target_bpw=0.0,
+            decode_bpw_cap=0.0,
+            allowed_k_grid=(4.0,),
+            dense_k=4.0,
+            wo_a_k=5.0 if model.wo_a_params_per_layer > 0 else 4.0,
+            head_k=6.0,
+            drafter_dense_k=5.0,
+            drafter_expert_k=0.0,
+            super_expert_energy_share=0.0,
+            super_expert_min_k=4.0,
+            rtaq_top_fraction=0.0,
+            rtaq_min_k=4.0,
+            drafter_Tap_min_k=4.0,
+            k_bucket_penalty=0.0,
+            offload_embed_host=off_embed_default,
+            drop_vision_tower=True,
+            include_drafter=inc_drafter,
+        ),
+    ]
+    embed_opts = (False, True) if door.host_ram_offload_gib > 0.0 else (False,)
+    vis_opts = (True, False) if model.vision_bytes_bf16 > 0 else (True,)
+    for dense_k in (2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0):
+        wo_opts = sorted({dense_k, max(5.0, dense_k)}) if model.wo_a_params_per_layer > 0 else [dense_k]
+        for wo_a_k in wo_opts:
+            for head_k in (4.0, 5.0, 6.0, 8.0, 16.0):
+                for off_e in embed_opts:
+                    for drop_v in vis_opts:
+                        tag = f"r0_dense_d{dense_k:g}_w{wo_a_k:g}_h{int(head_k)}"
+                        if off_e:
+                            tag += "_hostemb"
+                        if not drop_v:
+                            tag += "_vis"
+                        seeds.append(
+                            CandidateRecipe(
+                                name=tag,
+                                scheme=scheme,
+                                routed_target_bpw=0.0,
+                                decode_bpw_cap=0.0,
+                                allowed_k_grid=(dense_k,),
+                                encoder_sauce="swiglu_2hess_gptaq",
+                                dense_k=dense_k,
+                                wo_a_k=wo_a_k,
+                                head_k=head_k,
+                                drafter_dense_k=max(4.0, min(8.0, dense_k)),
+                                drafter_expert_k=0.0,
+                                super_expert_energy_share=0.0,
+                                super_expert_min_k=4.0,
+                                rtaq_top_fraction=0.0,
+                                rtaq_min_k=4.0,
+                                drafter_Tap_min_k=4.0,
+                                k_bucket_penalty=0.0,
+                                offload_embed_host=off_e,
+                                drop_vision_tower=drop_v,
+                                include_drafter=inc_drafter,
+                            )
+                        )
+    return seeds
+
+
 def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
                              constraints: Constraints = DEFAULT_CONSTRAINTS) -> List[CandidateRecipe]:
     """Generate hardware- and model-general Round-0 candidates centered around the analytical VRAM cliff."""
@@ -125,6 +217,8 @@ def seed_candidates_for_door(door: DoorSpec, model: ModelSpec, *,
     native = door.executor == "memra"
     if "exl3" not in door.allowed_schemes:
         raise ValueError(f"No EXL3 rate search for {door.id}; use a checkpoint capacity plan")
+    if not model.is_moe or model.total_routed_params <= 0:
+        return _seed_dense_candidates_for_door(door, model)
     scheme = "exl3"
     off_embed = native or door.host_ram_offload_gib > 4.0
     inc_drafter = door.verify_tokens > 1 and model.drafter_layers > 0
@@ -549,7 +643,7 @@ class RecursiveQuantSolver:
                 )
             )
 
-            if r_idx + 1 >= max_rounds or not pareto:
+            if r_idx + 1 >= max_rounds or not pareto or not self.model.is_moe:
                 break
 
             step_bpw = 0.025 / (2 ** r_idx)

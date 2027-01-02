@@ -78,6 +78,56 @@ class D2Config:
             top_k=d["selector_top_k"], vocab=c["vocab_size"],
         )
 
+    @classmethod
+    def from_target_topology(
+        cls,
+        target: object,
+        *,
+        block: int = 8,
+        num_taps: int = 5,
+        window: int = 2048,
+        causal: bool = True,
+        selector_rank: int | None = None,
+        tokenizer_or_dir: object = None,
+    ) -> D2Config:
+        """Build a `D2Config` matched to any target `ModelTopology`, `TargetTapAdapter`, or checkpoint."""
+        from myron.drafter_targets import TargetTapAdapter
+
+        adapter = (
+            target
+            if isinstance(target, TargetTapAdapter)
+            else TargetTapAdapter.from_target(target, num_taps=num_taps, tokenizer_or_dir=tokenizer_or_dir)
+        )
+        taps = adapter.selected_kv_taps
+        if not taps:
+            raise ValueError(
+                f"Target {adapter.model_id!r} has zero attention KV layers; DFlash2 requires at least one KV tap layer"
+            )
+        conv_group = min(16, adapter.hidden_size)
+        while conv_group > 1 and adapter.hidden_size % conv_group != 0:
+            conv_group -= 1
+        rank = selector_rank or min(256, max(16, adapter.vocab_size // 4), adapter.hidden_size)
+        return cls(
+            hidden=adapter.hidden_size,
+            layers=len(taps),
+            heads=adapter.num_attention_heads,
+            kv_heads=adapter.num_kv_heads,
+            head_dim=adapter.head_dim,
+            inter=max(adapter.hidden_size * 2, min(adapter.intermediate_size, adapter.hidden_size * 3)),
+            eps=adapter.rms_norm_eps,
+            rope_theta=adapter.rope_theta,
+            window=window,
+            block=block,
+            taps=taps,
+            mask_token=adapter.mask_token_id,
+            conv_k=2,
+            conv_group=conv_group,
+            rank=rank,
+            top_k=min(16, adapter.vocab_size),
+            vocab=adapter.vocab_size,
+            causal=causal,
+        )
+
 
 class RMSNorm(nn.Module):
     def __init__(self, n: int, eps: float):

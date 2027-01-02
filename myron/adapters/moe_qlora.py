@@ -841,7 +841,22 @@ class _TrunkCheckpoint:
     """
 
     # Where a trunk sits in larger checkpoints, for keys that transformers does not resolve itself.
-    _PREFIXES = ("model.", "language_model.model.", "language_model.", "deberta.", "roberta.", "bert.")
+    _PREFIXES = (
+        "model.language_model.model.",
+        "model.language_model.",
+        "model.llm.model.",
+        "model.llm.",
+        "model.",
+        "language_model.model.",
+        "language_model.",
+        "llm.model.",
+        "llm.",
+        "gpt_neox.",
+        "transformer.",
+        "deberta.",
+        "roberta.",
+        "bert.",
+    )
 
     def __init__(self, snapshot_dir: Path, trunk: nn.Module) -> None:
         self._dir = snapshot_dir
@@ -987,33 +1002,9 @@ def _reinit_meta_buffer_submodules(
 
 def _supports_packed_varlen(trunk: nn.Module) -> bool:
     """Whether packed variable-length attention computes what this trunk computes on padded rows."""
-    from myron.recipes.signature_varlen import is_packed_varlen_trunk
+    from myron.recipes.signature_varlen import supports_packed_varlen
 
-    if not is_packed_varlen_trunk(trunk):
-        return False
-    cfg = getattr(trunk, "config", None)
-    layers = getattr(trunk, "layers", None)
-    if (
-        cfg is None
-        or not isinstance(layers, nn.ModuleList)
-        or len(layers) == 0
-        or not callable(getattr(trunk, "get_input_embeddings", None))
-    ):
-        return False
-    if (
-        not getattr(cfg, "is_causal", True)
-        or getattr(cfg, "attention_dropout", 0.0) != 0
-        or getattr(cfg, "sliding_window", None) is not None
-        or getattr(trunk, "has_sliding_layers", False)
-        or getattr(cfg, "output_attentions", False)
-    ):
-        return False
-    return all(
-        getattr(ly, "self_attn", None) is not None
-        and getattr(ly.self_attn, "is_causal", False)
-        and getattr(ly.self_attn, "config", None) is cfg
-        for ly in layers
-    )
+    return supports_packed_varlen(trunk)
 
 
 def _stream_load_quantized_trunk(

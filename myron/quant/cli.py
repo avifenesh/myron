@@ -66,11 +66,24 @@ def _save_plan(path, payload):
 
 def cmd_solve(args: argparse.Namespace) -> int:
     door = DOORS[args.door]
-    model = MODELS[args.model]
+    if getattr(args, "ckpt", ""):
+        from .topology import inspect_model_topology
+        try:
+            model = inspect_model_topology(args.ckpt).to_model_spec()
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            print(f"Cannot inspect checkpoint {args.ckpt}: {exc}", file=sys.stderr)
+            return 2
+    else:
+        model = MODELS[args.model]
     limits = args.constraints
-    door = replace(door, verify_tokens=args.verify_tokens or door.verify_tokens,
-                   context_tokens=args.context_tokens or door.context_tokens,
-                   max_concurrent_seqs=args.sequences or door.max_concurrent_seqs)
+    clear_fixed_kv = bool(getattr(args, "ckpt", "") or ((args.context_tokens or args.sequences) and not args.memra))
+    door = replace(
+        door,
+        verify_tokens=args.verify_tokens or door.verify_tokens,
+        context_tokens=args.context_tokens or door.context_tokens,
+        max_concurrent_seqs=args.sequences or door.max_concurrent_seqs,
+        kv_pool_gib_per_rank=None if clear_fixed_kv else door.kv_pool_gib_per_rank,
+    )
     if args.mlx_checkpoint:
         from .adapters.mlx import checkpoint_capacity
         try:
@@ -99,9 +112,15 @@ def cmd_solve(args: argparse.Namespace) -> int:
             print(f"Cannot plan Memra: {exc}", file=sys.stderr)
             return 2
     try:
+        if args.stats_dir and (not model.is_moe or model.num_routed_experts <= 0):
+            raise ValueError(f"{model.name} has no routed experts; --stats-dir only applies to MoE models")
         solver = RecursiveQuantSolver(
             door=door, model=model,
-            stats=load_real_pass0_stats(args.stats_dir, model.num_layers) if args.stats_dir else None,
+            stats=(
+                load_real_pass0_stats(args.stats_dir, model.num_layers, layer_ids=model.routed_layer_ids)
+                if args.stats_dir
+                else None
+            ),
             alpha_per_layer=load_alpha_json(args.alpha_json) if args.alpha_json else None,
             eps_table=parse_eps(args.eps) if args.eps is not None else None,
             eps_2d=load_eps_2d_json(args.eps2d_json) if args.eps2d_json else None,
@@ -164,7 +183,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             print(f"Cheapest permitted pair (gate/up K{gu:g}, down K{down:g}) requires "
                   f"{minimum!r} code bpw, above the requested limit: {', '.join(capped)}.", file=sys.stderr)
         else:
-            allocated = [led for rec, led in res.all_evaluated if rec.per_layer_k]
+            allocated = [led for rec, led in res.all_evaluated if rec.per_layer_k or not model.is_moe]
             if allocated:
                 print("Separate extrema across allocated candidates: "
                       f"minimum resident {min(x.total_resident_gib_per_rank for x in allocated):.3f} GiB/rank, "
@@ -180,18 +199,24 @@ def cmd_solve(args: argparse.Namespace) -> int:
     print("\n--- Feasible plans on the estimated Pareto frontier ---")
     for rec, led in res.pareto_frontier:
         star = " <-- RECOMMENDED" if rec is res.recommended[0] else ""
+        if led.routed_code_bpw is not None and led.decode_code_bpw is not None:
+            rate_info = (
+                f"| code bpw={led.routed_code_bpw:.4f} (decode {led.decode_code_bpw:.4f}) "
+                f"| with metadata bpw={led.effective_routed_bpw:.3f} "
+            )
+        else:
+            rate_info = f"| dense K={rec.dense_k:g} (wo_a K={rec.wo_a_k:g}, head K={rec.head_k:g}) "
         print(
             f"  {rec.name:44s} | {led.total_resident_gib_per_rank:6.3f} GiB/rank "
             f"({led.budget_remaining_gib_per_rank:.3f} GiB below ceiling) "
-            f"| code bpw={led.routed_code_bpw:.4f} (decode {led.decode_code_bpw:.4f}) "
-            f"| with metadata bpw={led.effective_routed_bpw:.3f} "
+            f"{rate_info}"
             f"| KL_proxy={led.est_kl_proxy:.6g} | est {led.est_tok_s_with_spec:.2f} tok/s{star}"
         )
 
     if args.out and res.recommended:
         rec, led = res.recommended
         kd_map = rec.per_layer_k_down or rec.per_layer_k or {}
-        moe_plan = export_exl3_moe_plan(rec, model, solver.stats, solver.alpha, door=door) if rec.per_layer_k else {}
+        moe_plan = export_exl3_moe_plan(rec, model, solver.stats, solver.alpha, door=door) if (model.is_moe and rec.per_layer_k) else {}
         payload = {
             "door": door.id,
             "executor": "memra" if door.executor == "memra" else "generic",
@@ -279,7 +304,61 @@ def cmd_solve(args: argparse.Namespace) -> int:
                                   * door.max_concurrent_seqs,
             }
         _save_plan(args.out, payload)
-        print(f"\nSaved recommended {model.num_layers}-layer 2D allocation plan to {args.out}")
+        kind = "2D allocation" if model.is_moe else "dense quantization"
+        print(f"\nSaved recommended {model.num_layers}-layer {kind} plan to {args.out}")
+    return 0
+
+
+def cmd_inspect_general(args: argparse.Namespace) -> int:
+    from .topology import inspect_model_topology, plan_role_quantization
+
+    try:
+        topo = inspect_model_topology(args.ckpt)
+        role_plan = plan_role_quantization(topo, policy=args.policy, door=args.door or None)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        print(f"Cannot inspect checkpoint: {exc}", file=sys.stderr)
+        return 2
+    payload = {
+        "topology": topo.to_dict(),
+        "role_plan": role_plan,
+    }
+    print(json.dumps(payload, indent=2))
+    if args.out:
+        _save_plan(args.out, payload)
+    return 0
+
+
+def cmd_eval_kl(args: argparse.Namespace) -> int:
+    from .stream_eval import evaluate_streaming_kl
+    from .topology import inspect_model_topology
+
+    try:
+        topo = inspect_model_topology(args.ckpt)
+        if args.rows_jsonl:
+            rows = []
+            for line in Path(args.rows_jsonl).read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                ids = obj["input_ids"] if isinstance(obj, dict) else obj
+                rows.append([int(x) for x in ids])
+        else:
+            rows = [[(7 * r + 11 * c + 2) % topo.vocab_size for c in range(12)] for r in range(4)]
+        policies = [p.strip() for p in args.policies.split(",") if p.strip()]
+        report = evaluate_streaming_kl(
+            args.ckpt,
+            rows,
+            policies=policies,
+            device=args.device,
+            token_chunk_size=args.chunk_size,
+            topology=topo,
+        )
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        print(f"Cannot evaluate streaming KL: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2))
+    if args.out:
+        _save_plan(args.out, report)
     return 0
 
 
@@ -404,6 +483,7 @@ def main(argv=None) -> int:
     p_solve = sub.add_parser("solve", help="Run recursive constraint-driven quantization search")
     p_solve.add_argument("--door", default="2x-spark-1m", choices=sorted(DOORS.keys()))
     p_solve.add_argument("--model", default="dsv41-flash-1214", choices=sorted(MODELS.keys()))
+    p_solve.add_argument("--ckpt", default="", help="Solve directly for any local checkpoint directory or config.json")
     p_solve.add_argument("--rounds", type=int, default=3)
     goal = p_solve.add_argument_group("planning constraints")
     goal.add_argument("--objective", choices=("balanced", "quality", "speed"), default="balanced",
@@ -436,6 +516,23 @@ def main(argv=None) -> int:
     p_solve.add_argument("--stats-dir", default="", help="Optional pass-0 expert routing statistics directory")
     p_solve.add_argument("-o", "--out", default="")
     p_solve.set_defaults(func=cmd_solve)
+
+    p_ginsp = sub.add_parser("inspect", help="Header-only topology and role-policy audit for any checkpoint")
+    p_ginsp.add_argument("ckpt", help="Checkpoint directory, .safetensors file, or config.json")
+    p_ginsp.add_argument("--policy", default="balanced-mxfp8", help="Role precision policy preset")
+    p_ginsp.add_argument("--door", default="", choices=("", *sorted(DOORS.keys())), help="Optional deployment door to check fit")
+    p_ginsp.add_argument("-o", "--out", default="")
+    p_ginsp.set_defaults(func=cmd_inspect_general)
+
+    p_ekl = sub.add_parser("eval-kl", help="Single-device layer-streaming teacher-vs-candidate KL evaluation")
+    p_ekl.add_argument("ckpt", help="Checkpoint directory")
+    p_ekl.add_argument("--policies", default="lossless-bf16,balanced-mxfp8",
+                       help="Comma-separated RoleQuantPolicy preset names")
+    p_ekl.add_argument("--rows-jsonl", default="", help="Optional JSONL file with input_ids token rows")
+    p_ekl.add_argument("--device", default="cpu", help="Execution device (cpu or cuda)")
+    p_ekl.add_argument("--chunk-size", type=int, default=256, help="Vocabulary head token chunk size")
+    p_ekl.add_argument("-o", "--out", default="")
+    p_ekl.set_defaults(func=cmd_eval_kl)
 
     p_insp = sub.add_parser("inspect-dsv41", help="Header-only audit of a DeepSeek-V4.1-Flash checkpoint")
     p_insp.add_argument("ckpt")
@@ -497,8 +594,10 @@ def main(argv=None) -> int:
         if any(n is not None and n < 1 for n in (args.context_tokens, args.sequences)):
             ap.error("--context-tokens and --sequences must be positive")
         if (args.context_tokens or args.sequences) and not (
-                args.memra or args.dflash2 or args.tether or args.mlx_checkpoint):
+                args.ckpt or args.memra or args.dflash2 or args.tether or args.mlx_checkpoint):
             ap.error("context and sequence overrides require a Memra or MLX cache layout")
+        if args.ckpt and (args.dflash2 or args.tether or args.memra or args.mlx_checkpoint):
+            ap.error("--ckpt cannot be combined with pinned Qwen4 Memra, block drafter, or MLX flags")
         if args.mlx_checkpoint:
             if (args.constraints != Constraints(max_resident_gib=args.max_resident_gib)
                     or any((args.dflash2, args.tether, args.memra, args.prefix_rollback, args.acceptance_json,

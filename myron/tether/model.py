@@ -42,23 +42,60 @@ except Exception:
     _HAS_TRITON = False
 
 
-def compact_draft_enabled(cfg, device: torch.device) -> bool:
-    if not cfg.use_trilinear_selector or cfg.vocab_size != 248320:
+def compact_draft_enabled(cfg, device: torch.device, vocab_map: Any | None = None) -> bool:
+    if not cfg.use_trilinear_selector:
         return False
-    default = "98304" if torch.cuda.get_device_capability(device) == (12, 1) else "0"
-    limit = int(os.getenv("QWEN4_TETHER_DRAFT_VOCAB_LIMIT", default))
-    if limit not in (0, 98304):
+    if vocab_map is None and getattr(cfg, "draft_vocab_map", None) is None and cfg.vocab_size != 248320:
+        return False
+    raw_env = os.getenv("MYRON_TETHER_DRAFT_VOCAB_LIMIT") or os.getenv("QWEN4_TETHER_DRAFT_VOCAB_LIMIT")
+    if raw_env is None:
+        is_sm121 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
+        limit = 98304 if (is_sm121 and cfg.vocab_size > 98304) else 0
+    else:
+        limit = int(raw_env)
+    if (
+        cfg.vocab_size == 248320
+        and raw_env is not None
+        and os.getenv("MYRON_TETHER_DRAFT_VOCAB_LIMIT") is None
+        and limit not in (0, 98304)
+    ):
         raise ValueError("Draft vocab limit must be 0 or 98304")
-    return limit != 0
+    if limit < 0:
+        raise ValueError("Draft vocab limit must be non-negative")
+    return 0 < limit < cfg.vocab_size
 
 
-def compact_head_rows(weight: torch.Tensor) -> torch.Tensor:
-    if weight.shape[0] < 248320:
-        raise ValueError("Compact head requires a complete vocabulary")
-    return torch.cat((weight[:98304], weight[248000:248320]), dim=0)
+def compact_head_rows(
+    weight: torch.Tensor,
+    vocab_map: Any | None = None,
+    *,
+    limit: int = 98304,
+    special_token_ids: tuple[int, ...] = (),
+) -> torch.Tensor:
+    if vocab_map is not None:
+        return vocab_map.slice_head(weight)
+    if weight.shape[0] == 248320 and limit == 98304 and not special_token_ids:
+        return torch.cat((weight[:98304], weight[248000:248320]), dim=0)
+    if weight.shape[0] < 248320 and limit == 98304 and not special_token_ids:
+        raise ValueError("Compact head requires a complete vocabulary or an explicit CompactDraftVocab")
+    from myron.drafter_targets import CompactDraftVocab
+
+    cv = CompactDraftVocab.from_ranks_or_prefix(int(weight.shape[0]), limit=limit, special_token_ids=special_token_ids)
+    return cv.slice_head(weight)
 
 
-def global_draft_topk(logits: torch.Tensor, k: int, topk=torch.topk):
+def global_draft_topk(
+    logits: torch.Tensor,
+    k: int,
+    topk=torch.topk,
+    vocab_map: Any | None = None,
+):
+    if vocab_map is not None:
+        return vocab_map.global_topk(logits, k, topk=topk)
+    if logits.shape[-1] != 98304 + 320:
+        raise ValueError(
+            "global_draft_topk requires an explicit CompactDraftVocab when shortlist width != 98624 (Qwen4 legacy head)"
+        )
     vals, ids = topk(logits, k)
     return vals, torch.where(ids < 98304, ids, ids + 149696)
 
@@ -575,6 +612,103 @@ class Qwen4TetherConfig:
         p = Path(load_dir)
         cfg_path = p / "config.json" if p.is_dir() else p
         return cls.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_target_topology(
+        cls,
+        target: Any,
+        *,
+        d_draft: int | None = None,
+        num_draft_layers: int = 5,
+        max_block_size: int = 8,
+        use_trilinear_selector: bool = False,
+        hc_count: int = 1,
+        kv_window_size: int = 128,
+        kv_sink_tokens: int = 8,
+        tokenizer_or_dir: Any = None,
+    ) -> Qwen4TetherConfig:
+        """Build a model-agnostic Tether v4 config matched to any `ModelTopology` or `TargetTapAdapter`."""
+        from myron.drafter_targets import TargetTapAdapter
+
+        adapter = (
+            target
+            if isinstance(target, TargetTapAdapter)
+            else TargetTapAdapter.from_target(target, num_taps=num_draft_layers, tokenizer_or_dir=tokenizer_or_dir)
+        )
+        taps = adapter.selected_kv_taps
+        if not taps:
+            raise ValueError(
+                f"Target {adapter.model_id!r} has zero attention KV layers; Tether requires at least one KV tap layer"
+            )
+        if len(taps) > num_draft_layers:
+            taps = taps[-num_draft_layers:]
+        eff_layers = len(taps)
+
+        eff_d = d_draft or min(2048, adapter.hidden_size)
+        self_hd = min(128, eff_d)
+        while self_hd > 8 and (eff_d % self_hd != 0 or self_hd % 2 != 0):
+            self_hd -= 2
+        self_heads = max(1, eff_d // self_hd)
+        eff_d = self_heads * self_hd
+
+        conv_group = min(16, eff_d)
+        while conv_group > 1 and eff_d % conv_group != 0:
+            conv_group -= 1
+
+        kv_heads = max(1, adapter.num_kv_heads)
+        cross_q_heads = max(kv_heads, ((min(8, adapter.num_attention_heads) + kv_heads - 1) // kv_heads) * kv_heads)
+        rot_dim = adapter.head_dim if adapter.head_dim % 2 == 0 else max(2, adapter.head_dim - 1)
+        sel_rank = min(256, max(16, adapter.vocab_size // 4), eff_d, adapter.hidden_size)
+        shortlist_k = min(16 if use_trilinear_selector else 64, adapter.vocab_size)
+        teacher_top_k = min(128, adapter.vocab_size)
+        fb_dim = 0 if use_trilinear_selector else min(768, eff_d)
+
+        return cls(
+            model_type="myron_tether",
+            tether_version=4,
+            target_model_type=adapter.model_type,
+            hidden_size=adapter.hidden_size,
+            hc_count=hc_count,
+            use_anchor_residual=False,
+            clamp_feedback_gate=False,
+            d_draft=eff_d,
+            intermediate_size=2 * eff_d,
+            num_draft_layers=eff_layers,
+            max_block_size=max_block_size,
+            default_block_size=max_block_size,
+            target_kv_layer_ids=taps,
+            target_num_kv_heads=kv_heads,
+            target_head_dim=adapter.head_dim,
+            cross_num_q_heads=cross_q_heads,
+            self_num_heads=self_heads,
+            self_head_dim=self_hd,
+            rotary_dim=rot_dim,
+            rope_theta=adapter.rope_theta,
+            kv_window_size=kv_window_size,
+            rms_norm_eps=adapter.rms_norm_eps,
+            vocab_size=adapter.vocab_size,
+            teacher_top_k=teacher_top_k,
+            shortlist_k=shortlist_k,
+            base_loss_share=(0.45 if use_trilinear_selector else 0.50),
+            dpace_survival_floor=0.25,
+            feedback_from_slot0=True,
+            slot0_weight_boost=2.0,
+            use_gdn_state_readout=False,
+            target_gdn_layer_ids=adapter.selected_recurrent_taps,
+            use_dynamic_conv=True,
+            conv_kernel_size=2,
+            conv_group_size=conv_group,
+            use_trilinear_selector=use_trilinear_selector,
+            selector_rank=sel_rank,
+            selector_top_k=min(16, adapter.vocab_size),
+            kv_sink_tokens=kv_sink_tokens,
+            use_ple_ngram=False,
+            ple_in_feedback=False,
+            ple_embed_dim=adapter.hidden_size,
+            eos_token_id=adapter.eos_token_id,
+            split_swiglu_proj=True,
+            feedback_dim=fb_dim,
+        )
 
 
 class Qwen4ZeroCenteredRMSNorm(nn.Module):
@@ -2631,3 +2765,7 @@ def compute_dpace_tether_loss(
         "marginal_tokens_per_cycle": 1.0 + exp_draft,
     }
     return loss, metrics
+
+
+TetherConfig = Qwen4TetherConfig
+TetherModel = Qwen4TetherModel

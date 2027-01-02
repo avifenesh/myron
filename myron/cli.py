@@ -1126,6 +1126,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Train and read p(answer | author) on packed rows; 'myron author-writer --help'")
     sub.add_parser("coserve", add_help=False,
                    help="Serve a quantized model with vLLM and train QLoRA on the same base; 'myron coserve --help'")
+    sub.add_parser("onboard", add_help=False,
+                   help="Run topology, quantization, packed_varlen, layer-fusion, and drafter preflight on any model; 'myron onboard --help'")
 
     audit_field_help = (
         "Column that holds the content of a row, such as input, context, image or spec_text. "
@@ -1386,6 +1388,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:1] == ["coserve"]:
         from myron.coserve.cli import main as coserve_main
         return int(coserve_main(argv[1:]) or 0)
+    if argv[:1] == ["onboard"]:
+        from myron.onboard import main as onboard_main
+        return int(onboard_main(argv[1:]) or 0)
     if argv[:1] == ["quant"]:
         from myron.quant.cli import main as quant_main
         return int(quant_main(argv[1:]) or 0)

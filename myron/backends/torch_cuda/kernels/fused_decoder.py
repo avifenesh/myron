@@ -493,8 +493,9 @@ class _Mlp(torch.autograd.Function):
     @staticmethod
     def forward(ctx, r: Tensor, layer: FusedLayer, *params: Tensor) -> Tensor:
         inner, down = layer.gate_up, layer.down
+        assert inner is not None and down is not None
         x = inner.buffer(len(r))
-        rmsnorm_into(r, layer.norm2.weight, layer.eps, x[:, : inner.width])
+        rmsnorm_into(r, layer.norm2.weight, layer.eps2, x[:, : inner.width])
         gu = inner.forward(x)
         p = down.buffer(len(r))
         swiglu_into(gu, p[:, : down.width])
@@ -508,6 +509,7 @@ class _Mlp(torch.autograd.Function):
     def backward(ctx, g: Tensor):
         r, h_inner, gu, h_down = ctx.saved_tensors
         layer, inner, down = ctx.layer, ctx.layer.gate_up, ctx.layer.down
+        assert inner is not None and down is not None
         if getattr(ctx, "spent", False):
             raise RuntimeError("a fused decoder layer frees its activations in backward and cannot run it twice")
         ctx.spent = True
@@ -517,32 +519,149 @@ class _Mlp(torch.autograd.Function):
         down_grads = down.param_grads(g_half, gh, gp, h_down)
         gx, gh, scale = inner.backward(gu, quantized)
         x = torch.empty_like(r, dtype=gu.dtype)
-        rmsnorm_into(r, layer.norm2.weight, layer.eps, x)
+        rmsnorm_into(r, layer.norm2.weight, layer.eps2, x)
         grads = inner.param_grads(gu, gh, x, h_inner)
-        return rmsnorm_backward(r, layer.norm2.weight, layer.eps, gx, g, scale), None, *grads, *down_grads
+        return rmsnorm_backward(r, layer.norm2.weight, layer.eps2, gx, g, scale), None, *grads, *down_grads
+
+
+def _resolve_decoder_trunk(trunk: nn.Module) -> nn.Module:
+    """Unwrap VLM outer wrappers (`Qwen3VLModel`, `Gemma3Model`, etc.) to their `.language_model` / `.llm` decoder trunk."""
+    if hasattr(trunk, "layers"):
+        return trunk
+    for attr in ("language_model", "llm", "text_model", "model"):
+        sub = getattr(trunk, attr, None)
+        if isinstance(sub, nn.Module):
+            if hasattr(sub, "layers"):
+                return sub
+            inner = getattr(sub, "model", None)
+            if isinstance(inner, nn.Module) and hasattr(inner, "layers"):
+                return inner
+    return trunk
+
+
+def _resolve_layer_ffn(layer: nn.Module) -> nn.Module | None:
+    for attr in ("mlp", "block_sparse_moe", "feed_forward", "moe"):
+        cand = getattr(layer, attr, None)
+        if isinstance(cand, nn.Module):
+            return cand
+    return None
+
+
+def _norm_eps(norm: nn.Module) -> float | None:
+    if isinstance(norm, nn.LayerNorm) or getattr(norm, "bias", None) is not None:
+        return None
+    for attr in ("variance_epsilon", "eps"):
+        val = getattr(norm, attr, None)
+        if isinstance(val, (float, int)):
+            return float(val)
+    return None
+
+
+def _check_lora_linears(linears: dict[str, nn.Module]) -> tuple[torch.dtype | None, str]:
+    dtypes: set[torch.dtype] = set()
+    for name, m in linears.items():
+        if not isinstance(m, LoRALinear):
+            return None, f"{name} has no adapter"
+        if m.use_dora or not isinstance(m.drop, nn.Identity) or not m.adapter_enabled:
+            return None, f"{name} uses DoRA, adapter dropout or a disabled adapter"
+        if type(m.base) is not nn.Linear or m.base.weight.dtype not in (torch.bfloat16, torch.float32):
+            return None, f"{name} has a {type(m.base).__name__} base in {getattr(m.base, 'weight', m).dtype}"
+        dtypes.add(m.base.weight.dtype)
+    if len(dtypes) != 1:
+        return None, "mixed weight dtypes"
+    return next(iter(dtypes)), ""
+
+
+def _inspect_fusion_mode(layer: nn.Module) -> tuple[str, str]:
+    """Return `('full' | 'attention' | '', reason)` describing how `layer` can be fused."""
+    norm1 = getattr(layer, "input_layernorm", None)
+    norm2 = getattr(layer, "post_attention_layernorm", None)
+    if not isinstance(norm1, nn.Module) or not isinstance(norm2, nn.Module):
+        return "", "missing input_layernorm or post_attention_layernorm"
+    if isinstance(norm1, nn.LayerNorm) or isinstance(norm2, nn.LayerNorm):
+        return "", "mean-subtracting LayerNorm cannot be fused as RMSNorm"
+    if getattr(norm1, "bias", None) is not None or getattr(norm2, "bias", None) is not None:
+        return "", "layernorm with bias cannot be fused as RMSNorm"
+    if not isinstance(getattr(norm1, "weight", None), Tensor) or not isinstance(getattr(norm2, "weight", None), Tensor):
+        return "", "layernorm without weight tensor"
+    if _norm_eps(norm1) is None or _norm_eps(norm2) is None:
+        return "", "layernorm without variance_epsilon or eps"
+    extra_norms = [
+        n for n, _ in layer.named_children()
+        if "norm" in n.lower() and n not in ("input_layernorm", "post_attention_layernorm")
+    ]
+    if extra_norms:
+        return "", f"extra layernorms {sorted(extra_norms)}"
+
+    attn = getattr(layer, "self_attn", None)
+    ffn = _resolve_layer_ffn(layer)
+    if not isinstance(attn, nn.Module) or ffn is None:
+        return "", "missing self_attn or feed-forward block"
+    if getattr(attn, "attention_dropout", 0.0):
+        return "", "attention dropout"
+    if not hasattr(attn, "head_dim") or not hasattr(attn, "scaling") or not hasattr(attn, "config"):
+        return "", "self_attn missing head_dim, scaling, or config"
+    for qk_attr in ("q_norm", "k_norm"):
+        qk_mod = getattr(attn, qk_attr, None)
+        if isinstance(qk_mod, nn.Module) and (isinstance(qk_mod, nn.LayerNorm) or getattr(qk_mod, "bias", None) is not None):
+            return "", f"{qk_attr} uses LayerNorm or bias"
+
+    attn_linears = {n: m for n, m in attn.named_children() if n.endswith("_proj")}
+    if sorted(attn_linears) != ["k_proj", "o_proj", "q_proj", "v_proj"]:
+        return "", f"attention projections {sorted(attn_linears)}"
+    attn_dtype, attn_err = _check_lora_linears(attn_linears)
+    if attn_err or attn_dtype is None:
+        return "", attn_err
+
+    mlp_linears = {n: m for n, m in ffn.named_children() if n.endswith("_proj")}
+    is_plain_dense_mlp = (
+        not hasattr(ffn, "experts")
+        and not hasattr(ffn, "gate")
+        and not hasattr(ffn, "router")
+        and getattr(ffn, "act_fn", None) is not None
+        and type(ffn.act_fn).__name__ in ("SiLU", "SiLUActivation", "Silu")
+        and sorted(mlp_linears) == ["down_proj", "gate_proj", "up_proj"]
+    )
+    if is_plain_dense_mlp:
+        mlp_dtype, mlp_err = _check_lora_linears(mlp_linears)
+        if not mlp_err and mlp_dtype == attn_dtype:
+            return "full", ""
+    return "attention", ""
 
 
 class FusedLayer:
-    """The forward that replaces a decoder layer's own."""
+    """The forward that replaces a decoder layer's own (`mode='full'` or `mode='attention'`)."""
 
-    def __init__(self, layer: nn.Module) -> None:
-        attn, mlp = layer.self_attn, layer.mlp
-        self.layer, self.attn = layer, attn
+    def __init__(self, layer: nn.Module, *, mode: str = "full") -> None:
+        attn = layer.self_attn
+        ffn = _resolve_layer_ffn(layer)
+        assert ffn is not None
+        self.layer, self.attn, self.ffn = layer, attn, ffn
+        self.mode = mode
         self.head_dim = int(attn.head_dim)
         self.norm1, self.norm2 = layer.input_layernorm, layer.post_attention_layernorm
-        self.eps = float(self.norm1.variance_epsilon)
-        self.q_norm = attn.q_norm.weight if hasattr(attn, "q_norm") else None
-        self.k_norm = attn.k_norm.weight if hasattr(attn, "k_norm") else None
+        eps1, eps2 = _norm_eps(self.norm1), _norm_eps(self.norm2)
+        assert eps1 is not None and eps2 is not None
+        self.eps = eps1
+        self.eps2 = eps2
+        self.q_norm = attn.q_norm.weight if hasattr(attn, "q_norm") and attn.q_norm is not None else None
+        self.k_norm = attn.k_norm.weight if hasattr(attn, "k_norm") and attn.k_norm is not None else None
         self.qkv = LinearGroup([attn.q_proj, attn.k_proj, attn.v_proj])
         self.out = LinearGroup([attn.o_proj])
-        self.gate_up = LinearGroup([mlp.gate_proj, mlp.up_proj])
-        self.down = LinearGroup([mlp.down_proj])
+        if mode == "full":
+            self.gate_up: LinearGroup | None = LinearGroup([ffn.gate_proj, ffn.up_proj])
+            self.down: LinearGroup | None = LinearGroup([ffn.down_proj])
+            self.groups: tuple[LinearGroup, ...] = (self.qkv, self.out, self.gate_up, self.down)
+        else:
+            self.gate_up = None
+            self.down = None
+            self.groups = (self.qkv, self.out)
         self.last = False
 
     def __call__(self, hidden_states: Tensor, *args: Any, **kwargs: Any) -> Tensor:
         # transformers checkpoints a layer in the forward of its class, which this one replaces.
         layer = self.layer
-        if layer.gradient_checkpointing and layer.training and torch.is_grad_enabled():
+        if getattr(layer, "gradient_checkpointing", False) and layer.training and torch.is_grad_enabled():
             return layer._gradient_checkpointing_func(partial(self.run, **kwargs), hidden_states, *args)
         return self.run(hidden_states, *args, **kwargs)
 
@@ -574,37 +693,175 @@ class FusedLayer:
         a, _ = attend(self.attn, q, k, v, attention_mask, dropout=0.0, scaling=self.attn.scaling,
                       sliding_window=getattr(self.attn, "sliding_window", None), **kwargs)
         y = _Output.apply(r, a.reshape(len(r), -1), self, *self.out.params)
-        return _Mlp.apply(y, self, *self.gate_up.params, *self.down.params).view(batch, length, width)
+        if self.mode == "full":
+            assert self.gate_up is not None and self.down is not None
+            return _Mlp.apply(y, self, *self.gate_up.params, *self.down.params).view(batch, length, width)
+        h_mid = y.view(batch, length, width)
+        norm_dtype = self.norm2.weight.dtype
+        normed = self.norm2(h_mid.to(norm_dtype) if h_mid.dtype != norm_dtype else h_mid)
+        ffn_out = self.ffn(normed)
+        if isinstance(ffn_out, tuple):
+            ffn_out = ffn_out[0]
+        if self.out.fp32_sums:
+            return h_mid.float() + ffn_out.float()
+        return h_mid + ffn_out
 
 
 def why_not_fused(layer: nn.Module) -> str:
-    """Empty when `fuse_decoder_layers` can fuse this layer."""
-    if type(layer).__name__ not in FUSED_LAYERS or not type(layer).__module__.startswith("transformers.models."):
-        return f"{type(layer).__name__} is not one of {sorted(FUSED_LAYERS)}"
-    attn, mlp = layer.self_attn, layer.mlp
-    if getattr(attn, "attention_dropout", 0.0):
-        return "attention dropout"
-    if type(mlp.act_fn).__name__ not in ("SiLU", "SiLUActivation", "Silu"):
-        return f"activation {type(mlp.act_fn).__name__}"
-    linears = {n: m for part in (attn, mlp) for n, m in part.named_children() if n.endswith("_proj")}
-    if sorted(linears) != ["down_proj", "gate_proj", "k_proj", "o_proj", "q_proj", "up_proj", "v_proj"]:
-        return f"projections {sorted(linears)}"
-    dtypes = set()
-    for name, m in linears.items():
-        if not isinstance(m, LoRALinear):
-            return f"{name} has no adapter"
-        if m.use_dora or not isinstance(m.drop, nn.Identity) or not m.adapter_enabled:
-            return f"{name} uses DoRA, adapter dropout or a disabled adapter"
-        if type(m.base) is not nn.Linear or m.base.weight.dtype not in (torch.bfloat16, torch.float32):
-            return f"{name} has a {type(m.base).__name__} base in {m.base.weight.dtype}"
-        dtypes.add(m.base.weight.dtype)
-    if len(dtypes) != 1:
-        return "mixed weight dtypes"
+    """Empty when `fuse_decoder_layers` can fuse this layer (`full` or `attention` mode)."""
+    _, reason = _inspect_fusion_mode(layer)
+    return reason
+
+
+def inspect_layer_fusion(trunk: nn.Module) -> dict[str, Any]:
+    """Summarize per-layer fusion eligibility (`full` vs `attention` sub-block vs `unfused`) without mutating `trunk`."""
+    trunk = _resolve_decoder_trunk(trunk)
+    layers = getattr(trunk, "layers", ())
+    per_layer: list[dict[str, Any]] = []
+    full_n = 0
+    attn_n = 0
+    for idx, layer in enumerate(layers):
+        mode, reason = _inspect_fusion_mode(layer)
+        if mode == "full":
+            full_n += 1
+        elif mode == "attention":
+            attn_n += 1
+        per_layer.append(
+            {
+                "layer": idx,
+                "class": type(layer).__name__,
+                "mode": mode or "unfused",
+                "allowlisted": type(layer).__name__ in FUSED_LAYERS,
+                "reason": reason,
+            }
+        )
+    return {
+        "total_layers": len(layers),
+        "full_fusible": full_n,
+        "attention_fusible": attn_n,
+        "unfused": len(layers) - full_n - attn_n,
+        "layers": per_layer,
+    }
+
+
+def _verify_fused_layer_parity(trunk: nn.Module, layer: nn.Module, fused: FusedLayer) -> str:
+    """Run a 3-token forward + backward parity gate against `layer`'s original forward before committing fusion."""
+    import inspect
+
+    width = fused.qkv.width
+    dev = fused.qkv.weight.device
+    dtype = fused.qkv.weight.dtype
+    seq_len = 3
+
+    was_training = layer.training
+    was_ckpt = getattr(layer, "gradient_checkpointing", False)
+    saved_params = [(p, p.data.clone(), p.grad) for p in layer.parameters()]
+
+    try:
+        layer.eval()
+        if hasattr(layer, "gradient_checkpointing"):
+            layer.gradient_checkpointing = False
+
+        with torch.no_grad():
+            for idx, p in enumerate(g_p for grp in fused.groups for g_p in grp.params):
+                if float(p.data.abs().max().item()) == 0.0:
+                    vec = torch.sin(torch.arange(p.numel(), device=dev, dtype=torch.float32) + float(idx + 1)) * 0.02
+                    p.data.copy_(vec.view_as(p).to(p.dtype))
+            dc_shift = 0.45 * (torch.arange(seq_len, device=dev, dtype=torch.float32).view(1, seq_len, 1) + 1.0)
+            x0 = (
+                torch.sin(torch.arange(seq_len * width, device=dev, dtype=torch.float32) * 0.37 + 0.1).view(
+                    1, seq_len, width
+                )
+                + dc_shift
+            ).to(dtype)
+            pos_ids = torch.arange(seq_len, device=dev).unsqueeze(0)
+            rotary = getattr(trunk, "rotary_emb", None)
+            if isinstance(rotary, nn.Module):
+                pos_emb = rotary(x0, pos_ids)
+            else:
+                ang = torch.zeros((1, seq_len, fused.head_dim), device=dev, dtype=dtype)
+                pos_emb = (ang.cos(), ang.sin())
+
+            attn_mask = None
+            cfg = getattr(trunk, "config", None)
+            if cfg is not None:
+                try:
+                    from transformers.masking_utils import create_causal_mask
+
+                    msig = inspect.signature(create_causal_mask)
+                    mkw: dict[str, Any] = {
+                        "config": cfg,
+                        "inputs_embeds": x0,
+                        "attention_mask": None,
+                        "position_ids": pos_ids,
+                    }
+                    if "cache" in msig.parameters:
+                        mkw["cache"] = None
+                    elif "past_key_values" in msig.parameters:
+                        mkw["past_key_values"] = None
+                    attn_mask = create_causal_mask(**mkw)
+                except (AttributeError, ImportError, KeyError, RuntimeError, TypeError, ValueError):
+                    attn_mask = None
+
+        with torch.enable_grad():
+            for p, _, _ in saved_params:
+                p.grad = None
+            x_ref = x0.detach().clone().requires_grad_(True)
+            out_ref = layer(x_ref, attention_mask=attn_mask, position_ids=pos_ids, position_embeddings=pos_emb)
+            if isinstance(out_ref, tuple):
+                out_ref = out_ref[0]
+            grad_w = (
+                torch.cos(torch.arange(out_ref.numel(), device=dev, dtype=torch.float32) * 0.29 + 0.3)
+                .view_as(out_ref)
+                .to(out_ref.dtype)
+            )
+            (out_ref.float() * grad_w.float()).sum().backward()
+            gx_ref = x_ref.grad.detach().clone() if x_ref.grad is not None else None
+            gp_ref = [p.grad.detach().clone() if p.grad is not None else None for grp in fused.groups for p in grp.params]
+
+            for p, _, _ in saved_params:
+                p.grad = None
+            x_got = x0.detach().clone().requires_grad_(True)
+            out_got = fused(x_got, attention_mask=attn_mask, position_ids=pos_ids, position_embeddings=pos_emb)
+            (out_got.float() * grad_w.float()).sum().backward()
+            gx_got = x_got.grad.detach().clone() if x_got.grad is not None else None
+            gp_got = [p.grad.detach().clone() if p.grad is not None else None for grp in fused.groups for p in grp.params]
+    except (AttributeError, ImportError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        return f"parity probe raised {type(exc).__name__}: {exc}"
+    finally:
+        with torch.no_grad():
+            for p, orig_data, orig_grad in saved_params:
+                p.data.copy_(orig_data)
+                p.grad = orig_grad
+        if hasattr(layer, "gradient_checkpointing"):
+            layer.gradient_checkpointing = was_ckpt
+        if was_training:
+            layer.train()
+
+    tol = 3e-2 if dtype == torch.bfloat16 else 1e-4
+    fwd_scale = max(1.0, float(out_ref.float().abs().max().item()))
+    fwd_err = float((out_got.float() - out_ref.float()).abs().max().item())
+    if not torch.isfinite(out_got).all() or fwd_err > tol * fwd_scale:
+        return f"forward parity diff {fwd_err:.3e} > {tol * fwd_scale:.3e}"
+    if gx_ref is None or gx_got is None:
+        return "missing input gradient"
+    gx_scale = max(1.0, float(gx_ref.float().abs().max().item()))
+    gx_err = float((gx_got.float() - gx_ref.float()).abs().max().item())
+    if not torch.isfinite(gx_got).all() or gx_err > tol * gx_scale:
+        return f"input grad diff {gx_err:.3e} > {tol * gx_scale:.3e}"
+    for pr, pg in zip(gp_ref, gp_got, strict=True):
+        if pr is None or pg is None:
+            return "missing adapter gradient"
+        pscale = max(1.0, float(pr.float().abs().max().item()))
+        perr = float((pg.float() - pr.float()).abs().max().item())
+        if not torch.isfinite(pg).all() or perr > tol * pscale:
+            return f"adapter grad diff {perr:.3e} > {tol * pscale:.3e}"
     return ""
 
 
 def fp8_backward_supported(trunk: nn.Module) -> bool:
     """FP8 needs bf16 weights on a card with FP8 tensor cores (compute capability 8.9 or later) and Triton."""
+    trunk = _resolve_decoder_trunk(trunk)
     p = next(trunk.parameters())
     if triton is None or not p.is_cuda or p.dtype != torch.bfloat16:
         return False
@@ -613,40 +870,73 @@ def fp8_backward_supported(trunk: nn.Module) -> bool:
 
 def unfuse_decoder_layers(trunk: nn.Module) -> None:
     """Give the layers their own forward back. The memory of the joint matrices is free when nothing else holds them."""
-    hook = trunk.__dict__.pop("_myron_fp32_embeddings", None)
-    if hook is not None:
-        hook.remove()
-    for layer in trunk.layers:
+    outer = trunk
+    trunk = _resolve_decoder_trunk(trunk)
+    for mod in (outer, trunk):
+        hook = mod.__dict__.pop("_myron_fp32_embeddings", None)
+        if hook is not None:
+            hook.remove()
+    for layer in getattr(trunk, "layers", ()):
         if layer.__dict__.pop("_myron_fused", None) is not None:
             del layer.forward
 
 
 def fuse_decoder_layers(trunk: nn.Module, fp8_backward: bool = False, fp32_sums: bool = False) -> int:
-    """Fuse every decoder layer of `trunk` that can be. Returns how many were. Call it after the model is on its device.
+    """Fuse every decoder layer of `trunk` that can be (`full` dense SwiGLU or `attention` sub-block on MoE/non-SiLU).
 
-    With `fp8_backward` the frozen matrices carry gradients back in FP8, from a copy at half their size. The forward
-    pass, and so the loss, stays exact, and so do the adapters' own products.
-
-    With `fp32_sums` the embeddings leave in fp32 and every layer adds to them in fp32, so the trunk returns fp32 states,
-    and the adapters' products join the base's before anything is rounded. The base matrices and what they multiply stay
-    bf16. This needs every layer fused.
+    Layers outside `FUSED_LAYERS` (or with custom overridden forwards) must pass a 3-token forward and backward
+    numerical parity check against their original forward before fusion is committed.
     """
+    trunk = _resolve_decoder_trunk(trunk)
     if fp32_sums and (reasons := {why for layer in trunk.layers if (why := why_not_fused(layer))}):
         raise ValueError(f"fp32 sums need every layer fused: {sorted(reasons)}")
     if fp8_backward and not fp8_backward_supported(trunk):
         raise ValueError("FP8 backward needs bf16 weights on a CUDA card with FP8 tensor cores, and triton")
-    count = 0
+    staged: list[tuple[nn.Module, FusedLayer]] = []
+    all_saved_base: list[tuple[nn.Module, nn.Parameter]] = []
     with torch.no_grad():
         for layer in trunk.layers:
-            if "_myron_fused" in layer.__dict__ or why_not_fused(layer):
+            if "_myron_fused" in layer.__dict__:
                 continue
-            layer._myron_fused = layer.forward = fused = FusedLayer(layer)
-            for group in (fused.qkv, fused.out, fused.gate_up, fused.down):
+            mode, reason = _inspect_fusion_mode(layer)
+            if not mode or reason:
+                continue
+            attn = layer.self_attn
+            ffn = _resolve_layer_ffn(layer)
+            assert ffn is not None
+            tracked_mods = [attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj]
+            if mode == "full":
+                tracked_mods.extend([ffn.gate_proj, ffn.up_proj, ffn.down_proj])
+            saved_base = [(m, m.base.weight) for m in tracked_mods]
+
+            fused = FusedLayer(layer, mode=mode)
+            needs_parity_probe = (
+                type(layer).__name__ not in FUSED_LAYERS
+                or not type(layer).__module__.startswith("transformers.models.")
+                or not type(layer.input_layernorm).__module__.startswith("transformers.models.")
+                or not type(layer.post_attention_layernorm).__module__.startswith("transformers.models.")
+                or "forward" in layer.__dict__
+                or mode != "full"
+            )
+            if needs_parity_probe and (parity_err := _verify_fused_layer_parity(trunk, layer, fused)):
+                for m, orig_w in saved_base:
+                    m.base.weight = orig_w
+                if fp32_sums:
+                    for m, orig_w in all_saved_base:
+                        m.base.weight = orig_w
+                    unfuse_decoder_layers(trunk)
+                    raise ValueError(f"fp32 sums parity check rejected {type(layer).__name__}: {parity_err}")
+                continue
+            all_saved_base.extend(saved_base)
+            staged.append((layer, fused))
+
+        for layer, fused in staged:
+            layer._myron_fused = layer.forward = fused
+            for group in fused.groups:
                 group.fp32_sums = fp32_sums
                 if fp8_backward:
                     group.fp8_backward()
             fused.last = layer is trunk.layers[-1]
-            count += 1
     if fp32_sums:
         trunk._myron_fp32_embeddings = trunk.get_input_embeddings().register_forward_hook(lambda _m, _i, out: out.float())
-    return count
+    return len(staged)

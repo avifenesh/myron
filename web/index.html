@@ -1948,11 +1948,27 @@
               <td>Live GB10 bandwidth (234.27 GB/s read, 227.68 GB/s memcpy) and warmed Flare Prometheus GPU step metrics across Core 1 to Core 4: b1_w1 35.58 ms (92.1% read / 94.8% memcpy ceiling), b1_w4 dropped to 53.34 ms (1,190 rounds, 52.66 GPU tok/s), b1_w6 dropped to 63.87 ms (1,425 rounds, -4.60 ms vs Core 2), b2_w4 64.90 ms (91.72 GPU tok/s), and b8_w6 200.51 GPU tok/s (Core 3) / 199.85 GPU tok/s at 30.41 tok/round (Core 4).</td>
               <td><code>1d92c99b62d4b85d…</code></td>
             </tr>
+            <tr>
+              <td><a href="#slice22-general-models"><code>general_model_onboarding.json</code></a></td>
+              <td class="col-ours">CPU Synthetic Gate</td>
+              <td>Host RAM</td>
+              <td>Six distinct topologies (Qwen3 GQA, Llama, Qwen3Moe, Mixtral, custom standalone CausalLM, and hybrid VLM with linear-recurrent + MLA + 3D MoE + MTP) passed header-only topology fit, dense/MoE solver, streaming KL (0.0 lossless KL), packed-varlen zero-leak probe, full + attention sub-block fusion, and Tether/DFlash2 tap planning; both planted conv-leak and scaled-residual traps were rejected.</td>
+              <td><code>76eddf57fa6b5440…</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
 
       <div class="journal-list">
+        <article class="journal-entry" id="slice22-general-models">
+          <div class="journal-meta">
+            <span>2 January 2027 · Slice 22, shipped · General model onboarding</span>
+            <span>Receipt <code>general_model_onboarding.json</code> (<code>76eddf57fa6b5440…</code>)</span>
+          </div>
+          <h3>Replacing per-model tables with structural discovery and empirical gates</h3>
+          <p><code>myron onboard</code> now qualifies new dense, Sparse-MoE, hybrid (recurrent + attention), MLA, and VLM checkpoints across quantization, training, and speculative drafters without adding model-specific pipelines. <code>inspect_model_topology</code> parses <code>.safetensors</code> 8-byte length prefixes and JSON headers with zero payload reads (and zero <code>torch</code> dependency on disk paths), classifies tensors into 16 canonical roles, computes MLA, GQA, and recurrent state budgets across all built-in hardware doors, and feeds both dense and MoE models into <code>RecursiveQuantSolver</code> (<code>myron quant inspect</code>, <code>myron quant solve --ckpt</code>). <code>evaluate_streaming_kl</code> (<code>myron quant eval-kl</code>) streams one decoder layer at a time on <code>meta</code> to score multiple <code>RoleQuantPolicy</code> arms against the unquantized teacher in a single pass with chunked full-vocabulary log-softmax.</p>
+          <p>For training and drafting, <code>probe_packed_varlen</code> tests 3 packed rows for single-row parity, cross-row isolation, and causal suffix isolation before admitting non-allowlisted causal trunks, while <code>fuse_decoder_layers</code> adds sub-block attention fusion (<code>mode="attention"</code>) for Sparse-MoE and non-SiLU layers behind a 3-token forward and backward gradient parity check. <code>TargetTapAdapter</code> and <code>CompactDraftVocab</code> configure <code>TetherConfig</code> and <code>D2Config</code> directly from target layer types and tokenizer special IDs without the legacy 248,320-vocab lock-in. Across six synthetic CPU topologies all readiness gates passed with <code>0.0</code> lossless streaming KL and <code>0.0</code> packed leak, while planted cross-row convolution (<code>leak_across = 0.458</code>) and non-unit residual scaling (<code>0/3</code> layers fused) were both refused.</p>
+        </article>
         <article class="journal-entry" id="slice21-author-writer">
           <div class="journal-meta">
             <span>1 January 2027 · Slice 21, in progress · Author writer</span>

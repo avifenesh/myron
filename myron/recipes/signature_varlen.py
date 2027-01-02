@@ -88,6 +88,18 @@ def is_packed_varlen_trunk(trunk: nn.Module) -> bool:
     return cls.__module__.startswith("transformers.models.") and cls.__name__ in PACKED_VARLEN_TRUNKS
 
 
+@dataclass(frozen=True)
+class VarlenProbeResult:
+    """Empirical 3-row parity and zero-leak gate verdict for packed variable-length attention."""
+
+    passed: bool
+    trunk_class: str
+    reason: str
+    unpacked_max_err: float = 0.0
+    leak_across: float = 0.0
+    leak_from_future: float = 0.0
+
+
 @dataclass
 class _Rows:
     """Rows of one packed sequence. With `keys` a row reads keys and values from other tokens as well as its own.
@@ -129,6 +141,19 @@ class _ReadKeys(torch.autograd.Function):
 
 
 def _kernel(q, k, v, offsets, maximum, scale, key_offsets=None, key_maximum=0):
+    if not q.is_cuda:
+        key_offsets = offsets if key_offsets is None else key_offsets
+        parts = []
+        for i in range(len(offsets) - 1):
+            a, b, c, d = int(offsets[i]), int(offsets[i + 1]), int(key_offsets[i]), int(key_offsets[i + 1])
+            mask = torch.ones((b - a, d - c), dtype=torch.bool, device=q.device).tril((d - c) - (b - a))
+            x, y, z = (t.transpose(0, 1) for t in (q[a:b], k[c:d], v[c:d]))
+            repeats = len(x) // len(y)
+            if repeats > 1:
+                y, z = (t.repeat_interleave(repeats, 0) for t in (y, z))
+            parts.append(torch.nn.functional.scaled_dot_product_attention(x, y, z, mask, scale=scale).transpose(0, 1))
+        return torch.cat(parts)
+
     from torch.nn.attention.varlen import varlen_attn
 
     return varlen_attn(
@@ -214,9 +239,16 @@ class _ExitVarlen(torch.autograd.Function):
 def _unwrap_hf_trunk(backbone: nn.Module) -> nn.Module:
     trunk = backbone.get_base_model() if hasattr(backbone, "get_base_model") else backbone
     if not hasattr(trunk, "layers") and not hasattr(trunk, "encoder"):
-        inner = getattr(trunk, "model", None)
-        if isinstance(inner, nn.Module) and (hasattr(inner, "layers") or hasattr(inner, "encoder")):
-            trunk = inner
+        for attr in ("model", "language_model", "llm", "text_model"):
+            inner = getattr(trunk, attr, None)
+            if isinstance(inner, nn.Module):
+                if hasattr(inner, "layers") or hasattr(inner, "encoder"):
+                    trunk = inner
+                    break
+                nested = getattr(inner, "model", None) or getattr(inner, "language_model", None)
+                if isinstance(nested, nn.Module) and (hasattr(nested, "layers") or hasattr(nested, "encoder")):
+                    trunk = nested
+                    break
     return trunk
 
 
@@ -450,29 +482,45 @@ def packed_qwen3_states(
     return tuple(result)
 
 
-def packed_varlen_hidden(
+def _structural_varlen_error(trunk: nn.Module) -> str:
+    layers, emb_mod = _discover_block_list_and_embeddings(trunk)
+    cfg = getattr(trunk, "config", None)
+    if layers is None or emb_mod is None or cfg is None or len(layers) < 1:
+        return "trunk must expose .layers, .config, and input embeddings"
+    num_layers = int(getattr(cfg, "num_hidden_layers", len(layers)))
+    if num_layers < 1 or len(layers) < num_layers:
+        return "trunk has fewer decoder layers than config.num_hidden_layers"
+    if (
+        not getattr(cfg, "is_causal", True)
+        or getattr(cfg, "attention_dropout", 0.0) != 0
+        or getattr(cfg, "sliding_window", None) is not None
+        or getattr(trunk, "has_sliding_layers", False)
+        or getattr(cfg, "output_attentions", False)
+    ):
+        return "requires full causal attention without sliding windows, dropout, or output_attentions"
+    active_layers = list(layers[:num_layers])
+    blocks = [getattr(layer, "self_attn", None) for layer in active_layers]
+    if not blocks or any(
+        block is None or not getattr(block, "is_causal", False) or getattr(block, "config", None) is not cfg
+        for block in blocks
+    ):
+        return "unrecognized causal self_attn layers or unshared attention config"
+    return ""
+
+
+def _packed_varlen_hidden_core(
     backbone: nn.Module,
+    trunk: nn.Module,
     packed_ids: Tensor,
     positions: Tensor,
     rows: _Rows,
     depths: Sequence[int] = (),
 ) -> dict[int, Tensor]:
-    """States [1, tokens, dim] of rows that lie end to end in one sequence, at `depths` and after the last layer.
-
-    `packed_ids` and `positions` are [1, tokens]. Every row starts at position 0 and attends to itself only. Works with
-    activation checkpointing on any of the layers: attention is switched back on for the recomputation.
-    """
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
     stale = getattr(backbone, "_myron_varlen_cleanup", None)
     if callable(stale):
         stale()
-
-    trunk = _unwrap_hf_trunk(backbone)
-    if not is_packed_varlen_trunk(trunk):
-        raise ValueError(
-            f"Packed varlen is not supported on {type(trunk).__name__}, only on {sorted(PACKED_VARLEN_TRUNKS)}"
-        )
     stale_t = getattr(trunk, "_myron_varlen_cleanup", None)
     if callable(stale_t):
         stale_t()
@@ -483,24 +531,10 @@ def packed_varlen_hidden(
         raise TypeError("Packed varlen requires an HF decoder trunk exposing .layers, .config, and input embeddings")
     num_layers = int(getattr(cfg, "num_hidden_layers", len(layers)))
     active_layers = list(layers[:num_layers])
-    if (
-        not getattr(cfg, "is_causal", True)
-        or getattr(cfg, "attention_dropout", 0.0) != 0
-        or getattr(cfg, "sliding_window", None) is not None
-        or getattr(trunk, "has_sliding_layers", False)
-        or getattr(cfg, "output_attentions", False)
-    ):
-        raise ValueError(
-            "Packed varlen requires full causal attention without sliding windows, dropout, or output_attentions"
-        )
+    if err := _structural_varlen_error(trunk):
+        raise ValueError(f"Packed varlen rejected on {type(trunk).__name__}: {err}")
 
-    blocks = [getattr(layer, "self_attn", None) for layer in active_layers]
-    if not blocks or any(
-        block is None or not getattr(block, "is_causal", False) or getattr(block, "config", None) is not cfg
-        for block in blocks
-    ):
-        raise ValueError("Unrecognized causal self_attn layers for packed varlen")
-
+    blocks = [layer.self_attn for layer in active_layers]
     implementation = f"myron_varlen_{id(rows)}"
     if implementation in ALL_ATTENTION_FUNCTIONS:
         raise RuntimeError("Packed varlen attention registration collision")
@@ -569,6 +603,140 @@ def packed_varlen_hidden(
     return dict(zip(needed, ordered_tensors, strict=True))
 
 
+@torch.no_grad()
+def probe_packed_varlen(backbone: nn.Module, *, force: bool = False) -> VarlenProbeResult:
+    """Empirically test 3-row unpacked parity, cross-row isolation, and causal suffix isolation."""
+    trunk = _unwrap_hf_trunk(backbone)
+    cls_name = type(trunk).__name__
+    cached = getattr(trunk, "_myron_varlen_probe", None)
+    if not force and isinstance(cached, VarlenProbeResult):
+        return cached
+
+    if any(p.is_meta for p in trunk.parameters()) or any(b.is_meta for b in trunk.buffers()):
+        return VarlenProbeResult(False, cls_name, "trunk has unmaterialized meta tensors")
+
+    if err := _structural_varlen_error(trunk):
+        res = VarlenProbeResult(False, cls_name, err)
+        trunk._myron_varlen_probe = res  # type: ignore[attr-defined]
+        return res
+
+    layers, emb_mod = _discover_block_list_and_embeddings(trunk)
+    assert layers is not None and emb_mod is not None
+    cfg = trunk.config
+    num_layers = int(getattr(cfg, "num_hidden_layers", len(layers)))
+    first_p = next(trunk.parameters(), None)
+    dev = first_p.device if first_p is not None else torch.device("cpu")
+    float_p = next((p for p in trunk.parameters() if p.is_floating_point()), None)
+    dtype = float_p.dtype if float_p is not None else torch.float32
+    vocab = max(16, int(getattr(cfg, "vocab_size", None) or getattr(emb_mod, "num_embeddings", 64)))
+
+    r0 = [1 % vocab, 2 % vocab, 3 % vocab, 4 % vocab]
+    r1 = [5 % vocab, 6 % vocab]
+    r2 = [7 % vocab, 8 % vocab, 9 % vocab, 10 % vocab, 11 % vocab]
+    offsets = torch.tensor([0, 4, 6, 11], dtype=torch.int32, device=dev)
+    positions = torch.tensor([[0, 1, 2, 3, 0, 1, 0, 1, 2, 3, 4]], dtype=torch.long, device=dev)
+
+    was_training = trunk.training
+    trunk.eval()
+    try:
+        packed_a = torch.tensor([r0 + r1 + r2], dtype=torch.long, device=dev)
+        states_a = _packed_varlen_hidden_core(
+            trunk, trunk, packed_a, positions, _Rows(offsets, 5), depths=(0, num_layers)
+        )
+        last_a = states_a[num_layers][0]
+        if not torch.isfinite(last_a).all():
+            res = VarlenProbeResult(False, cls_name, "non-finite packed hidden states")
+            trunk._myron_varlen_probe = res  # type: ignore[attr-defined]
+            return res
+
+        unpacked_max_err = 0.0
+        for start, row_vals in ((0, r0), (4, r1), (6, r2)):
+            s_ids = torch.tensor([row_vals], dtype=torch.long, device=dev)
+            try:
+                s_out = trunk(input_ids=s_ids, use_cache=False, return_dict=True)
+            except TypeError:
+                s_out = trunk(input_ids=s_ids)
+            ref_h = s_out.last_hidden_state[0] if hasattr(s_out, "last_hidden_state") else s_out[0][0]
+            diff = float((last_a[start : start + len(row_vals)].float() - ref_h.float()).abs().max().item())
+            unpacked_max_err = max(unpacked_max_err, diff)
+
+        r0_mut = [(x + 3) % vocab for x in r0]
+        r1_mut = [(x + 5) % vocab for x in r1]
+        packed_b = torch.tensor([r0_mut + r1_mut + r2], dtype=torch.long, device=dev)
+        last_b = _packed_varlen_hidden_core(
+            trunk, trunk, packed_b, positions, _Rows(offsets, 5), depths=(num_layers,)
+        )[num_layers][0]
+        leak_across = float((last_b[6:11].float() - last_a[6:11].float()).abs().max().item())
+
+        r2_fut = r2[:3] + [(r2[3] + 4) % vocab, (r2[4] + 6) % vocab]
+        packed_c = torch.tensor([r0 + r1 + r2_fut], dtype=torch.long, device=dev)
+        last_c = _packed_varlen_hidden_core(
+            trunk, trunk, packed_c, positions, _Rows(offsets, 5), depths=(num_layers,)
+        )[num_layers][0]
+        leak_from_future = float((last_c[6:9].float() - last_a[6:9].float()).abs().max().item())
+    except (ValueError, TypeError, RuntimeError) as exc:
+        res = VarlenProbeResult(False, cls_name, str(exc))
+        trunk._myron_varlen_probe = res  # type: ignore[attr-defined]
+        return res
+    finally:
+        if was_training:
+            trunk.train()
+
+    parity_tol = 2e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
+    leak_tol = 1e-3 if dtype in (torch.bfloat16, torch.float16) else 1e-6
+    reasons: list[str] = []
+    if unpacked_max_err > parity_tol:
+        reasons.append(f"unpacked parity diff {unpacked_max_err:.3e} > {parity_tol:.1e}")
+    if leak_across > leak_tol:
+        reasons.append(f"cross-row leak {leak_across:.3e} > {leak_tol:.1e}")
+    if leak_from_future > leak_tol:
+        reasons.append(f"future-token leak {leak_from_future:.3e} > {leak_tol:.1e}")
+
+    passed = not reasons
+    res = VarlenProbeResult(
+        passed=passed,
+        trunk_class=cls_name,
+        reason="ok" if passed else "; ".join(reasons),
+        unpacked_max_err=unpacked_max_err,
+        leak_across=leak_across,
+        leak_from_future=leak_from_future,
+    )
+    trunk._myron_varlen_probe = res  # type: ignore[attr-defined]
+    return res
+
+
+def supports_packed_varlen(backbone: nn.Module) -> bool:
+    """Return True if `backbone` is a verified causal trunk (allowlisted or probe-verified)."""
+    trunk = _unwrap_hf_trunk(backbone)
+    if _structural_varlen_error(trunk):
+        return False
+    if is_packed_varlen_trunk(trunk):
+        return True
+    return probe_packed_varlen(trunk).passed
+
+
+def packed_varlen_hidden(
+    backbone: nn.Module,
+    packed_ids: Tensor,
+    positions: Tensor,
+    rows: _Rows,
+    depths: Sequence[int] = (),
+) -> dict[int, Tensor]:
+    """States [1, tokens, dim] of rows that lie end to end in one sequence, at `depths` and after the last layer.
+
+    `packed_ids` and `positions` are [1, tokens]. Every row starts at position 0 and attends to itself only. Works with
+    activation checkpointing on any of the layers: attention is switched back on for the recomputation.
+    """
+    trunk = _unwrap_hf_trunk(backbone)
+    if not supports_packed_varlen(trunk):
+        reason = probe_packed_varlen(trunk).reason
+        raise ValueError(
+            f"Packed varlen is not supported on {type(trunk).__name__} ({reason}); "
+            f"built-in allowlist is {sorted(PACKED_VARLEN_TRUNKS)}"
+        )
+    return _packed_varlen_hidden_core(backbone, trunk, packed_ids, positions, rows, depths)
+
+
 def packed_varlen_states(
     backbone: nn.Module,
     ids: Tensor,
@@ -583,9 +751,11 @@ def packed_varlen_states(
     layer activations are never retained across the trunk.
     """
     trunk = _unwrap_hf_trunk(backbone)
-    if not is_packed_varlen_trunk(trunk):
+    if not supports_packed_varlen(trunk):
+        reason = probe_packed_varlen(trunk).reason
         raise ValueError(
-            f"Packed varlen is not supported on {type(trunk).__name__}, only on {sorted(PACKED_VARLEN_TRUNKS)}"
+            f"Packed varlen is not supported on {type(trunk).__name__} ({reason}); "
+            f"built-in allowlist is {sorted(PACKED_VARLEN_TRUNKS)}"
         )
     packed = _validate_and_pack_mask(ids, mask, min_saved_fraction, "Packed varlen")
     if packed is None:

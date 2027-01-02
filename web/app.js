@@ -2801,6 +2801,18 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       invariants: "Pre-flight LeakageGuard blocks training automatically on eval overlap; lazy __getattr__ avoids runpy warnings.",
       provenance: "Turnkey external entrypoint dogfooded in clean-room /data/tmp/stranger_cleanroom on 2× A100.",
     },
+    {
+      group: "Turnkey CLI, Data & HF Interop",
+      path: "onboard.py",
+      tag: "Any-Model Gate",
+      summary: "Header-only ModelTopology discovery, role-policy & EXL3 solver fit, O(1-layer) streaming teacher-vs-quant KL, empirical packed_varlen leak probe, sub-block MoE attention fusion, and model-agnostic Tether/DFlash2 tap planning.",
+      code: `topo = inspect_model_topology("checkpoints/model_dir")
+plan = plan_role_quantization(topo, policy="balanced-mxfp8", door="rtx5090-32g")
+kl_rep = evaluate_streaming_kl("checkpoints/model_dir", [[1, 9, 24, 5]], policies=["lossless-bf16", "balanced-mxfp8"])
+receipt = onboard_model("checkpoints/model_dir", policy="balanced-mxfp8", door="rtx5090-32g")`,
+      invariants: "0 tensor bytes read during header inspection; 0.0 lossless streaming KL; planted cross-row conv leak (0.458) and scaled residual (0/3 fused) rejected.",
+      provenance: "Verified across 6 architectures + 2 negative safety controls in benchmarks/receipts/general_model_onboarding.json.",
+    },
   ];
 
   function renderRepoExplorer() {
@@ -3035,6 +3047,15 @@ receipt, peft_dir = train_causal_lm("Qwen/Qwen3-1.7B", out_dir="runs/kd", mode="
       title: "Slice 21 [IN PROGRESS] · myron author-writer: a Causal LM Names the Author",
       ships: "myron author-writer encode, train and read. Packed rows with exact isolation, any number of authors, an optional contrast between candidates, given pack plans, held-out scores on the way, exact resume and PEFT export. Decoder layers are fused for LoRA on frozen weights, and FP8 can carry the backward pass. myron pair-specialist trains small models on matched pairs of texts by two authors.",
       gate: "IN PROGRESS. Each speed change must stay within 0.015 nats mean and 0.03 max of fp32, with a gradient cosine of at least 0.99, a gradient error of at most 0.15 and no leaks. Qwen3-14B-Base on one RTX PRO 6000 Max-Q, best of three runs: 2,315 tok/s unfused, 3,956 fused, 4,813 with FP8 backward. All pass on public text without a contrast. On real rows FP8 failed on four rows from a fresh adapter at rank 16 (error 0.151). In 200 updates it learned like bf16, so the gate now takes the gradient of 32 rows (error 0.063) and decides at the start of each run. With a contrast, fused bf16 passes and FP8 backward fails. With six candidates, one shared prefix and fp32 sums train up to 2.48 rows/s, against 1.10 with copied prefixes. When the gate fails on all rows, it leaves out up to a quarter of them, whose gradient rounding alone turns, and checks their scores and their likelihood gradient instead. Four cards: up to 19,075 tok/s, or 10.87 rows/s with the contrast. On a GPU the final gate passes fresh adapters without a contrast and a trained one with it. Open: a contrast from a fresh adapter, which it refuses, loss curves with a contrast, and most small models with their new start on public text. Receipts: benchmarks/receipts/author_writer_pro6000.json, benchmarks/receipts/pair_specialist_pro6000.json.",
+    },
+    {
+      id: 22,
+      status: "SHIPPED",
+      label: ["General models:", "myron onboard"],
+      short: "22 · myron onboard",
+      title: "Slice 22 [MEASURED & SHIPPED] · General Model Onboarding Across Quant, Training & Drafters",
+      ships: "myron quant inspect, myron quant solve --ckpt, myron quant eval-kl, and myron onboard. Header-only ModelTopology across 16 tensor roles (dense, split/3D MoE, hybrid recurrent + attention, MLA, MTP, VLM), dense & MoE EXL3 rate search, O(1-layer) streaming teacher-vs-quant KL, empirical 3-row probe_packed_varlen leak gate, sub-block attention layer fusion with pre-commit forward/backward parity checks, and TargetTapAdapter + CompactDraftVocab for Tether and DFlash2.",
+      gate: "PASSED on deterministic CPU synthetic fixtures across 6 architectures (Qwen3 GQA, Llama, Qwen3Moe, Mixtral, custom standalone CausalLM outside static allowlists, and hybrid VLM with linear-recurrent + MLA + 3D MoE + MTP) plus 2 negative safety controls: 0.0 lossless layer-streaming KL, 4/4 full dense fusion and 4/4 MoE attention sub-block fusion with exact FP32 master gradients, 0.0 packed cross-row/future leak, planted causal Conv1d cross-row leak rejected (0.458), and planted 0.5x residual scaling rejected (0/3 layers fused). Receipt: benchmarks/receipts/general_model_onboarding.json.",
     },
   ];
   state.slice = clampInt(state.slice, DELIVERY_SLICES[0].id, DELIVERY_SLICES.at(-1).id, DELIVERY_SLICES.at(-1).id);

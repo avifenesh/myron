@@ -232,6 +232,11 @@ class ModelSpec:
     block_draft: Optional[BlockDraft] = None
     block_acceptance: Optional[BlockAcceptance] = None
     layer_alpha_gamma: float = 1.0
+    moe_layer_ids: tuple[int, ...] | None = None
+    use_model_kv_budget: bool = False
+    recurrent_state_bytes_fp32: int = 0
+    sliding_window: int | None = None
+    sliding_kv_bytes_per_token_fp8: int = 0
 
     def __post_init__(self):
         if type(self.layer_alpha_gamma) not in (int, float) or not 0 <= self.layer_alpha_gamma <= 1:
@@ -246,12 +251,18 @@ class ModelSpec:
                 raise ValueError("acceptance profile does not match target model or draft configuration")
 
     @property
+    def routed_layer_ids(self) -> tuple[int, ...]:
+        if not self.is_moe or self.num_routed_experts <= 0:
+            return ()
+        return tuple(range(self.num_layers)) if self.moe_layer_ids is None else self.moe_layer_ids
+
+    @property
     def single_expert_params(self) -> int:
         return self.routed_proj_count * self.hidden_size * self.moe_interm_size
 
     @property
     def total_routed_experts(self) -> int:
-        return self.num_layers * self.num_routed_experts
+        return len(self.routed_layer_ids) * self.num_routed_experts
 
     @property
     def total_routed_params(self) -> int:
