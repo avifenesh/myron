@@ -1,13 +1,11 @@
 import pytest
 import torch
 
-from myron.quant.flash import compact, decode, project, select
+from myron.quant.flash import decode, project
 from myron.quant.flash_v2 import (
     PRESETS,
-    DensePolicy,
     active_down_mask,
     classify_dense_tensor,
-    curve_v2,
     decode_dense_tensor,
     decode_scales_v2,
     dequantize_mxfp8,
@@ -165,7 +163,11 @@ def test_partition_v2_matches_unsharded_experts_with_scale_overflow():
 
 def test_decode_dense_tensor_flare_direct_and_namespaced_mxfp8() -> None:
     """decode_dense_tensor must dequantize Flare-direct (.qscale_weight / _scale) and namespaced MXFP8."""
-    from myron.quant.flash_v2 import decode_dense_tensor, dequantize_mxfp8, quantize_mxfp8
+    from myron.quant.flash_v2 import (
+        decode_dense_tensor,
+        dequantize_mxfp8,
+        quantize_mxfp8,
+    )
 
     class _MemShard:
         def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
@@ -218,6 +220,7 @@ def test_routed_budget_honors_strict_max_energy_loss() -> None:
 def test_vision_qual_requires_both_colors_and_label(monkeypatch: pytest.MonkeyPatch) -> None:
     """run_vision_qual must fail when color names match but OCR label transcription misses."""
     import asyncio
+
     from myron.quant import flash_bench_v2
 
     async def _fake_stream_one(*args, **kwargs):
@@ -228,6 +231,7 @@ def test_vision_qual_requires_both_colors_and_label(monkeypatch: pytest.MonkeyPa
             "prompt_tokens": 100,
         }
 
+    monkeypatch.setattr(flash_bench_v2, "_make_test_png_b64", lambda *a, **k: "AAAA")
     monkeypatch.setattr(flash_bench_v2, "_stream_one", _fake_stream_one)
     res = asyncio.run(flash_bench_v2.run_vision_qual(None, "fake-model"))
     assert res["passed"] is False

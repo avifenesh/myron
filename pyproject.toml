@@ -49,6 +49,7 @@ export = [
   "gguf>=0.19",
   "cmake>=3.28",
 ]
+flash-bench = ["openai>=2.54.0", "pillow>=12.3.0"]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools.packages.find]

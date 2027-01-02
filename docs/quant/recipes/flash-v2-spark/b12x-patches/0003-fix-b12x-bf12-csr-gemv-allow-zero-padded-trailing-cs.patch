@@ -1,0 +1,263 @@
+diff --git a/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py b/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
+index 002c1c6721e..68551a846df 100644
+--- a/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
++++ b/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
+@@ -260,13 +260,18 @@ def _validate_csr_contents(
+     k: int,
+ ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+     """Validate CSR row pointers, column bounds/uniqueness, and zeroed dense slots."""
+-    nnz = int(csr_col_val.numel())
++    cap_nnz = int(csr_col_val.numel())
+     if int(csr_row_ptr[0].item()) != 0:
+         raise ValueError(f"csr_row_ptr[0] must be 0, got {int(csr_row_ptr[0].item())}")
+-    if int(csr_row_ptr[-1].item()) != nnz:
++    nnz = int(csr_row_ptr[-1].item())
++    if nnz < 0 or nnz > cap_nnz:
+         raise ValueError(
+-            f"csr_row_ptr[-1] ({int(csr_row_ptr[-1].item())}) must equal "
+-            f"csr_col_val length ({nnz})"
++            f"csr_row_ptr[-1] ({nnz}) must be in [0, csr_col_val length ({cap_nnz})]"
++        )
++    if nnz < cap_nnz and bool((csr_col_val[nnz:] != 0).any().item()):
++        raise ValueError(
++            f"csr_col_val trailing entries past csr_row_ptr[-1] ({nnz} < {cap_nnz}) "
++            "must be zero-padded"
+         )
+     row_counts = csr_row_ptr[1:].to(torch.int64) - csr_row_ptr[:-1].to(torch.int64)
+     if bool((row_counts < 0).any().item()):
+@@ -274,7 +279,7 @@ def _validate_csr_contents(
+     if nnz == 0:
+         return None, None
+ 
+-    cv = csr_col_val.to(torch.int64)
++    cv = csr_col_val[:nnz].to(torch.int64)
+     out_cols = cv & 0xFFFF
+     if bool((out_cols >= k).any().item()):
+         raise ValueError(f"csr_col_val contains column index >= in_features ({k})")
+@@ -931,8 +936,8 @@ class BF12CSRWeight:
+     CSR outlier arrays store elements whose BF16 exponent is not in ``exp_lut[:15]``
+     (excluding ``+0.0``, which decodes directly from ``code == 15, sm == 0``):
+ 
+-    - ``csr_row_ptr``: ``int32 [N + 1]`` row offsets
+-    - ``csr_col_val``: ``uint32 [nnz]`` packed as ``(bf16_bits << 16) | col_idx``
++    - ``csr_row_ptr``: ``int32 [N + 1]`` row offsets, with ``0 <= csr_row_ptr[-1] <= csr_col_val.numel()``
++    - ``csr_col_val``: ``uint32 [cap_nnz]`` packed as ``(bf16_bits << 16) | col_idx`` in the active prefix ``[:csr_row_ptr[-1]]``; trailing padding ``[csr_row_ptr[-1]:]`` (used for cross-rank TP shape parity) must be all zero
+     """
+ 
+     packed_dense: torch.Tensor
+@@ -1022,6 +1027,7 @@ def device(self) -> torch.device:
+ 
+     @property
+     def nnz(self) -> int:
++        """Allocated ``csr_col_val`` entry capacity (``>= csr_row_ptr[-1]`` when zero-padded)."""
+         return int(self.csr_col_val.numel())
+ 
+     @property
+@@ -1398,7 +1404,7 @@ def unpack_bf12_csr_weight(weight: BF12CSRWeight) -> torch.Tensor:
+         u16 = (((sm_i & 0x80) << 8) | (exps << 7) | (sm_i & 0x7F)).to(torch.uint16)
+ 
+         if out_rows is not None and out_cols is not None:
+-            cv = weight.csr_col_val.to(torch.int64)
++            cv = weight.csr_col_val[: out_rows.numel()].to(torch.int64)
+             out_vals = ((cv >> 16) & 0xFFFF).to(torch.uint16)
+             u16.view(torch.int16)[out_rows, out_cols] = out_vals.view(torch.int16)
+ 
+diff --git a/tests/experimental/b12x/gemm/test_bf12_csr_gemv_contracts.py b/tests/experimental/b12x/gemm/test_bf12_csr_gemv_contracts.py
+index 69ad088f8bb..41d4ce15dcd 100644
+--- a/tests/experimental/b12x/gemm/test_bf12_csr_gemv_contracts.py
++++ b/tests/experimental/b12x/gemm/test_bf12_csr_gemv_contracts.py
+@@ -193,17 +193,31 @@ def test_csr_import_and_unpack_reject_malformed_metadata_cpu() -> None:
+     # Mark all dense slots as code=15 (0xFF in exp_lh) and sm=0 so dense is all +0.0.
+     dense_zeros[:, :, 2048:] = 0xFF
+ 
+-    # 1. row_ptr[-1] != nnz (terminal pointer 1 with 2 stored col_val entries).
++    # 1a. Non-zero trailing entry past row_ptr[-1] (terminal pointer 1 with 2 non-zero col_val entries).
+     row_ptr_short = torch.tensor([0] + [1] * n, dtype=torch.int32)
+     col_val_two = torch.tensor([0x3F800000, 0x3F800001], dtype=torch.uint32)
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         BF12CSRWeight.from_tensors(dense_zeros, row_ptr_short, col_val_two, exp_lut=lut)
+     unchecked = BF12CSRWeight.from_tensors(
+         dense_zeros, row_ptr_short, col_val_two, exp_lut=lut, validate_csr=False
+     )
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         unpack_bf12_csr_weight(unchecked)
+ 
++    # 1b. row_ptr[-1] > csr_col_val length.
++    row_ptr_over = torch.tensor([0] + [3] * n, dtype=torch.int32)
++    with pytest.raises(ValueError, match="csr_col_val length"):
++        BF12CSRWeight.from_tensors(dense_zeros, row_ptr_over, col_val_two, exp_lut=lut)
++
++    # 1c. Zero-padded trailing capacity (e.g. TP > 1 cross-rank shape parity) is accepted.
++    col_val_padded = torch.tensor([0x3F800000, 0], dtype=torch.uint32)
++    padded_w = BF12CSRWeight.from_tensors(
++        dense_zeros, row_ptr_short, col_val_padded, exp_lut=lut
++    )
++    unpacked_padded = unpack_bf12_csr_weight(padded_w)
++    assert unpacked_padded[0, 0].item() == 1.0
++    assert unpacked_padded[0, 1].item() == 0.0
++
+     # 2. row_ptr[0] != 0.
+     row_ptr_nz0 = torch.tensor([1] + [1] * n, dtype=torch.int32)
+     col_val_one = torch.tensor([0x3F800000], dtype=torch.uint32)
+@@ -378,9 +392,9 @@ def test_csr_import_and_unpack_reject_malformed_metadata_cpu() -> None:
+         128,
+     )
+     w_cpu_out.csr_row_ptr.numpy()[:] = 0
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         w_cpu_out.validate_csr()
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         unpack_bf12_csr_weight(w_cpu_out)
+ 
+     # 12. set_() structural corruption is rejected by both validate_csr() and unpack.
+@@ -1779,13 +1793,13 @@ def _compiled_mut(x_in: torch.Tensor) -> torch.Tensor:
+ 
+         _ = _compiled_mut(x_pos)
+         packed_mut.csr_row_ptr.zero_()
+-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
++        with pytest.raises(ValueError, match="must be zero-padded"):
+             bf12_csr_gemv(x_pos, packed_mut, output_dtype=torch.float32)
+-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
++        with pytest.raises(ValueError, match="must be zero-padded"):
+             mm(x_pos, packed_mut, plan=decl_mut)
+-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
++        with pytest.raises(ValueError, match="must be zero-padded"):
+             _compiled_mut(x_pos)
+-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
++        with pytest.raises(ValueError, match="must be zero-padded"):
+             rt_launcher(
+                 x_pos,
+                 packed_mut.packed_dense,
+@@ -1864,7 +1878,7 @@ def _compiled_mut(x_in: torch.Tensor) -> torch.Tensor:
+         out_features=16,
+         in_features=128,
+     )
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         bf12_csr_gemv(x_pos, bad_direct, output_dtype=torch.float32)
+ 
+     # pack/unpack/from_tensors(validate_csr=True)/CUDA exp_lut fail clearly inside capture;
+@@ -1907,7 +1921,7 @@ def _compiled_mut(x_in: torch.Tensor) -> torch.Tensor:
+     s_mut.wait_stream(torch.cuda.current_stream(device))
+     with torch.cuda.stream(s_mut):
+         w_stream.csr_row_ptr.zero_()
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         bf12_csr_gemv(x_pos, w_stream, output_dtype=torch.float32, cuda_stream=s_mut)
+     s_mut.synchronize()
+ 
+@@ -2113,7 +2127,7 @@ def _compiled_mut(x_in: torch.Tensor) -> torch.Tensor:
+     )
+     dl_alias = torch.from_dlpack(w_dlpack.csr_row_ptr)
+     dl_alias.zero_()
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         w_dlpack.validate_csr()
+     assert not weight_mod._is_csr_cached_valid(
+         w_dlpack.packed_dense,
+@@ -2122,9 +2136,9 @@ def _compiled_mut(x_in: torch.Tensor) -> torch.Tensor:
+         16,
+         128,
+     )
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         bf12_csr_gemv(x_empty_stream, w_dlpack, output_dtype=torch.float32)
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         rt_launcher(
+             x_empty_stream,
+             w_dlpack.packed_dense,
+@@ -2145,7 +2159,7 @@ def _compiled_mut(x_in: torch.Tensor) -> torch.Tensor:
+         16,
+         128,
+     )
+-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
++    with pytest.raises(ValueError, match="must be zero-padded"):
+         bf12_csr_gemv(x_pos, w_gpu_from_cpu, output_dtype=torch.float32)
+ 
+     # Explicit-stream internal output allocation (out=None) executes on the target stream
+@@ -2694,7 +2708,7 @@ def _compiled_out_empty(
+             assert out_empty._version == v_e2
+ 
+             packed_ind.csr_row_ptr.zero_()
+-            with pytest.raises(ValueError, match="must equal csr_col_val length"):
++            with pytest.raises(ValueError, match="must be zero-padded"):
+                 _compiled_out_empty(x_empty_0, out_empty)
+             assert out_empty._version == v_e2
+ 
+diff --git a/tests/experimental/b12x/gemm/test_bf12_csr_gemv_cpu.py b/tests/experimental/b12x/gemm/test_bf12_csr_gemv_cpu.py
+index 1da8606b625..8d89a838906 100644
+--- a/tests/experimental/b12x/gemm/test_bf12_csr_gemv_cpu.py
++++ b/tests/experimental/b12x/gemm/test_bf12_csr_gemv_cpu.py
+@@ -667,6 +667,68 @@ def test_parallel_soa_smem_reduction_exact_conflict_free_and_race_free(
+     assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
+ 
+ 
++def test_bf12_csr_zero_padded_trailing_capacity_cpu() -> None:
++    """Multi-rank TP callers zero-pad csr_col_val to the cross-rank max nnz."""
++    torch.manual_seed(17)
++    n, k = 32, 128
++    weight = torch.randn((n, k), dtype=torch.bfloat16)
++    # Inject outliers outside the top-15 exponents so nnz > 0.
++    weight[0, 3] = torch.tensor(1e-12, dtype=torch.bfloat16)
++    weight[7, 91] = torch.tensor(1e12, dtype=torch.bfloat16)
++    packed = pack_bf12_csr_weight(weight)
++    nnz = int(packed.csr_row_ptr[-1].item())
++    assert nnz > 0
++
++    # Zero-padded trailing capacity (as in TP > 1 AOT shape parity) must validate and unpack bit-exactly.
++    padded_col_val = torch.zeros((nnz + 8,), dtype=packed.csr_col_val.dtype)
++    padded_col_val[:nnz].copy_(packed.csr_col_val)
++    padded = BF12CSRWeight.from_tensors(
++        packed.packed_dense,
++        packed.csr_row_ptr,
++        padded_col_val,
++        exp_lut=packed.exp_lut,
++    )
++    unpacked = unpack_bf12_csr_weight(padded)
++    assert torch.equal(unpacked.view(torch.uint16), weight.view(torch.uint16))
++
++    # Zero-nnz rank padded to positive cross-rank capacity must also validate and unpack bit-exactly.
++    dense_only = torch.ones((n, k), dtype=torch.bfloat16)
++    packed_zero = pack_bf12_csr_weight(dense_only)
++    assert int(packed_zero.csr_row_ptr[-1].item()) == 0
++    zero_padded = BF12CSRWeight.from_tensors(
++        packed_zero.packed_dense,
++        packed_zero.csr_row_ptr,
++        torch.zeros((4,), dtype=torch.uint32),
++        exp_lut=packed_zero.exp_lut,
++    )
++    assert torch.equal(
++        unpack_bf12_csr_weight(zero_padded).view(torch.uint16),
++        dense_only.view(torch.uint16),
++    )
++
++    # Non-zero trailing entries past csr_row_ptr[-1] must still be rejected.
++    corrupt_pad = padded_col_val.clone()
++    corrupt_pad[nnz] = 0x3F800001
++    with pytest.raises(ValueError, match="zero-padded"):
++        BF12CSRWeight.from_tensors(
++            packed.packed_dense,
++            packed.csr_row_ptr,
++            corrupt_pad,
++            exp_lut=packed.exp_lut,
++        )
++
++    # Terminal row pointer exceeding csr_col_val length must still be rejected.
++    row_ptr_overflow = packed.csr_row_ptr.clone()
++    row_ptr_overflow[-1] = nnz + 1
++    with pytest.raises(ValueError, match="csr_col_val length"):
++        BF12CSRWeight.from_tensors(
++            packed.packed_dense,
++            row_ptr_overflow,
++            packed.csr_col_val,
++            exp_lut=packed.exp_lut,
++        )
++
++
+ @pytest.mark.parametrize("warps_per_n", [1, 2, 3, 6, 8, 12, 24, 32])
+ @pytest.mark.parametrize("row_nnz", [0, 1, 5, 24, 25, 140])
+ def test_distributed_csr_striding_partitions_row_exactly_once(
